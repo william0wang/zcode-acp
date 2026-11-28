@@ -2580,8 +2580,12 @@ export async function runOneTurn(
   void snapshot;
   backend.registerEventListener(zcodeSid, listener);
   // Armed (not run) on a successful end_turn — the finally starts the detached
-  // compaction AFTER this turn's cleanup (see runAutoCompactDetached).
+  // compaction AFTER this turn's cleanup (see runAutoCompactDetached). A turn
+  // the user cancelled arms it too (userCancelArmed), unless another turn of
+  // the session took over while the cancelled loop was unwinding — see the
+  // finally.
   let autoCompactDue = false;
+  let userCancelArmed = false;
 
   try {
     // Transient turn failures (e.g. provider network blips surfaced as
@@ -2892,10 +2896,13 @@ export async function runOneTurn(
         // Auto-compact: if context usage exceeds the threshold, compact before
         // the NEXT prompt needs the room. Configured via
         // ZCODE_ACP_AUTO_COMPACT_THRESHOLD (absolute token count; 0/unset =
-        // disabled). Only on end_turn — cancelled/max_turn_requests skips
+        // disabled). On end_turn, and on a turn the USER cancelled — that is
+        // when a long turn leaves the context at its largest. Every other
+        // cancel (a preempt has a new prompt already on its way, which would
+        // meet the compaction at the send gate) and max_turn_requests skip
         // compaction, as does a stall-recovered end_turn (the completion was
         // inferred by the stall heuristic, not confirmed by turn.completed —
-        // compressing an in-flight task's would destroy the work).
+        // compressing an in-flight task's work would destroy it).
         // ARMED here, RUN detached from the finally: awaiting it inside the
         // turn kept the finished turn in pendingTurns for the whole
         // compaction, so any cancel/follow-up preempt killed the compaction's
@@ -2903,8 +2910,11 @@ export async function runOneTurn(
         // still reported a false "✓ compressed". Detached, the response
         // returns at once and the running indicator settles before the
         // compaction too.
+        userCancelArmed = result.stopReason === "cancelled" && turn.userCancelled === true;
         autoCompactDue =
-          opts.autoCompact !== false && result.stopReason === "end_turn" && !turn.stallRecovered;
+          opts.autoCompact !== false &&
+          (result.stopReason === "end_turn" || userCancelArmed) &&
+          !turn.stallRecovered;
         lastUsage = result.usage ?? undefined;
         const metaUsage = (
           result._meta as { zcode?: { usage?: Record<string, unknown> } } | undefined
@@ -3126,7 +3136,12 @@ export async function runOneTurn(
     // running:false turnState: from here on a cancel or follow-up prompt finds
     // no turn to preempt (the compaction is untouchable housekeeping), and a
     // prompt racing it is rejected outright instead of killing it.
-    if (autoCompactDue) {
+    // A user-cancelled turn arms it only when nothing took over the session:
+    // the cancel flag is polled, so a prompt can pass the hold gate and
+    // register while the cancelled loop is still unwinding. That prompt is
+    // already on its way — a compaction armed now would meet it at the send
+    // gate and bounce it. Its own end arms the next one.
+    if (autoCompactDue && !(userCancelArmed && stillBusy)) {
       try {
         const { runAutoCompactDetached } = await import("../config/auto-compact.js");
         runAutoCompactDetached(server, cx, acpSid, zcodeSid);
@@ -3556,7 +3571,11 @@ export async function cancel(
   noteUserActivity(server);
   const zcodeSid = server.resolveSid(params.sessionId);
   if (!zcodeSid) return;
-  cancelSessionTurns(server, zcodeSid);
+  // userInitiated: the user is stopping the turn, so its end may arm the
+  // post-turn compaction (PendingTurn.userCancelled). The remote force-close
+  // path shares cancelSessionTurns WITHOUT the flag — a session that is going
+  // away must not start a compaction.
+  cancelSessionTurns(server, zcodeSid, { userInitiated: true });
   log(`session/cancel → ${zcodeSid}`);
 }
 
@@ -3575,12 +3594,17 @@ export async function cancel(
  * matched. Exported for the remote force-close path, which needs ESC
  * semantics without a client connection.
  */
-export function cancelSessionTurns(server: ZcodeAcpServer, zcodeSid: string): boolean {
+export function cancelSessionTurns(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+  opts?: { userInitiated?: boolean },
+): boolean {
   let matched = false;
   for (const [, turn] of server.pendingTurns) {
     if (turn.zcodeSid === zcodeSid) {
       matched = true;
       turn.cancelled = true;
+      if (opts?.userInitiated) turn.userCancelled = true;
       if (!turn.stopSent) {
         void stopBackendTurn(server, zcodeSid, turn);
         turn.stopSent = true;

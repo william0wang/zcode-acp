@@ -126,6 +126,15 @@ export interface PendingTurn {
    */
   sandboxRestart?: boolean;
   /**
+   * Set by cancel() only — the USER stopped this turn (ESC / stop button). The
+   * post-turn auto-compact arms on a cancelled turn when this is set: a cancel
+   * is exactly when a long turn leaves the context at its largest. Preempt (a
+   * new prompt interrupting), the sandbox restart wave, instance shutdown and
+   * remote force-close cancel turns too and must not arm one — a prompt is
+   * already on its way, or the session is going away.
+   */
+  userCancelled?: boolean;
+  /**
    * Set when the turn was rejected because a detached auto-compact held the
    * backend prompt lock (busy 1308): the send was never delivered and the
    * caller told the user to resend. The goal-loop driver keys its
@@ -319,6 +328,16 @@ export class ZcodeAcpServer {
    * (see ZcodeBackend.onCompactOutcome).
    */
   readonly compactOutcomes = new Map<string, { reason: string; at: number }>();
+  /**
+   * Post-compaction context occupancy per backend session id, recorded by
+   * compact() from the usage re-read after every bridge-initiated compaction
+   * (see config/auto-compact.ts): the auto path reports "before → after"
+   * from it and refuses to re-arm while usage stays within half a threshold
+   * of it — a compaction that cannot get under the threshold would otherwise
+   * repeat at every turn end, re-summarizing the summary each time. The band
+   * belongs to the threshold it was recorded under; a changed threshold voids it.
+   */
+  readonly autoCompactLast = new Map<string, { postUsed: number; at: number; threshold: number }>();
   /**
    * Last model/thought choice per backend session id (config spelling), set
    * by every switch path (setConfigOption + the setModel/setThoughtLevel

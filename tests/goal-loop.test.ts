@@ -8,7 +8,7 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RequestError } from "@agentclientprotocol/sdk";
 
 const runOneTurn = vi.fn();
@@ -111,6 +111,7 @@ import { GoalLoopDriver } from "../src/goal-loop/driver.js";
 import { readGoalState, verifyPath } from "../src/goal-loop/state.js";
 import { parseTickets, parseVerifyFile } from "../src/goal-loop/templates.js";
 import {} from "../src/handlers/session.js";
+import { messages } from "../src/i18n.js";
 
 let root: string;
 
@@ -556,5 +557,83 @@ describe("verify prose-fallback guards (review: negation + stale dispatch text)"
     await vi.waitFor(() => expect(driver.state.status).toBe("paused"));
     expect(driver.state.endedReason).toBe("verification unreadable");
     expect(driver.state.tickets[0]!.status).toBe("pending");
+  });
+});
+
+describe("goal-loop compaction boundary (ADR-0022 §2)", () => {
+  // The assertions match English notice text.
+  beforeEach(() => vi.stubEnv("ZCODE_ACP_LANG", "en"));
+  afterEach(() => vi.unstubAllEnvs());
+
+  /**
+   * Usage past the trigger line. The shared 60K threshold is set explicitly:
+   * the 80%-of-window default would hang on whatever the model ladder resolves
+   * under the test HOME.
+   */
+  function highUsage(): void {
+    process.env.ZCODE_ACP_AUTO_COMPACT_THRESHOLD = "60000";
+    readProjection = { contextUsed: 90_000, contextWindow: 100_000 };
+  }
+
+  /** Script a one-ticket run through the handoff turn. */
+  function scriptRunThroughHandoff(): void {
+    scriptRound("```\n- t | x\n```");
+    scriptRound("done\nVERDICT: met");
+    scriptRound("PASS");
+    scriptRound("DONE"); // the handoff turn
+  }
+
+  const announced = (): string[] => sendTextChunk.mock.calls.map((c) => String(c[2]));
+
+  it("runs handoff turn → compact and reports what compact() measured, not the ack", async () => {
+    highUsage();
+    const server = makeServer(root);
+    scriptRunThroughHandoff();
+    compactMock.mockResolvedValueOnce({ __compactFailed: true });
+
+    const driver = await startLoop(server);
+    await waitSettled(driver);
+
+    expect(compactMock).toHaveBeenCalledTimes(1);
+    // The handoff turn went through the turn machinery before it.
+    const handoff = runOneTurn.mock.calls[3]![1] as { sendText: string };
+    expect(handoff.sendText).toContain("Goal loop handoff");
+    // A failed compaction is announced as failed — never as "✓ compressed".
+    expect(announced().some((t) => t.includes("auto-compact failed"))).toBe(true);
+    expect(announced().some((t) => t.includes("✓ auto-compact"))).toBe(false);
+    // The handoff file was written either way: the next dispatch reads it back.
+    expect(driver.state.handoffFresh).toBe(true);
+  });
+
+  it("announces before → after when the compaction shrank the context", async () => {
+    highUsage();
+    const server = makeServer(root);
+    scriptRunThroughHandoff();
+    compactMock.mockResolvedValueOnce({ __preUsed: 90_000, __postUsed: 30_000 });
+
+    const driver = await startLoop(server);
+    await waitSettled(driver);
+
+    expect(announced()).toContain(
+      messages().autoCompactDoneWithUsage((90_000).toLocaleString(), (30_000).toLocaleString()),
+    );
+  });
+
+  it("does not repeat the boundary compaction while usage sits within half a line of where the last one landed", async () => {
+    highUsage();
+    const server = makeServer(root);
+    scriptRunThroughHandoff();
+    Object.assign(server, {
+      autoCompactLast: new Map([
+        ["zsid-1", { postUsed: 85_000, at: Date.now(), threshold: 60_000 }],
+      ]),
+    });
+
+    const driver = await startLoop(server);
+    await waitSettled(driver);
+
+    // 90K is under 85K + half of the 60K line (115K): no handoff turn, no compaction.
+    expect(compactMock).not.toHaveBeenCalled();
+    expect(runOneTurn).toHaveBeenCalledTimes(3);
   });
 });

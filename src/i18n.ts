@@ -166,6 +166,10 @@ export interface Messages {
   askQuestionsTitle: string;
   /** Slash-command feedback lines rendered into the chat. */
   slashCompacted: string;
+  /** Same, with the occupancy the verdict read: before → after. */
+  slashCompactedWithUsage: (used: string, post: string) => string;
+  /** The compaction ran but the occupancy did not drop. */
+  slashCompactNotShrunk: (used: string) => string;
   /** Ack for the boot-resume banner handshake (auto-submitted trigger). */
   bootResumeAck: string;
   slashCompactTimeout: string;
@@ -251,6 +255,13 @@ export interface Messages {
   autoCompactStart: (used: string, threshold: string) => string;
   autoCompactTimeout: string;
   autoCompactDone: string;
+  /** Done, with the occupancy the verdict read: before → after. */
+  autoCompactDoneWithUsage: (used: string, post: string) => string;
+  /** The compaction ran but the occupancy did not drop (e.g. too little to
+   *  summarize) — never worded as a success. */
+  autoCompactNotShrunk: (used: string) => string;
+  /** Post-compaction occupancy is still at or above the trigger line. */
+  autoCompactAboveThreshold: (threshold: string) => string;
   autoCompactFailed: (err: string) => string;
   /** Fixed reason text for a backend-reported compaction failure (state.updated
    *  session_compact_failed/cancelled) — fed into autoCompactFailed. */
@@ -354,6 +365,9 @@ const zh: Messages = {
   askSkipLabelOption: (lb) => `跳过：${lb}`,
   askQuestionsTitle: "问题",
   slashCompacted: "✓ 已压缩对话上下文",
+  slashCompactedWithUsage: (used, post) => `✓ 已压缩对话上下文 ${used} → ${post}`,
+  slashCompactNotShrunk: (used) =>
+    `⚠ 上下文没有变小（${used}）——可压缩的内容太少，或摘要本身就这么大`,
   bootResumeAck: "⟲ 已恢复会话 · 历史已回放",
   slashCompactTimeout: "⚠ 压缩超时（300s），后端可能仍在处理——稍等片刻再发送",
   slashCompactFailed: "⚠ 压缩失败：后端未完成上下文压缩（详见日志）",
@@ -437,6 +451,10 @@ const zh: Messages = {
     `🔄 自动压缩: 上下文用量 ${used} ≥ 阈值 ${threshold},正在压缩…`,
   autoCompactTimeout: "⚠ 自动压缩超时（300s）——后端可能仍在处理",
   autoCompactDone: "✓ 自动压缩: 上下文已压缩",
+  autoCompactDoneWithUsage: (used, post) => `✓ 自动压缩: 上下文已压缩 ${used} → ${post}`,
+  autoCompactNotShrunk: (used) => `⚠ 自动压缩: 上下文没有变小（仍为 ${used}）`,
+  autoCompactAboveThreshold: (threshold) =>
+    `💡 压缩后仍不低于阈值 ${threshold},建议调高 autoCompact.threshold;用量再涨半个阈值之前不会重复压缩`,
   autoCompactFailed: (err) => `⚠ 自动压缩失败: ${err}`,
   autoCompactBackendFailed: "后端报告压缩失败（session_compact_failed）",
   autoCompactBusy: "🔄 压缩进行中，这条消息未发送；压缩完成后请重新发送。",
@@ -532,6 +550,9 @@ const en: Messages = {
   askSkipLabelOption: (lb) => `Skip: ${lb}`,
   askQuestionsTitle: "questions",
   slashCompacted: "✓ compacted conversation context",
+  slashCompactedWithUsage: (used, post) => `✓ compacted conversation context ${used} → ${post}`,
+  slashCompactNotShrunk: (used) =>
+    `⚠ context did not shrink (${used}) — too little to compact, or the summary is as large`,
   bootResumeAck: "⟲ session resumed — history replayed",
   slashCompactTimeout:
     "⚠ compact timed out (300s), backend may still be processing — wait a bit before sending",
@@ -620,6 +641,10 @@ const en: Messages = {
     `🔄 auto-compact: context usage ${used} ≥ threshold ${threshold}, compressing…`,
   autoCompactTimeout: "⚠ auto-compact timed out (300s) — backend may still be processing",
   autoCompactDone: "✓ auto-compact: context compressed",
+  autoCompactDoneWithUsage: (used, post) => `✓ auto-compact: context compressed ${used} → ${post}`,
+  autoCompactNotShrunk: (used) => `⚠ auto-compact: context did not shrink (still ${used})`,
+  autoCompactAboveThreshold: (threshold) =>
+    `💡 still at or above the threshold ${threshold} after compacting — raise autoCompact.threshold; it will not run again until usage grows by half a threshold`,
   autoCompactFailed: (err) => `⚠ auto-compact failed: ${err}`,
   autoCompactBackendFailed: "backend reported compaction failed (session_compact_failed)",
   autoCompactBusy:
