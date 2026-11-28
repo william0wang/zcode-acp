@@ -12,8 +12,12 @@
 import type * as acp from "@agentclientprotocol/sdk";
 import { describe, expect, it, vi } from "vitest";
 
-import { waitForAutoCompactIdle } from "../src/config/auto-compact.js";
-import { compact } from "../src/handlers/extensions.js";
+import {
+  type CompactOutcome,
+  judgeCompaction,
+  waitForAutoCompactIdle,
+} from "../src/config/auto-compact.js";
+import { DEFAULT_COMPACT_INSTRUCTIONS, compact } from "../src/handlers/extensions.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import type { ZcodeResponse } from "../src/backend/types.js";
 
@@ -23,6 +27,15 @@ const SID_Z = "zc-cmp-1";
 interface CompactCase {
   compactResult: Record<string, unknown>;
   outcome?: { reason: string; at?: number };
+  /** Errors session/compact answers first, in order, before the result. */
+  compactErrors?: Array<{ code: string | number; message: string }>;
+  /**
+   * Occupancy session/read reports: `before` until the compact request goes
+   * out, then `after` — except that every read in the first 250ms afterwards
+   * answers `lag`, standing in for the projection landing a tick after the
+   * lock release.
+   */
+  used?: { before: number; after: number; lag?: number };
 }
 
 /**
@@ -33,6 +46,9 @@ interface CompactCase {
 function makeServer(c: CompactCase): {
   server: ZcodeAcpServer;
   compactParams: () => Record<string, unknown> | undefined;
+  compactRequests: () => number;
+  /** contextUsed values session/read served after the compact request, in order. */
+  postReadLog: () => number[];
 } {
   const server = new ZcodeAcpServer();
   server.registerSession(SID_A, SID_Z);
@@ -41,6 +57,10 @@ function makeServer(c: CompactCase): {
   server.markBackendLoaded(SID_A);
   let seenParams: Record<string, unknown> | undefined;
   let goalProbe = 0;
+  let compactRequests = 0;
+  let firstPostReadAt = 0;
+  const postReadLog: number[] = [];
+  const compactErrors = [...(c.compactErrors ?? [])];
   server.backend = {
     isDead: false,
     request: async (
@@ -50,6 +70,9 @@ function makeServer(c: CompactCase): {
     ): Promise<ZcodeResponse> => {
       if (method === "session/compact") {
         seenParams = params;
+        compactRequests++;
+        const error = compactErrors.shift();
+        if (error) return { id, error } as ZcodeResponse;
         return { id, result: c.compactResult } as ZcodeResponse;
       }
       if (method === "session/goal") {
@@ -66,9 +89,25 @@ function makeServer(c: CompactCase): {
         return { id, result: {} } as ZcodeResponse;
       }
       if (method === "session/read") {
+        // Occupancy flips to the "after" reading once the compact request went
+        // out; an optional `lag` is served for every read in the first 250ms,
+        // so the confirm re-read compact() makes 300ms later is the first to
+        // see the compacted value.
+        let contextUsed = 1;
+        if (c.used) {
+          contextUsed = c.used.before;
+          if (compactRequests > 0) {
+            firstPostReadAt ||= Date.now();
+            contextUsed =
+              c.used.lag !== undefined && Date.now() - firstPostReadAt < 250
+                ? c.used.lag
+                : c.used.after;
+            postReadLog.push(contextUsed);
+          }
+        }
         return {
           id,
-          result: { settings: {}, projection: { contextUsed: 1, contextWindow: 100 } },
+          result: { settings: {}, projection: { contextUsed, contextWindow: 100 } },
         } as ZcodeResponse;
       }
       return { id, result: {} } as ZcodeResponse;
@@ -80,7 +119,12 @@ function makeServer(c: CompactCase): {
       at: c.outcome.at ?? Date.now(),
     });
   }
-  return { server, compactParams: () => seenParams };
+  return {
+    server,
+    compactParams: () => seenParams,
+    compactRequests: () => compactRequests,
+    postReadLog: () => postReadLog,
+  };
 }
 
 const cx = { notify: vi.fn().mockResolvedValue(undefined) } as unknown as acp.AgentContext;
@@ -101,12 +145,20 @@ describe("compact() instructions passthrough", () => {
     expect(res.__compactFailed).toBe(false);
   });
 
-  it("omits the instructions field for blank text", async () => {
+  it("sends the must-keep list for blank text — only a real focus replaces it", async () => {
     const { server, compactParams } = makeServer({
       compactResult: { response: "", compact: { state: "accepted" } },
     });
     await compact(server, { sessionId: SID_A, instructions: "   " }, cx);
-    expect(compactParams()).not.toHaveProperty("instructions");
+    expect(compactParams()?.["instructions"]).toBe(DEFAULT_COMPACT_INSTRUCTIONS);
+  });
+
+  it("sends the must-keep list when no instructions are given (auto-compact, /auto boundary)", async () => {
+    const { server, compactParams } = makeServer({
+      compactResult: { response: "", compact: { state: "accepted" } },
+    });
+    await compact(server, { sessionId: SID_A }, cx);
+    expect(compactParams()?.["instructions"]).toBe(DEFAULT_COMPACT_INSTRUCTIONS);
   });
 });
 
@@ -294,5 +346,99 @@ describe("compact() busy window (manual /compact)", () => {
     await expect(running).rejects.toThrow("compact failed");
     expect(client.turnStates()).toEqual([true, false]);
     expect(server.autoCompactInFlight.has(SID_Z)).toBe(false);
+  });
+});
+
+/**
+ * The verdict: the RPC ack is only "accepted" — it says nothing about whether
+ * the context shrank (the backend answers it for a compaction it SKIPPED as
+ * well). compact() reads the occupancy before and after; the callers judge on
+ * that pair.
+ */
+describe("compact() occupancy verdict", () => {
+  const ACCEPTED = { response: "", compact: { state: "accepted" } };
+
+  it("reports before → after and records where the compaction landed", async () => {
+    const { server } = makeServer({
+      compactResult: ACCEPTED,
+      used: { before: 150_000, after: 40_000 },
+    });
+    const res = (await compact(server, { sessionId: SID_A }, cx)) as CompactOutcome;
+    expect(res.__preUsed).toBe(150_000);
+    expect(res.__postUsed).toBe(40_000);
+    expect(judgeCompaction(res)).toEqual({ kind: "shrunk", before: 150_000, after: 40_000 });
+    expect(server.autoCompactLast.get(SID_Z)?.postUsed).toBe(40_000);
+  });
+
+  it("confirms a lagging reading before calling the compaction a no-op", async () => {
+    // Every read until the confirm still answers the OLD occupancy: without the
+    // confirm re-read this compaction would be judged "not shrunk".
+    const { server, postReadLog } = makeServer({
+      compactResult: ACCEPTED,
+      used: { before: 150_000, lag: 150_000, after: 40_000 },
+    });
+    const res = (await compact(server, { sessionId: SID_A }, cx)) as CompactOutcome;
+    expect(res.__postUsed).toBe(40_000);
+    expect(judgeCompaction(res)).toEqual({ kind: "shrunk", before: 150_000, after: 40_000 });
+    // …and the branch really ran: the verdict's first read saw the old value,
+    // only the re-read 300ms later saw the compacted one.
+    expect(postReadLog().at(-2)).toBe(150_000);
+    expect(postReadLog().at(-1)).toBe(40_000);
+  });
+
+  it("reports a compaction that left the context as large as a no-op, never a success", async () => {
+    const { server } = makeServer({
+      compactResult: ACCEPTED,
+      used: { before: 150_000, after: 150_000 },
+    });
+    const res = (await compact(server, { sessionId: SID_A }, cx)) as CompactOutcome;
+    expect(res.__compactFailed).toBe(false);
+    expect(judgeCompaction(res)).toEqual({ kind: "notShrunk", used: 150_000 });
+    expect(server.autoCompactLast.get(SID_Z)?.postUsed).toBe(150_000);
+  });
+
+  it("carries no verdict reading on a failed compaction — the context did not change", async () => {
+    const { server } = makeServer({
+      compactResult: ACCEPTED,
+      outcome: { reason: "session_compact_failed" },
+      used: { before: 150_000, after: 40_000 },
+    });
+    const res = (await compact(server, { sessionId: SID_A }, cx)) as CompactOutcome;
+    expect(res.__postUsed).toBeUndefined();
+    expect(judgeCompaction(res)).toEqual({ kind: "failed" });
+    expect(server.autoCompactLast.has(SID_Z)).toBe(false);
+  });
+});
+
+/**
+ * session/compact is refused while a prompt is running. A turn the user
+ * cancelled finalises after its stop and the post-turn compaction is armed by
+ * that turn's own cleanup, so the request can land inside the unwind window —
+ * that refusal must be waited out, not reported as a failed compaction.
+ */
+describe("compact() busy retry", () => {
+  const ACCEPTED = { response: "", compact: { state: "accepted" } };
+  const BUSY = { code: -32010, message: "Cannot compact while a prompt is running" };
+
+  it("waits out the unwind window of a just-cancelled turn", async () => {
+    const { server, compactRequests } = makeServer({
+      compactResult: ACCEPTED,
+      compactErrors: [BUSY],
+    });
+    const res = (await compact(server, { sessionId: SID_A }, cx)) as CompactOutcome;
+    expect(compactRequests()).toBe(2);
+    expect(res.__compactFailed).toBe(false);
+  });
+
+  it("fails fast while a bridge turn is still registered — that refusal is legitimate", async () => {
+    const { server, compactRequests } = makeServer({
+      compactResult: ACCEPTED,
+      compactErrors: [BUSY, BUSY, BUSY],
+    });
+    server.pendingTurns.set(1, { zcodeSid: SID_Z, cancelled: false } as never);
+    await expect(compact(server, { sessionId: SID_A }, cx)).rejects.toThrow(
+      "Cannot compact while a prompt is running",
+    );
+    expect(compactRequests()).toBe(1);
   });
 });

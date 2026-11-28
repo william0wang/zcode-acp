@@ -95,6 +95,27 @@ export async function emitInitialUsage(
   }
 }
 
+/**
+ * Current context occupancy per the backend projection — the reading the
+ * auto-compact threshold and the post-compaction verdict share. Undefined
+ * when the read fails or the projection has nothing yet (contextUsed 0 is the
+ * cold-resume placeholder, not a measurement).
+ */
+export async function readContextUsed(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+): Promise<number | undefined> {
+  try {
+    const read = await sessionRead(server, zcodeSid);
+    const proj = (read.projection ?? {}) as { contextUsed?: number };
+    return typeof proj.contextUsed === "number" && proj.contextUsed > 0
+      ? proj.contextUsed
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function sessionRead(server: ZcodeAcpServer, zcodeSid: string): Promise<ZcodeReadResult> {
   const backend = await server.ensureBackend();
   const resp = await backend.request(

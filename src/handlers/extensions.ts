@@ -24,13 +24,14 @@
 
 import type * as acp from "@agentclientprotocol/sdk";
 
-import { emitInitialUsage } from "../config/model-cache.js";
+import { emitInitialUsage, readContextUsed } from "../config/model-cache.js";
 import { applyModelSwitch, lastSwitchedModelValue } from "../config/runtime-model.js";
 import {
   emitConfigOptionUpdate,
   rememberModelChoice,
   settingsFromResult,
 } from "../config/options.js";
+import { autoCompactThreshold } from "../config/settings.js";
 import { ProjectionDiffer } from "../translators/projection-differ.js";
 import { log, warn } from "../utils.js";
 import type { ZcodeAcpServer } from "../server.js";
@@ -128,6 +129,46 @@ export async function goal(server: ZcodeAcpServer, params: ExtensionParams): Pro
 }
 
 /**
+ * Default compaction instructions for every bridge-initiated compaction that
+ * carries none of its own (post-turn auto-compact, a bare /compact, the
+ * goal-loop boundary). The backend appends them to its fixed summary prompt
+ * as "Additional Instructions". They matter because a bridge-initiated
+ * compaction is a MANUAL one upstream: unlike the backend's own mid-turn
+ * compaction it keeps NO recent messages verbatim, so the summary — the only
+ * thing the next turn sees — has to be told what it must not drop.
+ */
+export const DEFAULT_COMPACT_INSTRUCTIONS = [
+  "The conversation continues from this summary alone; no recent messages are kept.",
+  "Make sure the summary carries each of the following, quoting exact wording where given:",
+  "1. Unfinished work: every pending task and todo, with its current state.",
+  "2. Open decisions: each one, the options considered, and the reasoning so far.",
+  "3. Failures: commands and requests that failed, with their exact error output.",
+  "4. Key identifiers: file paths, symbols, commands, URLs, ids and version numbers the work depends on.",
+  "5. Constraints and preferences the user stated explicitly, in the user's own words.",
+  "6. The latest exchange: the user's most recent request and the conclusions and details of the last assistant reply — the next turn will refer to it.",
+].join("\n");
+
+/**
+ * session/compact busy-retry: the unwind window of a just-cancelled turn. The
+ * budget matches the send loop's 30s busy wait — a slower unwind would report
+ * a false "compaction failed" (and push it to the phone) for a turn that is
+ * merely still finalising.
+ */
+const COMPACT_BUSY_INTERVAL_MS = 500;
+const COMPACT_BUSY_RETRIES = 60;
+/** A post-compaction reading that did not drop is re-read once after this gap. */
+const COMPACT_VERDICT_SETTLE_MS = 300;
+
+/** Code AND message: -32010 is shared by unrelated "session is busy" errors. */
+function isCompactBusyError(
+  error: { code?: string | number; message?: string } | undefined,
+): boolean {
+  return (
+    error?.code === -32010 && /cannot compact while a prompt is running/i.test(error.message ?? "")
+  );
+}
+
+/**
  * session/compact → zcode session/compact + wait for the internal AI turn.
  *
  * The compaction window is reported as BUSY to EVERY client, not just the
@@ -139,18 +180,24 @@ export async function goal(server: ZcodeAcpServer, params: ExtensionParams): Pro
  * manual compactions inside the prompt path's hold (runPrompt's
  * waitForAutoCompactIdle), so even a client that sends anyway gets the
  * queued-notice semantics, never the error.
+ *
+ * `opts.threshold` is the trigger line the caller compacted on. It is recorded
+ * with the landing occupancy so the re-arm guard (config/auto-compact.ts)
+ * knows which threshold that band belongs to; omitted, the shared
+ * `autoCompact.threshold` stands in (a bare /compact, the ACP method path).
  */
 export async function compact(
   server: ZcodeAcpServer,
   params: ExtensionParams,
   cx: acp.AgentContext,
+  opts?: { threshold?: number },
 ): Promise<Result> {
   const acpSid = params.sessionId;
   const zcodeSid = await resolveSidOrThrow(server, params);
   server.autoCompactInFlight.add(zcodeSid);
   await emitSessionTurnState(server, acpSid, true);
   try {
-    return await runCompact(server, params, cx, acpSid, zcodeSid);
+    return await runCompact(server, params, cx, acpSid, zcodeSid, opts?.threshold);
   } finally {
     // Both releases are safe to be last-write-wins: the lock the compaction
     // held is gone by the time we get here, and an auto-compact caller that
@@ -177,17 +224,38 @@ async function runCompact(
   cx: acp.AgentContext,
   acpSid: string,
   zcodeSid: string,
+  threshold: number | undefined,
 ): Promise<Result> {
   // `/compact <focus>` (or a direct ACP call) forwards the focus text as
   // compact instructions (0.16.9 params: {sessionId, inputId?, instructions?,
-  // expectedRevision?}).
-  const zcParams: Record<string, unknown> = { sessionId: zcodeSid };
-  const instructions = typeof params.instructions === "string" ? params.instructions.trim() : "";
-  if (instructions) zcParams.instructions = instructions;
+  // expectedRevision?}). A caller's own focus narrows the summary on purpose,
+  // so it REPLACES the must-keep list; everything else sends the list.
+  const custom = typeof params.instructions === "string" ? params.instructions.trim() : "";
+  const zcParams: Record<string, unknown> = {
+    sessionId: zcodeSid,
+    instructions: custom || DEFAULT_COMPACT_INSTRUCTIONS,
+  };
   const startedAt = Date.now();
-  const resp = await (
-    await server.ensureBackend()
-  ).request(server.nextId(), "session/compact", zcParams, 30000);
+  const backend = await server.ensureBackend();
+  // Occupancy before the compaction — one half of the verdict reported below.
+  const preUsed = await readContextUsed(server, zcodeSid);
+  let resp = await backend.request(server.nextId(), "session/compact", zcParams, 30000);
+  // The backend refuses a compaction while a prompt is running. A turn the
+  // user cancelled finalises AFTER its stop, and the post-turn compaction is
+  // armed by that turn's own cleanup — so the request can land inside the
+  // unwind window. The rejection is the readiness signal, as in the send
+  // loop: wait it out briefly instead of reporting a false failure. With a
+  // bridge turn still registered the refusal is legitimate — fail as before.
+  const promptTurnRegistered = (): boolean =>
+    [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid);
+  for (
+    let busy = 0;
+    busy < COMPACT_BUSY_RETRIES && !promptTurnRegistered() && isCompactBusyError(resp.error);
+    busy++
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, COMPACT_BUSY_INTERVAL_MS));
+    resp = await backend.request(server.nextId(), "session/compact", zcParams, 30000);
+  }
   if (resp.error) throw new Error(`compact failed: ${resp.error.message}`);
   const ack = ((resp.result ?? {}) as { compact?: { state?: string } }).compact?.state;
   const alreadyRunning = ack === "already_running";
@@ -221,6 +289,7 @@ async function runCompact(
   } else {
     warn("session/compact → ⚠ lock wait timeout (backend may still be compacting)");
   }
+  let postUsed: number | undefined;
   if (released && !failed) {
     // Refresh usage so the UI reflects the reduced contextUsed post-compact.
     // Ensure a differ exists (compact may be the first action on a fresh session)
@@ -231,15 +300,38 @@ async function runCompact(
       server.differs.set(zcodeSid, differ);
     }
     await emitInitialUsage(server, cx, acpSid, zcodeSid, differ);
+    // The verdict reading. The backend's projection carries the post-compaction
+    // estimate, never the summary request's own usage. A reading that did not
+    // drop may be the lock release racing the final event into the projection:
+    // confirm once before calling the compaction a no-op.
+    postUsed = await readContextUsed(server, zcodeSid);
+    if (preUsed !== undefined && postUsed !== undefined && postUsed >= preUsed) {
+      await new Promise((resolve) => setTimeout(resolve, COMPACT_VERDICT_SETTLE_MS));
+      postUsed = await readContextUsed(server, zcodeSid);
+    }
+    // Feeds the re-arm guard (config/auto-compact.ts): every bridge-initiated
+    // compaction records where it landed and under which trigger line,
+    // whichever path started it. Optional chaining: test harnesses build
+    // partial servers without this map.
+    if (postUsed !== undefined) {
+      server.autoCompactLast?.set(zcodeSid, {
+        postUsed,
+        at: Date.now(),
+        threshold: threshold ?? autoCompactThreshold(),
+      });
+    }
   }
-  // Surface the outcomes to the slash-command path so it can tell the user
-  // (the ACP method path ignores these non-standard flags). Mirrors Python's
-  // "⚠ 压缩超时" branch in _handle_slash_command.
+  // Surface the outcomes to the callers so they can tell the user (the ACP
+  // method path ignores these non-standard flags): the failure markers mirror
+  // Python's "⚠ 压缩超时" branch in _handle_slash_command, and the occupancy
+  // pair is what the verdict is judged on.
   return {
     ...((resp.result ?? {}) as Result),
     __lockTimeout: !released,
     __compactFailed: failed,
     __alreadyRunning: alreadyRunning,
+    __preUsed: preUsed,
+    __postUsed: postUsed,
   };
 }
 

@@ -39,7 +39,13 @@ import {
 import type { QuotaResult } from "../quota/types.js";
 import type { PendingTurn, ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
-import { waitForAutoCompactIdle } from "../config/auto-compact.js";
+import {
+  autoCompactSuppressed,
+  type CompactOutcome,
+  compactVerdictText,
+  judgeCompaction,
+  waitForAutoCompactIdle,
+} from "../config/auto-compact.js";
 import {
   autoCompactThreshold,
   goalMaxTurns as settingsGoalMaxTurns,
@@ -852,13 +858,23 @@ export class GoalLoopDriver {
         modelContextWindow(cur?.providerId ?? "", cur?.modelId ?? "") ||
         (await this.contextWindowFromRead());
       const used = await this.contextUsed();
-      if (window > 0 && used >= goalCompactThreshold(window)) {
-        const handoffCancelled = await this.compactBoundary();
-        if (this.runId !== myRun) return;
-        // ESC during the handoff turn pauses like any other round (a restart
-        // cancel just skips this boundary's compaction).
-        if (handoffCancelled && !this.consumeSandboxRestart()) {
-          return void (await this.endLoop("paused", "cancelled"));
+      const threshold = goalCompactThreshold(window);
+      // The same re-arm guard as the post-turn path: a compaction that cannot
+      // get under the line would otherwise cost a handoff turn plus a
+      // compaction at EVERY round boundary.
+      if (window > 0 && used >= threshold) {
+        if (autoCompactSuppressed(this.server, this.zcodeSid, used, threshold)) {
+          log(
+            "goal-loop: usage is within half a threshold of the last compaction's reading — skipping",
+          );
+        } else {
+          const handoffCancelled = await this.compactBoundary(threshold);
+          if (this.runId !== myRun) return;
+          // ESC during the handoff turn pauses like any other round (a restart
+          // cancel just skips this boundary's compaction).
+          if (handoffCancelled && !this.consumeSandboxRestart()) {
+            return void (await this.endLoop("paused", "cancelled"));
+          }
         }
       }
 
@@ -891,9 +907,11 @@ export class GoalLoopDriver {
 
   /**
    * Handoff turn → session/compact → mark handoffFresh for the next round.
-   * Returns true when the handoff turn was cancelled (ESC / restart).
+   * `threshold` is the line this boundary fired on — it decides whether the
+   * compaction's landing occupancy still counts as too high. Returns true
+   * when the handoff turn was cancelled (ESC / restart).
    */
-  private async compactBoundary(): Promise<boolean> {
+  private async compactBoundary(threshold: number): Promise<boolean> {
     const hPath = handoffPath(this.server.projectCwd(), this.zcodeSid);
     const used = await this.contextUsed();
     await this.announce(messages().autoCompactStart(used.toLocaleString(), "goal loop"));
@@ -906,10 +924,19 @@ export class GoalLoopDriver {
       // waitForTurnIdle window (up to 300s) runs with no pendingTurns entry,
       // so ESC there cannot flag a turn — cancel() parks the pause on the
       // driver instead (requestPause), consumed at the next round boundary.
-      await compact(this.server, { sessionId: this.acpSid }, this.server.clients.broadcast());
+      // Its outcome markers pick the announcement: the RPC ack alone reads
+      // "accepted" for a failed or ineffective compaction too.
+      const result = (await compact(
+        this.server,
+        { sessionId: this.acpSid },
+        this.server.clients.broadcast(),
+        { threshold },
+      )) as CompactOutcome;
+      // The handoff file exists either way — reading it back next round costs
+      // one Read and loses nothing.
       this.state.handoffFresh = true;
       this.persist();
-      await this.announce(messages().autoCompactDone);
+      await this.announce(compactVerdictText(messages(), judgeCompaction(result), threshold));
       return false;
     } catch (e) {
       warn(

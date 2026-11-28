@@ -56,6 +56,7 @@ import {
   loadMcpServers,
   type McpServerHealth,
 } from "../config/mcp-discovery.js";
+import { type CompactOutcome, judgeCompaction } from "../config/auto-compact.js";
 import { loadPluginCommands } from "../config/plugin-commands.js";
 import { loadSkillCommands } from "../config/skill-discovery.js";
 import { goalModeIsBackend } from "../config/settings.js";
@@ -423,16 +424,13 @@ export async function handleSlashCommand(
         return ok(messages().slashRenamed(title));
       }
       case "compact": {
-        // `/compact <focus…>` forwards the argument as compact instructions.
+        // `/compact <focus…>` forwards the argument as compact instructions; a
+        // bare /compact sends the must-keep list instead (compact() decides).
         const result = (await compact(
           server,
           { sessionId: acpSid, instructions: arg || undefined },
           cx,
-        )) as {
-          __lockTimeout?: boolean;
-          __compactFailed?: boolean;
-          __alreadyRunning?: boolean;
-        };
+        )) as CompactOutcome & { __alreadyRunning?: boolean };
         if (result.__lockTimeout) {
           // 300s elapsed but the lock never released — the backend may still be
           // compacting; the next prompt will hit "a prompt is already running".
@@ -443,6 +441,19 @@ export async function handleSlashCommand(
         }
         if (result.__alreadyRunning) {
           return ok(messages().slashCompactAlreadyRunning);
+        }
+        // The ack is only "accepted": report what the occupancy says happened.
+        const verdict = judgeCompaction(result);
+        if (verdict.kind === "notShrunk") {
+          return ok(messages().slashCompactNotShrunk(verdict.used.toLocaleString()));
+        }
+        if (verdict.kind === "shrunk") {
+          return ok(
+            messages().slashCompactedWithUsage(
+              verdict.before.toLocaleString(),
+              verdict.after.toLocaleString(),
+            ),
+          );
         }
         return ok(messages().slashCompacted);
       }
