@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.97.0](https://github.com/william0wang/zcode-acp/compare/v0.96.4...v0.97.0) (2026-11-28)
+
+
+### Features
+
+* judge bridge-initiated compaction by occupancy and send a must-keep list ([#448](https://github.com/william0wang/zcode-acp/issues/448)) ([19d8735](https://github.com/william0wang/zcode-acp/commit/19d8735f3c3e9d2f3be30519349807473a85a475))
+
+
+### Performance Improvements
+
+* memoize the app.asar version read and zcode CLI discovery ([#447](https://github.com/william0wang/zcode-acp/issues/447)) ([984bef5](https://github.com/william0wang/zcode-acp/commit/984bef5b6b57e8498221de579c1db2bf8640a689))
+
 ## [0.96.4](https://github.com/william0wang/zcode-acp/compare/v0.96.3...v0.96.4) (2026-11-28)
 
 
