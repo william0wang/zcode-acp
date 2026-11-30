@@ -38,7 +38,7 @@ import {
 import {
   cancelBackgroundTask,
   compact,
-  fork,
+  forkV1,
   goal,
   setMode,
   setModel,
@@ -206,6 +206,46 @@ export function buildV1App(
   server.allCommands = allCommands;
   /** Passthrough params parser for the ZCode-specific extension methods. */
   const extParams = z.object({ sessionId: z.string() }).passthrough();
+  // Mirrors @agentclientprotocol/sdk's V1 unstable zMcpServer, which is not
+  // exported; replace once the SDK exports it.
+  const v1McpKvEntry = z.object({ name: z.string(), value: z.string() });
+  const v1McpMeta = z.record(z.string(), z.unknown()).nullish();
+  const v1McpServer = z.union([
+    z.object({
+      type: z.literal("http"),
+      name: z.string(),
+      url: z.string(),
+      headers: z.array(v1McpKvEntry).nullish(),
+      _meta: v1McpMeta,
+    }),
+    z.object({
+      type: z.literal("sse"),
+      name: z.string(),
+      url: z.string(),
+      headers: z.array(v1McpKvEntry).nullish(),
+      _meta: v1McpMeta,
+    }),
+    z.object({
+      type: z.literal("acp"),
+      name: z.string(),
+      serverId: z.string(),
+      _meta: v1McpMeta,
+    }),
+    z.object({
+      type: z.literal("stdio").optional(),
+      name: z.string(),
+      command: z.string(),
+      args: z.array(z.string()).nullish(),
+      env: z.array(v1McpKvEntry).nullish(),
+      _meta: v1McpMeta,
+    }),
+  ]);
+  const v1ForkParams = z
+    .object({
+      sessionId: z.string(),
+      mcpServers: z.array(v1McpServer).nullish(),
+    })
+    .passthrough();
 
   return (
     acp
@@ -309,7 +349,22 @@ export function buildV1App(
       // v4 sendText (#352, `_session/steering`); rewind comes back as
       // edit-and-resend / regenerate over v4 editUserQuery / retryTurn
       // (handlers/rewind.ts), capability-gated by `_meta.zcode.rewind`.
-      .onRequest("session/fork", extParams, (ctx) => fork(server, ctx.params))
+      // session/fork is the one entry here that is also an ACP draft method:
+      // its request takes the draft's params and its response the draft's shape.
+      // Validate `mcpServers` against the V1 ACP schema while keeping
+      // passthrough for bridge extension params (`target`, `checkpointId`).
+      .onRequest("session/fork", v1ForkParams, async (ctx) => {
+        const result = await forkV1(server, ctx.params, ctx.client);
+        server.clients.attach(ctx.client, result.sessionId);
+        for (const sid of server.sessionAliases(result.sessionId)) {
+          sendAvailableCommandsDeferred(
+            server.clients,
+            sid,
+            filterWorkflowCommands(server, allCommands),
+          );
+        }
+        return result;
+      })
       .onRequest("session/edit_user_message", extParams, (ctx) =>
         editUserMessage(server, ctx.params),
       )

@@ -11,6 +11,7 @@ import { clearArchivedSessions, isArchivedSession } from "../src/archive-store.j
 import { ZcodeAcpServer } from "../src/server.js";
 import { collectSessions } from "../src/remote/endpoint.js";
 import { resetV4TrackerForTests } from "../src/v2/queue.js";
+import { resetToolsForTests } from "../src/v2/tools.js";
 import { connectV2, type TestClient } from "./v2-helpers.js";
 
 const SESSION = "sess_v2";
@@ -59,6 +60,7 @@ beforeEach(() => vi.stubEnv("ZCODE_ACP_LANG", "en"));
 afterEach(() => {
   vi.unstubAllEnvs();
   resetV4TrackerForTests();
+  resetToolsForTests();
   clearArchivedSessions([ZSID, OTHER, "sess_fork"]);
 });
 
@@ -154,5 +156,45 @@ describe("v2 session/fork", () => {
     const c = await client(server);
     const response = await c.request("session/fork", { sessionId: SESSION, cwd: process.env.HOME! });
     expect(response.error).toMatchObject({ code: -32603 });
+  });
+
+  it("populates sessionCwds without an extra session/read", async () => {
+    const { backend, calls } = fakeBackend();
+    const server = setup(backend);
+    server.sessionCwds.set(SESSION, "/tmp/source-ws");
+    const c = await client(server);
+    try {
+      const response = await c.request("session/fork", {
+        sessionId: SESSION,
+        cwd: "/tmp/elsewhere",
+      });
+      expect(response.result).toMatchObject({ sessionId: "sess_fork" });
+      expect(server.sessionCwds.get("sess_fork")).toBe("/tmp/source-ws");
+      expect(calls.filter((x) => x.method === "session/read")).toHaveLength(1);
+    } finally {
+      c.close();
+    }
+  });
+
+  it("remembers mcpServers including custom transport entries", async () => {
+    const { backend } = fakeBackend();
+    const server = setup(backend);
+    server.sessionMcpServers.set(SESSION, [{ name: "source-mcp", command: "source-cmd" }]);
+    const forkMcp = [
+      { type: "_custom", name: "custom-mcp", endpoint: "custom://local" },
+      { type: "stdio", name: "v2-fork-mcp", command: "/usr/bin/fork-cmd" },
+    ];
+    const c = await client(server);
+    try {
+      const response = await c.request("session/fork", {
+        sessionId: SESSION,
+        cwd: "/tmp/elsewhere",
+        mcpServers: forkMcp,
+      });
+      expect(response.result).toMatchObject({ sessionId: "sess_fork" });
+      expect(server.sessionMcpServers.get("sess_fork")).toEqual(forkMcp);
+    } finally {
+      c.close();
+    }
   });
 });

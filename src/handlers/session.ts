@@ -577,6 +577,42 @@ function workspaceFromResumeResult(result: unknown): string | null {
   return typeof ws === "string" && ws !== "" && ws !== "/" ? ws : null;
 }
 
+/**
+ * Give a just-created fork the source session's root and MCP servers. A fork
+ * continues the source conversation, so it takes the source's scope - the
+ * rule `session/resume` already applies (its comment there: the session root
+ * never comes from the client). The ACP draft's `cwd` on `session/fork` is
+ * therefore accepted but not applied. The root is the source session's
+ * recorded one, or the fork's own snapshot when the source has none.
+ *
+ * The draft's `mcpServers`, when non-empty, are remembered for the fork the
+ * way `session/new` remembers them, so a later reload re-sends them (#193).
+ * An empty or absent list keeps the source's set. Entry validation happens at
+ * each protocol face's trust boundary (the V1 route parser in `src/index.ts`
+ * and the V2 SDK schema).
+ */
+export function adoptForkedSessionScope(
+  server: ZcodeAcpServer,
+  sourceSid: string,
+  forkedSid: string,
+  mcpServers: unknown,
+  snapshot: unknown,
+): void {
+  if (!server.sessionCwds.has(forkedSid)) {
+    const root = server.sessionCwds.get(sourceSid) ?? workspaceFromResumeResult(snapshot);
+    if (root) server.sessionCwds.set(forkedSid, root);
+  }
+  rememberSessionMcpServers(
+    server,
+    forkedSid,
+    Array.isArray(mcpServers) ? (mcpServers as acp.McpServer[]) : undefined,
+  );
+  if (!server.sessionMcpServers.has(forkedSid)) {
+    const srcMcp = server.sessionMcpServers.get(sourceSid);
+    if (srcMcp) server.sessionMcpServers.set(forkedSid, srcMcp);
+  }
+}
+
 /** Verify workspace against the persisted backend record, not the caller's cwd.
  * sessionIds is intentionally unscoped: a workspace filter can mask a foreign
  * session and some backend versions echo the filter instead of the stored path.
@@ -1944,7 +1980,7 @@ function createdModeSnapshot(
 /** Resume may reapply model or thought after taking the mode snapshot. */
 async function resumedSessionOptions(
   server: ZcodeAcpServer,
-  cx: acp.AgentContext,
+  cx: acp.AgentContext | undefined,
   acpSid: string,
   zcodeSid: string,
   snapshot?: TrustedSessionSettings,
@@ -1956,6 +1992,36 @@ async function resumedSessionOptions(
   const modes = configOptions.some((o) => o.id === "mode") ? modesFromResolution(resolution) : null;
   if (modes) server.lastMode.set(acpSid, modes.currentModeId);
   return { configOptions, ...(modes ? { modes } : {}) };
+}
+
+/**
+ * The V1 `session/fork` response in the ACP draft's `ForkSessionResponse`
+ * shape: `sessionId` names the new session, with the same `modes` /
+ * `configOptions` / `_meta` a resumed session gets, so a V1 draft client can
+ * fill its pickers from it. Both are optional in the draft, and the fork
+ * already exists by the time they are built: a failure leaves them out and is
+ * logged instead of failing the request.
+ */
+export async function forkedSessionResponse(
+  server: ZcodeAcpServer,
+  cx: acp.AgentContext | undefined,
+  forkedSid: string,
+): Promise<acp.ForkSessionResponse> {
+  try {
+    const { configOptions, ...modes } = await resumedSessionOptions(
+      server,
+      cx,
+      forkedSid,
+      forkedSid,
+    );
+    return attachProviderMeta({ sessionId: forkedSid, configOptions, ...modes });
+  } catch (e) {
+    warn(
+      `session/fork: modes/configOptions for ${forkedSid} unavailable (` +
+        `${e instanceof Error ? e.message : String(e)}) - answering without them`,
+    );
+    return { sessionId: forkedSid };
+  }
 }
 
 /**
