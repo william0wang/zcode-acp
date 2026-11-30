@@ -20,7 +20,7 @@
  * the re-send joins the existing first-response-wins race.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import type { ServerRequest, ZcodeBackend } from "../backend/client.js";
 import type {
@@ -54,6 +54,10 @@ import {
   storeStartPlanJwt,
 } from "../config/account-provider.js";
 import { credentialCipherOp } from "../backend/credential-store.js";
+import {
+  CLIENT_SIGNING_BUNDLE_FLOOR,
+  desktopBundleAtLeast,
+} from "../config/deferred-probe-capability.js";
 import { resolveOfficialMcpAuthHeaders } from "../config/official-mcp-auth.js";
 import { ProjectTokenError, resolveOAuthProjectToken } from "../config/project-token.js";
 import {
@@ -73,6 +77,7 @@ import {
 import { type ClientLike } from "../remote/broadcast.js";
 import { clientConnectionRoot, log, warn } from "../utils.js";
 import type { PendingTurn, ZcodeAcpServer } from "../server.js";
+import { emitV2StateSafe } from "../v2/state.js";
 import { sendSessionUpdate } from "./io.js";
 
 /** A dedup entry tracking reannounced zcode ids + the cached result. */
@@ -1183,6 +1188,9 @@ export async function requestWithTimeout(
   const active = getActiveInteractions(server);
   const entry = createActiveInteraction(method, params, label);
   active.add(entry);
+  // V2: an open ask makes the session `requires_action` until it settles.
+  const askSid = (params as { sessionId?: string } | undefined)?.sessionId;
+  if (askSid) emitV2StateSafe(server, askSid);
   const racers: Array<Promise<InteractionResult>> = [
     entry.promise.catch((e: unknown) => {
       warn(`  ⚠ ${label} failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -1254,7 +1262,6 @@ export async function requestWithTimeout(
   // (project / session title) is captured NOW — the timer fires with no
   // request context of its own; the ACP session id rides the request params,
   // same extraction as pushInteractionIfOffline.
-  const askSid = (params as { sessionId?: unknown } | undefined)?.sessionId;
   armAskWatchdog(
     method,
     params,
@@ -1286,6 +1293,7 @@ export async function requestWithTimeout(
     for (const ctrl of entry.controllers) ctrl.abort();
     entry.controllers.clear();
   }
+  if (askSid) emitV2StateSafe(server, askSid);
   emitAskSettled(server, method, params);
   clearAskWatchdog();
   return winner;
@@ -1470,7 +1478,11 @@ export function answerProviderRuntimeHeaders(
   const sel = (params as { modelSelection?: { providerId?: string }; providerId?: string })
     .modelSelection?.providerId;
   const providerId = sel ?? (params as { providerId?: string }).providerId;
-  const requestAuth = codingPlanRequestAuthFor(providerId);
+  const requestAuth = codingPlanRequestAuthFor(providerId, {
+    // #450: on a signing bundle a non-conforming key is skipped inside the
+    // ladder instead of being served into a fail-closed dead loop.
+    signingShapeGate: desktopBundleAtLeast(CLIENT_SIGNING_BUNDLE_FLOOR),
+  });
   if (requestAuth) {
     log("  provider runtime headers: serving the coding-plan API key (config.json or store)");
     sendZcodeReply(backend, reqId, { headersApplied: true, requestAuth });
@@ -1539,14 +1551,22 @@ export function answerProviderRuntimeHeaders(
   // Start Plan providers with no local credential (or when upstream requires an
   // Aliyun captcha session) cannot be answered headlessly — reply
   // headersApplied:false so the backend fails with its -32031 error carrying
-  // our message instead of falling back to client signing (#123).
+  // our message instead of falling back to client signing (#123). A coding
+  // plan whose every static key was skipped as signing-incompatible (#450)
+  // lands here too — same reply shape, a reason that names the actual way out.
+  const startPlan = providerId === undefined || providerId.includes("-start-plan");
   warn(
-    "  ⚠ provider runtime headers requested (Start Plan captcha session); " +
-      "the headless bridge cannot provide it — declining",
+    startPlan
+      ? "  ⚠ provider runtime headers requested (Start Plan captcha session); " +
+          "the headless bridge cannot provide it — declining"
+      : `  ⚠ provider runtime headers requested (${providerId}): no signing-capable ` +
+          "coding-plan credential — declining",
   );
   sendZcodeReply(backend, reqId, {
     headersApplied: false,
-    errorMessage: PROVIDER_RUNTIME_HEADERS_UNAVAILABLE,
+    errorMessage: startPlan
+      ? PROVIDER_RUNTIME_HEADERS_UNAVAILABLE
+      : CODING_PLAN_CREDENTIAL_UNUSABLE,
   });
   return true;
 }
@@ -1559,6 +1579,17 @@ const PROVIDER_RUNTIME_HEADERS_UNAVAILABLE =
   "Start Plan providers require an Aliyun captcha session that only the " +
   "ZCode desktop app can provide. Use a GLM Coding Plan provider for " +
   "headless/editor sessions (see docs/TROUBLESHOOTING.md).";
+
+/**
+ * Reason surfaced through the backend's -32031 error when a coding plan's
+ * every static key was skipped as client-signing-incompatible (#450) and no
+ * OAuth project-token exchange applies either.
+ */
+const CODING_PLAN_CREDENTIAL_UNUSABLE =
+  "The saved GLM Coding Plan key cannot be used for client request signing " +
+  '(an "id.secret" console key or a project-access token is required). ' +
+  "Re-run `zcode-acp setup` with an API key from the provider console, or " +
+  "sign in on the ZCode desktop app.";
 
 /**
  * Reason surfaced when the OAuth project-token exchange fails. `code` is a

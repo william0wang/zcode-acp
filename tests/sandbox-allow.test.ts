@@ -16,7 +16,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {

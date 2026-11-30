@@ -7,7 +7,7 @@
  * terminal_exit), the non-terminal generic path, and tool_call _meta.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { dispatchEvent, resetSandboxEpermHintForTest } from "../src/handlers/dispatch.js";

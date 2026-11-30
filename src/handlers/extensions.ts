@@ -22,7 +22,7 @@
  * notify already fans out to every connection.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { emitInitialUsage, readContextUsed } from "../config/model-cache.js";
 import { applyModelSwitch, lastSwitchedModelValue } from "../config/runtime-model.js";
@@ -36,6 +36,7 @@ import { ProjectionDiffer } from "../translators/projection-differ.js";
 import { log, warn } from "../utils.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { emitSessionTurnState } from "./io.js";
+import { beginV2Compaction } from "../v2/state.js";
 import { cacheModelAvailability, ensureRealSession } from "./session.js";
 
 /** Build the zcode `target` object from ACP params (checkpoint or latest). */
@@ -196,6 +197,8 @@ export async function compact(
   const zcodeSid = await resolveSidOrThrow(server, params);
   server.autoCompactInFlight.add(zcodeSid);
   await emitSessionTurnState(server, acpSid, true);
+  // V2 reads the window as a compaction lifecycle (ADR-0039 B8).
+  beginV2Compaction(server, acpSid);
   try {
     return await runCompact(server, params, cx, acpSid, zcodeSid, opts?.threshold);
   } finally {

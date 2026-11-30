@@ -8,7 +8,7 @@
  * response discloses the suppression via `_meta.zcode.sessionClosed`.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { rmSync } from "node:fs";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";

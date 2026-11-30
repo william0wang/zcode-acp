@@ -18,7 +18,7 @@
  * (the loop mixes pollEvent timeouts, heartbeats and setImmediate replies).
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BackgroundTaskListener } from "../src/handlers/background-tasks.js";

@@ -1,0 +1,388 @@
+/**
+ * The V2 face's session surface (ADR-0039 B3/B5): the methods a product
+ * client calls, each one the shared handler behind a V2-shaped answer.
+ *
+ * A V2 connection learns a conversation through `session/new` or
+ * `session/resume` on that connection, so the handle records what it opened
+ * (holders — who keeps a conversation alive across `session/close`) and what
+ * it closed (nothing more is sent for it there).
+ */
+
+import { randomUUID } from "node:crypto";
+
+import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
+
+import type { TurnStartedInfo } from "../server.js";
+import type { ZcodeAcpServer } from "../server.js";
+import { log, warn } from "../utils.js";
+import {
+  cancel,
+  newSession,
+  prompt,
+  setConfigOptionHandler,
+  type PromptRunOptions,
+} from "../handlers/session.js";
+import { reportInsertedUserMessage } from "../handlers/io.js";
+import type { ClientHandle } from "../remote/client-handle.js";
+import { announceSessionClosed, retireSession } from "../remote/session-close-endpoint.js";
+import { asClientContext, type CommandList } from "./app.js";
+import { submitV4Prompt } from "./commands.js";
+import { projectCommand, projectConfigOption } from "./project.js";
+import { lookupPromptKey, rememberPromptKey } from "./prompt-keys.js";
+import { hasQueuedInput, releaseV4Conversation } from "./queue.js";
+import { attachV4Conversation, checkMcpAuthorization } from "./tools.js";
+import { cancelV2Background, forgetBackground, parentOfChild } from "./background.js";
+
+/**
+ * How long `session/prompt` waits for the backend's `turn.started` once the
+ * input was admitted: that event carries the persisted message id the
+ * response answers with. A turn that does not start within the window (a
+ * slow cold backend) answers with a bridge-minted id instead.
+ */
+const INSERTED_TIMEOUT_MS = 10_000;
+
+/** The client's delivery hints (`_meta.zcode` on `session/prompt`). */
+interface PromptMeta {
+  requestedDelivery?: "startNow" | "queue" | "guide";
+  heldQueueDisposition?: "clearQueueAndSend" | "keepQueueAndSend";
+  expectedHeldQueueItemIds?: string[];
+}
+
+function promptMetaOf(params: v2.PromptRequest): PromptMeta {
+  const meta = (params._meta as { zcode?: PromptMeta } | null | undefined)?.zcode;
+  return meta && typeof meta === "object" ? meta : {};
+}
+
+/** The text of a prompt's text blocks (what the backend receives as input). */
+function textOf(promptBlocks: unknown): string {
+  if (!Array.isArray(promptBlocks)) return "";
+  return promptBlocks
+    .map((b) =>
+      b && typeof b === "object" && (b as { type?: string }).type === "text"
+        ? ((b as { text?: string }).text ?? "")
+        : "",
+    )
+    .join("\n")
+    .trim();
+}
+
+/** A bridge-minted id for an input the backend never turned into a message. */
+function provisionalId(commandId?: string): string {
+  return `uprompt_${commandId ?? randomUUID()}`;
+}
+
+/** `session/new`: the shared handler, answered with V2-shaped option lists. */
+export async function newSessionV2(
+  server: ZcodeAcpServer,
+  params: v2.NewSessionRequest,
+  handle: ClientHandle,
+  allCommands: CommandList,
+): Promise<v2.NewSessionResponse> {
+  const result = await newSession(
+    server,
+    params as unknown as acp.NewSessionRequest,
+    asClientContext(handle),
+  );
+  const sessionId = result.sessionId;
+  handle.attached.add(sessionId);
+  for (const sid of server.sessionAliases(sessionId)) handle.closed.delete(sid);
+  const zcodeSid = server.resolveSid(sessionId);
+  if (zcodeSid) {
+    await attachV4Conversation(server, zcodeSid);
+    void checkMcpAuthorization(server, sessionId).catch(() => undefined);
+  }
+  return {
+    sessionId,
+    ...(result.configOptions
+      ? { configOptions: result.configOptions.map(projectConfigOption) as never }
+      : {}),
+    availableCommands: allCommands.map(
+      (c) =>
+        projectCommand({
+          name: c.name,
+          description: c.description,
+          ...(c.input ? { input: c.input } : {}),
+        }) as never,
+    ),
+    ...(result._meta ? { _meta: result._meta as v2.NewSessionResponse["_meta"] } : {}),
+  };
+}
+
+/** `session/set_config_option`: the shared handler, options in V2 shape. */
+export async function setConfigOptionV2(
+  server: ZcodeAcpServer,
+  params: v2.SetSessionConfigOptionRequest,
+): Promise<v2.SetSessionConfigOptionResponse> {
+  const result = await setConfigOptionHandler(server, params as never, server.clients.broadcast());
+  return {
+    configOptions: (result.configOptions ?? []).map(projectConfigOption) as never,
+    ...(result._meta ? { _meta: result._meta as never } : {}),
+  };
+}
+
+/**
+ * `session/prompt` (ADR-0039 B5): answers `{messageId}` as soon as the input
+ * is inserted — the turn runs on. Which submit path an input takes:
+ *
+ * - idle session, nothing queued: the existing prompt pipeline over the legacy
+ *   send (a fresh session's first message must go this way — the v4 command
+ *   fails on a session the store does not know yet);
+ * - running or paused queue with no bridge turn to carry it: the same
+ *   pipeline, submitted through the v4 `sendText` command (the held-queue
+ *   disposition exists only there);
+ * - a bridge turn already running: the v4 command alone — the running loop
+ *   finishes its turn, the backend-owned turn that follows is picked up by
+ *   the full turn path (src/v2/orphan.ts).
+ *
+ * The message id is the backend's persisted one, announced by the turn's
+ * `turn.started` — the same id the history replay carries. An input the
+ * backend queued or guided gets a provisional id (it becomes a message when
+ * it runs; its `user_message` arrives then).
+ */
+export async function promptV2(
+  server: ZcodeAcpServer,
+  params: v2.PromptRequest,
+  handle: ClientHandle,
+): Promise<v2.PromptResponse> {
+  if (!Array.isArray(params.prompt) || params.prompt.length === 0) {
+    throw new RequestError(-32602, "prompt must not be empty");
+  }
+  const acpSid = params.sessionId;
+  const zcodeSid = server.resolveSid(acpSid);
+  if (params.idempotencyKey) {
+    if (zcodeSid) {
+      const known = lookupPromptKey(zcodeSid, params.idempotencyKey);
+      // A retry answers the original id and is not inserted again.
+      if (known) return { messageId: known, _meta: { zcode: { duplicate: true } } };
+    } else {
+      throw new RequestError(-32002, `session not found: ${acpSid}`, { sessionId: acpSid });
+    }
+  }
+  server.clients.attach(handle, acpSid);
+  for (const sid of server.sessionAliases(acpSid)) handle.closed.delete(sid);
+  if (zcodeSid) await attachV4Conversation(server, zcodeSid);
+
+  const meta = promptMetaOf(params);
+  const text = textOf(params.prompt);
+  const response = await submitPrompt(server, params, handle, { meta, text, zcodeSid });
+  if (params.idempotencyKey && zcodeSid) {
+    rememberPromptKey(zcodeSid, params.idempotencyKey, response.messageId);
+  }
+  return response;
+}
+
+async function submitPrompt(
+  server: ZcodeAcpServer,
+  params: v2.PromptRequest,
+  handle: ClientHandle,
+  ctx: { meta: PromptMeta; text: string; zcodeSid: string | undefined },
+): Promise<v2.PromptResponse> {
+  const acpSid = params.sessionId;
+  const bridgeTurnRunning =
+    ctx.zcodeSid !== undefined &&
+    [...server.pendingTurns.values()].some(
+      (t) => t.zcodeSid === ctx.zcodeSid && !(t.face === "v2" && t.holding),
+    );
+  const held =
+    (ctx.zcodeSid !== undefined && hasQueuedInput(ctx.zcodeSid)) || server.v2.busy(server, acpSid);
+
+  // The v4 `sendText` carries text alone — its attachments are host-registered
+  // refs the bridge cannot mint — so an input with images that would ride it
+  // is refused rather than stripped: the client keeps it for the legacy send
+  // once the session is free.
+  if ((bridgeTurnRunning || held) && hasNonTextBlocks(params.prompt)) {
+    throw new RequestError(
+      -32603,
+      "attachments cannot be queued or preempt; send them once the session is free",
+      {
+        type: "zcode_prompt_failed",
+        reasonCode: "attachmentsNotQueued",
+      },
+    );
+  }
+
+  if (bridgeTurnRunning && ctx.zcodeSid) {
+    // A loop owns the session: the v4 command alone carries the input. The
+    // waiter is armed BEFORE the command — the turn can start at once.
+    const started = server.waitForTurnStarted(ctx.zcodeSid, INSERTED_TIMEOUT_MS);
+    let outcome;
+    try {
+      outcome = await submitV4Prompt(server, ctx.zcodeSid, ctx.text, ctx.meta);
+    } catch (e) {
+      started.cancel();
+      throw e;
+    }
+    if (outcome.kind === "queued") {
+      started.cancel();
+      return {
+        messageId: provisionalId(outcome.commandId),
+        _meta: { zcode: { delivery: "queued", queueItemId: outcome.queueItemId } },
+      };
+    }
+    if (outcome.kind === "guided") {
+      started.cancel();
+      return {
+        messageId: provisionalId(outcome.commandId),
+        _meta: { zcode: { delivery: "guided" } },
+      };
+    }
+    const info = await started.promise;
+    return {
+      messageId: info?.messageId ?? provisionalId(outcome.commandId),
+      _meta: { zcode: { delivery: "started" } },
+    };
+  }
+
+  // No loop to carry it: the shared prompt pipeline. Through the v4 command
+  // when the session is not plainly idle (a paused queue, backend-owned work).
+  const v4Send: PromptRunOptions["v4Send"] = held
+    ? {
+        requestedDelivery: ctx.meta.requestedDelivery,
+        heldQueueDisposition: ctx.meta.heldQueueDisposition,
+        expectedHeldQueueItemIds: ctx.meta.expectedHeldQueueItemIds,
+      }
+    : undefined;
+  return runTurnPrompt(server, params, handle, v4Send);
+}
+
+/** True when the prompt carries anything but text (an image, a resource). */
+function hasNonTextBlocks(prompt: unknown): boolean {
+  return (
+    Array.isArray(prompt) &&
+    prompt.some((b) => !b || typeof b !== "object" || (b as { type?: string }).type !== "text")
+  );
+}
+
+/**
+ * The shared pipeline, detached: the request answers at insertion (the
+ * turn's `turn.started`) or, when the pipeline ends without a backend turn (a
+ * slash command, a queued/guided input, a failure before the send), with the
+ * pipeline's own outcome.
+ */
+async function runTurnPrompt(
+  server: ZcodeAcpServer,
+  params: v2.PromptRequest,
+  handle: ClientHandle,
+  v4Send: PromptRunOptions["v4Send"],
+): Promise<v2.PromptResponse> {
+  const acpSid = params.sessionId;
+  let inserted!: (messageId: string) => void;
+  const insertedPromise = new Promise<string>((resolve) => {
+    inserted = resolve;
+  });
+  let reported = false;
+  let delivery: "started" | "queued" | "guided" | undefined;
+  const blocks = params.prompt as unknown as acp.ContentBlock[];
+  const text = textOf(params.prompt);
+  const run = prompt(
+    server,
+    params as unknown as acp.PromptRequest,
+    server.clients.broadcast(),
+    `v2-${randomUUID()}`,
+    asClientContext(handle),
+    {
+      face: "v2",
+      ...(v4Send
+        ? {
+            v4Send: {
+              requestedDelivery: v4Send.requestedDelivery,
+              heldQueueDisposition: v4Send.heldQueueDisposition,
+              expectedHeldQueueItemIds: v4Send.expectedHeldQueueItemIds,
+            },
+          }
+        : {}),
+      onDelivery: (d) => {
+        delivery = d;
+      },
+      onTurnStarted: (info: TurnStartedInfo) => {
+        if (reported) return;
+        reported = true;
+        const messageId = info.messageId ?? provisionalId();
+        void reportInsertedUserMessage(server, acpSid, messageId, blocks, text).catch((e) =>
+          warn(`v2 user_message failed: ${e instanceof Error ? e.message : String(e)}`),
+        );
+        inserted(messageId);
+      },
+    },
+  );
+  // The pipeline keeps running after an inserted answer; its eventual result
+  // is the turn's, not this request's.
+  run.catch(() => undefined);
+  const outcome = await Promise.race([
+    insertedPromise.then((messageId) => ({ kind: "inserted" as const, messageId })),
+    run.then(
+      (result) => ({ kind: "ended" as const, result }),
+      (error: unknown) => ({ kind: "failed" as const, error }),
+    ),
+  ]);
+  if (outcome.kind === "inserted") {
+    log(`session/prompt [v2]: inserted ${outcome.messageId} on ${acpSid.slice(0, 8)}`);
+    return { messageId: outcome.messageId, _meta: { zcode: { delivery: "started" } } };
+  }
+  if (outcome.kind === "failed") {
+    // The pipeline raises plain Errors for backend failures; the SDK would
+    // answer those as a bare "Internal error" — carry the reason instead.
+    const error = outcome.error;
+    if (error instanceof RequestError) throw error;
+    throw new RequestError(-32603, error instanceof Error ? error.message : String(error), {
+      type: "zcode_prompt_failed",
+    });
+  }
+  if (delivery === "queued" || delivery === "guided") {
+    const commandId = (outcome.result._meta as { zcode?: { commandId?: string } } | undefined)
+      ?.zcode?.commandId;
+    return { messageId: provisionalId(commandId), _meta: { zcode: { delivery } } };
+  }
+  // A local command (slash) answered without a backend turn.
+  return { messageId: provisionalId() };
+}
+
+/** `session/cancel` (notification): the shared cancel; the loop settles idle with `cancelled`. */
+export async function cancelV2(
+  server: ZcodeAcpServer,
+  params: v2.CancelSessionNotification,
+): Promise<void> {
+  const child = parentOfChild(params.sessionId);
+  if (child) {
+    // A child session is stopped through its subagent task (ADR-0039 B6).
+    await cancelV2Background(server, { childSessionId: params.sessionId });
+    return;
+  }
+  await cancel(server, { sessionId: params.sessionId } as acp.CancelNotification);
+}
+
+/**
+ * `session/close` (ADR-0039 B5): this connection's view of the session ends.
+ * The work stops only when no other connection — either face — still holds
+ * the conversation: then it is retired exactly like the hub's close endpoint.
+ * Closing an unknown session succeeds.
+ */
+export async function closeSessionV2(
+  server: ZcodeAcpServer,
+  params: v2.CloseSessionRequest,
+  handle: ClientHandle,
+): Promise<v2.CloseSessionResponse> {
+  const acpSid = params.sessionId;
+  const aliases = server.sessionAliases(acpSid);
+  for (const sid of aliases) {
+    handle.attached.delete(sid);
+    handle.closed.add(sid);
+  }
+  const others = server.clients.holdersOf(aliases).filter((cx) => cx !== handle);
+  if (others.length > 0) {
+    log(`session/close [v2]: ${acpSid.slice(0, 8)} still held by ${others.length} connection(s)`);
+    return {};
+  }
+  const outcome = await retireSession(server, acpSid, { force: true });
+  if ("error" in outcome) return {};
+  const zcodeSid = server.resolveSid(acpSid);
+  if (zcodeSid) {
+    server.v2.forget(zcodeSid);
+    forgetBackground(zcodeSid);
+    await releaseV4Conversation(server, zcodeSid).catch(() => undefined);
+  }
+  await announceSessionClosed(server, outcome);
+  return { _meta: { zcode: { retired: true } } };
+}

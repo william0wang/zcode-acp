@@ -1,0 +1,814 @@
+/**
+ * V2 face: the session surface over the protocol router (ADR-0039 B5).
+ *
+ * `session/prompt` answers at insertion with the backend's persisted message
+ * id; the turn runs on and the client reads `state_update` snapshots. A
+ * running session takes the v4 `sendText` command, a paused queue the same
+ * command through the shared pipeline, and a backend-owned turn is picked up
+ * by the full turn path instead of text forwarding.
+ *
+ * Harness: the real router over an in-memory transport (tests/v2-helpers.ts)
+ * on top of a fake backend with an event log, modeled on
+ * held-prompt-turn.test.ts.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { ZcodeBackend } from "../src/backend/client.js";
+import type { ZcodeEvent } from "../src/backend/types.js";
+import { faceOf } from "../src/remote/client-handle.js";
+import { ZcodeAcpServer } from "../src/server.js";
+import {
+  conversationOf,
+  hasQueuedInput,
+  ingestV4Frame,
+  resetV4TrackerForTests,
+  revisionSource,
+} from "../src/v2/queue.js";
+import {
+  projectRequest,
+  projectUpdate,
+  v2PrivateMethod,
+  wholeFilePatch,
+} from "../src/v2/project.js";
+import { noteV2TurnClocks, V2StateStore } from "../src/v2/state.js";
+import { connect, connectV2, faces, type TestClient } from "./v2-helpers.js";
+
+const SESSION = "sess_v2";
+const ZSID = "zs_v2";
+
+interface V4Reply {
+  result?: Record<string, unknown>;
+  error?: { code?: number; message: string };
+}
+
+interface FakeOptions {
+  /** Events pushed synchronously when the prompt's session/send is accepted. */
+  onSend?: () => ZcodeEvent[];
+  /** Make the legacy session/send answer this error. */
+  sendError?: { code: number; message: string };
+  /** Answers a v4 command; may push events through the returned `push`. */
+  v4?: (
+    type: string,
+    payload: Record<string, unknown>,
+    envelope: Record<string, unknown>,
+    push: (e: ZcodeEvent[]) => void,
+  ) => V4Reply;
+}
+
+function fakeBackend(opts: FakeOptions = {}) {
+  const calls: string[] = [];
+  const v4Commands: Array<{ type: string; payload: Record<string, unknown>; commandId: unknown }> =
+    [];
+  const log: ZcodeEvent[] = [];
+  const listeners: Array<{ handleEvent: (e: ZcodeEvent) => void }> = [];
+  const push = (events: ZcodeEvent[]): void => {
+    for (const e of events) {
+      log.push(e);
+      for (const l of [...listeners]) l.handleEvent(e);
+    }
+  };
+  let seq = 0;
+  const ev = (
+    type: string,
+    turnId: string | undefined,
+    payload: Record<string, unknown> = {},
+  ): ZcodeEvent =>
+    ({
+      sessionId: ZSID,
+      seq: ++seq,
+      type,
+      ...(turnId !== undefined ? { turnId } : {}),
+      payload,
+    }) as ZcodeEvent;
+  const backend = {
+    isDead: false,
+    request: async (_id: number, method: string, params: Record<string, unknown> = {}) => {
+      calls.push(method);
+      switch (method) {
+        case "workspace/updateProviderRegistry":
+        case "session/resume":
+          return { result: {} };
+        case "session/subscribe":
+          return {
+            result: {
+              eventSeq: seq,
+              ...(params.afterSeq !== undefined
+                ? { events: log.filter((e) => e.seq > (params.afterSeq as number)) }
+                : {}),
+            },
+          };
+        case "session/read":
+          return { result: { projection: { status: "idle", contextUsed: 0 }, settings: {} } };
+        case "session/messages":
+          return { result: { messages: [] } };
+        case "session/subagents":
+          return { error: { code: -32601, message: "Method not found" } };
+        case "session/compact":
+          return { result: { compact: { state: "accepted" } } };
+        case "session/goal":
+          return { error: { message: "backend reader exited" } };
+        case "session/send": {
+          if (opts.sendError) return { error: opts.sendError };
+          if (opts.onSend) push(opts.onSend());
+          return { result: { accepted: true } };
+        }
+        case "v4/conversation/subscribe":
+          return { result: { ack: { subscriptionId: "sub_1", mode: "snapshot" } } };
+        case "v4/command": {
+          const envelope = params;
+          const type = String(envelope.type);
+          v4Commands.push({
+            type,
+            payload: (envelope.payload ?? {}) as Record<string, unknown>,
+            commandId: envelope.commandId,
+          });
+          return (
+            opts.v4?.(
+              type,
+              (envelope.payload ?? {}) as Record<string, unknown>,
+              envelope,
+              push,
+            ) ?? {
+              result: { commandId: envelope.commandId, status: "failed", reasonCode: "unhandled" },
+            }
+          );
+        }
+        default:
+          return { error: { message: `unhandled ${method}` } };
+      }
+    },
+    send: () => undefined,
+    pollServerRequests: () => [],
+    registerEventListener: (_sid: string, l: { handleEvent: (e: ZcodeEvent) => void }) => {
+      listeners.push(l);
+    },
+    unregisterEventListener: (_sid: string, l: { handleEvent: (e: ZcodeEvent) => void }) => {
+      const idx = listeners.indexOf(l);
+      if (idx >= 0) listeners.splice(idx, 1);
+    },
+  } as unknown as ZcodeBackend;
+  return { backend, calls, v4Commands, push, ev, listenerCount: () => listeners.length };
+}
+
+function setup(backend: ZcodeAcpServer["backend"]): ZcodeAcpServer {
+  const server = new ZcodeAcpServer();
+  server.backend = backend;
+  server.registerSession(SESSION, ZSID);
+  server.markBackendLoaded(SESSION);
+  return server;
+}
+
+/** A V2 connection that holds the test session. */
+async function attachedClient(server: ZcodeAcpServer): Promise<TestClient> {
+  const client = await connectV2(server);
+  server.clients.v2Handles()[0]!.attached.add(SESSION);
+  return client;
+}
+
+/** One ordinary backend turn: started (with the persisted message id), a reply, completed. */
+function plainTurn(ev: ReturnType<typeof fakeBackend>["ev"], text = "hello reply"): ZcodeEvent[] {
+  return [
+    ev("turn.started", "T1", { messageId: "msg_1", input: "hello", foregroundExecutionId: "fx_1" }),
+    ev("model.streaming", "T1", { kind: "text_delta", delta: text, assistantMessageId: "m_a" }),
+    ev("turn.completed", "T1", {
+      resultType: "success",
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+    }),
+  ];
+}
+
+beforeEach(() => {
+  vi.stubEnv("ZCODE_ACP_LANG", "en");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  resetV4TrackerForTests();
+});
+
+describe("v2 session/prompt on an idle session", () => {
+  it("answers at insertion with the backend's message id and ends idle with end_turn", async () => {
+    const fake = fakeBackend({ onSend: () => plainTurn(fake.ev) });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+    expect(response.error).toBeUndefined();
+    expect(response.result).toMatchObject({ messageId: "msg_1" });
+
+    await vi.waitFor(() => expect(client.updateKinds(SESSION)).toContain("state_update"));
+    await vi.waitFor(() => {
+      const states = client
+        .sessionUpdates(SESSION)
+        .filter((p) => p.update.sessionUpdate === "state_update");
+      expect(states.at(-1)?.update).toMatchObject({ state: "idle", stopReason: "end_turn" });
+    });
+    const kinds = client.updateKinds(SESSION);
+    expect(kinds.indexOf("user_message")).toBeLessThan(kinds.indexOf("agent_message_chunk"));
+    expect(
+      client.sessionUpdates(SESSION).find((p) => p.update.sessionUpdate === "user_message")?.update,
+    ).toMatchObject({
+      messageId: "msg_1",
+      content: [{ type: "text", text: "hello" }],
+    });
+    expect(
+      client.sessionUpdates(SESSION).find((p) => p.update.sessionUpdate === "state_update")?.update,
+    ).toMatchObject({ state: "running" });
+    // A fork cursor follows the inserted message.
+    const kindsWithCursor = client.updateKinds(SESSION);
+    const userAt = kindsWithCursor.indexOf("user_message");
+    expect(kindsWithCursor[userAt + 1]).toBe("cursor_update");
+    expect(client.sessionUpdates(SESSION)[userAt + 1]?.update).toMatchObject({
+      cursorId: "after:msg_1",
+      anchor: { type: "user_message", messageId: "msg_1", position: "after" },
+      capabilities: { fork: {} },
+    });
+    // Nothing a V1 client reads was projected onto the wire.
+    expect(client.notifications("$/zcode/turnState")).toHaveLength(0);
+    expect(client.notifications("_zcode/turnState")).toHaveLength(0);
+    expect(fake.v4Commands).toHaveLength(0);
+  });
+
+  it("surfaces a failure before the send as the request's error", async () => {
+    const fake = fakeBackend({ sendError: { code: -32031, message: "permanent failure" } });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+    expect(response.error).toMatchObject({ code: -32603 });
+    expect(String((response.error as { message: string }).message)).toMatch(/permanent failure/);
+  });
+
+  it("ends a cancelled prompt idle with stopReason cancelled and no stale readouts", async () => {
+    let ev!: ReturnType<typeof fakeBackend>["ev"];
+    // The turn starts and never completes on its own.
+    const fake = fakeBackend({
+      onSend: () => [ev("turn.started", "T1", { messageId: "msg_1", foregroundExecutionId: "fx_1" })],
+    });
+    ev = fake.ev;
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    // A previous turn's clocks must not survive into the cancelled turn's
+    // snapshot (observed live: end_turn and the predecessor's usage after a cancel).
+    noteV2TurnClocks(server, SESSION, { turnMs: 4414, llmMs: 4072 });
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+    expect(response.result).toMatchObject({ messageId: "msg_1" });
+    await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: SESSION } });
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    const idle = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "state_update" && p.update.state === "idle")
+      .at(-1)?.update;
+    expect(idle).toMatchObject({ state: "idle", stopReason: "cancelled" });
+    expect(idle).not.toHaveProperty("usage");
+    expect(idle).not.toHaveProperty("_meta");
+  });
+
+  it("rejects an empty prompt and an unknown session without touching the backend", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    const empty = await client.request("session/prompt", { sessionId: SESSION, prompt: [] });
+    expect(empty.error).toMatchObject({ code: -32602 });
+    const unknown = await client.request("session/prompt", {
+      sessionId: "sess_nope",
+      prompt: [{ type: "text", text: "x" }],
+      idempotencyKey: "k1",
+    });
+    expect(unknown.error).toMatchObject({ code: -32002 });
+    expect(fake.calls).not.toContain("session/send");
+  });
+
+  it("recognizes an idempotency key: a retried prompt answers the same id and is not inserted again", async () => {
+    const fake = fakeBackend({ onSend: () => plainTurn(fake.ev) });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    const params = {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+      idempotencyKey: "retry-key-1",
+    };
+    const first = await client.request("session/prompt", params);
+    await vi.waitFor(() =>
+      expect(
+        client.updateKinds(SESSION).filter((k) => k === "state_update").length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+    const second = await client.request("session/prompt", params);
+    expect(second.result).toMatchObject({
+      messageId: (first.result as { messageId: string }).messageId,
+    });
+    expect(fake.calls.filter((c) => c === "session/send")).toHaveLength(1);
+  });
+});
+
+describe("v2 session/prompt on a running session", () => {
+  it("queues through the v4 command and answers with a provisional id", async () => {
+    const fake = fakeBackend({
+      v4: (type, _payload, envelope) => ({
+        result: {
+          commandId: envelope.commandId,
+          status: "accepted",
+          result: { type: "inputAccepted", delivery: "queue", inputId: envelope.commandId },
+        },
+      }),
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    server.pendingTurns.set("req-running", { zcodeSid: ZSID, cancelled: false });
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "follow-up" }],
+      _meta: { zcode: { requestedDelivery: "queue" } },
+    });
+    expect(response.error).toBeUndefined();
+    expect(fake.v4Commands[0]).toMatchObject({
+      type: "sendText",
+      payload: { text: "follow-up", requestedDelivery: "queue" },
+    });
+    expect(response.result).toMatchObject({
+      messageId: `uprompt_${fake.v4Commands[0]!.commandId}`,
+      _meta: {
+        zcode: { delivery: "queued", queueItemId: `queue_${fake.v4Commands[0]!.commandId}` },
+      },
+    });
+    expect(fake.calls).not.toContain("session/send");
+  });
+
+  it("carries upstream's rejection reason to the client (held queue without a disposition)", async () => {
+    const fake = fakeBackend({
+      v4: (_type, _payload, envelope) => ({
+        result: {
+          commandId: envelope.commandId,
+          status: "failed",
+          reasonCode: "heldQueueDispositionRequired",
+          message: "held queue requires heldQueueDisposition",
+        },
+      }),
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    server.pendingTurns.set("req-running", { zcodeSid: ZSID, cancelled: false });
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "held input" }],
+    });
+    expect(response.error).toMatchObject({
+      code: -32603,
+      data: { type: "zcode_command_rejected", reasonCode: "heldQueueDispositionRequired" },
+    });
+  });
+
+  it("refuses an input with images instead of dropping them on the text-only v4 path", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    server.pendingTurns.set("req-running", { zcodeSid: ZSID, cancelled: false });
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [
+        { type: "text", text: "look at this" },
+        { type: "image", data: "aGk=", mimeType: "image/png" },
+      ],
+    });
+    expect(response.error).toMatchObject({
+      code: -32603,
+      data: { type: "zcode_prompt_failed", reasonCode: "attachmentsNotQueued" },
+    });
+    // Nothing reached the backend: no stripped text went out either.
+    expect(fake.v4Commands).toHaveLength(0);
+    expect(fake.calls).not.toContain("session/send");
+  });
+});
+
+describe("v2 session/prompt on a paused queue", () => {
+  it("runs the shared pipeline with the v4 send and answers with the started turn's message id", async () => {
+    const fake = fakeBackend({
+      v4: (_type, _payload, envelope, push) => {
+        push(plainTurn(fake.ev, "queued reply"));
+        return {
+          result: {
+            commandId: envelope.commandId,
+            status: "accepted",
+            result: { type: "inputAccepted", delivery: "startNow", inputId: envelope.commandId },
+          },
+        };
+      },
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    // The tracker learned a paused, non-empty queue from the v4 topic.
+    ingestV4Frame({
+      kind: "complete",
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: {
+          kind: "snapshot",
+          snapshot: {
+            sessionId: ZSID,
+            logEpoch: "e1",
+            revision: 7,
+            queue: { items: [{ queueItemId: "queue_a" }], autoDrain: false },
+          },
+        },
+      },
+    });
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "send now" }],
+      _meta: { zcode: { heldQueueDisposition: "keepQueueAndSend" } },
+    });
+    expect(response.error).toBeUndefined();
+    expect(response.result).toMatchObject({
+      messageId: "msg_1",
+      _meta: { zcode: { delivery: "started" } },
+    });
+    expect(fake.v4Commands[0]!.payload).toMatchObject({
+      text: "send now",
+      heldQueueDisposition: "keepQueueAndSend",
+    });
+    expect(fake.calls).not.toContain("session/send");
+    await vi.waitFor(() => {
+      const states = client
+        .sessionUpdates(SESSION)
+        .filter((p) => p.update.sessionUpdate === "state_update");
+      expect(states.at(-1)?.update).toMatchObject({ state: "idle" });
+    });
+  });
+});
+
+describe("v2 backend-owned turns", () => {
+  it("runs a turn no loop owns through the full turn path instead of text forwarding", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+
+    // A background task's notification turn starts while nothing is registered.
+    fake.push([fake.ev("turn.started", "N1", { inputSource: "background_task" })]);
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(true),
+    );
+    // The adopted loop replays the start from the log; its listener must be
+    // registered before the rest of the turn streams.
+    await vi.waitFor(() => expect(fake.listenerCount()).toBe(2));
+    fake.push([
+      fake.ev("model.streaming", "N1", {
+        kind: "text_delta",
+        delta: "task done",
+        assistantMessageId: "m_n",
+      }),
+      fake.ev("turn.completed", "N1", { resultType: "success" }),
+    ]);
+    await vi.waitFor(() =>
+      expect(
+        client
+          .sessionUpdates(SESSION)
+          .some((p) => p.update.sessionUpdate === "agent_message_chunk"),
+      ).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    const kinds = client.updateKinds(SESSION);
+    expect(kinds[0]).toBe("state_update");
+    expect(client.sessionUpdates(SESSION)[0]?.update).toMatchObject({ state: "running" });
+    // The idle snapshot closes the turn (the empty suggestions withdrawal may follow).
+    const lastState = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "state_update")
+      .at(-1)?.update;
+    expect(lastState).toMatchObject({ state: "idle" });
+    expect(kinds.indexOf("prompt_suggestions_update")).toBeGreaterThan(
+      kinds.lastIndexOf("state_update"),
+    );
+    // Exactly one copy of the reply reached the client.
+    expect(
+      client.sessionUpdates(SESSION).filter((p) => JSON.stringify(p.update).includes("task done")),
+    ).toHaveLength(1);
+  });
+
+  it("ends an adopted turn with its own usage and clocks on the idle snapshot", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+    // The previous turn's clocks must not survive into this turn's snapshot
+    // (observed live: a queued turn reporting its predecessor's 4s).
+    noteV2TurnClocks(server, SESSION, {
+      usage: { totalTokens: 99, inputTokens: 90, outputTokens: 9 },
+      turnMs: 4414,
+      llmMs: 4072,
+    });
+
+    fake.push([fake.ev("turn.started", "N1", { inputSource: "background_task" })]);
+    await vi.waitFor(() => expect(fake.listenerCount()).toBe(2));
+    fake.push([
+      fake.ev("model.streaming", "N1", {
+        kind: "text_delta",
+        delta: "task done",
+        assistantMessageId: "m_n",
+      }),
+      fake.ev("turn.completed", "N1", {
+        resultType: "success",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      }),
+    ]);
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    const idle = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "state_update")
+      .find((p) => p.update.state === "idle")?.update;
+    expect(idle).toMatchObject({
+      state: "idle",
+      stopReason: "end_turn",
+      usage: { totalTokens: 15, inputTokens: 10, outputTokens: 5 },
+    });
+    const meta = (idle as { _meta?: { zcode?: Record<string, unknown> } })._meta?.zcode ?? {};
+    expect(meta.turnMs).toBeTypeOf("number");
+    expect(meta.turnMs).not.toBe(4414);
+    expect(meta.llmMs).not.toBe(4072);
+  });
+});
+
+describe("v2 session/close", () => {
+  it("stops the work only when no other connection holds the conversation", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    const first = await attachedClient(server);
+    const second = await connectV2(server);
+    server.clients.v2Handles()[1]!.attached.add(SESSION);
+
+    server.markSessionActive(SESSION);
+    const whileHeld = await first.request("session/close", { sessionId: SESSION });
+    expect(whileHeld.result).toEqual({});
+    const last = await second.request("session/close", { sessionId: SESSION });
+    expect(last.result).toMatchObject({ _meta: { zcode: { retired: true } } });
+    expect(server.clients.holdersOf([SESSION])).toHaveLength(0);
+  });
+});
+
+describe("projection", () => {
+  it("maps V1 updates onto their V2 forms", () => {
+    expect(
+      projectUpdate({ sessionUpdate: "current_mode_update", currentModeId: "build" }),
+    ).toBeNull();
+    expect(
+      projectUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "c1",
+        title: "Edit",
+        kind: "edit",
+        status: "pending",
+        _meta: { claudeCode: { toolName: "Edit" } },
+        content: [{ type: "diff", path: "/tmp/a.ts", oldText: "x", newText: "y" }],
+      }),
+    ).toMatchObject({
+      sessionUpdate: "tool_call_update",
+      name: "Edit",
+      content: [
+        {
+          type: "diff",
+          changes: [{ operation: "modify", path: "/tmp/a.ts" }],
+          patch: { format: "git_patch", text: expect.stringContaining("--- a/tmp/a.ts") },
+          _meta: { zcode: { diff: { path: "/tmp/a.ts", oldText: "x", newText: "y" } } },
+        },
+      ],
+    });
+    expect(projectUpdate({ sessionUpdate: "plan", entries: [] })).toEqual({
+      sessionUpdate: "plan_removed",
+      planId: "plan",
+    });
+    expect(
+      projectUpdate({
+        sessionUpdate: "plan",
+        entries: [{ content: "a", priority: "high", status: "pending" }],
+      }),
+    ).toMatchObject({
+      sessionUpdate: "plan_update",
+      plan: { type: "items", entries: [{ content: "a" }] },
+    });
+    expect(
+      projectUpdate({
+        sessionUpdate: "config_option_update",
+        configOptions: [
+          { id: "mode", name: "Mode", type: "select", currentValue: "build", options: [] },
+        ],
+      }),
+    ).toMatchObject({ configOptions: [{ configId: "mode", category: "mode" }] });
+    expect(
+      projectUpdate({
+        sessionUpdate: "available_commands_update",
+        availableCommands: [{ name: "compact", description: "d" }],
+      }),
+    ).toMatchObject({ availableCommands: [{ type: "command", name: "compact" }] });
+    expect(
+      projectUpdate({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "m",
+        content: { type: "text", text: "t" },
+      }),
+    ).toMatchObject({ sessionUpdate: "agent_message_chunk" });
+  });
+
+  it("renames private notifications and drops the turn-state pair", () => {
+    expect(v2PrivateMethod("./zcode/x")).toBe("./zcode/x");
+    expect(v2PrivateMethod("_zcode/turnState")).toBeNull();
+    expect(v2PrivateMethod("_zcode/queue_changed")).toBe("_zcode/queue_changed");
+    expect(wholeFilePatch("/p", "a\nb", "a\nc")).toContain("@@ -1,2 +1,2 @@");
+  });
+
+  it("completes a permission request with title, subject and option kinds", () => {
+    const mapped = projectRequest("session/request_permission", {
+      sessionId: "s",
+      toolCall: { toolCallId: "c1", title: "Run rm" },
+      options: [
+        { optionId: "allow_once", name: "Allow" },
+        { optionId: "reject", name: "No" },
+      ],
+    }) as Record<string, unknown>;
+    expect(mapped.title).toBe("Run rm");
+    expect(mapped.subject).toEqual({
+      type: "tool_call",
+      toolCall: { toolCallId: "c1", title: "Run rm" },
+    });
+    expect(mapped.options).toEqual([
+      { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+      { optionId: "reject", name: "No", kind: "reject_once" },
+    ]);
+    expect(projectRequest("elicitation/create", { mode: "form" })).toEqual({ mode: "form" });
+  });
+});
+
+describe("state store", () => {
+  it("derives the phase from the engine's facts", () => {
+    const server = new ZcodeAcpServer();
+    server.registerSession(SESSION, ZSID);
+    const store = new V2StateStore();
+    store.get(server, SESSION);
+    expect(store.phaseOf(server, SESSION)).toBe("idle");
+
+    server.pendingTurns.set("r1", { zcodeSid: ZSID, cancelled: false });
+    expect(store.phaseOf(server, SESSION)).toBe("running");
+    server.pendingTurns.get("r1")!.face = "v2";
+    server.pendingTurns.get("r1")!.holding = true;
+    expect(store.phaseOf(server, SESSION)).toBe("idle");
+    server.pendingTurns.get("r1")!.holding = false;
+    server.pendingTurns.delete("r1");
+    server.foreignActiveTurns.set(ZSID, "turn_x");
+    expect(store.phaseOf(server, SESSION)).toBe("running");
+    server.foreignActiveTurns.delete(ZSID);
+
+    (server as unknown as { _activeInteractions: Set<unknown> })._activeInteractions = new Set([
+      { settled: false, params: { sessionId: SESSION } },
+    ]);
+    expect(store.phaseOf(server, SESSION)).toBe("requires_action");
+    expect(store.snapshot(server, SESSION)).toMatchObject({ state: "requires_action" });
+  });
+
+  it("carries the stop reason and usage of the last completed work on the idle snapshot", () => {
+    const server = new ZcodeAcpServer();
+    server.registerSession(SESSION, ZSID);
+    const store = new V2StateStore();
+    const state = store.get(server, SESSION);
+    state.stop = { stopReason: "cancelled" };
+    expect(store.snapshot(server, SESSION)).toMatchObject({
+      state: "idle",
+      stopReason: "cancelled",
+    });
+    state.stop = { stopReason: "error", error: { message: "boom" } };
+    state.usage = { totalTokens: 3, inputTokens: 2, outputTokens: 1 };
+    expect(store.snapshot(server, SESSION)).toMatchObject({
+      stopReason: "error",
+      error: { message: "boom" },
+      usage: { totalTokens: 3 },
+    });
+  });
+
+  it("merges v4 conversation frames into the session state", () => {
+    ingestV4Frame({
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: {
+          kind: "snapshot",
+          snapshot: {
+            sessionId: ZSID,
+            logEpoch: "e1",
+            revision: 4,
+            queue: { items: [], autoDrain: true },
+            config: { followupMode: "queue" },
+          },
+        },
+      },
+    });
+    ingestV4Frame({
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "state.updated",
+              patch: {
+                queue: { items: [{ queueItemId: "q1" }], autoDrain: false },
+                inputRouting: { mode: "choice" },
+                revision: 9,
+              },
+            },
+          ],
+        },
+      },
+    });
+    const state = conversationOf(ZSID)!;
+    expect(state.queue).toEqual({ items: [{ queueItemId: "q1" }], autoDrain: false });
+    expect(state.inputRouting).toEqual({ mode: "choice" });
+    expect(state.revision).toBe(9);
+    expect(state.config).toMatchObject({ followupMode: "queue" });
+    expect(hasQueuedInput(ZSID)).toBe(true);
+    expect(revisionSource(ZSID)()).toEqual({ revision: 9, logEpoch: "e1" });
+  });
+});
+
+describe("a legacy (V1) client beside V2 clients", () => {
+  // The committed pre-V2 app's handshake: no clientInfo, V1 capability spelling.
+  const LEGACY_APP_INITIALIZE = {
+    protocolVersion: 1,
+    clientCapabilities: { elicitation: { form: true } },
+  };
+
+  /** A V1 connection holding the test session, as a `session/load` leaves it. */
+  async function legacyHolder(server: ZcodeAcpServer): Promise<TestClient> {
+    const client = connect(faces(server));
+    const response = await client.request("initialize", LEGACY_APP_INITIALIZE);
+    expect(response.result).toMatchObject({ protocolVersion: 1 });
+    const cx = server.clients.snapshot().find((c) => faceOf(c) === "v1")!;
+    server.clients.attach(cx, SESSION);
+    return client;
+  }
+
+  it("reads a V2-driven turn in V1 spelling only, the V2 client in V2 spelling only", async () => {
+    const fake = fakeBackend({ onSend: () => plainTurn(fake.ev) });
+    const server = setup(fake.backend);
+    const v2Client = await attachedClient(server);
+    const legacy = await legacyHolder(server);
+
+    const response = await v2Client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+    expect(response.error).toBeUndefined();
+
+    // The legacy wire: the turn-state pair (ended with the usage) and text chunks.
+    const turnStates = () =>
+      legacy
+        .notifications("$/zcode/turnState")
+        .map((m) => m.params as Record<string, unknown>)
+        .filter((p) => p.sessionId === SESSION);
+    await vi.waitFor(() =>
+      expect(turnStates().at(-1)).toMatchObject({
+        running: false,
+        usage: { inputTokens: 10, outputTokens: 5 },
+      }),
+    );
+    expect(turnStates().some((p) => p.running === true)).toBe(true);
+    expect(legacy.updateKinds(SESSION)).toContain("agent_message_chunk");
+    // Never the V2 projections.
+    expect(legacy.updateKinds(SESSION)).not.toContain("state_update");
+    expect(legacy.updateKinds(SESSION)).not.toContain("cursor_update");
+    // And the V2 client never sees the V1 turn-state pair.
+    expect(v2Client.notifications("$/zcode/turnState")).toHaveLength(0);
+    expect(v2Client.notifications("_zcode/turnState")).toHaveLength(0);
+    expect(v2Client.updateKinds(SESSION)).toContain("state_update");
+  });
+
+  it("keeps the conversation alive when a V2 holder closes while a legacy client still holds it", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    const v2Client = await attachedClient(server);
+    await legacyHolder(server);
+
+    server.markSessionActive(SESSION);
+    const closed = await v2Client.request("session/close", { sessionId: SESSION });
+    expect(closed.result).toEqual({});
+    expect(server.clients.holdersOf([SESSION])).toHaveLength(1);
+  });
+});

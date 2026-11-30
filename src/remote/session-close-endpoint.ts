@@ -188,46 +188,44 @@ function terminateAfterFlush(decision: ServeTerminateDecision, res: ServerRespon
   else run();
 }
 
-async function handleClose(
-  server: ZcodeAcpServer,
-  req: IncomingMessage,
-  res: ServerResponse,
-  sessionId: string,
-): Promise<void> {
-  // Optional JSON body: {force: true} stops an in-flight turn before closing
-  // (an explicit terminate gesture — the desktop's End session). Absent body
-  // keeps the plain ADR-0006 contract.
-  let body: unknown;
-  try {
-    body = await readCloseBody(req);
-  } catch {
-    sendText(res, 400, "invalid body");
-    return;
-  }
-  const force = (body as { force?: unknown } | undefined)?.force === true;
+export interface RetireOutcome {
+  /** Every spelling this bridge knows for the conversation. */
+  aliases: string[];
+  /** Serve-origin only: the bridge should terminate once the response flushed. */
+  terminate: ServeTerminateDecision | null;
+}
 
+/**
+ * Retire a session on this bridge — the ADR-0006 close contract, shared by
+ * the HTTP endpoint below and the V2 face's `session/close` (ADR-0039 B5):
+ * cancel and settle in-flight turns (force only), retire from discovery with
+ * the durable stamp on every spelling, stop the session's pollers, evict the
+ * backend's resident runtime. An unknown session answers `unknown`; a running
+ * one without `force` answers `running`. Nothing here is HTTP-specific.
+ */
+export async function retireSession(
+  server: ZcodeAcpServer,
+  sessionId: string,
+  opts: { force: boolean },
+): Promise<RetireOutcome | { error: "unknown" | "running" }> {
   // An empty REMOTE-created placeholder (no turn yet) has no summary but IS
   // advertised by discovery — it must be closable too, or it blocks the
   // last-close CLI termination forever (advertisedSessionCount never drops).
   if (!server.sessionSummaries.has(sessionId) && !server.remoteCreatedSessions.has(sessionId)) {
-    sendText(res, 404, "unknown session");
-    return;
+    return { error: "unknown" };
   }
   // Every spelling this bridge knows for the conversation (editor alias(es) +
   // backend sess_ id), captured before retirement: the $/zcode/session_closed
-  // fan-out below routes by payload sessionId, and the response's
-  // `sessionIds` lets the HUB tombstone the whole conversation — not just the
-  // one spelling the close URL happened to quote (a reconnect ladder may
-  // POST the backend id while the listing showed the alias).
+  // fan-out below routes by payload sessionId, and the outcome's `aliases`
+  // lets the HUB tombstone the whole conversation — not just the one spelling
+  // the close URL happened to quote (a reconnect ladder may POST the backend
+  // id while the listing showed the alias).
   const aliases = server.sessionAliases(sessionId);
   const zcodeSid = server.resolveSid(sessionId);
   const running =
     zcodeSid !== undefined &&
     [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid);
-  if (running && !force) {
-    sendText(res, 409, 'session is running — cancel the turn first (or send {"force":true})');
-    return;
-  }
+  if (running && !opts.force) return { error: "running" };
   if (running && zcodeSid !== undefined) {
     // Force close (ADR-0006 amendment): ESC semantics without a client
     // connection — flag the turns cancelled, fire the stop pair, then give
@@ -282,26 +280,55 @@ async function handleClose(
     }
   }
   log(`remote: session ${sessionId.slice(0, 8)} closed from remote (discovery retired)`);
-  const terminate = serveTerminateDecision(advertisedSessionCount(server));
-  if (terminate !== null) {
-    // Serve-origin only: the incubated window's conversation was retired.
-    // $/zcode/session_closed lets its martty quit cleanly (last tab) or drop
-    // the session's tab; editor-origin bridges stay silent — a remote retire
-    // must never close a window the user launched themselves (ADR-0006's
-    // self-heal: a touched session reappears). One copy PER session alias:
-    // clients route by payload sessionId, and a client may hold the
-    // conversation under a different acpSid. Awaited BEFORE the response so
-    // it flushes before the terminate path's signals — racedNotify caps the
-    // wait per client, so this cannot hang the close. Clients that don't
-    // know the method (old martty, editors) ignore it.
-    await Promise.all(
-      aliases.map((sid) =>
-        server.clients.notifyEach("$/zcode/session_closed", () => ({ sessionId: sid })),
-      ),
-    );
+  return { aliases, terminate: serveTerminateDecision(advertisedSessionCount(server)) };
+}
+
+/** The `$/zcode/session_closed` fan-out that follows a serve-origin retirement. */
+export async function announceSessionClosed(server: ZcodeAcpServer, outcome: RetireOutcome): Promise<void> {
+  if (outcome.terminate === null) return;
+  // Serve-origin only: the incubated window's conversation was retired.
+  // $/zcode/session_closed lets its martty quit cleanly (last tab) or drop
+  // the session's tab; editor-origin bridges stay silent — a remote retire
+  // must never close a window the user launched themselves (ADR-0006's
+  // self-heal: a touched session reappears). One copy PER session alias:
+  // clients route by payload sessionId, and a client may hold the
+  // conversation under a different acpSid. Awaited BEFORE the response so
+  // it flushes before the terminate path's signals — racedNotify caps the
+  // wait per client, so this cannot hang the close. Clients that don't
+  // know the method (old martty, editors) ignore it.
+  await Promise.all(
+    outcome.aliases.map((sid) =>
+      server.clients.notifyEach("$/zcode/session_closed", () => ({ sessionId: sid })),
+    ),
+  );
+}
+
+async function handleClose(
+  server: ZcodeAcpServer,
+  req: IncomingMessage,
+  res: ServerResponse,
+  sessionId: string,
+): Promise<void> {
+  // Optional JSON body: {force: true} stops an in-flight turn before closing
+  // (an explicit terminate gesture — the desktop's End session). Absent body
+  // keeps the plain ADR-0006 contract.
+  let body: unknown;
+  try {
+    body = await readCloseBody(req);
+  } catch {
+    sendText(res, 400, "invalid body");
+    return;
   }
-  sendJson(res, 200, { ok: true, sessionIds: aliases });
-  if (terminate?.terminate) terminateAfterFlush(terminate, res);
+  const force = (body as { force?: unknown } | undefined)?.force === true;
+  const outcome = await retireSession(server, sessionId, { force });
+  if ("error" in outcome) {
+    if (outcome.error === "unknown") sendText(res, 404, "unknown session");
+    else sendText(res, 409, 'session is running — cancel the turn first (or send {"force":true})');
+    return;
+  }
+  await announceSessionClosed(server, outcome);
+  sendJson(res, 200, { ok: true, sessionIds: outcome.aliases });
+  if (outcome.terminate?.terminate) terminateAfterFlush(outcome.terminate, res);
 }
 
 /**

@@ -13,7 +13,7 @@
  * zcode always gets exactly one answer and the entry always resolves.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ServerRequest, ZcodeBackend } from "../src/backend/client.js";

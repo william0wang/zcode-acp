@@ -10,7 +10,7 @@
  * the next resume flight.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 

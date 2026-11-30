@@ -1397,6 +1397,52 @@ suppressed` warn — treat that line as "the id bridge failed again". Do not
   belt is what keeps the NEXT silent id drift from double-rendering every
   reply. Reproduction/discrimination tooling: `.zcode/scratch/probe-duplicate/`
   (a stdio-ACP probe that records every agent_message_chunk's messageId).
+- **Desktop 4.0.0 / CLI 0.18 gates coding-plan model requests behind CLIENT
+  REQUEST SIGNING — the bridge serves the signing credential, and a key the
+  signer cannot parse kills the turn in-process (#450, 2026-11-30)**:
+  `requiresClientRequestSigning` (bundle fn `qpa`) answers true for
+  `zhipu-coding-plan-api-key` access and for `zhipu-account` individual/team
+  coding plans — start-plan/off-peak/highspeed are EXEMPT, as are the chatglm
+  gateway domains which are instead FORCED on. The signer
+  (`ClientRequestSigningV4Manager`) handshakes
+  `POST {baseURL origin}/api/paas/c1f3a7e2/v2/client` (`get_sign_key`,
+  HS256-signed, ed25519 privkey returned as `privateCipher`, HKDF +
+  8-bit proof-of-work) and stamps signed requests with X-Client-Ts/Version/
+  Sig/Nonce/App-Id/Pow plus the request's own X-Session-Id (the attribution
+  headers always carry it on real turns, so a missing session id is not the
+  realistic failure). Handshake/network/HTTP failures FAIL OPEN — the request
+  goes out unsigned (`unsigned_sent`, reason recorded). Credential-parse
+  failures FAIL CLOSED: `invalid-config` → log warn "Client signing failed
+  closed" → `model_request_failed` in ~17ms, BEFORE any network IO, retried
+  by the bridge's gateway-blip ladder → a deterministic dead loop. The
+  signing apiKey IS the bridge's served `requestAuth.apiKey`
+  (`applyModelRequestAuth` merges it into the provider config the signing
+  fetch reads). Parser parity (`cBr`): THREE dot-separated parts that decode
+  as base64url JSON with header `{alg:"HS256", typ:"JWT",
+  sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
+  (the project-access token; handshake field `accessToken`), OR exactly one
+  dot splitting a non-empty `id.secret` console key (handshake field
+  `apiKey`); a malformed 3-part string does NOT fall through to the
+  id.secret path — it parses as nothing. `codingPlanRequestAuthFor` therefore
+  validates EVERY rung (bridge account, provider_config manual, config.json,
+  store) through `signingCredentialShapeOk` when the caller passes
+  `signingShapeGate: desktopBundleAtLeast(CLIENT_SIGNING_BUNDLE_FLOOR)`
+  ("4.0.0" — signing is proven in that bundle; older desktops keep the old
+  serve-any-key behavior since a failing-parse key may still authenticate
+  as plain Bearer there), skips a non-conforming rung with a once-per-process
+  warn, and falls through to the next rung and finally the OAuth
+  project-token exchange (whose PATs parse by construction). A coding plan
+  with NO servable key after the skips now declines with
+  `CODING_PLAN_CREDENTIAL_UNUSABLE` instead of the Start Plan captcha text.
+  Diagnosis: "Client signing failed closed" in `~/.zcode/cli/log/` means the
+  served key is doomed — it is a credential problem, never a gateway outage.
+  Reporter's variant (issue #450): their setup-pasted bridge-account key had
+  no signing shape, AND their desktop OAuth store uses the `zai_cn` family
+  spelling, which `hasOAuthLogin("bigmodel")` cannot see — the OAuth rung
+  found nothing to fall back to. A CN-desktop-only zai_cn login cannot mint
+  bigmodel PATs headlessly; the way out is `zcode-acp setup` with a console
+  key. Do not "fix" this by widening the family match — a zai_cn token would
+  not authenticate against open.bigmodel.cn anyway.
 - **ACP wire method names are snake_case** (`session/request_permission`,
   not `session/requestPermission`) — the camelCase spelling is silently
   method-not-found (-32601) on real clients, and an `as never` param cast

@@ -25,6 +25,7 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
+import { clearArchivedSessions } from "../archive-store.js";
 import { hardDeleteArmed } from "../config/user-config.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { deleteTaskRows, retireTasks, softDeleteTask, taskWorkspacePath } from "../tasks-index.js";
@@ -216,6 +217,8 @@ async function handleDelete(
     sendText(res, 503, "tasks index unavailable");
     return;
   }
+  // A deleted conversation takes its archive flag along (ADR-0039 B9).
+  clearArchivedSessions([sessionId, server.resolveSid(sessionId)]);
   if (!purge) {
     log(`remote: session ${sessionId.slice(0, 8)} soft-deleted (tombstone)`);
     sendJson(res, 200, { ok: true, deleted: true });

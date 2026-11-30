@@ -803,6 +803,85 @@ describe("hub terminal-TUI session resume (ADR-0017)", () => {
     expect((await afterReopen).status).toBe(200);
   });
 
+  it("relays archive and unarchive: an archived conversation is retired here, an unarchived one is free again", async () => {
+    // ADR-0039 B9: the flag is the bridge's; the hub forwards the path and
+    // applies the close tombstone to an archive (an archived conversation
+    // must not be resurrected by a reconnect ladder), and lifts it on an
+    // unarchive.
+    const hub = await startTestHub({ spawnServe: spawnServeSpy() });
+    const relayed: string[] = [];
+    const bridge = createServer((req, res) => {
+      relayed.push(req.url ?? "");
+      req.resume();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end('{"ok":true,"sessionIds":["sess_old"]}');
+    });
+    const bridgePort = await new Promise<number>((resolve) => {
+      bridge.listen(0, "127.0.0.1", () => {
+        const addr = bridge.address();
+        resolve(typeof addr === "object" && addr ? addr.port : 0);
+      });
+    });
+    track(bridge, (s) => new Promise<void>((resolve) => s.close(() => resolve())));
+    expect(
+      (
+        await fetch(`http://127.0.0.1:${hub.port}/api/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            registerBody({
+              id: "holder",
+              workspace: PROJECT,
+              origin: "serve",
+              port: bridgePort,
+              sessions: [{ sessionId: "sess_old", title: "t", updatedAt: 1 }],
+            }),
+          ),
+        })
+      ).ok,
+    ).toBe(true);
+    const sidsOf = async () => {
+      const list = (await (await listInstances(hub)).json()) as Array<{
+        id: string;
+        sessions: Array<{ sessionId: string }>;
+      }>;
+      return list.find((e) => e.id === "holder")!.sessions.map((s) => s.sessionId);
+    };
+    expect(await sidsOf()).toEqual(["sess_old"]);
+
+    const archived = await fetch(
+      `http://127.0.0.1:${hub.port}/api/instances/holder/sessions/sess_old/archive`,
+      { method: "POST", headers: auth },
+    );
+    expect(archived.status).toBe(200);
+    expect(relayed).toEqual(["/sessions/sess_old/archive"]);
+    expect(await sidsOf()).toEqual([]);
+    const auto = await post(hub, {
+      workspacePath: PROJECT,
+      sessionId: "sess_old",
+      intent: "auto",
+    });
+    expect(auto.status).toBe(409);
+    expect(spawnCalls).toHaveLength(0);
+
+    const unarchived = await fetch(
+      `http://127.0.0.1:${hub.port}/api/instances/holder/sessions/sess_old/unarchive`,
+      { method: "POST", headers: auth },
+    );
+    expect(unarchived.status).toBe(200);
+    expect(relayed.at(-1)).toBe("/sessions/sess_old/unarchive");
+    // No stone outlives the reopened conversation: an AUTO resume passes.
+    const reopened = post(hub, {
+      workspacePath: PROJECT,
+      sessionId: "sess_old",
+      intent: "auto",
+    });
+    await new Promise((r) => setTimeout(r, 400)); // one poll tick
+    expect(spawnCalls).toHaveLength(1);
+    await registerServeBridge(hub, "resume-unarch", spawnCalls[0]!.env.ZCODE_ACP_SPAWN_NONCE);
+    expect((await reopened).status).toBe(200);
+  });
+
   it("tombstones EVERY spelling of the closed conversation, not just the URL's", async () => {
     // The sid-alias hole (review of the close-tombstone feature): the same
     // conversation is addressable under different spellings — discovery

@@ -9,7 +9,7 @@
  * passthrough and the already_running ack.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { describe, expect, it, vi } from "vitest";
 
 import {

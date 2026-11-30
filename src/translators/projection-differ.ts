@@ -15,7 +15,7 @@
  * makes the first empty list also emit).
  */
 
-import type { ToolCallStatus, ToolKind } from "@agentclientprotocol/sdk";
+import type { ToolCallStatus, ToolKind } from "@agentclientprotocol/sdk/unstable";
 
 import type {
   ZcodeMessage,

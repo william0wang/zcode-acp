@@ -11,7 +11,7 @@
  * that bypasses the per-message lock — it only runs inside a batch.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import type { ZcodeMessage, ZcodeMessagesResult } from "../backend/types.js";
 // Aliased: this module's own helpers take a `messages: ZcodeMessage[]`

@@ -9,7 +9,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { currentModelCached } from "../config/model-cache.js";
 import {
@@ -32,6 +32,7 @@ import type { InternalEvent } from "../translators/types.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { clientConnectionRoot, warn } from "../utils.js";
 import { sendSessionUpdate } from "./io.js";
+import { emitV2 } from "../v2/state.js";
 
 /** True once the EPERM hint fired for this process — throttled to one shot. */
 let sandboxEpermHinted = false;
@@ -60,6 +61,33 @@ function hintSandboxEperm(server: ZcodeAcpServer, ev: InternalEvent): void {
 /** Test hook: re-arm the one-shot EPERM hint. */
 export function resetSandboxEpermHintForTest(): void {
   sandboxEpermHinted = false;
+}
+
+/** Minimum gap between two partial-argument updates of one tool call. */
+const TOOL_INPUT_THROTTLE_MS = 50;
+const toolInputLastSent = new Map<string, number>();
+
+/**
+ * Streaming tool arguments for V2 clients only (`_meta.zcode.partialInput`):
+ * the V1 card is created once the parsed input exists, and V1 clients never
+ * saw these updates (ADR-0039 B10).
+ */
+async function dispatchToolInputDelta(
+  server: ZcodeAcpServer,
+  acpSid: string,
+  ev: Extract<InternalEvent, { kind: "ToolInputDelta" }>,
+): Promise<void> {
+  if (!server.v2?.held(server, acpSid)) return;
+  const now = Date.now();
+  if (!ev.done && now - (toolInputLastSent.get(ev.callId) ?? 0) < TOOL_INPUT_THROTTLE_MS) return;
+  toolInputLastSent.set(ev.callId, now);
+  if (ev.done) toolInputLastSent.delete(ev.callId);
+  await emitV2(server, acpSid, {
+    sessionUpdate: "tool_call_update",
+    toolCallId: ev.callId,
+    status: "pending",
+    _meta: { zcode: { partialInput: ev.done ? null : ev.text } },
+  });
 }
 
 /** Dispatch one internal event to the ACP client as a session/update. */
@@ -112,6 +140,9 @@ export async function dispatchEvent(
         break;
       case "FilesChanged":
         await dispatchFilesChanged(cx, sid, ev);
+        break;
+      case "ToolInputDelta":
+        await dispatchToolInputDelta(server, sid, ev);
         break;
     }
   }

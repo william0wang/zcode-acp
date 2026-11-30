@@ -7,7 +7,7 @@
  * there's actual token data — resume before any turn has 0, which we skip).
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import type { ZcodeReadResult } from "../backend/types.js";
 import { defaultModelRef, formatModelValue, parseModelValue, usageWindowSize } from "./options.js";

@@ -19,7 +19,7 @@
 
 import os from "node:os";
 import path from "node:path";
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 
 import {

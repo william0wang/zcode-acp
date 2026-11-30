@@ -1,4 +1,4 @@
-import * as acp from "@agentclientprotocol/sdk";
+import * as acp from "@agentclientprotocol/sdk/unstable";
 import { expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({ probe: vi.fn() }));
 vi.mock("../src/config/initial-model-catalog.js", () => ({
@@ -13,7 +13,7 @@ vi.mock("../src/tasks-index.js", () => ({ reviveTombstonesOnActivity: async () =
 import { newSession } from "../src/handlers/session.js";
 import { withReplayBatch } from "../src/handlers/io.js";
 import { ZcodeAcpServer } from "../src/server.js";
-import { buildAgentApp } from "../src/index.js";
+import { buildV1App } from "../src/index.js";
 import { trackConnections } from "../src/remote/broadcast.js";
 const snapshot = {
   session: { sessionId: "probe" },
@@ -188,7 +188,7 @@ it("writes the session/new response before the catalog update through the ACP tr
   const probe = deferred();
   state.probe.mockReturnValue(probe.promise);
   const server = new ZcodeAcpServer();
-  const app = buildAgentApp(server, []);
+  const app = buildV1App(server, []);
   trackConnections(app, server.clients);
   const incoming = new TransformStream<Uint8Array, Uint8Array>();
   const messages: Array<Record<string, unknown>> = [];
@@ -214,6 +214,19 @@ it("writes the session/new response before the catalog update through the ACP tr
   const connection = app.connect(acp.ndJsonStream(outgoing, incoming.readable));
   const writer = incoming.writable.getWriter();
   try {
+    // SDK 2.x answers any request before `initialize` with -32600, so the
+    // handshake comes first (a real client always sends it).
+    await writer.write(
+      new TextEncoder().encode(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 90,
+          method: "initialize",
+          params: { protocolVersion: 1, clientCapabilities: {} },
+        }) + "\n",
+      ),
+    );
+    await vi.waitFor(() => expect(messages.some((message) => message.id === 90)).toBe(true));
     await writer.write(
       new TextEncoder().encode(
         JSON.stringify({

@@ -7,7 +7,7 @@
  * every handler layer can reach it without globals.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import {
   builtinProviderEnv,
@@ -28,7 +28,10 @@ import {
   sandboxActive,
 } from "./backend/sandbox.js";
 import { clearClosedSessionIds } from "./closed-sessions.js";
-import { desktopBundleAtLeast } from "./config/deferred-probe-capability.js";
+import {
+  desktopBundleAtLeast,
+  rewindBundleSupported,
+} from "./config/deferred-probe-capability.js";
 import { resolveOfficialZCodeBaseUrl } from "./config/official-mcp-auth.js";
 import { loadUserConfig, projectMemoryEnabled } from "./config/user-config.js";
 import {
@@ -52,6 +55,8 @@ import { isSessionGoneError } from "./handlers/session.js";
 import { pushInteractionIfOffline } from "./push/push.js";
 import { ClientRegistry } from "./remote/broadcast.js";
 import { envWithLoginShell } from "./remote/login-shell-env.js";
+import { V2StateStore, noteStartupProgress, settleV2Compaction } from "./v2/state.js";
+import { ingestV4Frame } from "./v2/queue.js";
 import { stopAllWorkflowRunPollers } from "./workflow/poller.js";
 import { AGENT_INFO, clientConnectionRoot, PROTOCOL_VERSION, log, warn } from "./utils.js";
 
@@ -77,14 +82,6 @@ export interface SessionPlanRecord {
   plan: boolean;
   generation: number;
 }
-
-/**
- * Desktop bundle floor for the rewind extensions (`_meta.zcode.rewind`): the
- * v4 conversation commands editUserQuery/retryTurn and the rowsRange read
- * have existed since the earliest visible upstream tag (3.14.3) and were
- * audited additive through 3.18.2 — see the initialize capability flag.
- */
-const REWIND_BUNDLE_FLOOR = "3.14.3";
 
 /** A pending prompt turn. */
 export interface PendingTurn {
@@ -161,6 +158,35 @@ export interface PendingTurn {
    * follow-up failed would duplicate work upstream never re-delivers.
    */
   primaryDone?: boolean;
+  /**
+   * Protocol face this turn serves (ADR-0039). A V2 turn reports idle to V2
+   * clients at every backend turn boundary of its chain; a V1 turn keeps the
+   * whole held chain `running` (ADR-0034). Unset means V1.
+   */
+  face?: "v1" | "v2";
+  /**
+   * Called once this turn's own `turn.started` passed the attribution gate:
+   * the backend's persisted user message id and text live on that event (the
+   * send RPC carries none). V2 answers `session/prompt` with it and reports
+   * the inserted message from it.
+   */
+  onTurnStarted?: (started: TurnStartedInfo) => void;
+  /**
+   * Start the turn loop with chained-turn adoption armed: the loop's first
+   * `turn.started` may be a backend-owned one (`inputSource:
+   * "background_task"`), which the translator otherwise defers to the
+   * BackgroundTaskListener. Set by the V2 backend-owned turn runner.
+   */
+  adoptNextTurn?: boolean;
+}
+
+/** What the backend's `turn.started` says about the turn it started. */
+export interface TurnStartedInfo {
+  turnId: string;
+  messageId?: string;
+  input?: string;
+  inputSource?: string;
+  foregroundExecutionId?: string;
 }
 
 /**
@@ -426,7 +452,7 @@ export class ZcodeAcpServer {
    */
   sessionIdsQueryRejected: boolean | null = null;
   /**
-   * The full slash-command list (set once by buildAgentApp in index.ts).
+   * The full slash-command list (set once by buildV1App in index.ts).
    * Read by the gate-aware menu catch-up (resendMenuAfterGateSettled in
    * handlers/session.ts): a cold bridge's session/new snapshot predates the
    * workflow verdict, so the materialization path re-sends the menu once the
@@ -689,6 +715,12 @@ export class ZcodeAcpServer {
    * (backend.listeners is now a Set per session).
    */
   readonly backgroundListeners = new Map<string, BackgroundTaskListener>();
+  /**
+   * V2-shaped session state (ADR-0039): phase, last stop reason, usage and
+   * background work per session — the source of the V2 `state_update`
+   * snapshots. Fed at the same single emit points the V1 turn-state uses.
+   */
+  readonly v2 = new V2StateStore();
   /**
    * Backend instance each session's out-of-band listeners were registered on.
    * The backend can be REPLACED mid-session (sandbox arm-flip, dynamic allow
@@ -953,6 +985,18 @@ export class ZcodeAcpServer {
       }
       ensureWorkflowPolicyPushed(this);
     });
+    // Arrival-time answers and notification hooks (a respawned backend needs
+    // its own wiring — the hooks close over the instance they are set on).
+    this.wireBackendHooks(backend);
+    return backend;
+  }
+
+  /**
+   * Wire the arrival-time responders and notification hooks onto a backend
+   * instance. Called for every spawned backend; public so a test that
+   * injects a fake backend gets the same wiring production has.
+   */
+  wireBackendHooks(backend: ZcodeBackend): void {
     // 4.0 defaults an omitted `agentAlwaysBackgroundEnabled` to true (Agent
     // calls return at once, the parent turn ends, and each finished subagent
     // triggers a backend-owned follow-up turn) — the posture the held-prompt
@@ -1040,6 +1084,7 @@ export class ZcodeAcpServer {
     // reports.
     backend.onCompactOutcome = (sid, reason) => {
       this.compactOutcomes.set(sid, { reason, at: Date.now() });
+      settleV2Compaction(this, sid, reason);
     };
     // Feed `session/lifecycle/changed` pushes (>= 0.17.1) into the
     // backend-loaded stamps: a resident teardown (idle TTL / LRU eviction,
@@ -1049,7 +1094,15 @@ export class ZcodeAcpServer {
     backend.onLifecycleChanged = (snap) => {
       this.applyLifecycleSnapshot(snap);
     };
-    return backend;
+    // v4 conversation frames (queue, routing, control patches) feed the V2
+    // queue tracker — a respawned backend needs its own wiring, like the rest.
+    backend.onV4Frame = (params) => {
+      ingestV4Frame(params);
+    };
+    // Startup progress (storage, plugins) reaches V2 clients waiting on a resume.
+    backend.onStartupProgress = (method, params) => {
+      void noteStartupProgress(this, method, params).catch(() => undefined);
+    };
   }
 
   /**
@@ -1623,6 +1676,80 @@ export class ZcodeAcpServer {
   }
 
   /**
+   * One-shot waiters for a session's next `turn.started` — the V2 prompt
+   * path learns the backend's persisted message id from it when no bridge
+   * loop carries the turn (src/v2/session.ts).
+   */
+  private readonly turnStartedWaiters = new Map<
+    string,
+    Set<{ resolve: (info: TurnStartedInfo | null) => void; timer: ReturnType<typeof setTimeout> }>
+  >();
+
+  /** Resolve every waiter for the session's next turn start. */
+  noteTurnStarted(zcodeSid: string, info: TurnStartedInfo): void {
+    const waiters = this.turnStartedWaiters.get(zcodeSid);
+    if (!waiters || waiters.size === 0) return;
+    this.turnStartedWaiters.delete(zcodeSid);
+    for (const waiter of waiters) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(info);
+    }
+  }
+
+  /** Resolve with the session's next `turn.started`, or null after `timeoutMs` / `cancel()`. */
+  waitForTurnStarted(
+    zcodeSid: string,
+    timeoutMs: number,
+  ): { promise: Promise<TurnStartedInfo | null>; cancel: () => void } {
+    let waiters = this.turnStartedWaiters.get(zcodeSid);
+    if (!waiters) {
+      waiters = new Set();
+      this.turnStartedWaiters.set(zcodeSid, waiters);
+    }
+    const set = waiters;
+    type Entry = { resolve: (info: TurnStartedInfo | null) => void; timer: ReturnType<typeof setTimeout> };
+    let entry!: Entry;
+    const promise = new Promise<TurnStartedInfo | null>((resolve) => {
+      entry = {
+        resolve,
+        timer: setTimeout(() => {
+          set.delete(entry);
+          resolve(null);
+        }, timeoutMs),
+      };
+      entry.timer.unref?.();
+      set.add(entry);
+    });
+    return {
+      promise,
+      cancel: () => {
+        set.delete(entry);
+        clearTimeout(entry.timer);
+        entry.resolve(null);
+      },
+    };
+  }
+
+  /**
+   * True while an interaction request (permission / elicitation) on any alias
+   * of the session awaits an answer — the V2 `requires_action` phase. The
+   * registry itself is owned by server-requests.ts (requestWithTimeout).
+   */
+  hasOpenAsk(acpSid: string): boolean {
+    const active = (this as unknown as {
+      _activeInteractions?: Set<{ settled: boolean; params: unknown }>;
+    })._activeInteractions;
+    if (!active || active.size === 0) return false;
+    const aliases = new Set(this.sessionAliases(acpSid));
+    for (const entry of active) {
+      if (entry.settled) continue;
+      const sid = (entry.params as { sessionId?: unknown } | null)?.sessionId;
+      if (typeof sid === "string" && aliases.has(sid)) return true;
+    }
+    return false;
+  }
+
+  /**
    * Every ACP alias attached to the same backend conversation — at least
    * [acpSid] itself. Two clients can hold DIFFERENT acpSids for one
    * conversation (a fresh session/new placeholder in one, a session/list id
@@ -1777,7 +1904,7 @@ export class ZcodeAcpServer {
           zcode: {
             fs: true,
             turnState: [...TURN_STATE_METHODS],
-            ...(desktopBundleAtLeast(REWIND_BUNDLE_FLOOR) ? { rewind: true } : {}),
+            ...(rewindBundleSupported() ? { rewind: true } : {}),
           },
         },
       },

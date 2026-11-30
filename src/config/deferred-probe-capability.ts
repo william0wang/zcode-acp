@@ -164,6 +164,30 @@ export function desktopBundleAtLeast(min: string): boolean {
   return version !== undefined && versionAtLeast(version, min);
 }
 
+/**
+ * Desktop bundle floor for the rewind extensions (`_meta.zcode.rewind`): the
+ * v4 conversation commands editUserQuery/retryTurn and the rowsRange read
+ * have existed since the earliest visible upstream tag (3.14.3) and were
+ * audited additive through 3.18.2 — see both faces' initialize capability flag.
+ */
+export const REWIND_BUNDLE_FLOOR = "3.14.3";
+
+/**
+ * Desktop bundle floor for CLIENT REQUEST SIGNING on coding-plan model
+ * requests (#450): the 4.0.0 bundle (CLI 0.18.0, build 10870) ships
+ * `requiresClientRequestSigning` and fails a coding-plan request CLOSED when
+ * the host-served key cannot be parsed as the signing credential. Older
+ * desktops keep serving keys unvalidated — their signing floor is unverified,
+ * and a key that fails the parse may still authenticate there as a plain
+ * Bearer credential.
+ */
+export const CLIENT_SIGNING_BUNDLE_FLOOR = "4.0.0";
+
+/** Whether the installed desktop bundle carries the rewind command set. */
+export function rewindBundleSupported(): boolean {
+  return desktopBundleAtLeast(REWIND_BUNDLE_FLOOR);
+}
+
 /** Read-only bundle pin diagnostics; no backend or user state is opened. */
 export function catalogProbeDiagnostic(): string {
   try {

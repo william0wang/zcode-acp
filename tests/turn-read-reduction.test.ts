@@ -13,7 +13,7 @@
  * per-tool-result reads; the contract now is baseline + completion only.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { prompt } from "../src/handlers/session.js";

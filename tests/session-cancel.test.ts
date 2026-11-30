@@ -8,7 +8,7 @@
  * prompt sent during the backend's recovery window).
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /// Let fire-and-forget async helpers (the async stop pair) run their microtasks.

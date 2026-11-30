@@ -36,7 +36,7 @@
 
 import { randomUUID } from "node:crypto";
 
-import { RequestError } from "@agentclientprotocol/sdk";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
 import { ProjectionDiffer } from "../translators/projection-differ.js";
 import type { ZcodeAcpServer } from "../server.js";

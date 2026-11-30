@@ -31,7 +31,7 @@
 
 import { randomUUID } from "node:crypto";
 
-import { RequestError } from "@agentclientprotocol/sdk";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
 import type { ZcodeAcpServer } from "../server.js";
 import { clientConnectionRoot, log, warn } from "../utils.js";

@@ -18,13 +18,14 @@ import { spawn } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { fileURLToPath } from "node:url";
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type { AgentConnector } from "@agentclientprotocol/sdk/experimental/v2";
 import { AcpServer } from "@agentclientprotocol/sdk/experimental/server";
 import {
   createNodeHttpHandler,
   createNodeWebSocketUpgradeHandler,
 } from "@agentclientprotocol/sdk/experimental/node";
 import { WebSocketServer } from "ws";
+import { isArchivedSession } from "../archive-store.js";
 
 import { runtimeSpawnParts } from "../runtime.js";
 import type { ZcodeAcpServer } from "../server.js";
@@ -32,6 +33,7 @@ import { AGENT_INFO, log, warn } from "../utils.js";
 import { readCodeFingerprint } from "./code-fingerprint.js";
 import { createFileHandler } from "./file-endpoint.js";
 import { envWithLoginShell } from "./login-shell-env.js";
+import { createSessionArchiveHandler } from "./session-archive-endpoint.js";
 import { createSessionCloseHandler } from "./session-close-endpoint.js";
 import { createSessionDeleteHandler } from "./session-delete-endpoint.js";
 import { createPushTestHandler } from "./push-test-endpoint.js";
@@ -216,6 +218,8 @@ export async function collectSessions(server: ZcodeAcpServer): Promise<Advertise
   // coarse running indicator without a per-instance status round-trip
   // (heartbeat granularity: up to 10s stale; /status serves it live).
   return Array.from(live.entries())
+    // Archived conversations stay out of discovery until unarchived (ADR-0039 B9).
+    .filter(([zcodeSid]) => !isArchivedSession(zcodeSid))
     .sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
     .map(([zcodeSid, s]) => ({ ...s, status: running.has(zcodeSid) ? "running" : "idle" }));
 }
@@ -241,14 +245,15 @@ async function postJson(url: string, body: unknown, timeoutMs = 3000): Promise<R
 
 /**
  * Start the loopback endpoint and hub registration. Never throws — failures
- * warn and leave the bridge running stdio-only.
+ * warn and leave the bridge running stdio-only. `agent` is the protocol
+ * router (both faces, ADR-0039) in production; tests pass a bare app.
  */
 export async function startRemoteEndpoint(
   server: ZcodeAcpServer,
-  app: acp.AgentApp,
+  agent: AgentConnector,
   config: RemoteConfig,
 ): Promise<RemoteEndpointHandle | null> {
-  const acpServer = new AcpServer({ agent: app });
+  const acpServer = new AcpServer({ agent });
   const acpHttpHandler = createNodeHttpHandler(acpServer);
   const wss = new WebSocketServer({ noServer: true });
   const upgradeHandler = createNodeWebSocketUpgradeHandler(acpServer, wss);
@@ -256,6 +261,8 @@ export async function startRemoteEndpoint(
   const statusHandler = createStatusHandler(server);
   const settingsHandler = createSettingsHandler(server);
   const sessionCloseHandler = createSessionCloseHandler(server);
+  const sessionArchiveHandler = createSessionArchiveHandler(server, true);
+  const sessionUnarchiveHandler = createSessionArchiveHandler(server, false);
   const pushTestHandler = createPushTestHandler(server);
   const sessionRenameHandler = createSessionRenameHandler(server);
   const sessionDeleteHandler = createSessionDeleteHandler(server);
@@ -264,6 +271,7 @@ export async function startRemoteEndpoint(
   const httpServer = createServer((req, res) => {
     const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
     const closeMatch = path.match(/^\/sessions\/([^/]+)\/close$/);
+    const archiveMatch = path.match(/^\/sessions\/([^/]+)\/(archive|unarchive)$/);
     const renameMatch = path.match(/^\/sessions\/([^/]+)\/rename$/);
     const deleteMatch = path.match(/^\/sessions\/([^/]+)\/delete$/);
     // Settings lives under a prefix so the routes above stay unambiguous, and
@@ -274,6 +282,12 @@ export async function startRemoteEndpoint(
     else if (path.startsWith("/fs/")) fileHandler(req, res);
     else if (path === "/status") statusHandler(req, res);
     else if (closeMatch) sessionCloseHandler(req, res, closeMatch[1]!);
+    else if (archiveMatch)
+      (archiveMatch[2] === "archive" ? sessionArchiveHandler : sessionUnarchiveHandler)(
+        req,
+        res,
+        archiveMatch[1]!,
+      );
     else if (renameMatch) sessionRenameHandler(req, res, renameMatch[1]!);
     else if (deleteMatch) sessionDeleteHandler(req, res, deleteMatch[1]!);
     else if (path === "/sessions") sessionListHandler(req, res);

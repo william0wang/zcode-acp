@@ -4,7 +4,7 @@
  * linkage, and the empty/all-failed edge cases.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { describe, expect, it, vi } from "vitest";
 

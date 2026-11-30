@@ -5,7 +5,7 @@
  * The WS connection must also appear in the broadcast registry while open.
  */
 
-import * as acp from "@agentclientprotocol/sdk";
+import * as acp from "@agentclientprotocol/sdk/unstable";
 import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
 import { WebSocket } from "ws";

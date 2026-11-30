@@ -16,7 +16,7 @@
  * advertisement stays true whether or not the client re-sends its selection.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ZcodeResponse } from "../src/backend/types.js";

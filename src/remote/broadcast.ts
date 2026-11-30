@@ -19,9 +19,19 @@
  * as unhandledRejection (Node ≥15 crashes on those by default).
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
+import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 
+import { waitForReplayBatch } from "../handlers/io.js";
+import { userMessageCursor } from "../v2/ops.js";
 import { clientConnectionRoot, warn } from "../utils.js";
+import {
+  projectRequest as projectRequestParams,
+  projectUpdate,
+  v2PrivateMethod,
+  type WireUpdate,
+} from "../v2/project.js";
+import { faceOf, v2ConnectionRoot, type ClientHandle } from "./client-handle.js";
 
 /** The AgentContext surface the bridge actually calls. */
 export interface ClientLike {
@@ -38,6 +48,18 @@ export function trackConnections(app: acp.AgentApp, clients: ClientRegistry): vo
   app.onConnect((conn) => {
     clients.add(conn.client);
     void conn.closed.then(() => clients.remove(conn.client));
+  });
+}
+
+/**
+ * Same for the V2 face (ADR-0039): a V2 connection enters the registry as a
+ * ClientHandle. The router calls `onConnect` before the face's initialize
+ * handler, the WS `AcpServer` after it — `ensureV2` is idempotent either way.
+ */
+export function trackV2Connections(app: v2.AgentApp, clients: ClientRegistry): void {
+  app.onConnect((conn) => {
+    const handle = clients.ensureV2(conn.client, true);
+    void conn.closed.then(() => clients.removeV2(handle));
   });
 }
 
@@ -64,6 +86,10 @@ export class ClientRegistry {
   private proxy: acp.AgentContext | null = null;
   /** clientInfo name per connection root (see `nameConnection`). */
   private readonly names = new WeakMap<object, string>();
+  /** V2 handles by connection root. */
+  private readonly v2 = new Map<object, ClientHandle>();
+  /** Each V2 handle's current sender — the connect handle's context once seen. */
+  private readonly v2Senders = new WeakMap<ClientHandle, { current: v2.AgentContext }>();
 
   add(cx: ClientLike): void {
     this.clients.add(cx);
@@ -75,6 +101,91 @@ export class ClientRegistry {
 
   get size(): number {
     return this.clients.size;
+  }
+
+  /**
+   * Handle for a V2 connection, created on first sight. Idempotent per
+   * connection: the stdio router fires the face's `onConnect` BEFORE its
+   * initialize handler, the WS `AcpServer` AFTER it. `canonical` marks the
+   * connect handle's context, which outlives the per-request wrappers.
+   */
+  ensureV2(cx: v2.AgentContext, canonical = false): ClientHandle {
+    const root = v2ConnectionRoot(cx);
+    if (!root) throw new Error("v2 client context carries no connection identity");
+    const existing = this.v2.get(root);
+    if (existing) {
+      if (canonical) this.v2Senders.get(existing)!.current = cx;
+      return existing;
+    }
+    const sender = { current: cx };
+    const handle = createV2Handle(root, sender);
+    this.v2Senders.set(handle, sender);
+    this.v2.set(root, handle);
+    this.add(handle);
+    return handle;
+  }
+
+  /** Forget a V2 connection once its `closed` promise resolved. */
+  removeV2(handle: ClientHandle): void {
+    this.v2.delete(handle.connectionContext);
+    this.remove(handle);
+  }
+
+  /** Every live V2 handle. */
+  v2Handles(): ClientHandle[] {
+    return [...this.v2.values()];
+  }
+
+  /** Sessions each V1 connection opened (new / load / resume / prompt), by connection root. */
+  private readonly attachments = new WeakMap<object, Set<string>>();
+
+  /**
+   * Record that a connection opened a session (ADR-0039 B5: a V2
+   * `session/close` stops the work only when nobody else holds the
+   * conversation). V2 handles keep their own `attached` set.
+   */
+  attach(cx: ClientLike, acpSid: string): void {
+    if (faceOf(cx) === "v2") {
+      (cx as ClientHandle).attached.add(acpSid);
+      return;
+    }
+    const root = clientConnectionRoot(cx);
+    if (typeof root !== "object" || root === null) return;
+    let set = this.attachments.get(root);
+    if (!set) {
+      set = new Set();
+      this.attachments.set(root, set);
+    }
+    set.add(acpSid);
+  }
+
+  /** Connections (either face) that opened the conversation under any of `aliases`. */
+  holdersOf(aliases: string[]): ClientLike[] {
+    const wanted = new Set(aliases);
+    const out: ClientLike[] = [];
+    for (const cx of this.snapshot()) {
+      if (faceOf(cx) === "v2") {
+        const attached = (cx as ClientHandle).attached;
+        for (const sid of attached) {
+          if (wanted.has(sid)) {
+            out.push(cx);
+            break;
+          }
+        }
+        continue;
+      }
+      const root = clientConnectionRoot(cx);
+      const set = typeof root === "object" && root !== null ? this.attachments.get(root) : undefined;
+      if (set) {
+        for (const sid of set) {
+          if (wanted.has(sid)) {
+            out.push(cx);
+            break;
+          }
+        }
+      }
+    }
+    return out;
   }
 
   /**
@@ -122,6 +233,26 @@ export class ClientRegistry {
         const params = build(this.nameOf(cx));
         return params ? racedNotify(cx, method, cx.notify(method, params)) : Promise.resolve();
       }),
+    );
+  }
+
+  /**
+   * Fan out a notification to the V1 clients only (stdio editor, TUI), with
+   * the payload built per client name as in `notifyEach`. V2 handles are
+   * skipped: the V2 face sends them its own complete message instead of the
+   * V1 echo (ADR-0039 B5).
+   */
+  async notifyV1(
+    method: string,
+    build: (name: string | null) => Record<string, unknown> | null,
+  ): Promise<void> {
+    await Promise.all(
+      this.snapshot()
+        .filter((cx) => faceOf(cx) === "v1")
+        .map((cx) => {
+          const params = build(this.nameOf(cx));
+          return params ? racedNotify(cx, method, cx.notify(method, params)) : Promise.resolve();
+        }),
     );
   }
 
@@ -177,6 +308,81 @@ export class ClientRegistry {
   snapshot(): ClientLike[] {
     return Array.from(this.clients);
   }
+}
+
+/**
+ * A V2 handle's `notify` / `request` are the projection seam (ADR-0039): the
+ * handlers call them with V1-shaped messages, and the projection turns those
+ * into V2 wire messages through the connection's current sender.
+ */
+function createV2Handle(
+  root: object,
+  sender: { current: v2.AgentContext },
+): ClientHandle {
+  const handle: ClientHandle = {
+    face: "v2",
+    connectionContext: root,
+    name: null,
+    capabilities: {},
+    attached: new Set(),
+    closed: new Set(),
+    notify: (method, params) => projectNotify(handle, sender.current, method, params),
+    request: (method, params, options) =>
+      projectRequest(sender.current, method, params, options),
+  };
+  return handle;
+}
+
+type RawNotify = (method: string, params?: unknown) => Promise<void>;
+type RawRequest = (method: string, params?: unknown, options?: unknown) => Promise<unknown>;
+
+async function projectNotify(
+  handle: ClientHandle,
+  sender: v2.AgentContext,
+  method: string,
+  params?: unknown,
+): Promise<void> {
+  const target = v2PrivateMethod(method);
+  if (!target) return; // turn-state notifications: V2 clients read state_update snapshots
+  // Called through the instance: the SDK's context reads its own state.
+  const notify = (m: string, p?: unknown) =>
+    (sender as unknown as { notify: RawNotify }).notify(m, p);
+  if (target === "session/update") {
+    const p = (params ?? {}) as { sessionId?: string; update?: WireUpdate };
+    // A session this connection closed hears nothing more (V2 `session/close`).
+    if (typeof p.sessionId === "string" && handle.closed.has(p.sessionId)) return;
+    const update = p.update ? projectUpdate(p.update) : null;
+    if (!update) return; // dropped kinds (current_mode_update)
+    // Sent at once, like the V1 path: the turn loop already queues its updates
+    // on the session FIFO (sendSessionUpdate) and a replay batch bypasses it
+    // on purpose — queuing here would make the batch wait on its own sends.
+    const sent = notify(target, { ...p, update });
+    // A replayed user row is a fork target too (ADR-0039 B9): its cursor
+    // follows the row, on the same immediate path so the batch stays atomic.
+    const rowMeta = (p.update?._meta ?? {}) as { zcode?: { mid?: unknown; earlierPage?: unknown } };
+    if (
+      update.sessionUpdate === "user_message_chunk" &&
+      typeof rowMeta.zcode?.mid === "string" &&
+      rowMeta.zcode.mid &&
+      rowMeta.zcode.earlierPage !== true
+    ) {
+      return sent.then(() => notify(target, { ...p, update: userMessageCursor(rowMeta.zcode!.mid as string) }));
+    }
+    return sent;
+  }
+  return notify(target, params);
+}
+
+async function projectRequest(
+  sender: v2.AgentContext,
+  method: string,
+  params?: unknown,
+  options?: unknown,
+): Promise<unknown> {
+  const mapped = projectRequestParams(method, params) as { sessionId?: string } | null;
+  // A replay in progress owns the session until replay_complete.
+  if (typeof mapped?.sessionId === "string") await waitForReplayBatch(mapped.sessionId);
+  return (sender as unknown as { request: RawRequest }).request(method, mapped, options);
 }
 
 /** Build the stable proxy once per registry (module factory: no `this` alias). */

@@ -11,8 +11,8 @@
  * agent is concerned); absent → an error whose message says how to get them.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
-import { RequestError } from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
 import { zcodeCredentialsPresent } from "../config/account-provider.js";
 import { messages } from "../i18n.js";

@@ -17,7 +17,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { captureGate, filterWorkflowCommands } from "../src/config/workflow-gate.js";
 import { messages } from "../src/i18n.js";

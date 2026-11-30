@@ -270,9 +270,11 @@ export interface Messages {
    *  was NOT sent — resend after the ✓ compressed line. Now only the bounded
    *  fallback (a compaction that outlived its settle cap) answers this. */
   autoCompactBusy: string;
-  /** Prompt hold notice: a detached auto-compact is running, the message is
-   *  QUEUED and goes out by itself once the compaction settles — the session
-   *  stays "executing" and the user has nothing to resend. */
+  /** Prompt hold notice: the session is finishing an internal step (usually a
+   *  detached compaction), the message is QUEUED and goes out by itself once
+   *  it settles — the session stays "executing" and the user has nothing to
+   *  resend. Worded generically on purpose: the hold fires on any
+   *  `autoCompactInFlight` wait, which the client may not have seen start. */
   autoCompactHeld: string;
   /** Goal-loop wait note: a compaction holds the lock, the round resumes by
    * itself once it settles (no user action needed). */
@@ -458,7 +460,7 @@ const zh: Messages = {
   autoCompactFailed: (err) => `⚠ 自动压缩失败: ${err}`,
   autoCompactBackendFailed: "后端报告压缩失败（session_compact_failed）",
   autoCompactBusy: "🔄 压缩进行中，这条消息未发送；压缩完成后请重新发送。",
-  autoCompactHeld: "🔄 压缩进行中，这条消息已排队，压缩完成后会自动发送。",
+  autoCompactHeld: "🔄 会话仍在处理当前工作，这条消息已排队，完成后会自动发送。",
   autoCompactGoalWait: "⏳ 压缩进行中，auto 任务将在压缩结束后自动继续…",
   popupTitleExitPlan: "可以开始编码了吗？",
   popupTitleToolPermission: (tool) => `工具权限 (${tool})`,
@@ -650,7 +652,7 @@ const en: Messages = {
   autoCompactBusy:
     "🔄 compaction in progress — this message was NOT sent; resend it once the compaction finishes.",
   autoCompactHeld:
-    "🔄 compaction in progress — this message is queued and will be sent automatically once it finishes.",
+    "🔄 the session is still finishing its current work — this message is queued and will be sent automatically once it finishes.",
   autoCompactGoalWait:
     "⏳ compaction in progress — the auto run continues automatically once it finishes…",
   popupTitleExitPlan: "Ready to code?",

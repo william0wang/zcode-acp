@@ -24,8 +24,8 @@ import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, unlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ContentBlock } from "@agentclientprotocol/sdk";
-import { RequestError } from "@agentclientprotocol/sdk";
+import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
 export const PROMPT_LIMITS = { blocks: 100, image: 10 * 1024 * 1024, total: 50 * 1024 * 1024 };
 const imageTypes = new Set([

@@ -66,6 +66,15 @@ export class ZcodeBackend extends JsonRpcChild {
    * next TTL boundary.
    */
   onLifecycleChanged?: (snapshot: ZcodeLifecycleSnapshot) => void;
+  /**
+   * Arrival-time hook for `v4/conversation/frame` — the v4 conversation
+   * topic's snapshots and key-level patches (queue, routing, control, …).
+   * Wired by ZcodeAcpServer.ensureBackend into the V2 queue tracker
+   * (src/v2/queue.ts); nothing else consumes these frames.
+   */
+  onV4Frame?: (params: unknown) => void;
+  /** Arrival-time hook for the backend's startup progress frames (ADR-0039 B4 loading state). */
+  onStartupProgress?: (method: string, params: Record<string, unknown>) => void;
 
   /**
    * Value for `agentAlwaysBackgroundEnabled` in the runtime-preferences reply;
@@ -135,6 +144,18 @@ export class ZcodeBackend extends JsonRpcChild {
       // 180s cap). Our responder answers at frame arrival, so the reply is
       // already out and there is nothing to un-answer — acknowledge only.
       log(`provider runtime headers ask cancelled by backend: ${JSON.stringify(params)}`);
+      return;
+    }
+    if (method === "v4/conversation/frame") {
+      this.onV4Frame?.(params);
+      return;
+    }
+    if (
+      method === "startup/storageState" ||
+      method === "plugins/operationProgress" ||
+      method === "startup/pluginsDegraded"
+    ) {
+      this.onStartupProgress?.(method, params);
       return;
     }
     // Other notifications are currently ignored (process/resourceSample, …).
