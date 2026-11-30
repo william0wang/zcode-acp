@@ -1,0 +1,79 @@
+/**
+ * Archive flag per backend session (ACP V2 face, ADR-0039 B9).
+ *
+ * Upstream has no archive for its sessions; the bridge keeps the bit in a
+ * small JSON file under ~/.zcode/v2 (temp+rename like the other shared
+ * stores). `session/archive` sets it after the conversation stopped, and it
+ * stays until `session/unarchive` or the hub's delete clears it. Everything
+ * that lists sessions honors it: the hub heartbeat skips archived
+ * conversations, the bridge's `/sessions` rows carry the flag, and the V2
+ * `session/list` filters on it.
+ *
+ * Best-effort by design: a read failure reads as "nothing archived", a write
+ * failure is logged and the flag does not stick.
+ */
+
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import process from "node:process";
+
+import { warn, zcodeHomeDir } from "./utils.js";
+
+const STORE_FILENAME = "acp-archived-sessions.json";
+
+/** Resolved at call time so tests can stub HOME/ZCODE_HOME without re-importing. */
+function storePath(): string {
+  return path.join(zcodeHomeDir(), "v2", STORE_FILENAME);
+}
+
+function readIds(): Set<string> {
+  try {
+    const p = storePath();
+    if (!existsSync(p)) return new Set();
+    const raw = JSON.parse(readFileSync(p, "utf8")) as { archived?: unknown };
+    if (!raw || !Array.isArray(raw.archived)) return new Set();
+    return new Set(raw.archived.filter((id): id is string => typeof id === "string"));
+  } catch {
+    // Corrupt or unreadable reads as nothing archived — never fatal.
+    return new Set();
+  }
+}
+
+function persist(ids: Set<string>): void {
+  try {
+    const p = storePath();
+    mkdirSync(path.dirname(p), { recursive: true });
+    const tmp = `${p}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify({ archived: [...ids].sort() }, null, 2));
+    renameSync(tmp, p);
+  } catch (e) {
+    warn(
+      `archive-store: store write failed ` +
+        `(${e instanceof Error ? e.message : String(e)}) — the flag will not stick`,
+    );
+  }
+}
+
+/** True when the backend session is archived. */
+export function isArchivedSession(zcodeSid: string | undefined): boolean {
+  return typeof zcodeSid === "string" && zcodeSid.length > 0 && readIds().has(zcodeSid);
+}
+
+/** Set or clear the archive flag. */
+export function setSessionArchived(zcodeSid: string, archived: boolean): void {
+  const ids = readIds();
+  const had = ids.has(zcodeSid);
+  if (archived) ids.add(zcodeSid);
+  else ids.delete(zcodeSid);
+  if (had !== archived) persist(ids);
+}
+
+/** Clear the flag for a conversation's spellings (the hub's delete path). */
+export function clearArchivedSessions(zcodeSids: Array<string | undefined>): void {
+  const ids = readIds();
+  let touched = false;
+  for (const sid of zcodeSids) {
+    if (typeof sid === "string" && ids.delete(sid)) touched = true;
+  }
+  if (touched) persist(ids);
+}

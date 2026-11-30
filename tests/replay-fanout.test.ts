@@ -10,7 +10,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import type { ZcodeResponse } from "../src/backend/types.js";
 import { loadEarlier } from "../src/handlers/replay.js";

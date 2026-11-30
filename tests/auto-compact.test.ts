@@ -7,7 +7,7 @@
  * running the full session/compact → waitForTurnIdle flow.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import {} from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 

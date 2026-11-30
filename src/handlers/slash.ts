@@ -39,9 +39,9 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
-import { RequestError } from "@agentclientprotocol/sdk";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { backendCapabilities } from "../backend/adapter.js";
 import { applyModelSwitch, lastSwitchedModelValue } from "../config/runtime-model.js";
 import { parseModelRefValue } from "../config/model-resolution.js";

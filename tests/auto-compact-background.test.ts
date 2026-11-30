@@ -14,7 +14,7 @@
  * are busy (1308) while that lock is held.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /// Let the fire-and-forget async stop pair run its microtasks.
@@ -375,13 +375,13 @@ describe("detached auto-compact", () => {
     expect(await r2).toEqual({ stopReason: "end_turn" });
 
     // Every notice the user saw is accounted for: turn 1's compaction start
-    // and done lines, plus the hold notice (worded for compactions generally —
-    // manual /compact and auto-compact queue identically). Nothing from the
-    // compaction's internal turn (which never delivered any event here)
-    // appears as this prompt's output, and no foreign turn.completed ended it
-    // early.
+    // and done lines, plus the hold notice (worded generically — manual
+    // /compact and auto-compact queue identically, and the client may not
+    // have seen the compaction start). Nothing from the compaction's internal
+    // turn (which never delivered any event here) appears as this prompt's
+    // output, and no foreign turn.completed ended it early.
     const compactLines = texts.filter(
-      (t) => t.includes("auto-compact") || t.includes("compaction in progress"),
+      (t) => t.includes("auto-compact") || t.includes("queued and will be sent"),
     );
     expect(compactLines.length).toBeGreaterThanOrEqual(3);
     expect(compactLines.some((t) => t.includes("✓ auto-compact"))).toBe(true);

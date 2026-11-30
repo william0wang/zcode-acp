@@ -52,6 +52,12 @@ import { armWorkflowRunPoller, stopWorkflowRunPoller } from "../workflow/poller.
 import { pushSettled, pushSourceLabel } from "../push/push.js";
 import { echoSteeredInputs, emitSessionTurnState } from "./io.js";
 import { dispatchEvent } from "./dispatch.js";
+import { isAdoptableTurnStarted, runOrphanTurn } from "../v2/orphan.js";
+import {
+  noteV2TaskRegistered,
+  noteV2TaskTerminal,
+  noteV2TerminalOutput,
+} from "../v2/background.js";
 
 /** Shape of a `session.updated` payload that reports a background task state. */
 interface TaskStatusPayload {
@@ -70,6 +76,7 @@ interface TaskStatusPayload {
   pid?: number;
   startedAt?: string;
   completedAt?: string;
+  childSessionId?: string;
 }
 
 /** Tracked background task → the ACP tool_call_id we address its updates with. */
@@ -313,7 +320,9 @@ export class BackgroundTaskListener implements EventListener {
         if (raw && typeof raw.taskId === "string" && raw.taskId) {
           // taskId is verified string above; cast to the full shape (other
           // fields are optional and read defensively inside onTaskStatus).
-          void this.onTaskStatus(raw as TaskStatusPayload);
+          void this.onTaskStatus(raw as TaskStatusPayload).finally(() =>
+            this.noteV2(raw as TaskStatusPayload),
+          );
           return;
         }
         // Out-of-turn mode transitions (SessionModeChanged rides this generic
@@ -429,6 +438,21 @@ export class BackgroundTaskListener implements EventListener {
           this.firstMessageId = null;
           this.server.notifyTurnActiveSince.delete(this.zcodeSid);
         }
+        // The same start announced to whoever waits for a turn's message id
+        // (a V2 prompt submitted through the v4 command while a loop ran).
+        const p = (event.payload ?? {}) as Record<string, unknown>;
+        this.server.noteTurnStarted?.(this.zcodeSid, {
+          turnId,
+          messageId: typeof p["messageId"] === "string" ? (p["messageId"] as string) : undefined,
+          input: typeof p["input"] === "string" ? (p["input"] as string) : undefined,
+          inputSource: inputSource as string | undefined,
+        });
+        // V2 face (ADR-0039 B5): with a V2 connection holding the session, a
+        // turn no LIVE loop owns runs through the full turn path instead of
+        // text forwarding. A loop that finished its turn (primaryDone, not
+        // holding) is on its way out — the backend already started the next
+        // turn (a queue draining item after item), so that one is ours too.
+        if (this.adoptForV2(event)) return;
         // Foreign-turn running state (upstream taskActivityTracker parity):
         // a turn.started from ANY source — background_task wake, subagent_message,
         // control-only — marks the session running for every consumer that has
@@ -540,6 +564,30 @@ export class BackgroundTaskListener implements EventListener {
   }
 
   /**
+   * Hand a backend-owned turn to the full turn path when a V2 connection
+   * holds the session (ADR-0039 B5 item 7). Returns true when handed off —
+   * the caller then skips the forwarding arms and the foreign-turn tracking:
+   * the loop is the only dispatch path, and it reports its own running
+   * state. The loop registers itself before its first await, so a second
+   * `turn.started` racing in sees a live loop.
+   */
+  private adoptForV2(event: ZcodeEvent): boolean {
+    const owned = [...this.server.pendingTurns.values()].some(
+      (t) => t.zcodeSid === this.zcodeSid && !(t.primaryDone && !t.holding),
+    );
+    if (owned) return false;
+    const acpSid = this.server.acpSidByZcodeSid.get(this.zcodeSid);
+    if (!acpSid || !this.server.v2?.held(this.server, acpSid)) return false;
+    if (!isAdoptableTurnStarted(this.server, this.zcodeSid, event)) return false;
+    this.activeNotifyTurnId = null;
+    this.firstMessageId = null;
+    void runOrphanTurn(this.server, acpSid, this.zcodeSid, event).catch((e: unknown) =>
+      warn(`  [v2] backend turn hand-off failed: ${e instanceof Error ? e.message : String(e)}`),
+    );
+    return true;
+  }
+
+  /**
    * Maintain `server.foreignActiveTurns` for a turn this bridge did not drive
    * (no `pendingTurns` entry exists for it) and broadcast the matching
    * `turnState` transition when no bridge turn loop owns the session.
@@ -578,6 +626,25 @@ export class BackgroundTaskListener implements EventListener {
     const acpSid = this.server.acpSidByZcodeSid.get(this.zcodeSid);
     if (!acpSid) return;
     void emitSessionTurnState(this.server, acpSid, started);
+  }
+
+  /**
+   * V2 view of the same task (ADR-0039 B6): announce it in its V2 form on
+   * first sight, end it when the listener saw a terminal status. Runs after
+   * the listener tracked the card, so the card id is known.
+   */
+  private noteV2(p: TaskStatusPayload): void {
+    const task = this.tasks.get(p.taskId);
+    if (!task || !this.server.v2) return;
+    const acpStatus = toAcpStatus(p.status);
+    void noteV2TaskRegistered(this.server, this.zcodeSid, p, task.acpCallId).catch((e: unknown) =>
+      warn(`  [v2] background register failed: ${e instanceof Error ? e.message : String(e)}`),
+    );
+    if (acpStatus !== "in_progress") {
+      void noteV2TaskTerminal(this.server, this.zcodeSid, p.taskId, acpStatus, acpStatus === "failed" ? 1 : 0).catch(
+        (e: unknown) => warn(`  [v2] background settle failed: ${e instanceof Error ? e.message : String(e)}`),
+      );
+    }
   }
 
   /** Handle a `session.updated` carrying a background task status. */
@@ -783,6 +850,8 @@ export class BackgroundTaskListener implements EventListener {
             toolCallId: task.sourceToolCallId,
             _meta: { terminal_output: { terminal_id: task.sourceToolCallId, data: delta } },
           });
+          // The same delta as a V2 terminal chunk (ADR-0039 B6).
+          void noteV2TerminalOutput(this.server, this.zcodeSid, p.taskId, delta).catch(() => undefined);
         }
       }
       // terminal_exit only fires on a terminal status. A non-terminal (running)
@@ -877,6 +946,7 @@ export class BackgroundTaskListener implements EventListener {
   async markCancelled(taskId: string): Promise<void> {
     const task = this.tasks.get(taskId);
     if (!task) return;
+    void noteV2TaskTerminal(this.server, this.zcodeSid, taskId, "cancelled").catch(() => undefined);
     if (task.reusesLaunchCard && task.sourceToolCallId) {
       await this.server.notifyByZcodeSid(this.zcodeSid, {
         sessionUpdate: "tool_call_update",
@@ -917,6 +987,7 @@ export class BackgroundTaskListener implements EventListener {
   async emitShutdownRecords(): Promise<void> {
     for (const [taskId, task] of [...this.tasks]) {
       if (task.lastStatus === "completed" || task.lastStatus === "failed") continue;
+      void noteV2TaskTerminal(this.server, this.zcodeSid, taskId, "failed").catch(() => undefined);
       if (task.reusesLaunchCard && task.sourceToolCallId) {
         await this.server.notifyByZcodeSid(this.zcodeSid, {
           sessionUpdate: "tool_call_update",

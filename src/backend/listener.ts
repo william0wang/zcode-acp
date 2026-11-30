@@ -144,6 +144,27 @@ export class EventStreamListener {
   }
 
   /**
+   * True if a `turn.started` already sits in the queue: the backend began
+   * another turn while the loop was finishing the previous one (a queue
+   * draining item after item). Non-destructive — the next loop run consumes it.
+   */
+  hasQueuedTurnStarted(): boolean {
+    return this.queue.some((ev) => ev.type === "turn.started");
+  }
+
+  /**
+   * Replay the event log from `seq` on (inclusive) into this listener's
+   * queue — for a turn that began BEFORE this listener subscribed, whose
+   * `turn.started` was delivered only to listeners registered at the time.
+   * Same mechanism as the stall-recovery resubscribe; the live push continues
+   * where the replay ends (the seq watermark guards against double delivery).
+   */
+  async replayFrom(seq: number, nextId: NextId): Promise<boolean> {
+    this.lastSeq = Math.max(0, seq - 1);
+    return this.resubscribe(nextId);
+  }
+
+  /**
    * Wait for the next event, resolving once one arrives or `timeoutMs` elapses
    * (resolves null on timeout). Events arriving with no active waiter are
    * queued. A timed-out waiter is marked `done` so a later event skips it

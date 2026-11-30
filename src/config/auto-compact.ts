@@ -26,7 +26,7 @@
 
 import { randomUUID } from "node:crypto";
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { compact } from "../handlers/extensions.js";
 import { messages } from "../i18n.js";

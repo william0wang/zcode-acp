@@ -13,7 +13,7 @@ import type {
   ToolCallLocation,
   ToolCallStatus,
   ToolKind,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 
 /** zcode toolName → ACP ToolKind. Keys are case-duplicated for safety. */
 export const TOOL_KIND_MAP: Record<string, ToolKind> = {

@@ -11,7 +11,7 @@
  */
 
 import { readFileSync } from "node:fs";
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { backendCapabilities } from "../backend/adapter.js";
 import type { ZcodeCreateResult, ZcodeReadResult } from "../backend/types.js";

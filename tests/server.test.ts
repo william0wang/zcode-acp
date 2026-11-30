@@ -9,7 +9,7 @@
  * https://github.com/agentclientprotocol/registry/blob/main/.github/workflows/client.py
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { describe, expect, it } from "vitest";
 
 import { ZcodeAcpServer } from "../src/server.js";

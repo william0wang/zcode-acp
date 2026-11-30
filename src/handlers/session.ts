@@ -16,8 +16,8 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { unlink } from "node:fs/promises";
-import type * as acp from "@agentclientprotocol/sdk";
-import { RequestError } from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
 import { convertPromptContent, type NativePromptAttachment } from "./prompt-content.js";
 
@@ -101,7 +101,7 @@ import {
   ProjectionDiffer,
 } from "../translators/index.js";
 import { clientConnectionRoot, log, warn, zcodeHomeDir } from "../utils.js";
-import type { PendingTurn, ZcodeAcpServer } from "../server.js";
+import type { PendingTurn, TurnStartedInfo, ZcodeAcpServer } from "../server.js";
 import { dispatchEvent } from "./dispatch.js";
 import {
   echoSteeredInputs,
@@ -133,6 +133,64 @@ import {
   waitForSandboxBatchFlush,
 } from "./sandbox-allow.js";
 import { handleServerRequests } from "./server-requests.js";
+import {
+  emitV2State,
+  noteV2TurnClocks,
+  noteV2TurnEnd,
+  type V2Stop,
+  type V2Usage,
+} from "../v2/state.js";
+import { submitV4Prompt, type V4PromptSend } from "../v2/commands.js";
+import { nudgeV4QueueDrain } from "../v2/queue.js";
+import { offerPromptSuggestions } from "../v2/tools.js";
+
+/**
+ * How the backend turn that just ended reads on the V2 face (ADR-0039 §4.3):
+ * the reason rides the idle `state_update` that follows. Upstream's own
+ * exhaustion result types become `_`-prefixed custom reasons; a content-safety
+ * refusal is `refusal` (a resend re-submits the refused request verbatim).
+ */
+function v2StopOf(translator: EventTranslator): V2Stop {
+  if (translator.turnFailed) {
+    const message = formatTurnError(translator.turnError ?? {}) || "turn failed";
+    return isContentBlockedTurnError(translator.turnError ?? {})
+      ? { stopReason: "refusal", error: { message } }
+      : { stopReason: "error", error: { message } };
+  }
+  switch (translator.turnResultType) {
+    case "cancelled":
+      return { stopReason: "cancelled" };
+    case "error_max_turns":
+      return { stopReason: "max_turn_requests" };
+    case "error_max_budget":
+    case "error_max_tool_calls":
+      return { stopReason: `_zcode_${translator.turnResultType}` };
+    default:
+      return { stopReason: "end_turn" };
+  }
+}
+
+/** The translator's turn usage in V2's `Usage` spelling (same field names). */
+function toV2Usage(raw: Record<string, unknown> | null): V2Usage | null {
+  return (toAcpTurnUsage(raw) as V2Usage | undefined) ?? null;
+}
+
+/** A turn that ended by degrading after a failure reads as an error stop on V2. */
+function noteV2Degraded(
+  server: ZcodeAcpServer,
+  acpSid: string,
+  detail: string,
+  kind: "failed" | "contentBlocked",
+): void {
+  noteV2TurnEnd(
+    server,
+    acpSid,
+    kind === "contentBlocked"
+      ? { stopReason: "refusal", error: { message: detail } }
+      : { stopReason: "error", error: { message: detail } },
+    null,
+  );
+}
 
 /** Workspace descriptor used in session create/resume calls. */
 function workspaceFor(cwd?: string): { workspacePath: string; workspaceKey: string } {
@@ -2379,18 +2437,39 @@ export async function loadSession(
  * the continuation for real, and only the session/load replay later surfaced
  * the orphaned continuation bubble.
  */
+/**
+ * Per-prompt options beyond the V1 request (ADR-0039). Unset = the V1 face's
+ * behavior, untouched.
+ */
+export interface PromptRunOptions {
+  /** A V2 turn goes idle between chain members and reports its message id. */
+  face?: "v1" | "v2";
+  /**
+   * Submit through the v4 `sendText` command instead of the legacy
+   * `session/send` — for a session whose queue is held (the held-queue
+   * disposition only exists on the v4 command). Everything around the send
+   * (listener, baseline, attribution, cancel) is the same turn path.
+   */
+  v4Send?: V4PromptSend;
+  /** The v4 delivery outcome (a queued or guided input starts no turn here). */
+  onDelivery?: (delivery: "started" | "queued" | "guided") => void;
+  /** Called once the turn's own `turn.started` passed the attribution gate. */
+  onTurnStarted?: (started: TurnStartedInfo) => void;
+}
+
 export async function prompt(
   server: ZcodeAcpServer,
   params: acp.PromptRequest,
   cx: acp.AgentContext,
   requestId: number | string,
   client?: acp.AgentContext,
+  opts: PromptRunOptions = {},
 ): Promise<acp.PromptResponse> {
   // USER entry point: stamp presence for the push quiet window. The sandbox
   // continuation loop below must NOT re-stamp (bridge-internal rounds are not
   // the user being at the desk).
   noteUserActivity(server);
-  let result = await runPrompt(server, params, cx, requestId, false, client);
+  let result = await runPrompt(server, params, cx, requestId, false, client, opts);
   // Sandbox-allow continuation chaining, BOUNDED: each batched restart
   // cancels the in-flight round and queues a continuation for prompt() to
   // consume. A LATER batch (the user approving a second popup seconds after
@@ -2416,6 +2495,7 @@ export async function prompt(
         `sandbox-cont-${randomUUID()}`,
         true,
         client,
+        { face: opts.face, onTurnStarted: opts.onTurnStarted },
       );
     } catch (e) {
       // The chained round runs right after a sandbox-allow respawn, inside
@@ -2471,6 +2551,10 @@ export interface RunOneTurnOptions {
   continuationRound?: boolean;
   /** Run the env-gated maybeAutoCompact after an end_turn. Default true. */
   autoCompact?: boolean;
+  /** V2: submit through v4 `sendText` (held queue) instead of legacy `session/send`. */
+  v4Send?: V4PromptSend;
+  /** V2: the v4 delivery outcome of `v4Send`. */
+  onDelivery?: (delivery: "started" | "queued" | "guided") => void;
 }
 
 /**
@@ -2698,7 +2782,36 @@ export async function runOneTurn(
       const sendT0 = Date.now();
       let sendAttempt = 0;
       let queuedNoticeSent = false;
-      while (true) {
+      // V2 with a held queue: the v4 command carries the disposition the
+      // legacy send has no field for (ADR-0039 B5). Admission is atomic
+      // upstream, so the busy ladder below does not apply — the input started
+      // a turn, joined the queue, or was guided into the running one. The
+      // start bookkeeping (backlog cut, sendAccepted) is the same.
+      let sentViaV4 = false;
+      if (opts.v4Send) {
+        if (turn.cancelled) {
+          void stopBackendTurn(server, zcodeSid, turn);
+          return { stopReason: "cancelled" };
+        }
+        const outcome = await submitV4Prompt(server, zcodeSid, sendText, opts.v4Send);
+        if (outcome.kind !== "started") {
+          opts.onDelivery?.(outcome.kind);
+          return {
+            stopReason: "end_turn",
+            _meta: {
+              zcode: { delivery: outcome.kind, commandId: outcome.commandId },
+            },
+          };
+        }
+        opts.onDelivery?.("started");
+        const droppedBacklog = listener.dropBacklogBeforeOwnTurn();
+        if (droppedBacklog > 0) {
+          log(`  [send] dropped ${droppedBacklog} backlog events of a finished follow-up turn`);
+        }
+        turn.sendAccepted = true;
+        sentViaV4 = true;
+      }
+      while (!sentViaV4) {
         if (turn.cancelled) {
           void stopBackendTurn(server, zcodeSid, turn);
           return { stopReason: "cancelled" };
@@ -2958,6 +3071,7 @@ export async function runOneTurn(
           if (backendLostRetries >= MAX_BACKEND_LOST_RETRIES) {
             const detail = turnFailureDetail(e);
             if (await settleFailedTurn(cx, acpSid, turn, opts, e, "backendLost")) {
+              noteV2Degraded(server, acpSid, detail, "failed");
               return degradedEndTurn(detail);
             }
             throw turnFailureRequestError(e);
@@ -3006,6 +3120,7 @@ export async function runOneTurn(
             );
             const detail = turnFailureDetail(e);
             if (await settleFailedTurn(cx, acpSid, turn, opts, e, "backendLost")) {
+              noteV2Degraded(server, acpSid, detail, "failed");
               return degradedEndTurn(detail);
             }
             throw turnFailureRequestError(e);
@@ -3057,6 +3172,7 @@ export async function runOneTurn(
                 contentBlocked ? "contentBlocked" : "failed",
               )
             ) {
+              noteV2Degraded(server, acpSid, detail, contentBlocked ? "contentBlocked" : "failed");
               return degradedEndTurn(detail);
             }
             throw turnFailureRequestError(e);
@@ -3085,6 +3201,7 @@ export async function runOneTurn(
     }
     const errMsg = formatTurnError(lastTurnError) || "turn failed after retries";
     await sendTextChunk(cx, acpSid, messages().requestFailed(errMsg), randomUUID());
+    noteV2Degraded(server, acpSid, errMsg, "failed");
     return degradedEndTurn(errMsg);
   } finally {
     backend.unregisterEventListener(zcodeSid, listener);
@@ -3122,6 +3239,14 @@ export async function runOneTurn(
     const stillBusy =
       [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
       server.foreignActiveTurns.has(zcodeSid);
+    // The idle snapshot keeps the last turn's readouts: a turn that reported
+    // no usage (a cancel) clears the clocks instead of leaving its
+    // predecessor's on the next snapshot.
+    noteV2TurnClocks(
+      server,
+      acpSid,
+      lastUsage ? { turnMs: Date.now() - turnStartedAt, llmMs: lastLlmMs } : {},
+    );
     await emitTurnState(
       stillBusy,
       lastUsage
@@ -3150,6 +3275,12 @@ export async function runOneTurn(
         warn(`auto-compact arming failed: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
+    // V2: upstream re-evaluates queue auto-drain only after a v4-started turn;
+    // this turn was not one when it came through the legacy send.
+    if (turn.face === "v2") {
+      void nudgeV4QueueDrain(server, zcodeSid);
+      void offerPromptSuggestions(server, acpSid).catch(() => undefined);
+    }
   }
 }
 
@@ -3161,6 +3292,7 @@ async function runPrompt(
   requestId: number | string,
   continuationRound = false,
   client?: acp.AgentContext,
+  opts: PromptRunOptions = {},
 ): Promise<acp.PromptResponse> {
   // Global sandbox flip: `sandbox.enabled` turned on in the user config (or
   // ZCODE_ACP_SANDBOX=1 exported) after the backend spawned unsandboxed must
@@ -3297,6 +3429,8 @@ async function runPrompt(
   const turn: PendingTurn = {
     zcodeSid,
     cancelled: false,
+    ...(opts.face ? { face: opts.face } : {}),
+    ...(opts.onTurnStarted ? { onTurnStarted: opts.onTurnStarted } : {}),
   };
   // True when this send cancelled another in-flight prompt (preempt/stop).
   // Drives the turn-attribution gate: only a preempted prompt can see leftover
@@ -3446,7 +3580,12 @@ async function runPrompt(
       sendText,
       attachments,
       continuationRound,
+      ...(opts.v4Send ? { v4Send: opts.v4Send, onDelivery: opts.onDelivery } : {}),
     });
+    // A queued or guided input started no turn: nothing settled, no push.
+    const delivery = (result._meta as { zcode?: { delivery?: unknown } } | undefined)?.zcode
+      ?.delivery;
+    if (delivery === "queued" || delivery === "guided") return result;
     // A turn that ended by degrading after a failure resolves end_turn too —
     // report it as the failure it was (see DEGRADED_AFTER_FAILURE).
     const degradedDetail = (result as DegradedPromptResponse)[DEGRADED_AFTER_FAILURE];
@@ -4659,7 +4798,7 @@ export function isSessionGoneError(e: unknown): boolean {
 }
 
 /** Get or create the session-level ProjectionDiffer (persists across turns). */
-function getOrCreateDiffer(server: ZcodeAcpServer, zcodeSid: string): ProjectionDiffer {
+export function getOrCreateDiffer(server: ZcodeAcpServer, zcodeSid: string): ProjectionDiffer {
   let d = server.differs.get(zcodeSid);
   if (!d) {
     d = new ProjectionDiffer();
@@ -4790,6 +4929,15 @@ export async function runEventTurn(
 ): Promise<acp.PromptResponse> {
   const backend = await server.ensureBackend();
   const translator = new EventTranslator();
+  // A backend-owned turn runner enters the loop AT the turn's start: arm
+  // the adoption a held prompt gets, so the start is not deferred.
+  if (turn.adoptNextTurn) translator.beginChainedTurn();
+  // A cancelled turn ends on the early exits without a terminal of its own,
+  // and V2 reads the stop from the state store: every cancelled return records it.
+  const cancelledResult = (): acp.PromptResponse => {
+    if (turn.face === "v2") noteV2TurnEnd(server, acpSid, { stopReason: "cancelled" }, null);
+    return turnResult(translator, "cancelled");
+  };
   differ.resetTurn();
   const NO_PROGRESS_MS = 120_000;
   // Stall termination policy. Two candidate liveness signals were verified
@@ -5195,7 +5343,7 @@ export async function runEventTurn(
         void stopBackendTurn(server, turn.zcodeSid, turn);
         turn.stopSent = true;
       }
-      return turnResult(translator, "cancelled");
+      return cancelledResult();
     }
 
     const ev = await listener.pollEvent(500);
@@ -5363,6 +5511,9 @@ export async function runEventTurn(
         emptyRosterStreak = 0;
         chainResetCounters();
         log(`  [hold] adopted turn ${evTurnId.slice(-8) || "?"} into held prompt`);
+        // V2 clients went idle at the previous member's end — the adopted
+        // member is foreground work again.
+        if (turn.face === "v2") await emitV2State(server, acpSid);
         // Fall through: the turn.started capture below takes
         // foregroundExecutionId, translate() consumes the adopt, and the
         // turn runs the full existing path.
@@ -5412,6 +5563,27 @@ export async function runEventTurn(
       const fge = (ev.payload as { foregroundExecutionId?: string } | undefined)
         ?.foregroundExecutionId;
       if (fge) turn.foregroundExecutionId = fge;
+      // The send RPC carries no message id — the backend's persisted one is
+      // announced here (V2 answers session/prompt with it, ADR-0039).
+      const startedPayload = (ev.payload ?? {}) as Record<string, unknown>;
+      const startedInfo: TurnStartedInfo = {
+        turnId: (ev.turnId as string | undefined) ?? "",
+        messageId:
+          typeof startedPayload["messageId"] === "string"
+            ? (startedPayload["messageId"] as string)
+            : undefined,
+        input:
+          typeof startedPayload["input"] === "string"
+            ? (startedPayload["input"] as string)
+            : undefined,
+        inputSource:
+          typeof startedPayload["inputSource"] === "string"
+            ? (startedPayload["inputSource"] as string)
+            : undefined,
+        foregroundExecutionId: fge,
+      };
+      server.noteTurnStarted?.(turn.zcodeSid, startedInfo);
+      turn.onTurnStarted?.(startedInfo);
     }
     const internalEvents = translator.translate(ev);
     // Capture the turn-start timestamp for the thinking-phase hint above.
@@ -5475,7 +5647,7 @@ export async function runEventTurn(
               await stopBackendTurn(server, t.zcodeSid, t);
             },
           );
-          if (turn.cancelled) return turnResult(translator, "cancelled");
+          if (turn.cancelled) return cancelledResult();
           // An allow settled with the turn FROZEN: the stop's terminal event
           // sits in the backlog and would end the round end_turn BEFORE the
           // batch flush cancels it and queues the continuation — which would
@@ -5484,7 +5656,7 @@ export async function runEventTurn(
           // cancel then wins and prompt() consumes the continuation.
           if (server.sandboxRestartBatcher.pendingFor(acpSid)) {
             await waitForSandboxBatchFlush(server, acpSid);
-            if (turn.cancelled) return turnResult(translator, "cancelled");
+            if (turn.cancelled) return cancelledResult();
           }
         } else {
           // No path parsed — one generic hint per session, not one per retry.
@@ -5566,7 +5738,7 @@ export async function runEventTurn(
       // terminal resultType (cancelled / success / failed), honour the user's
       // intent and report cancelled.
       if (turn.cancelled || translator.turnResultType === "cancelled") {
-        return turnResult(translator, "cancelled");
+        return cancelledResult();
       }
       if (translator.turnFailed) {
         // Best-effort stop in case the failed turn left a residual lock.
@@ -5675,6 +5847,17 @@ export async function runEventTurn(
         lastStallCheck = Date.now();
         translator.beginChainedTurn();
         log("  [hold] backend turn done; holding prompt for outstanding subagent work");
+        // V2: the backend turn ended, so the session is idle between chain
+        // members (V1 keeps the whole chain running, ADR-0034).
+        if (turn.face === "v2") {
+          noteV2TurnEnd(
+            server,
+            acpSid,
+            v2StopOf(translator),
+            toV2Usage(translator.turnUsage),
+          );
+          await emitV2State(server, acpSid);
+        }
         continue;
       }
       turn.primaryDone = true;
@@ -5684,6 +5867,9 @@ export async function runEventTurn(
       // push current_mode_update + config_option_update when it changed since
       // the last value advertised to the client.
       await emitModeIfChanged(server, cx, acpSid, turn.zcodeSid);
+      if (turn.face === "v2") {
+        noteV2TurnEnd(server, acpSid, v2StopOf(translator), toV2Usage(translator.turnUsage));
+      }
       return turnResult(translator, "end_turn");
     }
   }

@@ -14,7 +14,7 @@ import type {
   ToolCallLocation,
   ToolCallStatus,
   ToolKind,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 
 export interface ToolCallNewEvent {
   kind: "ToolCallNew";
@@ -149,7 +149,18 @@ export interface ConfigChangedEvent {
   planEnabled?: boolean;
 }
 
+/** A tool call's arguments still streaming (V2 `partialInput` only). */
+export interface ToolInputDeltaEvent {
+  kind: "ToolInputDelta";
+  callId: string;
+  /** The arguments text accumulated so far. */
+  text: string;
+  /** The stream ended; `text` is complete. */
+  done: boolean;
+}
+
 export type InternalEvent =
+  | ToolInputDeltaEvent
   | ToolCallNewEvent
   | ToolCallUpdateEvent
   | UsageDeltaEvent

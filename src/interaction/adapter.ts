@@ -16,7 +16,7 @@
  * into the final answer (mirrors the reference impl's `answers[q]: "a, b"`).
  */
 
-import type { PermissionOption } from "@agentclientprotocol/sdk";
+import type { PermissionOption } from "@agentclientprotocol/sdk/unstable";
 
 import type {
   ZcodeInteractionPermissionParams,

@@ -1,0 +1,158 @@
+/**
+ * V2 face session operations (ADR-0039 B9): list with the archive filter,
+ * archive / unarchive, fork at a cursor, and the fork cursors the bridge
+ * announces after every user message.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { ZcodeBackend } from "../src/backend/client.js";
+import { clearArchivedSessions, isArchivedSession } from "../src/archive-store.js";
+import { ZcodeAcpServer } from "../src/server.js";
+import { collectSessions } from "../src/remote/endpoint.js";
+import { resetV4TrackerForTests } from "../src/v2/queue.js";
+import { connectV2, type TestClient } from "./v2-helpers.js";
+
+const SESSION = "sess_v2";
+const ZSID = "zs_v2";
+const OTHER = "sess_other";
+
+function fakeBackend(opts: { list?: unknown[]; forkError?: boolean } = {}) {
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const backend = {
+    isDead: false,
+    request: async (_id: number, method: string, params: Record<string, unknown> = {}) => {
+      calls.push({ method, params });
+      if (method === "session/list") return { result: { sessions: opts.list ?? [] } };
+      if (method === "session/fork") {
+        return opts.forkError
+          ? { error: { code: -32004, message: "Session not found" } }
+          : { result: { forkedSessionId: "sess_fork" } };
+      }
+      return { result: {} };
+    },
+    send: () => undefined,
+    pollServerRequests: () => [],
+    registerEventListener: () => {},
+    unregisterEventListener: () => {},
+  } as unknown as ZcodeBackend;
+  return { backend, calls };
+}
+
+function setup(backend: ZcodeBackend): ZcodeAcpServer {
+  const server = new ZcodeAcpServer();
+  server.backend = backend;
+  server.registerSession(SESSION, ZSID);
+  server.registerSession(OTHER, OTHER);
+  server.markBackendLoaded(SESSION);
+  server.markSessionActive(SESSION);
+  return server;
+}
+
+async function client(server: ZcodeAcpServer): Promise<TestClient> {
+  const c = await connectV2(server);
+  server.clients.v2Handles()[0]!.attached.add(SESSION);
+  return c;
+}
+
+beforeEach(() => vi.stubEnv("ZCODE_ACP_LANG", "en"));
+afterEach(() => {
+  vi.unstubAllEnvs();
+  resetV4TrackerForTests();
+  clearArchivedSessions([ZSID, OTHER, "sess_fork"]);
+});
+
+describe("v2 session/list", () => {
+  it("filters on the archive flag and marks rows", async () => {
+    const { backend } = fakeBackend({
+      list: [
+        { sessionId: ZSID, title: "one", updatedAt: "2026-11-30T00:00:00Z" },
+        { sessionId: OTHER, title: "two", updatedAt: "2026-11-29T00:00:00Z" },
+      ],
+    });
+    const server = setup(backend);
+    const c = await client(server);
+    const all = await c.request("session/list", { archived: "include" });
+    expect(all.result).toMatchObject({
+      sessions: [
+        { sessionId: ZSID, archived: false },
+        { sessionId: OTHER, archived: false },
+      ],
+    });
+    await c.request("session/archive", { sessionId: OTHER });
+    const excluded = await c.request("session/list", {});
+    expect((excluded.result as { sessions: unknown[] }).sessions).toHaveLength(1);
+    const only = await c.request("session/list", { archived: "only" });
+    expect(only.result).toMatchObject({ sessions: [{ sessionId: OTHER, archived: true }] });
+  });
+});
+
+describe("v2 archive", () => {
+  it("sets the flag, announces it, keeps the conversation out of discovery, and clears it on unarchive", async () => {
+    const { backend } = fakeBackend();
+    const server = setup(backend);
+    const c = await client(server);
+    const archived = await c.request("session/archive", { sessionId: SESSION });
+    expect(archived.result).toEqual({});
+    expect(isArchivedSession(ZSID)).toBe(true);
+    const notes = c
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "session_info_update")
+      .map((p) => (p.update._meta as { zcode: { archived: boolean } }).zcode.archived);
+    expect(notes.at(-1)).toBe(true);
+    expect((await collectSessions(server)).some((s) => s.sessionId === SESSION)).toBe(false);
+
+    // Repeating succeeds.
+    expect((await c.request("session/archive", { sessionId: SESSION })).error).toBeUndefined();
+    const back = await c.request("session/unarchive", { sessionId: SESSION });
+    expect(back.result).toEqual({});
+    expect(isArchivedSession(ZSID)).toBe(false);
+  });
+
+  it("answers an unknown session with -32002", async () => {
+    const { backend } = fakeBackend();
+    const server = setup(backend);
+    const c = await client(server);
+    const response = await c.request("session/archive", { sessionId: "sess_nope" });
+    expect(response.error).toMatchObject({ code: -32002 });
+  });
+});
+
+describe("v2 session/fork", () => {
+  it("forks the whole session, or at a cursor the bridge announced", async () => {
+    const { backend, calls } = fakeBackend();
+    const server = setup(backend);
+    const c = await client(server);
+    const whole = await c.request("session/fork", { sessionId: SESSION, cwd: process.env.HOME! });
+    expect(whole.result).toMatchObject({ sessionId: "sess_fork" });
+    expect(calls.find((x) => x.method === "session/fork")?.params).toMatchObject({
+      sessionId: ZSID,
+      target: { kind: "latestCheckpoint" },
+    });
+
+    const atCursor = await c.request("session/fork", {
+      sessionId: SESSION,
+      cwd: process.env.HOME!,
+      cursorId: "after:msg_1",
+    });
+    expect(atCursor.result).toMatchObject({ sessionId: "sess_fork" });
+    expect(calls.filter((x) => x.method === "session/fork").at(-1)?.params).toMatchObject({
+      target: { kind: "message", messageId: "msg_1" },
+    });
+
+    const bad = await c.request("session/fork", {
+      sessionId: SESSION,
+      cwd: process.env.HOME!,
+      cursorId: "before:msg_1",
+    });
+    expect(bad.error).toMatchObject({ code: -32602 });
+  });
+
+  it("surfaces the backend's refusal", async () => {
+    const { backend } = fakeBackend({ forkError: true });
+    const server = setup(backend);
+    const c = await client(server);
+    const response = await c.request("session/fork", { sessionId: SESSION, cwd: process.env.HOME! });
+    expect(response.error).toMatchObject({ code: -32603 });
+  });
+});

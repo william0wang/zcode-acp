@@ -35,6 +35,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 
+import { isArchivedSession } from "../archive-store.js";
 import { listSessions } from "../handlers/session.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { workflowActivityBySession } from "../settings/workflow.js";
@@ -162,7 +163,14 @@ async function handleList(server: ZcodeAcpServer, req: IncomingMessage, res: Ser
   const body = JSON.stringify({
     sessions: page.map((s) => {
       const act = activity.get(s.sessionId);
-      return { ...s, live: false, running: false, ...(act ? { workflowActivity: act } : {}) };
+      return {
+        ...s,
+        live: false,
+        running: false,
+        // Archived conversations stay listed here, flagged (ADR-0039 B9).
+        archived: isArchivedSession(s.sessionId),
+        ...(act ? { workflowActivity: act } : {}),
+      };
     }),
     nextCursor,
   });

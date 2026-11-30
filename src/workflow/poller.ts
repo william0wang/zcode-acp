@@ -30,7 +30,7 @@
  * watching the session.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { pushSettled, pushSourceLabel } from "../push/push.js";
 import type { ZcodeAcpServer } from "../server.js";

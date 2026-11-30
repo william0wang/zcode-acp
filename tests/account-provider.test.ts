@@ -271,7 +271,10 @@ describe("buildAccountProviderConfig", () => {
           providerConfigRules: {
             providerRules: TABLE.config.providerConfigRules.providerRules.map((rule) => ({
               ...rule,
-              config: { ...rule.config, builtinModelIds: [...rule.config.builtinModelIds, "GLM-5.4"] },
+              config: {
+                ...rule.config,
+                builtinModelIds: [...rule.config.builtinModelIds, "GLM-5.4"],
+              },
             })),
           },
         },
@@ -289,9 +292,9 @@ describe("buildAccountProviderConfig", () => {
     expect(payload!.basedOnZCodeBuiltinRevision).toBe(
       `zcode-builtin:47:${createHash("sha256").update(path.resolve(active)).digest("hex")}`,
     );
-    expect(payload!.providers["account:bigmodel-individual-coding-plan"]!.builtinModelIds).toContain(
-      "GLM-5.4",
-    );
+    expect(
+      payload!.providers["account:bigmodel-individual-coding-plan"]!.builtinModelIds,
+    ).toContain("GLM-5.4");
     expect(entitledCodingPlanModels().map((m) => m.modelId)).toContain("GLM-5.4");
   });
 
@@ -401,6 +404,98 @@ describe("fresh desktop-only layout — encrypted store entitlement (#320)", () 
   it("never serves a team plan key from the store", () => {
     writeCredentialStore({ [TEAM_KEY]: "stored-team-key" });
     expect(codingPlanRequestAuthFor("account:bigmodel-team-coding-plan")).toBeNull();
+  });
+});
+
+describe("client-signing shape gate (#450)", () => {
+  // Desktop 4.0.0 / CLI 0.18 sign every individual coding-plan model request
+  // and parse the served key as the signing credential; a key the parser
+  // rejects kills the request CLOSED before any network IO. The gate is
+  // caller-supplied so these tests never depend on the machine's desktop.
+  const b64url = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const patJwt = (header: object, payload: object) =>
+    [b64url(header), b64url(payload), "sig"].join(".");
+  const VALID_PAT = patJwt(
+    { alg: "HS256", typ: "JWT", sign_type: "SIGN" },
+    { token_use: "project_access", api_key: "key-108" },
+  );
+
+  it("serves id.secret console keys and project-access JWTs unchanged", () => {
+    writePersonalRules([
+      {
+        providerId: "bigmodel-api",
+        config: {
+          access: { type: "zhipu-coding-plan-api-key", apiKey: "108cdc0e.abcdef0123456789" },
+          api: { baseUrl: "https://open.bigmodel.cn/api/anthropic" },
+        },
+      },
+    ]);
+    expect(
+      codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan", {
+        signingShapeGate: true,
+      }),
+    ).toEqual({ apiKey: "108cdc0e.abcdef0123456789" });
+    writePersonalRules([
+      {
+        providerId: "bigmodel-api",
+        config: {
+          access: { type: "zhipu-coding-plan-api-key", apiKey: VALID_PAT },
+          api: { baseUrl: "https://open.bigmodel.cn/api/anthropic" },
+        },
+      },
+    ]);
+    expect(
+      codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan", {
+        signingShapeGate: true,
+      }),
+    ).toEqual({ apiKey: VALID_PAT });
+  });
+
+  it("skips a rung the signer cannot parse and falls through to the next source", async () => {
+    // A bridge account whose key has no signing shape (e.g. a pasted token
+    // from the wrong source): serving it would fail-close every model request
+    // (#450's reporter), so the ladder must reach the manual rule below it.
+    vi.stubEnv("ZCODE_HOME", path.join(root, ".zcode"));
+    await saveBridgeAccount("bigmodel", "not-a-signing-credential");
+    writePersonalRules([
+      {
+        providerId: "bigmodel-api",
+        config: {
+          access: { type: "zhipu-coding-plan-api-key", apiKey: "108cdc0e.abcdef0123456789" },
+          api: { baseUrl: "https://open.bigmodel.cn/api/anthropic" },
+        },
+      },
+    ]);
+    expect(
+      codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan", {
+        signingShapeGate: true,
+      }),
+    ).toEqual({ apiKey: "108cdc0e.abcdef0123456789" });
+    // A 3-part string that is not a project-access JWT does not fall through
+    // to the id.secret path either — the signer rejects it outright.
+    await saveBridgeAccount("bigmodel", "x.y.z");
+    expect(
+      codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan", {
+        signingShapeGate: true,
+      }),
+    ).toEqual({ apiKey: "108cdc0e.abcdef0123456789" });
+  });
+
+  it("answers null when the gate skipped every rung, instead of serving a doomed key", () => {
+    writeCredentialStore({
+      "account-provider:coding-plan:account:bigmodel-individual-coding-plan:account:108:api-key":
+        "stored-individual-key",
+    });
+    expect(
+      codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan", {
+        signingShapeGate: true,
+      }),
+    ).toBeNull();
+    // Gate off = the pre-#450 behavior: serve whatever the rung holds (older
+    // desktops never sign, so the key may still authenticate as Bearer there).
+    expect(codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan")).toEqual({
+      apiKey: "stored-individual-key",
+    });
   });
 });
 

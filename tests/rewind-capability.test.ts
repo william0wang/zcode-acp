@@ -9,9 +9,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const bundle = vi.hoisted(() => ({ atFloor: false }));
 
-vi.mock("../src/config/deferred-probe-capability.js", () => ({
-  desktopBundleAtLeast: (min: string) => min === "3.14.3" && bundle.atFloor,
-}));
+vi.mock("../src/config/deferred-probe-capability.js", () => {
+  const desktopBundleAtLeast = (min: string) => min === "3.14.3" && bundle.atFloor;
+  return {
+    desktopBundleAtLeast,
+    rewindBundleSupported: () => desktopBundleAtLeast("3.14.3"),
+  };
+});
 
 import { ZcodeAcpServer } from "../src/server.js";
 

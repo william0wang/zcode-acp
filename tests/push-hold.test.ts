@@ -11,7 +11,7 @@
  *      phone-sleep case: ordinary connection error, not NoClientsError)
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({ active: false }));

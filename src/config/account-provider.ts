@@ -651,6 +651,51 @@ function entitledIndividualPlanLegacyId(accountProviderId: string | undefined): 
 }
 
 /**
+ * Whether the CLI's client request signing can parse `apiKey` as its
+ * credential (#450 — parity with the desktop 4.0.0 bundle's credential
+ * parser): either a bigmodel project-access-token JWT — three base64url JSON
+ * parts whose header says `{alg:"HS256", typ:"JWT", sign_type:"SIGN"}` and
+ * whose payload carries `{token_use:"project_access", api_key}` — or a plain
+ * console key in `id.secret` shape (exactly one dot, both halves non-empty).
+ * A malformed 3-part string does NOT fall through to the `id.secret` path:
+ * the signer rejects it outright, and everything it rejects kills the model
+ * request CLOSED before any network IO ("Client signing failed closed").
+ */
+export function signingCredentialShapeOk(apiKey: string): boolean {
+  const parts = apiKey.split(".");
+  if (parts.length === 3 && parts[2]) {
+    const decode = (part: string): Record<string, unknown> | undefined => {
+      try {
+        const b64 = part.replace(/-/g, "+").replace(/_/g, "/");
+        return JSON.parse(Buffer.from(b64, "base64").toString("utf8")) as Record<string, unknown>;
+      } catch {
+        return undefined;
+      }
+    };
+    const header = parts[0] ? decode(parts[0]) : undefined;
+    const payload = parts[1] ? decode(parts[1]) : undefined;
+    return (
+      header?.["alg"] === "HS256" &&
+      header?.["typ"] === "JWT" &&
+      header?.["sign_type"] === "SIGN" &&
+      payload?.["token_use"] === "project_access" &&
+      typeof payload?.["api_key"] === "string" &&
+      payload["api_key"].length > 0
+    );
+  }
+  const dot = apiKey.indexOf(".");
+  return (
+    dot > 0 &&
+    dot === apiKey.lastIndexOf(".") &&
+    apiKey.slice(0, dot).trim().length > 0 &&
+    apiKey.slice(dot + 1).trim().length > 0
+  );
+}
+
+/** Once-per-process skip notices for signing-incompatible keys, keyed `<id>:<source>`. */
+const SIGNING_SHAPE_SKIPS = new Set<string>();
+
+/**
  * The request auth the bridge can serve for an `account:*` coding-plan model,
  * or null when it cannot answer.
  *
@@ -665,18 +710,43 @@ function entitledIndividualPlanLegacyId(accountProviderId: string | undefined): 
  * encrypted credential store (#320). Only the individual coding plan is
  * served: start-plan needs an Aliyun captcha (stays refused, issue #123), and
  * team keys are not entitlement evidence (see storeIndividualCodingPlanKey).
+ *
+ * `opts.signingShapeGate` (#450, passed by the caller from
+ * `desktopBundleAtLeast(CLIENT_SIGNING_BUNDLE_FLOOR)`): on a signing bundle a
+ * key the signer cannot parse is WORSE than no key — it fails every model
+ * request closed with no unsigned fallback. Such a rung is skipped (warned
+ * once per process) so the ladder falls through to the next source and
+ * finally to the OAuth project-token exchange, whose PATs parse by
+ * construction. Callers pass the gate explicitly so tests stay
+ * machine-independent.
  */
 export function codingPlanRequestAuthFor(
   accountProviderId: string | undefined,
+  opts: { signingShapeGate?: boolean } = {},
 ): { apiKey: string } | null {
   const legacyId = entitledIndividualPlanLegacyId(accountProviderId);
   if (!legacyId || !accountProviderId) return null;
   const family = /^builtin:([a-z0-9]+)-coding-plan$/u.exec(legacyId)?.[1];
+  const gate = opts.signingShapeGate === true;
+  const serve = (apiKey: string | undefined, source: string): { apiKey: string } | null => {
+    if (!apiKey) return null;
+    if (!gate || signingCredentialShapeOk(apiKey)) return { apiKey };
+    const mark = `${legacyId}:${source}`;
+    if (!SIGNING_SHAPE_SKIPS.has(mark)) {
+      SIGNING_SHAPE_SKIPS.add(mark);
+      warn(
+        `  ⚠ ${source} key for ${legacyId} cannot be parsed for client request signing ` +
+          "(an id.secret console key or a project-access JWT is required) — skipped; " +
+          "re-run `zcode-acp setup` with a console key",
+      );
+    }
+    return null;
+  };
   // 1) Explicit bridge account (`zcode-acp setup`) always wins, even over a
   //    3.15+ OAuth sign-in.
   if (family && isCodingPlanFamily(family)) {
-    const bridgeKey = bridgeOverlays()[family]?.apiKey?.trim();
-    if (bridgeKey) return { apiKey: bridgeKey };
+    const bridge = serve(bridgeOverlays()[family]?.apiKey?.trim(), "bridge account");
+    if (bridge) return bridge;
   }
   // 2) The desktop's own manual plan key (#344): 3.12+ writes it to
   //    provider_config.json, never config.json — a `zhipu-coding-plan-api-key`
@@ -684,8 +754,8 @@ export function codingPlanRequestAuthFor(
   //    its pre-3.12 state. Rank it ABOVE that frozen file (and above the
   //    3.15+ OAuth exchange: an explicit key the user typed beats the login),
   //    but below the bridge's own setups.
-  const manual = manualCodingPlanKeys().get(legacyId);
-  if (manual) return { apiKey: manual };
+  const manual = serve(manualCodingPlanKeys().get(legacyId), "provider_config.json");
+  if (manual) return manual;
   // When 3.15+ `setting.json` selects this family's individual coding plan in
   // OAuth mode (backed by an `oauth:<family>:access_token` in the store), any
   // static key left in pre-3.12 `config.json` or pre-3.15 `credentials.json`
@@ -700,15 +770,14 @@ export function codingPlanRequestAuthFor(
       const cfg = readCredentialConfig(ZCODE_CREDS_PATH) as {
         provider?: Record<string, { enabled?: boolean; options?: { apiKey?: string } }>;
       };
-      const apiKey = cfg.provider?.[legacyId]?.options?.apiKey?.trim();
-      if (apiKey) return { apiKey };
+      const legacy = serve(cfg.provider?.[legacyId]?.options?.apiKey?.trim(), "config.json");
+      if (legacy) return legacy;
     } catch {
       // unreadable/absent config — the store decides
     }
   }
   if (oauthActive) return null;
-  const stored = storeIndividualCodingPlanKey(accountProviderId);
-  return stored ? { apiKey: stored } : null;
+  return serve(storeIndividualCodingPlanKey(accountProviderId) ?? undefined, "credential store");
 }
 
 /**

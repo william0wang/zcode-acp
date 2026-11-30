@@ -251,6 +251,9 @@ export class EventTranslator {
   readonly seenToolIds = new Set<string>();
   /** call_id → tool_name (result/error events omit toolName). */
   readonly toolNames = new Map<string, string>();
+  /** call_id → arguments text streamed so far (model.streaming tool_input_*). */
+  private readonly toolInputText = new Map<string, string>();
+
   /** call_id → input dict cached from model.streaming tool_call. */
   readonly toolInputs = new Map<string, unknown>();
   /** Tool call ids that reached a terminal state (result/error). */
@@ -524,6 +527,19 @@ export class EventTranslator {
       if (callId) {
         if (payload["toolName"]) this.toolNames.set(callId, payload["toolName"] as string);
         if (payload["input"] !== undefined) this.toolInputs.set(callId, payload["input"]);
+      }
+    } else if (kind === "tool_input_start" || kind === "tool_input_delta" || kind === "tool_input_end") {
+      // Arguments streaming as raw text (before the parsed `tool_call` lands).
+      const callId = (payload["toolCallId"] as string) ?? "";
+      if (callId) {
+        if (kind === "tool_input_start") this.toolInputText.set(callId, "");
+        else if (kind === "tool_input_delta") {
+          this.toolInputText.set(callId, (this.toolInputText.get(callId) ?? "") + (delta ?? ""));
+        }
+        const text = this.toolInputText.get(callId) ?? "";
+        const done = kind === "tool_input_end";
+        if (done) this.toolInputText.delete(callId);
+        results.push({ kind: "ToolInputDelta", callId, text, done });
       }
     }
     return results;

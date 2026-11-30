@@ -15,7 +15,7 @@
  * idle deadlines during the quiet judge/compaction windows.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { readFileSync, unlinkSync } from "node:fs";
 
 import { compact } from "../handlers/extensions.js";

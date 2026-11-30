@@ -10,7 +10,7 @@
 
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import {
   fire,

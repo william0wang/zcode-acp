@@ -14,7 +14,7 @@
  * listener (mirroring the real backend's per-session fan-out).
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import {} from "node:path";
 import { describe, expect, it, vi } from "vitest";
 

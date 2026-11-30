@@ -1348,8 +1348,10 @@ export function initializeClientName(data: RawData): string | null | undefined {
   if (typeof first !== "object" || first === null) return undefined;
   const { method, params } = first as { method?: unknown; params?: unknown };
   if (method !== "initialize") return null;
-  const info = (params as { clientInfo?: { name?: unknown } } | undefined)?.clientInfo;
-  return typeof info?.name === "string" ? info.name : "";
+  // ACP v2 spells it `info`; v1 `clientInfo`.
+  const p = (params ?? {}) as { clientInfo?: { name?: unknown }; info?: { name?: unknown } };
+  const name = p.info?.name ?? p.clientInfo?.name;
+  return typeof name === "string" ? name : "";
 }
 
 /**
@@ -3086,14 +3088,15 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       res.end(JSON.stringify({ ok: true }));
       return;
     }
-    // POST /api/instances/{id}/sessions/{sid}/close|rename|delete — the
-    // remote HTTP write surface (ADR-0006): forward-and-relay to the bridge's
-    // loopback route. The hub still routes by instance id only; semantics
-    // (running guard / discovery retirement, title validation + pinning +
-    // broadcast, delete tombstoning + live refusal) stay in the bridge. Any
-    // request body pipes through untouched.
+    // POST /api/instances/{id}/sessions/{sid}/close|rename|delete|archive|unarchive
+    // — the remote HTTP write surface (ADR-0006, ADR-0039 B9): forward-and-
+    // relay to the bridge's loopback route. The hub still routes by instance
+    // id only; semantics (running guard / discovery retirement, title
+    // validation + pinning + broadcast, delete tombstoning + live refusal,
+    // the archive flag) stay in the bridge. Any request body pipes through
+    // untouched.
     const sessionOpMatch = url.pathname.match(
-      /^\/api\/instances\/([^/]+)\/sessions\/([^/]+)\/(close|rename|delete)$/,
+      /^\/api\/instances\/([^/]+)\/sessions\/([^/]+)\/(close|rename|delete|archive|unarchive)$/,
     );
     if (sessionOpMatch && req.method === "POST") {
       const [, instId, sid, op] = sessionOpMatch;
@@ -3120,17 +3123,22 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           delete headers["transfer-encoding"];
           delete headers.connection;
           res.writeHead(up.statusCode ?? 502, headers);
-          if (op !== "close" || up.statusCode !== 200) {
+          if (
+            (op !== "close" && op !== "archive" && op !== "unarchive") ||
+            up.statusCode !== 200
+          ) {
             up.pipe(res);
             return;
           }
-          // Close-200: tee the (tiny) JSON body to learn EVERY spelling of
-          // the closed conversation — the bridge answers
+          // Close-200 and archive-200: tee the (tiny) JSON body to learn
+          // EVERY spelling of the conversation — the bridge answers
           // {ok, sessionIds}; older bridges without the field fall back to
           // the requested sid alone. The tombstone and the cached-entry drop
           // then cover the whole group, so an auto ladder is refused
           // whichever spelling it quotes (alias vs backend id) and the
           // listing stops offering the conversation, not one spelling of it.
+          // An archive is retired like a close — an archived conversation
+          // must not be resurrected by a reconnect ladder either.
           const chunks: Buffer[] = [];
           up.on("data", (chunk: Buffer) => chunks.push(chunk));
           up.on("end", () => {
@@ -3147,6 +3155,12 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
               }
             } catch {
               // non-JSON body — the requested sid alone (conservative)
+            }
+            if (op === "unarchive") {
+              // The conversation is open again: no tombstone may outlive it.
+              for (const s of spellings) clearClosedSession(s);
+              res.end(Buffer.concat(chunks));
+              return;
             }
             stampClosedSession(spellings);
             const cached = instances.get(instId!);

@@ -14,7 +14,7 @@
  * normal path for local-only users (the hub is opt-in and idle-exits).
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { buildConfigOptions } from "../config/options.js";
 import { parseRemoteConfig } from "../remote/config.js";

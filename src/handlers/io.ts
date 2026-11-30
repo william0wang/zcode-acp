@@ -9,12 +9,14 @@
 
 import { randomUUID } from "node:crypto";
 
-import type * as acp from "@agentclientprotocol/sdk";
-import { RequestError } from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
 import type { ClientRegistry } from "../remote/broadcast.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
+import { userMessageCursor } from "../v2/ops.js";
+import { emitV2, emitV2State, type V2Usage } from "../v2/state.js";
 
 /**
  * Send a `session/update` notification to the client, serialized through the
@@ -87,6 +89,57 @@ export async function withReplayBatch<T>(sessionId: string, fn: () => Promise<T>
       replayGuards.delete(sessionId);
     }
   }
+}
+
+/**
+ * Report an inserted user message on the V2 face (ADR-0039 B5). Called at the
+ * turn's own `turn.started`, the only place the backend's persisted message
+ * id is announced: V2 holders get the complete `user_message` under that id —
+ * the sender included, matching the id `session/prompt` answered with — and
+ * the V1 clients attached to the same conversation get the echo they have
+ * always received (a chunk under a bridge-minted id). FIFO per alias.
+ */
+export async function reportInsertedUserMessage(
+  server: ZcodeAcpServer,
+  acpSid: string,
+  messageId: string,
+  blocks: acp.ContentBlock[],
+  text: string,
+): Promise<void> {
+  // Queued back to back (both enqueue at call time): the turn's own updates
+  // must not land between a message and its fork cursor (ADR-0039 B9).
+  const message = emitV2(server, acpSid, {
+    sessionUpdate: "user_message",
+    messageId,
+    content: blocks,
+  });
+  const cursor = emitV2(server, acpSid, userMessageCursor(messageId));
+  await Promise.all([message, cursor]);
+  if (!text) return;
+  const echoId = `uprompt_${randomUUID()}`;
+  await Promise.all(
+    server.sessionAliases(acpSid).map((sid) =>
+      enqueueSessionSend(sid, () =>
+        server.clients.notifyV1("session/update", () => ({
+          sessionId: sid,
+          update: {
+            sessionUpdate: "user_message_chunk",
+            content: { type: "text", text },
+            messageId: echoId,
+          },
+        })),
+      ),
+    ),
+  );
+}
+
+/**
+ * Resolves once no replay batch is in flight for the session (at once when
+ * none is). V2 holds a session's other traffic — requests included — from
+ * the resume's arrival until `replay_complete` (ADR-0039 B4).
+ */
+export function waitForReplayBatch(sessionId: string): Promise<void> {
+  return replayGuards.get(sessionId)?.tail ?? Promise.resolve();
 }
 
 /** Send an `agent_message_chunk` text notification. */
@@ -461,6 +514,18 @@ export async function emitSessionTurnState(
         `turnState notify failed: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`,
       );
     }
+  }
+  // V2 clients read state snapshots instead (ADR-0039). The END transition's
+  // extras become the idle snapshot's `_meta.zcode` clocks; the phase itself
+  // is derived from the engine, never from this call's flag alone.
+  if (server.v2?.held(server, acpSid)) {
+    if (!running) {
+      const state = server.v2.get(server, acpSid);
+      if (typeof extras?.turnMs === "number") state.turnMs = extras.turnMs;
+      if (typeof extras?.llmMs === "number") state.llmMs = extras.llmMs;
+      if (extras?.usage) state.usage = extras.usage as V2Usage;
+    }
+    await emitV2State(server, acpSid).catch(() => undefined);
   }
 }
 

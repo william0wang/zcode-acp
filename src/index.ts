@@ -14,7 +14,13 @@
 
 import { Readable, Writable } from "node:stream";
 
-import * as acp from "@agentclientprotocol/sdk";
+import {
+  agentProtocolRouter,
+  type AgentConnector,
+  type AgentProtocolRouter,
+} from "@agentclientprotocol/sdk/experimental/v2";
+import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
+import * as acp from "@agentclientprotocol/sdk/unstable";
 import { z } from "zod";
 
 import { accountUsageStatsViaHub } from "./handlers/account.js";
@@ -46,13 +52,14 @@ import { resendPendingInteractions } from "./handlers/server-requests.js";
 import { loadPluginCommands } from "./config/plugin-commands.js";
 import { loadSkillCommands } from "./config/skill-discovery.js";
 import { filterWorkflowCommands } from "./config/workflow-gate.js";
-import { trackConnections } from "./remote/broadcast.js";
+import { trackConnections, trackV2Connections } from "./remote/broadcast.js";
 import { parseRemoteConfig } from "./remote/config.js";
 import { startRemoteEndpoint, type RemoteEndpointHandle } from "./remote/endpoint.js";
 import { reexecToBunIfEligible } from "./runtime.js";
 import { messages } from "./i18n.js";
 import { ZcodeAcpServer } from "./server.js";
 import { AGENT_INFO, SLASH_COMMANDS, log, warn } from "./utils.js";
+import { buildV2App } from "./v2/app.js";
 import { armQuotaResumeWatchdog, hasQuotaResumePendingForCwd } from "./workflow/quota-resume.js";
 
 /**
@@ -101,7 +108,9 @@ export async function main(): Promise<void> {
   // Load all commands once at startup (they don't change mid-session).
   const allCommands = buildAllCommands();
 
-  log(`starting ${AGENT_INFO.name} ${AGENT_INFO.version}, ACP protocol v${acp.PROTOCOL_VERSION}`);
+  log(
+    `starting ${AGENT_INFO.name} ${AGENT_INFO.version}, ACP protocol v${acp.PROTOCOL_VERSION} + v2`,
+  );
 
   // Remote access handle (null unless ZCODE_ACP_REMOTE is enabled and the
   // loopback endpoint came up). Declared before shutdown so signal handlers
@@ -138,7 +147,7 @@ export async function main(): Promise<void> {
   }, 2000);
   backendDeathInterval.unref();
 
-  const app = buildAgentApp(server, allCommands);
+  const faces = buildProtocolRouter(server, allCommands);
 
   // Quota auto-resume watchdog: waits out usage caps and continues quota-
   // stopped workflow runs. Scans only on an already-live backend, never
@@ -146,25 +155,49 @@ export async function main(): Promise<void> {
   armQuotaResumeWatchdog(server);
 
   // Register broadcast tracking BEFORE connect so the stdio connection is
-  // captured, then wire the stdio transport. The same app is later shared
-  // with the remote WS endpoint.
-  trackConnections(app, server.clients);
-  app.connect(stream);
+  // captured, then wire the stdio transport. The router (both faces) is later
+  // shared with the remote WS endpoint.
+  trackConnections(faces.v1, server.clients);
+  trackV2Connections(faces.v2, server.clients);
+  faces.router.connect(stream);
 
-  // Remote access (opt-in via ENV): serve the same app on a loopback WS/HTTP
+  // Remote access (opt-in via ENV): serve the same faces on a loopback WS/HTTP
   // endpoint and register with the machine-level hub. Failures warn and leave
   // the stdio link untouched.
   if (remoteConfigEarly) {
-    remoteHandle = await startRemoteEndpoint(server, app, remoteConfigEarly);
+    remoteHandle = await startRemoteEndpoint(server, faces.router, remoteConfigEarly);
   }
 }
 
+/** The two faces and the router that picks one per connection (ADR-0039). */
+export interface ProtocolFaces {
+  router: AgentConnector;
+  v1: acp.AgentApp;
+  v2: v2.AgentApp;
+}
+
 /**
- * The full ACP method surface (spec + ZCode extensions), shared verbatim by
- * the stdio server (`main`) and the headless serve bridge (`runHeadless`) —
- * one build, two transports.
+ * One router over the two faces: a connection's face is fixed by its
+ * `initialize` and never changes (the bundled TUI and external editors speak
+ * V1, the app's own clients V2).
  */
-export function buildAgentApp(
+export function buildProtocolRouter(
+  server: ZcodeAcpServer,
+  allCommands: ReturnType<typeof buildAllCommands>,
+): ProtocolFaces {
+  const v1 = buildV1App(server, allCommands);
+  const v2 = buildV2App(server, allCommands);
+  const router: AgentProtocolRouter = agentProtocolRouter().withV1(v1).withV2(v2);
+  return { router, v1, v2 };
+}
+
+/**
+ * The V1 ACP method surface (spec + ZCode extensions), shared verbatim by the
+ * stdio server (`main`) and the headless serve bridge (`runHeadless`) — one
+ * build, two transports. Its behavior is an invariant of the V2 work: the
+ * bundled TUI and external editors stay on it (ADR-0039).
+ */
+export function buildV1App(
   server: ZcodeAcpServer,
   allCommands: ReturnType<typeof buildAllCommands>,
 ) {
@@ -184,6 +217,9 @@ export function buildAgentApp(
       .onRequest("authenticate", (ctx) => authenticate(ctx.params))
       .onRequest("session/new", async (ctx) => {
         const result = await newSession(server, ctx.params, ctx.client);
+        // Holder bookkeeping (ADR-0039 B5): a V2 session/close stops the work
+        // only when no connection of either face still holds the conversation.
+        server.clients.attach(ctx.client, result.sessionId);
         for (const sid of server.sessionAliases(result.sessionId)) {
           sendAvailableCommandsDeferred(
             server.clients,
@@ -202,6 +238,7 @@ export function buildAgentApp(
         // (editor + TUI + app sharing one bridge through the hub). Live turn
         // updates keep fanning out via prompt()'s broadcast cx.
         const result = await resumeSession(server, ctx.params, ctx.client);
+        server.clients.attach(ctx.client, ctx.params.sessionId);
         for (const sid of server.sessionAliases(ctx.params.sessionId)) {
           sendAvailableCommandsDeferred(
             server.clients,
@@ -218,6 +255,7 @@ export function buildAgentApp(
       .onRequest("session/load", async (ctx) => {
         // Targeted replay — see the session/resume comment above.
         const result = await loadSession(server, ctx.params, ctx.client);
+        server.clients.attach(ctx.client, ctx.params.sessionId);
         for (const sid of server.sessionAliases(ctx.params.sessionId)) {
           sendAvailableCommandsDeferred(
             server.clients,
@@ -249,6 +287,7 @@ export function buildAgentApp(
         // starts — the prompting client renders it locally, the others only
         // ever see the agent's output.
         echoUserPromptToOthers(server, ctx.client, ctx.params);
+        server.clients.attach(ctx.client, ctx.params.sessionId);
         // JSON-RPC requests always carry a non-null id; the SDK types it as the
         // wider JsonRpcId, hence the narrowing cast.
         return prompt(
@@ -386,15 +425,19 @@ export async function runHeadless(): Promise<void> {
   // stdin ignored, and ADR-0001's "editor closed stdin" signal has no editor
   // to come from — idle exit below is this mode's shutdown path.
 
-  const app = buildAgentApp(server, allCommands);
+  const faces = buildProtocolRouter(server, allCommands);
   // Quota auto-resume watchdog (see main) — a serve bridge hosts remote
   // sessions the app started; it must not depend on the app being awake.
   armQuotaResumeWatchdog(server);
   // Track connections BEFORE the endpoint accepts any WS client so every
   // remote connection lands in the broadcast registry from its first message.
-  trackConnections(app, server.clients);
+  trackConnections(faces.v1, server.clients);
+  trackV2Connections(faces.v2, server.clients);
 
-  remoteHandle = await startRemoteEndpoint(server, app, { ...remoteConfig, origin: "serve" });
+  remoteHandle = await startRemoteEndpoint(server, faces.router, {
+    ...remoteConfig,
+    origin: "serve",
+  });
   if (!remoteHandle) {
     warn("serve: remote endpoint failed to start — exiting");
     process.exit(1);

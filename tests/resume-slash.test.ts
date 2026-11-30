@@ -5,7 +5,7 @@
  * replay, and the direct `/resume <id>` path through handleSlashCommand.
  */
 
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 
