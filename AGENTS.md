@@ -121,11 +121,35 @@ src/
 │   ├── projection-differ.ts  Snapshot diff for turn-completion reconciliation
 │   └── tool-helpers.ts       Diff builder, location extractor
 ├── interaction/          Permission, ExitPlanMode, AskUserQuestion handling
+├── v2/                   The ACP V2 face (ADR-0039): one app per protocol
+│   │                    version over the SAME session engine; a connection's
+│   │                    face is fixed by its initialize (index.ts router)
+│   ├── app.ts           V2 method surface — shared handlers behind V2 answers
+│   ├── initialize.ts     Face declaration (only what a product client calls)
+│   ├── project.ts        V1-shaped client messages → V2 wire (update/request)
+│   ├── session.ts       new/prompt/cancel/close/set_config_option, holders
+│   ├── resume.ts        V2 replay contract over the shared load path
+│   ├── ops.ts           list/archive/unarchive/fork (V2 face completeness)
+│   ├── queue.ts          v4 conversation tracker — merged per-session state,
+│   │                    CAS watermark, drain nudge (single queue source)
+│   ├── commands.ts       v4/command sender — one envelope, CAS retry, typed
+│   │                    errors carrying upstream reasonCode
+│   ├── tools.ts          The private `_zcode/*` surface + `_zcode/queue_changed`
+│   ├── background.ts     V2 background items: terminals, tool calls, subagents
+│   ├── child-mirror.ts   Subagent child transcript via the child's v4 topic
+│   ├── orphan.ts         Backend-owned turns through the shared turn loop
+│   ├── state.ts          V2 state store — phase derived from engine facts,
+│   │                    state_update snapshots, live compaction lifecycle
+│   └── prompt-keys.ts    session/prompt idempotency keys (durable JSON store)
+├── archive-store.ts      Archive flag per backend session (V2 session/list +
+│                         hub heartbeat + /sessions honor it; durable store)
 ├── remote/               Remote access (opt-in via ZCODE_ACP_REMOTE=1)
 │   ├── broadcast.ts      ClientRegistry + broadcast proxy (notify fan-out, request first-wins)
+│   ├── client-handle.ts  Per-connection V2 ClientHandle (face identity, holders)
 │   ├── config.ts         ENV parsing (gate, mandatory token, hub/bridge ports)
 │   ├── endpoint.ts       Loopback ACP endpoint + hub registration heartbeat
 │   ├── file-endpoint.ts  Read-only /fs/list + /fs/file, session-root scoped (ADR-0004)
+│   ├── session-archive-endpoint.ts  POST archive|unarchive, any-bridge flag flip
 │   └── hub-server.ts     Hub daemon: auth, discovery, byte-level proxy (ACP WS + /fs files), ?probe=1 liveness
 ├── quota/                GLM Coding Plan usage API client (/quota command)
 ├── push/                 Offline WeCom push (spec: zcode-acp-app
@@ -168,6 +192,77 @@ ZCode protocol types into ACP notifications directly — always translate.
 
 ## Gotchas
 
+- **The ACP V2 face is a projection, not a second engine (ADR-0039; shipped
+  0.98.0)**: one bridge, one session engine, TWO protocol faces routed per
+  connection by the SDK's protocol router (`buildProtocolRouter`, index.ts —
+  a connection's face is fixed by its `initialize`; the bundled TUI and
+  external editors stay on V1, the product clients speak V2). Every shared
+  handler keeps its V1-shaped signature: a V2 connection is wrapped in a
+  `ClientHandle` (remote/client-handle.ts) whose `notify`/`request` project
+  through `v2/project.ts` (update kinds mapped one by one; turn-state
+  notifications DROPPED — V2 reads `state_update` snapshots from the v2
+  state store, whose phase is DERIVED from engine facts at emit time, never
+  counted at the emit points). Invariants that will bite anyone "simplifying"
+  either side:
+  - **`turn.face` gating**: `runEventTurn` settles V2 turns through
+    `noteV2TurnEnd` on EVERY terminal — early cancel exits included
+    (`cancelledResult`, session.ts ~4937). A `cancelledResult` call must
+    STAY a wrapper function that records then returns `turnResult(...)`:
+    an earlier shape returned `turnResult(...)` directly from inside
+    `cancelledResult`, and under **bun/JSC** that not-quite-tail-call
+    self-recursed without growing the stack and wedged the whole bridge
+    (`_zcode/ping` dead after a mid-stream cancel) — node/V8 never
+    reproduced it. The cancel-repro probe
+    (`.zcode/scratch/v2-probes/cancel-repro.mjs`) is the reproducer; run
+    it under `REPRO_BUN=<bun>` when touching any cancel/terminal path.
+  - **V2 answers `session/prompt` at INSERTION, not at turn end**: the
+    request resolves with the message id (`_meta.zcode.delivery`), the turn
+    itself reports through `state_update` snapshots. Probes and clients
+    must not await the response as "turn finished" (cancel-repro sends the
+    prompt without awaiting for exactly this reason).
+  - **v4 `sendText` CANNOT be a draft session's first input** (probe P5
+    delivery finding 2): a legacy-created session is a deferred draft
+    until its first input and the v4 ledger write fails "FOREIGN KEY
+    constraint failed" — after which the session stays broken for later
+    `sendText`. The V2 face therefore keeps the legacy `session/send` path
+    for an idle session with an EMPTY queue and uses v4 `sendText` only
+    while a turn runs or the queue is non-empty. Legacy `session/send`
+    during a backend follow-up turn parks as steer (never for V2
+    follow-ups); a mid-turn probe send during a REGULAR turn fails -32010.
+  - **v4 CAS commands need the conversation watermark, and auto-drain is
+    ONLY re-evaluated from v4 command handlers upstream** (probe journal
+    `.zcode/scratch/acp-v2-probes-2026-11-29.md`): the tracker (v2/queue.ts)
+    merges the topic's snapshot + `state.updated` patches per session —
+    `revision`/`logEpoch` are the CAS watermark, and `queueCommand` waits
+    for the first snapshot before ANY queue command (upstream rejects a
+    bare command with `proto.invalidPayload`). After a turn NOT started by
+    a v4 command ends with a non-empty auto-drain queue, the bridge must
+    nudge (`setAutoDrain`, CAS, idle-only, debounced) or the queued item
+    sticks forever. While a turn runs the revision moves constantly →
+    `status: "stale"` is routine; retry with a refreshed watermark
+    (bounded, `sendV4Command`). A queue-command RESPONSE carries whatever
+    the tracker holds when the ACK returns: usually the pre-command view,
+    but the v4 frame can beat the RPC reply and the response then already
+    holds the new state (both orders observed live, 2026-11-30). Clients
+    apply responses and `_zcode/queue_changed` pushes alike, idempotently
+    (the React App dedupes through `sameQueueView`), and read the push as
+    the truth — a frame ingested before the ACK is in the response, one
+    ingested after it pushes after the response. Do not make the response
+    wait for a frame; and if a deleted queue item ever reappears on a
+    client, suspect a stale response landing after a newer push — none
+    was observed.
+  - **Child sessions speak ONLY v4** (probe P1): `session/subscribe` /
+    `session/messages` on a subagent child answer "runtime is not ready"
+    (no protocol record upstream); the child transcript mirror
+    (v2/child-mirror.ts) rides the child's OWN v4 conversation topic.
+    Side chats (selection chat) are the mirror opposite: legacy methods
+    work, the restricted v4 command set rejects CAS commands with
+    `guard.selectionSideChatRestrictedCommand`.
+  - **The archive bit is bridge-owned state, not upstream's**:
+    `src/archive-store.ts` (durable, temp+rename) is honored by the V2
+    `session/list` filter, the hub heartbeat and the `/sessions` rows; ANY
+    bridge can flip it (remote/session-archive-endpoint.ts) because the
+    bridge that lists a project is seldom the one holding the conversation.
 - **ZCode backend version drift**: the backend may change event payloads between
   releases. When diff display or event handling breaks, check the raw backend
   event with `ZCODE_ACP_DEBUG=1` before changing translator code.
@@ -1419,7 +1514,7 @@ suppressed` warn — treat that line as "the id bridge failed again". Do not
   (`applyModelRequestAuth` merges it into the provider config the signing
   fetch reads). Parser parity (`cBr`): THREE dot-separated parts that decode
   as base64url JSON with header `{alg:"HS256", typ:"JWT",
-  sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
+sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   (the project-access token; handshake field `accessToken`), OR exactly one
   dot splitting a non-empty `id.secret` console key (handshake field
   `apiKey`); a malformed 3-part string does NOT fall through to the
