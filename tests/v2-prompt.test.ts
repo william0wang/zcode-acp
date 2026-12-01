@@ -22,6 +22,7 @@ import {
   conversationOf,
   hasQueuedInput,
   ingestV4Frame,
+  isV4ForegroundActive,
   resetV4TrackerForTests,
   revisionSource,
 } from "../src/v2/queue.js";
@@ -466,9 +467,9 @@ describe("v2 backend-owned turns", () => {
     await vi.waitFor(() =>
       expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(true),
     );
-    // The adopted loop replays the start from the log; its listener must be
-    // registered before the rest of the turn streams.
-    await vi.waitFor(() => expect(fake.listenerCount()).toBe(2));
+    // BackgroundTaskListener + SessionTitleListener (2) plus the synchronously
+    // attached orphan EventStreamListener (3) before the rest of the turn streams.
+    await vi.waitFor(() => expect(fake.listenerCount()).toBe(3));
     fake.push([
       fake.ev("model.streaming", "N1", {
         kind: "text_delta",
@@ -519,7 +520,7 @@ describe("v2 backend-owned turns", () => {
     });
 
     fake.push([fake.ev("turn.started", "N1", { inputSource: "background_task" })]);
-    await vi.waitFor(() => expect(fake.listenerCount()).toBe(2));
+    await vi.waitFor(() => expect(fake.listenerCount()).toBe(3));
     fake.push([
       fake.ev("model.streaming", "N1", {
         kind: "text_delta",
@@ -547,6 +548,176 @@ describe("v2 backend-owned turns", () => {
     expect(meta.turnMs).toBeTypeOf("number");
     expect(meta.turnMs).not.toBe(4414);
     expect(meta.llmMs).not.toBe(4072);
+  });
+
+  it("adopts a live backend-owned turn synchronously without a blocking session/subscribe RPC", async () => {
+    const fake = fakeBackend();
+    const origReq = fake.backend.request.bind(fake.backend);
+    let subscribeAfterAttach = 0;
+    let blockSubscribe = false;
+    fake.backend.request = (async (id, method, params, timeoutMs) => {
+      if (method === "session/subscribe" && blockSubscribe) {
+        subscribeAfterAttach++;
+        return { error: { code: -32000, message: "timeout" } };
+      }
+      return origReq(id, method, params, timeoutMs);
+    }) as typeof fake.backend.request;
+
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+    blockSubscribe = true;
+
+    // A rewind/queued turn starts while session/subscribe would time out on a
+    // saturated large session — the live listener already rides the active stream.
+    fake.push([fake.ev("turn.started", "R1", {})]);
+    // Listener is registered synchronously on the same backend, so immediate
+    // streaming events land without waiting on any subscribe round trip.
+    fake.push([
+      fake.ev("model.streaming", "R1", {
+        kind: "text_delta",
+        delta: "rewound reply",
+        assistantMessageId: "m_r1",
+      }),
+      fake.ev("turn.completed", "R1", { resultType: "success" }),
+    ]);
+
+    await vi.waitFor(() =>
+      expect(
+        client
+          .sessionUpdates(SESSION)
+          .some((p) => p.update.sessionUpdate === "agent_message_chunk"),
+      ).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    expect(subscribeAfterAttach).toBe(0);
+    expect(
+      client
+        .sessionUpdates(SESSION)
+        .filter((p) => p.update.sessionUpdate === "state_update")
+        .at(-1)?.update,
+    ).toMatchObject({ state: "idle", stopReason: "end_turn" });
+  });
+
+  it("keeps the session busy and skips queue drain nudge when adoption fails before turn end", async () => {
+    const fake = fakeBackend({
+      v4: (type) => ({ result: { status: "accepted", type } }),
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+    // Seed a queued auto-drain item in v4 state: a failed adopt must NOT nudge
+    // it while the backend turn is still running.
+    ingestV4Frame({
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: {
+          kind: "snapshot",
+          revision: 5,
+          snapshot: {
+            logEpoch: "ep1",
+            queue: { items: [{ id: "q1", text: "queued" }], autoDrain: true },
+          },
+        },
+      },
+    });
+    // Force the fallback adopt path to fail before entering runEventTurn.
+    const origReq = fake.backend.request.bind(fake.backend);
+    fake.backend.request = (async (id, method, params, timeoutMs) => {
+      if (method === "session/subscribe") {
+        return { error: { code: -32000, message: "timeout" } };
+      }
+      return origReq(id, method, params, timeoutMs);
+    }) as typeof fake.backend.request;
+    server.backend = null;
+    server.ensureBackend = async () => fake.backend;
+
+    const btl = server.backgroundListeners.get(ZSID)!;
+    btl.handleEvent(fake.ev("turn.started", "F1", {}));
+
+    await vi.waitFor(() => expect(server.foreignActiveTurns.get(ZSID)).toBe("F1"));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(
+      client
+        .sessionUpdates(SESSION)
+        .filter((p) => p.update.sessionUpdate === "state_update")
+        .some((p) => p.update.state === "idle"),
+    ).toBe(false);
+    expect(fake.v4Commands.some((c) => c.type === "setAutoDrain")).toBe(false);
+  });
+
+  it("routes a V2 prompt through v4 sendText instead of legacy session/send while v4 control reports running", async () => {
+    const fake = fakeBackend({
+      v4: (type, _payload, env) =>
+        type === "sendText"
+          ? {
+              result: {
+                commandId: env.commandId,
+                status: "accepted",
+                result: { type: "inputAccepted", delivery: "queue", inputId: "in_live" },
+              },
+            }
+          : { result: { status: "accepted" } },
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    ingestV4Frame({
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: {
+          kind: "snapshot",
+          revision: 9,
+          snapshot: {
+            logEpoch: "ep1",
+            control: { phase: "running", canStop: true, stopState: "stoppable" },
+            inputRouting: { mode: "enqueue" },
+          },
+        },
+      },
+    });
+
+    const resp = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "follow up" }],
+    });
+    expect(resp.result).toMatchObject({
+      _meta: { zcode: { delivery: "queued", queueItemId: "queue_in_live" } },
+    });
+    expect(fake.calls).not.toContain("session/send");
+    expect(fake.v4Commands.some((c) => c.type === "sendText")).toBe(true);
+
+    // Backend respawn drops the dead backend's stale v4 control state.
+    server.resetBackendGeneration();
+    expect(isV4ForegroundActive(ZSID)).toBe(false);
+  });
+
+  it("settles idle with stopReason error when an adopted turn ends with turn.failed (never wedges running)", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+
+    fake.push([fake.ev("turn.started", "E1", {})]);
+    fake.push([
+      fake.ev("turn.failed", "E1", {
+        error: { message: "provider exploded", code: "500" },
+      }),
+    ]);
+
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    expect(server.foreignActiveTurns.has(ZSID)).toBe(false);
+    const lastState = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "state_update")
+      .at(-1)?.update;
+    expect(lastState).toMatchObject({
+      state: "idle",
+      stopReason: "error",
+    });
   });
 });
 

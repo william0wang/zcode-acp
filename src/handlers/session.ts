@@ -1939,7 +1939,7 @@ export async function resumeSession(
   // above); without this, a loaded session has no readable root.
   server.sessionCwds.set(acpSid, cwd);
   log(`session/resume -> ${zcodeSid}`);
-  await server.ensureBackgroundListener(zcodeSid);
+  await server.ensureBackgroundListener(zcodeSid, { subscribe: true });
   await adoptStoredTitle(server, acpSid, zcodeSid);
   // Martty's /resume rides session/resume (no history by ACP design) and only
   // folds updates addressed to a session id it has already adopted — i.e.
@@ -2122,7 +2122,7 @@ export async function resumeIntoSession(
     const finalCwd = backendWs && !server.serveMode ? backendWs : cwd;
     server.sessionCwds.set(acpSid, finalCwd);
     recordMaterializedSession(acpSid, zcodeTarget, finalCwd);
-    await server.ensureBackgroundListener(zcodeTarget);
+    await server.ensureBackgroundListener(zcodeTarget, { subscribe: true });
     await adoptStoredTitle(server, acpSid, zcodeTarget);
   } catch (e) {
     warn(`/resume: adopting ${zcodeTarget} failed (${e instanceof Error ? e.message : String(e)})`);
@@ -2370,7 +2370,7 @@ export async function loadSession(
   // Same as resumeSession: backend-authoritative session root for file access.
   server.sessionCwds.set(acpSid, cwd);
   log(`session/load → ${zcodeSid}`);
-  await server.ensureBackgroundListener(zcodeSid);
+  await server.ensureBackgroundListener(zcodeSid, { subscribe: true });
   await adoptStoredTitle(server, acpSid, zcodeSid);
 
   // Goal-loop restart recovery (ADR-0022 §6): surface a recovery hint at most
@@ -2717,6 +2717,7 @@ export async function runOneTurn(
       differ.markSeen(await fetchMessagesSinceAnchor(server, zcodeSid, differ.historyAnchor));
       snapshot = await listener.subscribe(() => server.nextId());
     }
+    server.markSessionSubscribed?.(backend, zcodeSid);
     // A successful subscribe proves the resident runtime is live — refresh
     // the verification so concurrent/later entry points skip a reload.
     residentBackend = backend;
@@ -2868,7 +2869,11 @@ export async function runOneTurn(
           return {
             stopReason: "end_turn",
             _meta: {
-              zcode: { delivery: outcome.kind, commandId: outcome.commandId },
+              zcode: {
+                delivery: outcome.kind,
+                commandId: outcome.commandId,
+                ...(outcome.kind === "queued" ? { queueItemId: outcome.queueItemId } : {}),
+              },
             },
           };
         }
@@ -3828,8 +3833,44 @@ export function cancelSessionTurns(
     } catch (e) {
       log(`goal-loop pause request failed: ${e instanceof Error ? e.message : String(e)}`);
     }
+    // A backend-owned turn (rewind replacement, background notification, a
+    // failed orphan adopt, or a turn whose start was never observed) has no
+    // pendingTurns entry, yet is still running upstream. Still send the stop
+    // pair unless detached auto-compact owns the session's prompt lock (ESC
+    // during detached compaction must not kill compaction).
+    const foreignOrNotify =
+      server.foreignActiveTurns?.has(zcodeSid) === true ||
+      server.notifyTurnActiveSince?.has(zcodeSid) === true ||
+      server.backgroundListeners?.get(zcodeSid)?.hasActiveRewindClaim() === true;
+    const compactRunning = server.autoCompactInFlight?.has(zcodeSid) === true;
+    if (!compactRunning) {
+      void stopBackendTurn(server, zcodeSid, { zcodeSid, cancelled: true, sendAccepted: true });
+      server.lastCancelledAt?.set(zcodeSid, Date.now());
+    }
+    if (foreignOrNotify) {
+      server.foreignActiveTurns?.delete(zcodeSid);
+      server.notifyTurnActiveSince?.delete(zcodeSid);
+      server.backgroundListeners?.get(zcodeSid)?.clearRewindAndNotifyState();
+      const acpSid = server.acpSidByZcodeSid?.get(zcodeSid);
+      if (acpSid && !compactRunning) {
+        void emitSessionTurnState(server, acpSid, false).catch(() => undefined);
+      }
+    }
   }
   return matched;
+}
+
+/**
+ * Awaitable stop pair for an unowned backend turn (remote force-close): ensures
+ * `session/stop` + `v4/command stop` are written to the backend pipe BEFORE
+ * `session/close` evicts the resident runtime.
+ */
+export async function stopUnownedBackendTurn(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+): Promise<void> {
+  await stopBackendTurn(server, zcodeSid, { zcodeSid, cancelled: true, sendAccepted: true });
+  server.lastCancelledAt?.set(zcodeSid, Date.now());
 }
 
 /**

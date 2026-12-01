@@ -14,9 +14,10 @@ import { editUserMessage, retryTurn } from "../src/handlers/rewind.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import type { ZcodeBackend } from "../src/backend/client.js";
 
-/** Recorded v4/conversation/rowsRange + v4/command frames (the wire under test). */
+/** Recorded v4/conversation/rowsRange + v4/command + session/subscribe frames. */
 const rowsCalls: Array<Record<string, unknown>> = [];
 const commands: Array<Record<string, unknown>> = [];
+const subscribeCalls: Array<Record<string, unknown>> = [];
 
 /** Per-test script: rowsRange answers, then a per-command ack queue. */
 let rowsResults: Array<Record<string, unknown> | { error: { message: string } }>;
@@ -90,6 +91,9 @@ function fakeBackend(): ZcodeBackend {
           const ack = acks.shift() ?? { status: "accepted" };
           return { result: ack };
         }
+        case "session/subscribe":
+          subscribeCalls.push(params!);
+          return { result: { eventSeq: 0 } };
         case "session/messages":
           return { result: { messages: storedMessages } };
         default:
@@ -106,6 +110,7 @@ function fakeBackend(): ZcodeBackend {
 function setup(): ZcodeAcpServer {
   rowsCalls.length = 0;
   commands.length = 0;
+  subscribeCalls.length = 0;
   turnStates.length = 0;
   updates.length = 0;
   rowsResults = [{ rows: ROWS, atRevision: 11, atLogEpoch: "epoch-1", hasMore: false, atSeq: 4 }];
@@ -445,5 +450,26 @@ describe("claimed replacement turn (BackgroundTaskListener integration)", () => 
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("subscribes the backend event stream before rewind on a fresh session, and re-subscribes after unload", async () => {
+    const server = setup();
+    await editUserMessage(server, { sessionId: "sess_rw", messageId: "msg_u1", newText: "x" });
+    expect(subscribeCalls).toHaveLength(1);
+    expect(subscribeCalls[0]).toMatchObject({
+      sessionId: "zs_rw",
+      deliveryKind: "desktop-continuous",
+      includeSnapshot: false,
+    });
+
+    // Idempotent on the same live backend runtime.
+    await server.ensureBackgroundListener("zs_rw", { subscribe: true });
+    expect(subscribeCalls).toHaveLength(1);
+
+    // A runtime eviction/unload drops the backend's subscription flag, so the
+    // next attach/rewind must re-subscribe.
+    server.applyLifecycleSnapshot({ sessionId: "zs_rw", state: "unloaded" });
+    await server.ensureBackgroundListener("zs_rw", { subscribe: true });
+    expect(subscribeCalls).toHaveLength(2);
   });
 });

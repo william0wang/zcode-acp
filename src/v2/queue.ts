@@ -195,6 +195,13 @@ export async function ensureV4Conversation(
   const backend = await server.ensureBackend();
   const existing = subscriptions.get(zcodeSid);
   if (existing && existing.backend === backend) return;
+  if (existing && existing.backend !== backend) {
+    // Previous backend generation died — drop stale control/queue snapshots
+    // before re-subscribing so idle prompts never read a dead backend's phase.
+    states.delete(zcodeSid);
+    subscriptions.delete(zcodeSid);
+    nudgeAt.delete(zcodeSid);
+  }
   if (subscribing.has(zcodeSid)) return;
   subscribing.add(zcodeSid);
   try {
@@ -256,14 +263,36 @@ export function hasQueuedInput(zcodeSid: string): boolean {
   return !!queue && Array.isArray(queue.items) && queue.items.length > 0;
 }
 
+/** True when the v4 conversation snapshot reports active foreground work. */
+export function isV4ForegroundActive(zcodeSid: string): boolean {
+  const phase = states.get(zcodeSid)?.control?.phase;
+  return phase === "running" || phase === "prewarming";
+}
+
+/**
+ * Drop cached v4 conversation state when a backend respawns (omit `zcodeSid`)
+ * or a session runtime is unloaded/closed (pass `zcodeSid`). Prevents stale
+ * `control.phase: "running"` from surviving a respawn or HTTP close.
+ */
+export function clearV4ConversationState(zcodeSid?: string): void {
+  if (zcodeSid === undefined) {
+    states.clear();
+    subscriptions.clear();
+    subscribing.clear();
+    fragments.clear();
+    nudgeAt.clear();
+    return;
+  }
+  states.delete(zcodeSid);
+  subscriptions.delete(zcodeSid);
+  subscribing.delete(zcodeSid);
+  nudgeAt.delete(zcodeSid);
+}
+
 /** Test seam: drop all tracker state. */
 export function resetV4TrackerForTests(): void {
-  states.clear();
-  subscriptions.clear();
-  subscribing.clear();
+  clearV4ConversationState();
   frameConsumers.clear();
-  fragments.clear();
-  nudgeAt.clear();
 }
 
 /**
@@ -279,7 +308,8 @@ export async function nudgeV4QueueDrain(server: ZcodeAcpServer, zcodeSid: string
     [...server.pendingTurns.values()].some(
       (t) => t.zcodeSid === zcodeSid && !(t.face === "v2" && t.holding),
     ) ||
-    server.foreignActiveTurns.has(zcodeSid)
+    server.foreignActiveTurns.has(zcodeSid) ||
+    isV4ForegroundActive(zcodeSid)
   ) {
     return;
   }

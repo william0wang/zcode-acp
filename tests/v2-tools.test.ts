@@ -463,6 +463,58 @@ describe("v2 draft completion", () => {
     );
   });
 
+  it("keeps ONE prediction in flight per session: a superseded draft never reaches the backend", async () => {
+    const { client, backend } = await setup();
+    // A slow backend: every prediction settles only when the test says so.
+    const inFlight: Array<{ params: Record<string, unknown>; settle: () => void }> = [];
+    let live = 0;
+    let maxLive = 0;
+    const request = backend.request.bind(backend);
+    backend.request = (async (id: number, method: string, params: Record<string, unknown> = {}) => {
+      if (method !== "v4/conversation/inputPrediction") return request(id, method, params);
+      live++;
+      maxLive = Math.max(maxLive, live);
+      return new Promise((resolve) => {
+        inFlight.push({
+          params,
+          settle: () => {
+            live--;
+            resolve({ result: { decision: "hide", candidates: [], requestId: params.requestId } });
+          },
+        });
+      });
+    }) as typeof backend.request;
+    // The app asks after every typing pause and does not wait for the previous ask.
+    for (const [i, draft] of ["r", "ru", "run"].entries()) {
+      void client.send({
+        jsonrpc: "2.0",
+        id: 100 + i,
+        method: "_zcode/input_prediction",
+        params: { sessionId: SESSION, draft, requestId: String(i) },
+      });
+    }
+    await vi.waitFor(() => expect(inFlight.length).toBeGreaterThanOrEqual(1));
+    // Every chance for the two later asks to reach the backend.
+    await new Promise((r) => setTimeout(r, 50));
+    expect(inFlight.map((c) => c.params.draft)).toEqual(["r"]);
+    expect(maxLive).toBe(1);
+
+    // The first settles: the drafts that arrived meanwhile collapsed into the
+    // newest one, and still only one is in flight.
+    inFlight[0]!.settle();
+    await vi.waitFor(() => expect(inFlight.length).toBe(2));
+    expect(inFlight[1]!.params.draft).toBe("run");
+    inFlight[1]!.settle();
+    const answers = () => client.received.filter((m) => [100, 101, 102].includes(m.id as number));
+    await vi.waitFor(() => expect(answers()).toHaveLength(3));
+    expect(maxLive).toBe(1);
+    // The newest ask got the backend's own answer.
+    expect(answers().find((m) => m.id === 102)?.result).toMatchObject({
+      decision: "hide",
+      requestId: "2",
+    });
+  });
+
   it("offers next-input suggestions to a holder that asked for them once the session is idle", async () => {
     const { server, client } = await setup(
       {

@@ -22,7 +22,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import process from "node:process";
 
-import { cancelSessionTurns } from "../handlers/session.js";
+import { cancelSessionTurns, stopUnownedBackendTurn } from "../handlers/session.js";
+import { clearV4ConversationState } from "../v2/queue.js";
 import { recordClosedSessionIds } from "../closed-sessions.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log } from "../utils.js";
@@ -225,6 +226,9 @@ export async function retireSession(
   const running =
     zcodeSid !== undefined &&
     [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid);
+  const foreignRunning =
+    zcodeSid !== undefined &&
+    (server.foreignActiveTurns.has(zcodeSid) || server.notifyTurnActiveSince.has(zcodeSid));
   if (running && !opts.force) return { error: "running" };
   if (running && zcodeSid !== undefined) {
     // Force close (ADR-0006 amendment): ESC semantics without a client
@@ -237,6 +241,19 @@ export async function retireSession(
     const deadline = Date.now() + forceSettleMs;
     while (Date.now() < deadline) {
       if (![...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid)) break;
+      await sleep(50);
+    }
+  } else if (opts.force && foreignRunning && zcodeSid !== undefined) {
+    // Unowned backend turn (rewind/notification/orphan): await the stop pair so
+    // session/stop + v4 stop land on stdin BEFORE session/close evicts the
+    // runtime, then give the terminal event a brief settle window.
+    await stopUnownedBackendTurn(server, zcodeSid);
+    log(`remote: force close stopping foreign turn(s) for ${zcodeSid}`);
+    const deadline = Date.now() + Math.min(forceSettleMs, 500);
+    while (Date.now() < deadline) {
+      if (!server.foreignActiveTurns.has(zcodeSid) && !server.notifyTurnActiveSince.has(zcodeSid)) {
+        break;
+      }
       await sleep(50);
     }
   }
@@ -267,7 +284,12 @@ export async function retireSession(
   // The runtime eviction below kills any in-flight FOREIGN turn (background
   // wake / subagent_message) with no terminal event arriving — drop the
   // tracking entry or the retired conversation would keep reporting running.
-  if (zcodeSid) server.foreignActiveTurns.delete(zcodeSid);
+  if (zcodeSid) {
+    server.foreignActiveTurns.delete(zcodeSid);
+    server.notifyTurnActiveSince.delete(zcodeSid);
+    server.invalidateSessionSubscription?.(zcodeSid);
+    clearV4ConversationState(zcodeSid);
+  }
   if (zcodeSid && server.backend && !server.backend.isDead) {
     try {
       server.backend.send("session/close", { sessionId: zcodeSid });

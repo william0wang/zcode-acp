@@ -38,6 +38,7 @@ const {
   armAskWatchdog,
   clearAskWatchdog,
   noteUserActivity,
+  pushAskNotice,
   pushIfOffline,
   pushInteractionIfOffline,
   pushSettled,
@@ -46,6 +47,7 @@ const {
   sendTestPush,
   setPushSenderForTests,
 } = await import("../src/push/push.js");
+const { BackgroundTaskListener } = await import("../src/handlers/background-tasks.js");
 const { ZcodeAcpServer } = await import("../src/server.js");
 
 // pushSourceLabel on a bare server falls back to basename(process.cwd()).
@@ -191,5 +193,82 @@ describe("sendTestPush (§7)", () => {
     const r = await sendTestPush("Hi");
     expect(r).toEqual({ ok: true, sent: 1 });
     expect(sent).toEqual(["[test] Hi"]);
+  });
+});
+
+describe("V2 WeCom push notifications (subagents, ask notices)", () => {
+  it("labels subagent completion with session title, subagent kind, and description", async () => {
+    h.cfg = { contentDetail: "full", notify: { task: true }, quietMs: 0 };
+    const server = new ZcodeAcpServer();
+    server.registerSession("acp_s1", "zs_s1");
+    server.sessionTitles.set("acp_s1", "研究 ACP v2");
+    server.notifyByZcodeSid = async () => true;
+    const btl = new BackgroundTaskListener(server, "zs_s1");
+
+    btl.handleEvent({
+      sessionId: "zs_s1",
+      seq: 1,
+      type: "session.updated",
+      payload: {
+        taskId: "sub_1",
+        taskKind: "subagent",
+        childSessionId: "child_1",
+        description: "Audit bridge diff",
+        status: "running",
+      },
+    } as never);
+    btl.handleEvent({
+      sessionId: "zs_s1",
+      seq: 2,
+      type: "session.updated",
+      payload: {
+        taskId: "sub_1",
+        taskKind: "subagent",
+        childSessionId: "child_1",
+        description: "Audit bridge diff",
+        status: "completed",
+      },
+    } as never);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toBe(
+      `[${PROJ} / 研究 ACP v2] subagent completed\nAudit bridge diff · completed`,
+    );
+
+    btl.handleEvent({
+      sessionId: "zs_s1",
+      seq: 3,
+      type: "session.updated",
+      payload: {
+        taskId: "sub_2",
+        taskKind: "subagent",
+        childSessionId: "child_2",
+        description: "Slow review",
+        status: "timed_out",
+      },
+    } as never);
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toBe(`[${PROJ} / 研究 ACP v2] subagent timed_out\nSlow review · timed_out`);
+  });
+
+  it("gates pushAskNotice on push.notify.ask regardless of connected clients", () => {
+    h.cfg = { contentDetail: "full", notify: { ask: false } };
+    pushAskNotice({
+      kind: "permission",
+      label: `${PROJ} / s1`,
+      title: "MCP authorization required",
+      body: 'Authorize "github" in browser',
+    });
+    expect(sent).toEqual([]);
+
+    h.cfg = { contentDetail: "full", notify: { ask: true } };
+    pushAskNotice({
+      kind: "permission",
+      label: `${PROJ} / s1`,
+      title: "MCP authorization required",
+      body: 'Authorize "github" in browser',
+    });
+    expect(sent).toEqual([
+      `[${PROJ} / s1] MCP authorization required\nAuthorize "github" in browser`,
+    ]);
   });
 });

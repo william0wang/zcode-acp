@@ -395,6 +395,25 @@ export class BackgroundTaskListener implements EventListener {
     }
   }
 
+  /** True while a rewind command's replacement-turn claim is still open. */
+  hasActiveRewindClaim(): boolean {
+    return this.rewindClaimAt !== null;
+  }
+
+  /** Clear rewind-claim and notification-turn forwarding state after an
+   * explicit user cancel on a session with no pendingTurns entry. */
+  clearRewindAndNotifyState(): void {
+    this.rewindClaimAt = null;
+    this.rewindClaimToken = null;
+    if (this.rewindClaimTimer) {
+      clearTimeout(this.rewindClaimTimer);
+      this.rewindClaimTimer = null;
+    }
+    this.activeNotifyTurnId = null;
+    this.windowTurnId = null;
+    this.firstMessageId = null;
+  }
+
   /**
    * True while at least one subagent background task is still running: the
    * held-prompt turn loop keeps `session/prompt` open for exactly this work
@@ -627,7 +646,16 @@ export class BackgroundTaskListener implements EventListener {
         // Foreign-turn running state (upstream taskActivityTracker parity):
         // a turn.started from ANY source — background_task wake, subagent_message,
         // control-only — marks the session running for every consumer that has
-        // no turn loop of its own to derive it from.
+        // no turn loop of its own to derive it from. Skip detached compaction's
+        // internal turn: compaction already owns busy state via
+        // `autoCompactInFlight`, and recording it in `foreignActiveTurns` would
+        // bypass the cancel guard and let ESC kill compaction.
+        if (
+          inputSource !== "background_task" &&
+          this.server.autoCompactInFlight?.has(this.zcodeSid)
+        ) {
+          return;
+        }
         this.trackForeignTurn(turnId, true);
         return;
       }
@@ -1031,11 +1059,27 @@ export class BackgroundTaskListener implements EventListener {
   ): void {
     if (task.terminalPushed || p.taskKind === "workflow") return;
     task.terminalPushed = true;
+    const acpSid = this.server.acpSidByZcodeSid?.get(this.zcodeSid);
+    const label = pushSourceLabel(this.server, acpSid);
+    const desc = task.description.trim();
+    const rawDetail = p.status && p.status !== "running" ? p.status : acpStatus;
+    if (isSubagentTask(task)) {
+      const title =
+        acpStatus === "completed"
+          ? "subagent completed"
+          : rawDetail !== "failed"
+            ? `subagent ${rawDetail}`
+            : "subagent failed";
+      const body = desc ? `${desc} · ${rawDetail}` : rawDetail;
+      pushSettled(this.server, { kind: "task", label, title, body });
+      return;
+    }
+    const statusLine = exitCode !== undefined ? `exit ${exitCode} · ${acpStatus}` : rawDetail;
     pushSettled(this.server, {
       kind: "task",
-      label: pushSourceLabel(this.server),
-      title: "background task done",
-      body: exitCode !== undefined ? `exit ${exitCode} · ${acpStatus}` : acpStatus,
+      label,
+      title: acpStatus === "completed" ? "background task done" : "background task failed",
+      body: desc ? `${desc} · ${statusLine}` : statusLine,
     });
   }
 

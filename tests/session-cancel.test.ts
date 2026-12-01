@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 import type { EventStreamListener, TurnMonitor } from "../src/backend/listener.js";
+import { BackgroundTaskListener } from "../src/handlers/background-tasks.js";
 import type { ProjectionDiffer } from "../src/translators/projection-differ.js";
 import { cancel, runEventTurn } from "../src/handlers/session.js";
 import type { PendingTurn, ZcodeAcpServer } from "../src/server.js";
@@ -101,6 +102,52 @@ describe("session/cancel handler", () => {
     await cancel(server, { sessionId: "acp_ghost" } as acp.CancelNotification);
 
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it("still fires session/stop + v4 stop when a backend turn runs outside pendingTurns, and settles foreign state", async () => {
+    const turnStates: boolean[] = [];
+    const { server, sent } = makeServer([], (sid) => (sid === "acp_a" ? "sess_z" : undefined));
+    server.foreignActiveTurns = new Map([["sess_z", "turn_bg"]]);
+    server.notifyTurnActiveSince = new Map([["sess_z", Date.now()]]);
+    server.acpSidByZcodeSid = new Map([["sess_z", "acp_a"]]);
+    server.sessionAliases = (sid: string) => [sid];
+    (server as unknown as { clients: unknown }).clients = {
+      broadcast: () => ({
+        notify: async (method: string, params: { running?: boolean }) => {
+          if (method === "$/zcode/turnState" && typeof params.running === "boolean") {
+            turnStates.push(params.running);
+          }
+        },
+      }),
+    };
+
+    await cancel(server, { sessionId: "acp_a" } as acp.CancelNotification);
+    await flushAsync();
+
+    expect(sent.map((s) => s.method)).toEqual(["session/stop", "v4/command"]);
+    expect(sent[1]?.params).toMatchObject({ sessionId: "sess_z", type: "stop" });
+    expect(server.foreignActiveTurns.has("sess_z")).toBe(false);
+    expect(server.notifyTurnActiveSince.has("sess_z")).toBe(false);
+    expect(server.lastCancelledAt.get("sess_z")).toBeGreaterThan(0);
+    expect(turnStates).toEqual([false]);
+  });
+
+  it("does not stop a detached auto-compact when cancelling with no pending or foreign turn", async () => {
+    const { server, sent } = makeServer([], (sid) => (sid === "acp_a" ? "sess_z" : undefined));
+    server.autoCompactInFlight.add("sess_z");
+    server.foreignActiveTurns = new Map();
+    server.acpSidByZcodeSid = new Map([["sess_z", "acp_a"]]);
+
+    // Compaction's own internal turn emits turn.started on the subscribed stream;
+    // it must NOT populate foreignActiveTurns or bypass the compact cancel guard.
+    const btl = new BackgroundTaskListener(server, "sess_z");
+    btl.handleEvent({ type: "turn.started", turnId: "turn_compact", payload: {} } as never);
+    expect(server.foreignActiveTurns.has("sess_z")).toBe(false);
+
+    await cancel(server, { sessionId: "acp_a" } as acp.CancelNotification);
+    await flushAsync();
+
+    expect(sent).toEqual([]);
   });
 });
 
