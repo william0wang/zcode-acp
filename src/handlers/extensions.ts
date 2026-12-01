@@ -22,7 +22,7 @@
  * notify already fans out to every connection.
  */
 
-import type * as acp from "@agentclientprotocol/sdk/unstable";
+import * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { emitInitialUsage, readContextUsed } from "../config/model-cache.js";
 import { applyModelSwitch, lastSwitchedModelValue } from "../config/runtime-model.js";
@@ -37,7 +37,12 @@ import { log, warn } from "../utils.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { emitSessionTurnState } from "./io.js";
 import { beginV2Compaction } from "../v2/state.js";
-import { cacheModelAvailability, ensureRealSession } from "./session.js";
+import {
+  adoptForkedSessionScope,
+  cacheModelAvailability,
+  ensureRealSession,
+  forkedSessionResponse,
+} from "./session.js";
 
 /** Build the zcode `target` object from ACP params (checkpoint or latest). */
 function buildCheckpointTarget(params: ExtensionParams): unknown {
@@ -64,7 +69,15 @@ interface ExtensionParams {
 
 type Result = Record<string, unknown>;
 
-/** session/fork → zcode session/fork: branch a new session from a checkpoint. */
+/**
+ * session/fork: branch a new session from a checkpoint.
+ *
+ * Shared core used by V1 `session/fork` (`forkV1`), V2 `session/fork`
+ * (`forkV2`), and the `/fork` slash command. Registers the new session, marks
+ * it live in the current backend, adopts the source session's scope
+ * (`sessionCwds`, `sessionMcpServers`), and returns the backend's raw result
+ * (`forkedSessionId`, `snapshot`, etc.) without building ACP response options.
+ */
 export async function fork(server: ZcodeAcpServer, params: ExtensionParams): Promise<Result> {
   const zcodeSid = await resolveSidOrThrow(server, params);
   const backend = await server.ensureBackend();
@@ -77,7 +90,7 @@ export async function fork(server: ZcodeAcpServer, params: ExtensionParams): Pro
   if (resp.error) throw new Error(`fork failed: ${resp.error.message}`);
   // 3.3.0 returns `forkedSessionId` (not `sessionId`) for the new session id.
   // Register it so subsequent ACP calls targeting the fork can resolve the sid.
-  const result = (resp.result ?? {}) as { forkedSessionId?: string };
+  const result = (resp.result ?? {}) as { forkedSessionId?: string; snapshot?: unknown } & Result;
   if (result.forkedSessionId) {
     // The fork response carries a full session snapshot (the backend's fork
     // handler builds one without options) — mine it for the model-availability
@@ -86,19 +99,40 @@ export async function fork(server: ZcodeAcpServer, params: ExtensionParams): Pro
     server.registerSession(result.forkedSessionId, result.forkedSessionId);
     // The fork is live in THIS backend already (session/fork created it) —
     // mark it loaded or a first-use ensureRealSession treats it as evicted
-    // and reloads without the client MCP servers. The source session's
-    // remembered set is inherited so every later reload re-sends it (#193).
+    // and reloads without the client MCP servers.
     server.markBackendLoaded(result.forkedSessionId);
     // The fork's store snapshot is complete at creation — seed the settle
     // watermark so replay paths skip the generation's first-read settle poll
     // (entry presence = observed-settled, see fetchMessagesForReplay).
     server.hydrationWatermark.set(result.forkedSessionId, 0);
-    const srcMcp = server.sessionMcpServers.get(params.sessionId);
-    if (srcMcp) server.sessionMcpServers.set(result.forkedSessionId, srcMcp);
+    adoptForkedSessionScope(
+      server,
+      params.sessionId,
+      result.forkedSessionId,
+      params.mcpServers,
+      result.snapshot,
+    );
     await server.ensureBackgroundListener(result.forkedSessionId);
   }
   log(`session/fork → ${result.forkedSessionId ?? "?"}`);
   return result;
+}
+
+/**
+ * V1 `session/fork` handler: wraps the shared `fork()` result in the ACP V1
+ * draft's `ForkSessionResponse` shape (`sessionId`, `modes`, `configOptions`,
+ * `_meta`). Kept separate from `fork()` so `forkV2()` and `/fork` do not pay
+ * for an extra `session/read` and V1 option assembly.
+ */
+export async function forkV1(
+  server: ZcodeAcpServer,
+  params: ExtensionParams,
+  cx?: acp.AgentContext,
+): Promise<acp.ForkSessionResponse> {
+  const result = await fork(server, params);
+  const forkedSid = typeof result.forkedSessionId === "string" ? result.forkedSessionId : undefined;
+  if (!forkedSid) throw new acp.RequestError(-32603, "fork returned no session");
+  return forkedSessionResponse(server, cx, forkedSid);
 }
 
 /** session/goal → zcode session/goal: read/set/replace/clear/pause/resume the goal. */

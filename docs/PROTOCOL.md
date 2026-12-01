@@ -732,9 +732,16 @@ plan decline.
 
 ### `session/fork`
 
-Fork a new session from a checkpoint.
+Fork a new session from a checkpoint. On the ACP V1 face, the method and the
+advertised `sessionCapabilities.fork` are the ACP draft's, so the response is in
+the draft's `ForkSessionResponse` shape: `sessionId` names the new session, with
+the `modes`, `configOptions` and `_meta` a resumed session gets. `modes` and
+`configOptions` are left out when the mode cannot be read. After responding, V1
+announces slash commands for the forked session via `available_commands_update`,
+matching `session/new`, `session/resume`, and `session/load`.
 
-**Request:**
+**Request** (`sessionId` is the only field the bridge requires; `cwd` is the
+draft's, `target` and `checkpointId` are the bridge's own):
 
 ```json
 {
@@ -742,8 +749,46 @@ Fork a new session from a checkpoint.
   "method": "session/fork",
   "params": {
     "sessionId": "sess_abc123",
+    "cwd": "/home/me/project",
     "target": { "kind": "latestCheckpoint" }
   }
+}
+```
+
+A fork continues the source conversation, so it keeps the source session's
+working directory and MCP servers. This is the rule `session/resume` already
+applies: the session root never comes from the client. `cwd` is accepted but
+not applied. A non-empty `mcpServers` is remembered for the fork and re-sent
+on its next load; an empty one keeps the source's servers. On V1, `cursorId`,
+`systemPrompt` and `configOptions` ride on capabilities the V1 face does not
+advertise and are ignored (the ACP V2 face handles `cursorId` separately).
+
+**Response** (abridged):
+
+```json
+{
+  "sessionId": "sess_def456",
+  "modes": {
+    "currentModeId": "build",
+    "availableModes": [
+      { "id": "plan", "name": "Plan" },
+      { "id": "build", "name": "Build" }
+    ]
+  },
+  "configOptions": [
+    {
+      "id": "mode",
+      "name": "Mode",
+      "category": "mode",
+      "type": "select",
+      "currentValue": "build",
+      "options": [
+        { "name": "plan", "value": "plan" },
+        { "name": "build", "value": "build" }
+      ]
+    }
+  ],
+  "_meta": { "zcode": {} }
 }
 ```
 
@@ -782,7 +827,10 @@ degrade to quote-to-composer.
 {
   "id": 9,
   "method": "session/retry_turn",
-  "params": { "sessionId": "sess_abc123", "messageId": "<_meta.zcode.mid of the assistant message>" }
+  "params": {
+    "sessionId": "sess_abc123",
+    "messageId": "<_meta.zcode.mid of the assistant message>"
+  }
 }
 ```
 

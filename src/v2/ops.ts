@@ -132,6 +132,7 @@ export async function forkV2(
   const result = (await fork(server, {
     sessionId: params.sessionId,
     ...(target ? { target } : {}),
+    ...(params.mcpServers ? { mcpServers: params.mcpServers } : {}),
   })) as { forkedSessionId?: string };
   const forkedId = result.forkedSessionId;
   if (!forkedId) throw new RequestError(-32603, "fork returned no session");
