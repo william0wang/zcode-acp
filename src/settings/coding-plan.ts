@@ -36,6 +36,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 import { readCredentialStoreSync } from "../backend/credential-store.js";
+import { codingPlanLoginToken } from "../config/project-token.js";
 import { zcodeCredentialsPath } from "../utils.js";
 import { UpstreamError } from "./errors.js";
 
@@ -43,10 +44,6 @@ import { UpstreamError } from "./errors.js";
 const CODING_PLAN_PROVIDER_PREFIX = "account:";
 
 const ZCODE_JWT_KEY = "zcodejwttoken";
-const OAUTH_TOKEN_KEYS = {
-  bigmodel: "oauth:bigmodel:access_token",
-  zai: "oauth:zai:access_token",
-} as const;
 
 /** The API origin; overridable for testing and for a self-hosted gateway. */
 function apiOrigin(env: NodeJS.ProcessEnv = process.env): string {
@@ -133,7 +130,7 @@ export async function resolveResetAuthorization(
   const zcodeJwt = credentials[ZCODE_JWT_KEY]?.trim();
   if (!zcodeJwt) throw new Error("coding_plan_zcode_jwt_required");
   const family = resetFamilyFor(providerId);
-  const codingPlanJwt = credentials[OAUTH_TOKEN_KEYS[family]]?.trim();
+  const codingPlanJwt = codingPlanLoginToken(credentials, family);
   if (!codingPlanJwt) throw new Error("coding_plan_maas_jwt_required");
   return {
     zcodeAuthorization: /^Bearer\s/iu.test(zcodeJwt) ? zcodeJwt : `Bearer ${zcodeJwt}`,

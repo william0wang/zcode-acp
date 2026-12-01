@@ -49,6 +49,7 @@ import { loadEarlier } from "./handlers/replay.js";
 import { editUserMessage, retryTurn } from "./handlers/rewind.js";
 import { steering } from "./handlers/steering.js";
 import { resendPendingInteractions } from "./handlers/server-requests.js";
+import { v1SessionParams } from "./config/client-mcp-servers.js";
 import { loadPluginCommands } from "./config/plugin-commands.js";
 import { loadSkillCommands } from "./config/skill-discovery.js";
 import { filterWorkflowCommands } from "./config/workflow-gate.js";
@@ -206,46 +207,14 @@ export function buildV1App(
   server.allCommands = allCommands;
   /** Passthrough params parser for the ZCode-specific extension methods. */
   const extParams = z.object({ sessionId: z.string() }).passthrough();
-  // Mirrors @agentclientprotocol/sdk's V1 unstable zMcpServer, which is not
-  // exported; replace once the SDK exports it.
-  const v1McpKvEntry = z.object({ name: z.string(), value: z.string() });
-  const v1McpMeta = z.record(z.string(), z.unknown()).nullish();
-  const v1McpServer = z.union([
-    z.object({
-      type: z.literal("http"),
-      name: z.string(),
-      url: z.string(),
-      headers: z.array(v1McpKvEntry).nullish(),
-      _meta: v1McpMeta,
-    }),
-    z.object({
-      type: z.literal("sse"),
-      name: z.string(),
-      url: z.string(),
-      headers: z.array(v1McpKvEntry).nullish(),
-      _meta: v1McpMeta,
-    }),
-    z.object({
-      type: z.literal("acp"),
-      name: z.string(),
-      serverId: z.string(),
-      _meta: v1McpMeta,
-    }),
-    z.object({
-      type: z.literal("stdio").optional(),
-      name: z.string(),
-      command: z.string(),
-      args: z.array(z.string()).nullish(),
-      env: z.array(v1McpKvEntry).nullish(),
-      _meta: v1McpMeta,
-    }),
-  ]);
-  const v1ForkParams = z
-    .object({
-      sessionId: z.string(),
-      mcpServers: z.array(v1McpServer).nullish(),
-    })
-    .passthrough();
+  // session/new, resume, load and fork take `mcpServers`, and both its
+  // spellings are the bridge's to parse (config/client-mcp-servers.ts): the
+  // SDK's 2.12.0 schema dropped the SDK 1.x one every V1 client written
+  // against it sends. The rest of each request keeps the SDK's own required
+  // fields.
+  const newSessionParams = v1SessionParams({ cwd: z.string() });
+  const resumeSessionParams = v1SessionParams({ sessionId: z.string(), cwd: z.string() });
+  const forkSessionParams = v1SessionParams({ sessionId: z.string() });
 
   return (
     acp
@@ -255,8 +224,8 @@ export function buildV1App(
       // it answered -32601. Readiness check only — the bridge never takes
       // editor-side credentials (see handlers/authenticate.ts).
       .onRequest("authenticate", (ctx) => authenticate(ctx.params))
-      .onRequest("session/new", async (ctx) => {
-        const result = await newSession(server, ctx.params, ctx.client);
+      .onRequest("session/new", newSessionParams, async (ctx) => {
+        const result = await newSession(server, ctx.params as acp.NewSessionRequest, ctx.client);
         // Holder bookkeeping (ADR-0039 B5): a V2 session/close stops the work
         // only when no connection of either face still holds the conversation.
         server.clients.attach(ctx.client, result.sessionId);
@@ -270,16 +239,17 @@ export function buildV1App(
         return result;
       })
       .onRequest("session/list", (ctx) => listSessions(server, ctx.params))
-      .onRequest("session/resume", async (ctx) => {
+      .onRequest("session/resume", resumeSessionParams, async (ctx) => {
+        const params = ctx.params as acp.ResumeSessionRequest;
         // Replays target the REQUESTING connection only (ctx.client, not the
         // broadcast proxy): a replay is per-client rendering state, and
         // fanning it out appends the whole history to every OTHER attached
         // client's transcript at the bottom — the "replay disorder" report
         // (editor + TUI + app sharing one bridge through the hub). Live turn
         // updates keep fanning out via prompt()'s broadcast cx.
-        const result = await resumeSession(server, ctx.params, ctx.client);
-        server.clients.attach(ctx.client, ctx.params.sessionId);
-        for (const sid of server.sessionAliases(ctx.params.sessionId)) {
+        const result = await resumeSession(server, params, ctx.client);
+        server.clients.attach(ctx.client, params.sessionId);
+        for (const sid of server.sessionAliases(params.sessionId)) {
           sendAvailableCommandsDeferred(
             server.clients,
             sid,
@@ -289,21 +259,22 @@ export function buildV1App(
         // A client that (re)connects catches up via resume/load; any interaction
         // request still waiting for an answer is re-sent to it so a question
         // fired while it was offline becomes answerable there.
-        resendPendingInteractions(server, ctx.client, ctx.params.sessionId);
+        resendPendingInteractions(server, ctx.client, params.sessionId);
         return result;
       })
-      .onRequest("session/load", async (ctx) => {
+      .onRequest("session/load", resumeSessionParams, async (ctx) => {
+        const params = ctx.params as acp.LoadSessionRequest;
         // Targeted replay — see the session/resume comment above.
-        const result = await loadSession(server, ctx.params, ctx.client);
-        server.clients.attach(ctx.client, ctx.params.sessionId);
-        for (const sid of server.sessionAliases(ctx.params.sessionId)) {
+        const result = await loadSession(server, params, ctx.client);
+        server.clients.attach(ctx.client, params.sessionId);
+        for (const sid of server.sessionAliases(params.sessionId)) {
           sendAvailableCommandsDeferred(
             server.clients,
             sid,
             filterWorkflowCommands(server, allCommands),
           );
         }
-        resendPendingInteractions(server, ctx.client, ctx.params.sessionId);
+        resendPendingInteractions(server, ctx.client, params.sessionId);
         return result;
       })
       // Tail-replay pagination (non-standard; Proposal 0001) — params stay
@@ -351,10 +322,10 @@ export function buildV1App(
       // (handlers/rewind.ts), capability-gated by `_meta.zcode.rewind`.
       // session/fork is the one entry here that is also an ACP draft method:
       // its request takes the draft's params and its response the draft's shape.
-      // Validate `mcpServers` against the V1 ACP schema while keeping
-      // passthrough for bridge extension params (`target`, `checkpointId`).
-      .onRequest("session/fork", v1ForkParams, async (ctx) => {
-        const result = await forkV1(server, ctx.params, ctx.client);
+      // `mcpServers` is parsed here exactly as session/new's, and the passthrough
+      // keeps the bridge extension params (`target`, `checkpointId`).
+      .onRequest("session/fork", forkSessionParams, async (ctx) => {
+        const result = await forkV1(server, ctx.params as acp.ForkSessionRequest, ctx.client);
         server.clients.attach(ctx.client, result.sessionId);
         for (const sid of server.sessionAliases(result.sessionId)) {
           sendAvailableCommandsDeferred(

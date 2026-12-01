@@ -29,6 +29,7 @@ import { resolveReal } from "../backend/sandbox.js";
 import type {
   ZcodeCreateResult,
   ZcodeListResult,
+  ZcodeMcpServer,
   ZcodeMessage,
   ZcodeProjection,
   ZcodeSnapshot,
@@ -73,6 +74,7 @@ import {
   buildResumeRuntimeModel,
   lastSwitchedModelValue,
 } from "../config/runtime-model.js";
+import { toWireMcpServers } from "../config/client-mcp-servers.js";
 import { clientServersOf, mergeUserConfigMcpServers } from "../config/user-mcp-servers.js";
 import {
   effectiveWorkflowGate,
@@ -489,7 +491,7 @@ async function resumeParams(
   server: ZcodeAcpServer,
   zcodeSid: string,
   cwd: string,
-  mcpServers?: acp.McpServer[],
+  mcpServers?: ZcodeMcpServer[],
 ): Promise<Record<string, unknown>> {
   const params: Record<string, unknown> = {
     sessionId: zcodeSid,
@@ -558,7 +560,7 @@ function authoritativeSessionCwd(server: ZcodeAcpServer, acpSid: string): string
 function rememberSessionMcpServers(
   server: ZcodeAcpServer,
   acpSid: string,
-  mcpServers?: acp.McpServer[],
+  mcpServers?: ZcodeMcpServer[],
 ): void {
   if (mcpServers && mcpServers.length > 0) {
     server.sessionMcpServers.set(acpSid, mcpServers);
@@ -585,28 +587,23 @@ function workspaceFromResumeResult(result: unknown): string | null {
  * therefore accepted but not applied. The root is the source session's
  * recorded one, or the fork's own snapshot when the source has none.
  *
- * The draft's `mcpServers`, when non-empty, are remembered for the fork the
- * way `session/new` remembers them, so a later reload re-sends them (#193).
- * An empty or absent list keeps the source's set. Entry validation happens at
- * each protocol face's trust boundary (the V1 route parser in `src/index.ts`
- * and the V2 SDK schema).
+ * The draft's `mcpServers` — already in the backend's wire shape, converted
+ * by `fork()` before the backend forked — are remembered for the fork the way
+ * `session/new` remembers them, so a later reload re-sends them (#193). An
+ * empty or absent list keeps the source's set.
  */
 export function adoptForkedSessionScope(
   server: ZcodeAcpServer,
   sourceSid: string,
   forkedSid: string,
-  mcpServers: unknown,
+  mcpServers: ZcodeMcpServer[] | undefined,
   snapshot: unknown,
 ): void {
   if (!server.sessionCwds.has(forkedSid)) {
     const root = server.sessionCwds.get(sourceSid) ?? workspaceFromResumeResult(snapshot);
     if (root) server.sessionCwds.set(forkedSid, root);
   }
-  rememberSessionMcpServers(
-    server,
-    forkedSid,
-    Array.isArray(mcpServers) ? (mcpServers as acp.McpServer[]) : undefined,
-  );
+  rememberSessionMcpServers(server, forkedSid, mcpServers);
   if (!server.sessionMcpServers.has(forkedSid)) {
     const srcMcp = server.sessionMcpServers.get(sourceSid);
     if (srcMcp) server.sessionMcpServers.set(forkedSid, srcMcp);
@@ -816,6 +813,9 @@ export async function newSession(
   params: acp.NewSessionRequest,
   client?: acp.AgentContext,
 ): Promise<acp.NewSessionResponse> {
+  // Converted before anything below records state: a malformed MCP entry is
+  // a -32602 and must leave no placeholder behind.
+  const mcpServers = toWireMcpServers(params.mcpServers);
   // Martty bookkeeping (ADR-0021): start the lazy refresher when THIS
   // connection is martty. Identity is per-connection — recorded at the
   // connection's own initialize (server.ts), never the sticky process flag,
@@ -847,9 +847,9 @@ export async function newSession(
       const cwd = server.serveMode
         ? process.cwd()
         : (sanitizeClientCwd(params.cwd) ?? process.cwd());
-      server.pendingSessions.set(bindSid, { cwd, mcpServers: params.mcpServers });
+      server.pendingSessions.set(bindSid, { cwd, mcpServers });
       server.sessionCwds.set(bindSid, cwd);
-      rememberSessionMcpServers(server, bindSid, params.mcpServers);
+      rememberSessionMcpServers(server, bindSid, mcpServers);
       // Remote-created: discovery must advertise it in the ACTIVE list for
       // as long as this bridge lives (a phone has no editor-side session
       // storage of its own; the window closing ends the listing).
@@ -960,11 +960,11 @@ export async function newSession(
   // Placeholder id — the client addresses this session with it until the
   // backend session materializes; never shown in session/list.
   const acpSid = randomUUID();
-  server.pendingSessions.set(acpSid, { cwd, mcpServers: params.mcpServers });
+  server.pendingSessions.set(acpSid, { cwd, mcpServers });
   // Persists past materialization (pendingSessions is cleared on first use) so
   // the remote discovery payload can still label the workspace.
   server.sessionCwds.set(acpSid, cwd);
-  rememberSessionMcpServers(server, acpSid, params.mcpServers);
+  rememberSessionMcpServers(server, acpSid, mcpServers);
   // Durable alias so the placeholder survives a bridge restart and session/
   // resume can still resolve it (best-effort; failures are swallowed inside
   // the store). Serve-mode mints are remote-driven — advertise them.
@@ -1350,7 +1350,7 @@ export async function ensureRealSession(
         log(`session/create carrying ${remembered.length} remembered client MCP server(s)`);
       }
     }
-    const clientMcp = createParams.mcpServers as acp.McpServer[] | undefined;
+    const clientMcp = createParams.mcpServers as ZcodeMcpServer[] | undefined;
     const mergedMcp = mergeUserConfigMcpServers(clientMcp, server.userMcpRejected);
     if (mergedMcp && mergedMcp !== clientMcp) {
       createParams.mcpServers = mergedMcp;
@@ -1862,6 +1862,7 @@ export async function resumeSession(
 ): Promise<acp.ResumeSessionResponse> {
   const acpSid = params.sessionId;
   if (!acpSid) throw new Error("sessionId required");
+  const mcpServers = toWireMcpServers(params.mcpServers);
   // The Session Root never comes from the client (params.cwd is ignored):
   // start from what the bridge recorded, then let the backend's own resume
   // result correct it below — a remote client must not move a session's
@@ -1897,7 +1898,7 @@ export async function resumeSession(
     // schema accepts the same array shape (verified: an unknown key would be
     // rejected before the session lookup). Remembered as session-lifetime
     // state so later reloads keep re-sending them (#193).
-    rememberSessionMcpServers(server, acpSid, params.mcpServers);
+    rememberSessionMcpServers(server, acpSid, mcpServers);
     const zcParams = await resumeParams(
       server,
       zcodeSid,
@@ -2262,6 +2263,7 @@ export async function loadSession(
 ): Promise<acp.LoadSessionResponse> {
   const acpSid = params.sessionId;
   if (!acpSid) throw new Error("sessionId required");
+  const mcpServers = toWireMcpServers(params.mcpServers);
   // The Session Root never comes from the client (params.cwd is ignored):
   // start from what the bridge recorded, then let the backend's own resume
   // result correct it below — a remote client must not move a session's
@@ -2328,7 +2330,7 @@ export async function loadSession(
   if (!alreadyLive) {
     // Same mcpServers contract as resume: the client may re-declare them on
     // load; a stored set keeps riding along when it doesn't (#193).
-    rememberSessionMcpServers(server, acpSid, params.mcpServers);
+    rememberSessionMcpServers(server, acpSid, mcpServers);
     const zcParams = await resumeParams(
       server,
       zcodeSid,

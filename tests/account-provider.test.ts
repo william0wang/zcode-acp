@@ -634,6 +634,29 @@ describe("3.15+ desktop layout — OAuth sign-in + providerFamilyConnectionSelec
     ]);
   });
 
+  it("entitles the BigModel plan of a desktop 4.0 CN sign-in from its linked record (#456)", () => {
+    // No config.json and no `oauth:bigmodel:access_token`: the login is `zai_cn`
+    // and the BigModel plan it is linked to rides `oauth:linked_bigmodel`.
+    writeCredentialStore({
+      "oauth:active_provider": "zai_cn",
+      zcodejwttoken: "zcode-jwt",
+      "oauth:zai_cn:access_token": "cn-oauth-token",
+      "oauth:zai_cn:user_info": JSON.stringify({ user_id: "user-1", name: "Ada" }),
+      "oauth:linked_bigmodel": JSON.stringify({
+        userId: "user-1",
+        customerId: "cust-1",
+        accessToken: "linked-bigmodel-jwt",
+      }),
+    });
+    writeSetting({ bigmodel: { kind: "individual-coding-plan" } });
+    const payload = buildAccountProviderConfig();
+    const bigmodel = payload!.providers["account:bigmodel-individual-coding-plan"]!;
+    expect(bigmodel.access.entitled).toBe(true);
+    // A CN sign-in alone holds no Z.ai plan.
+    expect(payload!.providers["account:zai-individual-coding-plan"]!.access.entitled).toBe(false);
+    expect(oauthProjectTokenFamilyFor("account:bigmodel-individual-coding-plan")).toBe("bigmodel");
+  });
+
   it("unions the OAuth selection even under a stale 3.12–3.14 coding-plan-cache (#359)", () => {
     writeCredentialStore({ "oauth:zai:access_token": "login-jwt" });
     writeSetting({ zai: { kind: "individual-coding-plan" } });

@@ -218,3 +218,124 @@ describe("resolveOAuthProjectToken", () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+/**
+ * Desktop 4.0's regional login (issue #456): a CN sign-in is `zai_cn`, stores
+ * no `oauth:bigmodel:access_token`, and carries the BigModel plan it is
+ * linked to under `oauth:linked_bigmodel`.
+ */
+const BIGMODEL = "https://bigmodel.cn";
+const BIGMODEL_KEYS_URL = `${BIGMODEL}/api/biz/v1/organization/org-personal/projects/proj-default/api_keys`;
+
+/** A `zai_cn` sign-in linked to a BigModel account, as desktop 4.0 stores it. */
+const CN_LINKED_STORE = {
+  "oauth:active_provider": "zai_cn",
+  zcodejwttoken: "zcode-jwt",
+  "oauth:zai_cn:access_token": "cn-oauth-token",
+  "oauth:zai_cn:user_info": JSON.stringify({
+    user_id: "user-1",
+    name: "Ada",
+    email: "ada@example.com",
+  }),
+  "oauth:linked_bigmodel": JSON.stringify({
+    userId: "user-1",
+    customerId: "cust-1",
+    accessToken: "linked-bigmodel-jwt",
+  }),
+};
+
+describe("a desktop 4.0 CN sign-in's linked BigModel plan", () => {
+  beforeEach(() => {
+    writeStore(CN_LINKED_STORE);
+    setProjectTokenNetworkForTest(async (input, init) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        authorization: new Headers(init?.headers).get("Authorization"),
+        body: undefined,
+      });
+      if (url === `${BIGMODEL}/api/biz/customer/getCustomerInfo`) return json(200, CUSTOMER);
+      if (url === BIGMODEL_KEYS_URL && (init?.method ?? "GET") === "GET") {
+        return json(200, { code: 200, data: keyList });
+      }
+      if (url === `${BIGMODEL_KEYS_URL}/key-id-1/access_tokens`) return tokenOk("pat-linked")();
+      throw new Error(`unexpected request ${init?.method ?? "GET"} ${url}`);
+    });
+  });
+
+  it("counts as a BigModel plan sign-in, and never as a Z.ai one", () => {
+    expect(hasOAuthLogin("bigmodel")).toBe(true);
+    expect(hasOAuthLogin("zai")).toBe(false);
+  });
+
+  it("trades the LINKED JWT for the project token on bigmodel's origin", async () => {
+    const material = await resolveOAuthProjectToken("bigmodel");
+    expect(material.token).toBe("pat-linked");
+    expect(material.apiKeyId).toBe("key-id-1");
+    // bigmodel's wire takes the customer and key-list calls bare, the exchange as Bearer.
+    expect(calls.map((c) => [c.method, c.authorization])).toEqual([
+      ["GET", "linked-bigmodel-jwt"],
+      ["GET", "linked-bigmodel-jwt"],
+      ["POST", "Bearer linked-bigmodel-jwt"],
+    ]);
+  });
+
+  it("is honored only while it is bound to the signed-in account", () => {
+    const cases: Array<[string, Record<string, string>]> = [
+      [
+        "a link to another account",
+        {
+          "oauth:linked_bigmodel": JSON.stringify({
+            userId: "user-2",
+            customerId: "cust-1",
+            accessToken: "jwt",
+          }),
+        },
+      ],
+      ["no active provider", { "oauth:active_provider": "" }],
+      ["no profile", { "oauth:zai_cn:user_info": "" }],
+      ["a malformed link", { "oauth:linked_bigmodel": "{nope" }],
+      [
+        "a link without a token",
+        { "oauth:linked_bigmodel": JSON.stringify({ userId: "user-1", customerId: "cust-1" }) },
+      ],
+    ];
+    for (const [label, patch] of cases) {
+      writeStore({ ...CN_LINKED_STORE, ...patch });
+      expect(hasOAuthLogin("bigmodel"), label).toBe(false);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("reads a `bigmodel` sign-in's normalized profile too, and prefers the linked JWT", async () => {
+    writeStore({
+      ...CN_LINKED_STORE,
+      "oauth:active_provider": "bigmodel",
+      "oauth:bigmodel:access_token": "direct-bigmodel-jwt",
+      "oauth:bigmodel:user_info": JSON.stringify({
+        id: "user-1",
+        username: "ada",
+        displayName: "Ada",
+      }),
+    });
+    expect(hasOAuthLogin("bigmodel")).toBe(true);
+    await resolveOAuthProjectToken("bigmodel");
+    expect(calls[0]!.authorization).toBe("linked-bigmodel-jwt");
+  });
+
+  it("leaves a direct bigmodel sign-in on its own token when nothing is linked", async () => {
+    writeStore({
+      "oauth:active_provider": "bigmodel",
+      "oauth:bigmodel:access_token": "Bearer direct-bigmodel-jwt",
+      "oauth:bigmodel:user_info": JSON.stringify({
+        id: "user-1",
+        username: "ada",
+        displayName: "Ada",
+      }),
+    });
+    expect(hasOAuthLogin("bigmodel")).toBe(true);
+    await resolveOAuthProjectToken("bigmodel");
+    expect(calls[0]!.authorization).toBe("direct-bigmodel-jwt");
+  });
+});

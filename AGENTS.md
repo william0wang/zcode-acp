@@ -121,11 +121,35 @@ src/
 │   ├── projection-differ.ts  Snapshot diff for turn-completion reconciliation
 │   └── tool-helpers.ts       Diff builder, location extractor
 ├── interaction/          Permission, ExitPlanMode, AskUserQuestion handling
+├── v2/                   The ACP V2 face (ADR-0039): one app per protocol
+│   │                    version over the SAME session engine; a connection's
+│   │                    face is fixed by its initialize (index.ts router)
+│   ├── app.ts           V2 method surface — shared handlers behind V2 answers
+│   ├── initialize.ts     Face declaration (only what a product client calls)
+│   ├── project.ts        V1-shaped client messages → V2 wire (update/request)
+│   ├── session.ts       new/prompt/cancel/close/set_config_option, holders
+│   ├── resume.ts        V2 replay contract over the shared load path
+│   ├── ops.ts           list/archive/unarchive/fork (V2 face completeness)
+│   ├── queue.ts          v4 conversation tracker — merged per-session state,
+│   │                    CAS watermark, drain nudge (single queue source)
+│   ├── commands.ts       v4/command sender — one envelope, CAS retry, typed
+│   │                    errors carrying upstream reasonCode
+│   ├── tools.ts          The private `_zcode/*` surface + `_zcode/queue_changed`
+│   ├── background.ts     V2 background items: terminals, tool calls, subagents
+│   ├── child-mirror.ts   Subagent child transcript via the child's v4 topic
+│   ├── orphan.ts         Backend-owned turns through the shared turn loop
+│   ├── state.ts          V2 state store — phase derived from engine facts,
+│   │                    state_update snapshots, live compaction lifecycle
+│   └── prompt-keys.ts    session/prompt idempotency keys (durable JSON store)
+├── archive-store.ts      Archive flag per backend session (V2 session/list +
+│                         hub heartbeat + /sessions honor it; durable store)
 ├── remote/               Remote access (opt-in via ZCODE_ACP_REMOTE=1)
 │   ├── broadcast.ts      ClientRegistry + broadcast proxy (notify fan-out, request first-wins)
+│   ├── client-handle.ts  Per-connection V2 ClientHandle (face identity, holders)
 │   ├── config.ts         ENV parsing (gate, mandatory token, hub/bridge ports)
 │   ├── endpoint.ts       Loopback ACP endpoint + hub registration heartbeat
 │   ├── file-endpoint.ts  Read-only /fs/list + /fs/file, session-root scoped (ADR-0004)
+│   ├── session-archive-endpoint.ts  POST archive|unarchive, any-bridge flag flip
 │   └── hub-server.ts     Hub daemon: auth, discovery, byte-level proxy (ACP WS + /fs files), ?probe=1 liveness
 ├── quota/                GLM Coding Plan usage API client (/quota command)
 ├── push/                 Offline WeCom push (spec: zcode-acp-app
@@ -168,6 +192,183 @@ ZCode protocol types into ACP notifications directly — always translate.
 
 ## Gotchas
 
+- **The ACP V2 face is a projection, not a second engine (ADR-0039; shipped
+  0.98.0)**: one bridge, one session engine, TWO protocol faces routed per
+  connection by the SDK's protocol router (`buildProtocolRouter`, index.ts —
+  a connection's face is fixed by its `initialize`; the bundled TUI and
+  external editors stay on V1, the product clients speak V2). Every shared
+  handler keeps its V1-shaped signature: a V2 connection is wrapped in a
+  `ClientHandle` (remote/client-handle.ts) whose `notify`/`request` project
+  through `v2/project.ts` (update kinds mapped one by one; turn-state
+  notifications DROPPED — V2 reads `state_update` snapshots from the v2
+  state store, whose phase is DERIVED from engine facts at emit time, never
+  counted at the emit points). Invariants that will bite anyone "simplifying"
+  either side:
+  - **The V2 face targets ZCode 4.0 and later ONLY** (user, 2026-12-01):
+    no compat branch for a pre-4.0 backend is added on this face — the V1
+    face keeps its own compatibility paths. The V2 facts below were read
+    from the 4.0.0 source, not probed from the bundle.
+  - **`turn.face` gating**: `runEventTurn` settles V2 turns through
+    `noteV2TurnEnd` on EVERY terminal — early cancel exits included
+    (`cancelledResult`, session.ts ~4937). A `cancelledResult` call must
+    STAY a wrapper function that records then returns `turnResult(...)`:
+    an earlier shape returned `turnResult(...)` directly from inside
+    `cancelledResult`, and under **bun/JSC** that not-quite-tail-call
+    self-recursed without growing the stack and wedged the whole bridge
+    (`_zcode/ping` dead after a mid-stream cancel) — node/V8 never
+    reproduced it. The cancel-repro probe
+    (`.zcode/scratch/v2-probes/cancel-repro.mjs`) is the reproducer; run
+    it under `REPRO_BUN=<bun>` when touching any cancel/terminal path.
+  - **V2 answers `session/prompt` at INSERTION, not at turn end**: the
+    request resolves with the message id (`_meta.zcode.delivery`), the turn
+    itself reports through `state_update` snapshots. Probes and clients
+    must not await the response as "turn finished" (cancel-repro sends the
+    prompt without awaiting for exactly this reason).
+  - **v4 `sendText` CANNOT be a draft session's first input** (probe P5
+    delivery finding 2): a legacy-created session is a deferred draft
+    until its first input and the v4 ledger write fails "FOREIGN KEY
+    constraint failed" — after which the session stays broken for later
+    `sendText`. The V2 face therefore keeps the legacy `session/send` path
+    for an idle session with an EMPTY queue and uses v4 `sendText` only
+    while a turn runs or the queue is non-empty. Legacy `session/send`
+    during a backend follow-up turn parks as steer (never for V2
+    follow-ups); a mid-turn probe send during a REGULAR turn fails -32010.
+  - **v4 CAS commands need the conversation watermark, and auto-drain is
+    ONLY re-evaluated from v4 command handlers upstream** (probe journal
+    `.zcode/scratch/acp-v2-probes-2026-11-29.md`): the tracker (v2/queue.ts)
+    merges the topic's snapshot + `state.updated` patches per session —
+    `revision`/`logEpoch` are the CAS watermark, and `queueCommand` waits
+    for the first snapshot before ANY queue command (upstream rejects a
+    bare command with `proto.invalidPayload`). After a turn NOT started by
+    a v4 command ends with a non-empty auto-drain queue, the bridge must
+    nudge (`setAutoDrain`, CAS, idle-only, debounced) or the queued item
+    sticks forever. While a turn runs the revision moves constantly →
+    `status: "stale"` is routine; retry with a refreshed watermark
+    (bounded, `sendV4Command`). A queue-command RESPONSE carries whatever
+    the tracker holds when the ACK returns: usually the pre-command view,
+    but the v4 frame can beat the RPC reply and the response then already
+    holds the new state (both orders observed live, 2026-11-30). Clients
+    apply responses and `_zcode/queue_changed` pushes alike, idempotently
+    (the React App dedupes through `sameQueueView`), and read the push as
+    the truth — a frame ingested before the ACK is in the response, one
+    ingested after it pushes after the response. Do not make the response
+    wait for a frame; and if a deleted queue item ever reappears on a
+    client, suspect a stale response landing after a newer push — none
+    was observed.
+  - **Child sessions speak ONLY v4** (probe P1): `session/subscribe` /
+    `session/messages` on a subagent child answer "runtime is not ready"
+    (no protocol record upstream); the child transcript mirror
+    (v2/child-mirror.ts) rides the child's OWN v4 conversation topic.
+    Side chats (selection chat) are the mirror opposite: legacy methods
+    work, the restricted v4 command set rejects CAS commands with
+    `guard.selectionSideChatRestrictedCommand`.
+  - **The archive bit is bridge-owned state, not upstream's**:
+    `src/archive-store.ts` (durable, temp+rename) is honored by the V2
+    `session/list` filter, the hub heartbeat and the `/sessions` rows; ANY
+    bridge can flip it (remote/session-archive-endpoint.ts) because the
+    bridge that lists a project is seldom the one holding the conversation.
+    Archiving also has an HTTP path — `POST /api/instances/{id}/sessions/
+{sid}/archive|unarchive`, relayed by the hub to the bridge's route —
+    because the session list and the history dialog hold no ACP connection.
+  - **A background shell's output is NOT on the wire while it runs** (source
+    2026-12-01, 4.0.0): the Bash execution adapter watches output progress
+    for FOREGROUND runs alone (`file.watchProgress` only when the run is not
+    backgrounded, node-execution-adapter-run.ts), and a background record's
+    bytes and tails come from progress events alone
+    (`updateBackgroundTaskRecordFromEvent`) — so a backgrounded shell emits
+    no `BackgroundTaskUpdated` while it runs, and the END event's
+    `outputTail` is `result.stdout.text`, the HEAD of the output file
+    (`readBashOutput(path, maxBytes, tail=false)`, the inline limit — 10 MiB
+    by default), never its tail. No RPC reads a running task's output either
+    (`readBackgroundBashOutput` is an internal port method behind the
+    TaskOutput tool). `v2/background.ts` therefore reads the task's output
+    file itself — every task event names it (`outputPath`; a Bash task's
+    stdout and stderr are MERGED into one file under
+    `$TMPDIR/zcode-bash-*/<session>/<toolCall>-stdout.log`, else
+    `<~/.zcode | ZCODE_STORAGE_DIR>/cli/exec/<session>/…`): every 500 ms
+    while the task is live, the first read catches up the last 64 KiB cut to
+    a line start, a chunk is at most 256 KiB and never split inside a UTF-8
+    sequence, the file is read to its end BEFORE the exit frame
+    (`flushV2OutputFile`), and once the file delivered anything the end
+    event's tail is NOT sent — it would repeat output the client already
+    has. The event-tail path (`noteV2TerminalOutput`, snapshot diffing)
+    remains only for a file that could not be read. Tailing runs whether or
+    not a V2 connection holds the session (the 8 KiB tail a resume replays
+    stays current for a late joiner); chunks go to whoever holds it. Live
+    2026-12-01: a tick-per-second shell reached the client as one chunk per
+    second, exit frame last.
+  - **A background agent's first event is `SubagentSpawned`, which names no
+    `taskKind`** (source 2026-12-01): a generic `session.updated` carrying
+    `taskId`, `childSessionId` and `background: true`, written when the
+    child is ready — BEFORE the Agent call returns; `BackgroundTaskStarted`
+    with `taskKind: "subagent"` follows. A task is classified by its
+    `taskKind`, else by a `childSessionId` (`kindOf`): by first sighting
+    alone it was filed as "other" for good (a fake terminal plus a
+    cancellable tool call, no child transcript). Upstream's terminal
+    statuses are `completed`, `failed`, `timed_out`, `cancelled`,
+    `spawn_error`, `lost` (+ runtime `killed` / `stopped`): anything not
+    known to mean live ends the V2 item (`v2TaskOutcome`), so no wording can
+    strand it in the `background` list.
+  - **Only a client that declared `_meta.terminal_output` (Zed) reuses the
+    launch card** — `terminalSentData` is seeded by `dispatchTerminalUpdate`
+    alone — so the product clients' tasks mint `bg_<uuid>` cards, and those
+    are the V2 `terminalId`s. Anything forwarded on the reused-launch-card
+    path alone never reaches React / GPUI; V2 output rides every task event
+    (and the file above) instead, and V2 notes settle per session in event
+    order (`settleV2`) so two task events cannot land out of order.
+  - **`session/prompt` on a busy or paused session answers
+    `attachmentsNotQueued`** (`-32603`, `reasonCode` in the error data) when
+    the prompt carries non-text blocks: that path is the v4 `sendText` (see
+    above), which would drop the images; the client keeps the input for the
+    legacy send. A `noop` queue-command ACK is a success (`sendV4Command`
+    with `noopOk`), and `_zcode/queue/lockEdit` / `releaseEdit` are the
+    upstream edit lock behind in-place queue editing.
+  - **A client's `mcpServers` are converted to the backend's wire shape, on
+    both faces** (2026-12-01, #457): the backend's `session/create·resume`
+    take ONE shape (strict zod, `zcodeProtocolMcpServerSchema`) — a stdio
+    entry `{name, command, args, env}` with `env` a REQUIRED `[{name,
+value}]` array and no `type`, an http/sse entry `{name, type, url,
+headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
+    (0.98.0), T3 Code's V2 `{type: "stdio", …}` failed every session's
+    create with `Unrecognized key: "type"`, and so did a V2 entry carrying
+    the `_meta` its own schema allows. The SDK 2.12.0 bump ALSO dropped the
+    SDK 1.x spelling (`env` / `headers` as string maps, fields optional)
+    from its V1 schema — the shape every V1 client written against SDK 1.x
+    sends — so 0.98.0's V1 `session/new` answered -32602 where 0.97.0's
+    took it. Two pieces (`src/config/client-mcp-servers.ts`): the V1
+    routes `session/new|resume|load|fork` parse `mcpServers` themselves
+    (`v1SessionParams`, index.ts — the rest of each request keeps the SDK's
+    required fields), and every face converts where it remembers the list
+    (`toWireMcpServers` at the top of `newSession` / `resumeSession` /
+    `loadSession` and of the shared `fork()`, before any state is recorded
+    and before the backend forks, so a malformed entry leaves no
+    placeholder behind). The stored list is wire-valid by construction
+    and every later create / resume / reload sends it as is. A `type` the
+    backend has no field for (V2's schema passes unknown transports
+    through) is a -32602 at `session/new` / `session/fork`, never a create
+    failure later;
+    the V2 face advertises `session.mcp.stdio` and `session.mcp.http`. Do
+    not forward a client entry again — the shape matrix was measured live
+    against 4.0.0 (`.zcode/scratch/v2-probes/live/mcp-shapes.live.ts`, no
+    model call).
+  - **A child transcript replay goes to the connection that resumed, never
+    around** (the history-replay rule): `replayBackground` re-announces each
+    live subagent with a `subagent_update` that CARRIES `capabilities` — the
+    clients' signal to clear the child transcript they hold — then the rows
+    the mirror has sent so far (≤ 2000), then the child's state.
+  - **MCP authorization's URL form is offered only to a connection that
+    declared BOTH `elicitation.url` and same-machine** (the OAuth callback
+    is the backend's loopback); nobody local, everybody declining, or 10 s
+    unanswered → the bridge opens the browser on its own machine and tells
+    the holders through `_zcode/mcp_authorization {openedLocal: true}`; a
+    finished flow clears that fallback (it used to pop a browser 10 s after
+    the client had completed the authorization).
+  - **`_zcode/rewind/*` reads are v4 QUERIES with the CAS watermark**
+    (`sendV4Query`: ensure the topic subscription, carry
+    `baseRevision` / `baseLogEpoch`, refresh and retry on a stale verdict)
+    — the v4 gateway schema is strict and rejected the earlier bare reads;
+    `_zcode/turn_summaries {sessionId}` lets a re-entering client read back
+    the file-change summaries of the turns already in its row window.
 - **ZCode backend version drift**: the backend may change event payloads between
   releases. When diff display or event handling breaks, check the raw backend
   event with `ZCODE_ACP_DEBUG=1` before changing translator code.
@@ -235,7 +436,17 @@ ZCode protocol types into ACP notifications directly — always translate.
   unions in UNCONDITIONALLY — both signals only exist on 3.15+ layouts, so
   nothing older can speak against it; `setting.json`'s
   `modelProviderFamilySelectedKeys` is a _selection_ record, not an
-  entitlement — only as a last resort when both are empty.
+  entitlement — only as a last resort when both are empty. Desktop 4.0's
+  regional login (#456): a CN sign-in is `zai_cn` and stores no
+  `oauth:bigmodel:access_token` — the BigModel plan it is linked to rides
+  `oauth:linked_bigmodel` (`{userId, customerId, accessToken}`), honored
+  only while `userId` is the active profile's ZCode user id and preferred
+  over a direct sign-in's own token, exactly as upstream's
+  `materialFromSnapshot`; `codingPlanLoginToken` (config/project-token.ts)
+  is the ONE reader of a family's plan login JWT (entitlement, the
+  project-token exchange, official MCP auth, the reset cards) — never read
+  `oauth:<family>:access_token` directly again. A `zai_cn` login alone
+  holds no plan (upstream derives no `zai` material from it either).
   `coding-plan-cache.json` (the 3.12–3.14 verdict) is deliberately NOT read —
   transitional releases, and a leftover cache surviving a 3.15+ upgrade would
   suppress the OAuth union (#359). A bridge account
@@ -1419,7 +1630,7 @@ suppressed` warn — treat that line as "the id bridge failed again". Do not
   (`applyModelRequestAuth` merges it into the provider config the signing
   fetch reads). Parser parity (`cBr`): THREE dot-separated parts that decode
   as base64url JSON with header `{alg:"HS256", typ:"JWT",
-  sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
+sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   (the project-access token; handshake field `accessToken`), OR exactly one
   dot splitting a non-empty `id.secret` console key (handshake field
   `apiKey`); a malformed 3-part string does NOT fall through to the

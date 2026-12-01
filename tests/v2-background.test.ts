@@ -7,12 +7,20 @@
  * it does for V1; the V2 emissions hang off it.
  */
 
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent } from "../src/backend/types.js";
 import { ZcodeAcpServer } from "../src/server.js";
-import { resetBackgroundForTests } from "../src/v2/background.js";
+import {
+  completeUtf8Prefix,
+  pollOutputFiles,
+  resetBackgroundForTests,
+  snapshotDelta,
+} from "../src/v2/background.js";
 import { ingestV4Frame, resetV4TrackerForTests } from "../src/v2/queue.js";
 import { connectV2, type TestClient } from "./v2-helpers.js";
 
@@ -137,6 +145,128 @@ describe("v2 background shells", () => {
     expect(terminals.at(-1)).toMatchObject({ terminalId: "call_b", exitStatus: { exitCode: 0 } });
     expect(states(client).at(-1)).toMatchObject({ background: [] });
   });
+
+  it("streams a shell's output to a client that declared no terminal-output support (no launch card reused)", async () => {
+    const { client, ev, push } = await setup();
+    // No `terminalSentData` entry: the dispatcher took the plain tool path, so
+    // the listener mints its own card and the task never rides a launch card.
+    const chunks = () =>
+      client
+        .sessionUpdates(SESSION)
+        .filter((p) => p.update.sessionUpdate === "terminal_output_chunk")
+        .map(
+          (p) =>
+            [
+              String(p.update.terminalId),
+              Buffer.from(String(p.update.data), "base64").toString("utf8"),
+            ] as const,
+        );
+    push([
+      ev("session.updated", {
+        taskId: "exec_1",
+        toolCallId: "call_b",
+        taskKind: "bash",
+        status: "running",
+        description: "npm test",
+      }),
+    ]);
+    await settle();
+    const registered = client
+      .sessionUpdates(SESSION)
+      .find((p) => p.update.sessionUpdate === "terminal_update")?.update.terminalId as string;
+    expect(registered).toMatch(/^bg_/);
+    expect(chunks()).toEqual([]);
+
+    push([ev("session.updated", { taskId: "exec_1", status: "running", stdoutTail: "line 1\n" })]);
+    await settle();
+    expect(chunks()).toEqual([[registered, "line 1\n"]]);
+
+    // Upstream's tails are a bounded window: once the output outgrows it the
+    // next snapshot has scrolled past the last one instead of extending it.
+    // Only the part that is new may go out.
+    const head = "x".repeat(4000);
+    push([
+      ev("session.updated", { taskId: "exec_1", status: "running", stdoutTail: `${head}line 2\n` }),
+    ]);
+    await settle();
+    expect(chunks().at(-1)).toEqual([registered, `${head}line 2\n`]);
+    push([
+      ev("session.updated", {
+        taskId: "exec_1",
+        status: "running",
+        stdoutTail: "x".repeat(3990) + "line 2\nline 3\n",
+      }),
+    ]);
+    await settle();
+    expect(chunks().at(-1)).toEqual([registered, "line 3\n"]);
+
+    push([
+      ev("session.updated", {
+        taskId: "exec_1",
+        status: "completed",
+        stdoutTail: "x".repeat(3990) + "line 2\nline 3\ndone\n",
+      }),
+    ]);
+    await settle();
+    expect(chunks().at(-1)).toEqual([registered, "done\n"]);
+    const end = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "terminal_update")
+      .at(-1)?.update;
+    expect(end).toMatchObject({
+      terminalId: registered,
+      exitStatus: { exitCode: 0 },
+      capabilities: null,
+    });
+    // Output precedes the exit frame, and nothing was sent twice.
+    const kinds = client.sessionUpdates(SESSION).map((p) => p.update.sessionUpdate);
+    expect(kinds.lastIndexOf("terminal_output_chunk")).toBeLessThan(
+      kinds.lastIndexOf("terminal_update"),
+    );
+    expect(
+      chunks()
+        .map(([, text]) => text)
+        .join(""),
+    ).toBe("line 1\n" + "x".repeat(4000) + "line 2\nline 3\ndone\n");
+  });
+
+  it("delivers a short shell's output before its exit frame when start and end arrive back to back", async () => {
+    const { client, ev, push } = await setup();
+    push([
+      ev("session.updated", {
+        taskId: "exec_1",
+        toolCallId: "call_b",
+        taskKind: "bash",
+        status: "running",
+        description: "npm test",
+      }),
+      ev("session.updated", { taskId: "exec_1", status: "completed", stdoutTail: "ok\n" }),
+    ]);
+    await settle();
+    const kinds = client.sessionUpdates(SESSION).map((p) => p.update.sessionUpdate);
+    expect(kinds.lastIndexOf("terminal_output_chunk")).toBeGreaterThan(
+      kinds.indexOf("terminal_update"),
+    );
+    expect(kinds.lastIndexOf("terminal_output_chunk")).toBeLessThan(
+      kinds.lastIndexOf("terminal_update"),
+    );
+    const chunk = client
+      .sessionUpdates(SESSION)
+      .find((p) => p.update.sessionUpdate === "terminal_output_chunk");
+    expect(Buffer.from(String(chunk?.update.data), "base64").toString("utf8")).toBe("ok\n");
+  });
+});
+
+describe("snapshotDelta", () => {
+  it("emits what a cumulative tail adds, across a window that extends, repeats, scrolls or replaces", () => {
+    expect(snapshotDelta(undefined, "abc")).toBe("abc");
+    expect(snapshotDelta("abc", "abcdef")).toBe("def");
+    expect(snapshotDelta("abcdef", "abcdef")).toBe("");
+    expect(snapshotDelta("abcdef", "cdef")).toBe(""); // the window shrank
+    // A 4-character window over a stream that grew by two characters.
+    expect(snapshotDelta("abcd", "cdefgh")).toBe("efgh");
+    expect(snapshotDelta("abcd", "wxyz")).toBe("wxyz"); // nothing in common
+  });
 });
 
 describe("v2 subagents", () => {
@@ -161,6 +291,7 @@ describe("v2 subagents", () => {
       title: "research the parser",
       capabilities: { cancel: {} },
       state: { state: "running" },
+      _meta: { zcode: { taskId: "agent_kid" } },
     });
     expect(states(client).at(-1)).toMatchObject({
       background: [{ type: "subagent", sessionId: CHILD }],
@@ -183,6 +314,161 @@ describe("v2 subagents", () => {
       taskId: "agent_kid",
     });
   });
+
+  it("announces a background agent from its spawn event, which names the child session but no task kind", async () => {
+    const { client, ev, push } = await setup();
+    // The wire order upstream (4.0): the child is ready before the Agent call
+    // returns, so `SubagentSpawned` (a generic session.updated) arrives FIRST
+    // and the task event with `taskKind` only after it.
+    const v2Kinds = () => client.sessionUpdates(SESSION).map((p) => p.update.sessionUpdate);
+    push([
+      ev("session.updated", {
+        agentId: "agent_kid",
+        taskId: "agent_kid",
+        executionId: "ex_1",
+        agentType: "Explore",
+        background: true,
+        childSessionId: CHILD,
+        description: "count the entries",
+        parentToolCallId: "call_a",
+        status: "running",
+      }),
+    ]);
+    await settle();
+    const sub = client
+      .sessionUpdates(SESSION)
+      .find((p) => p.update.sessionUpdate === "subagent_update");
+    expect(sub?.update).toMatchObject({
+      sessionId: CHILD,
+      title: "count the entries",
+      capabilities: { cancel: {} },
+      state: { state: "running" },
+      _meta: { zcode: { taskId: "agent_kid" } },
+    });
+    expect(states(client).at(-1)).toMatchObject({
+      background: [{ type: "subagent", sessionId: CHILD }],
+    });
+    // A subagent is one item: no stand-in terminal, no tool call beside it.
+    expect(v2Kinds()).not.toContain("terminal_update");
+    expect(
+      client
+        .sessionUpdates(SESSION)
+        .some(
+          (p) =>
+            p.update.sessionUpdate === "tool_call_update" &&
+            (p.update.capabilities as { cancel?: unknown } | undefined)?.cancel !== undefined,
+        ),
+    ).toBe(false);
+
+    // The task event that follows adds nothing: one announcement, still live.
+    push([
+      ev("session.updated", {
+        taskId: "agent_kid",
+        toolCallId: "call_a",
+        toolName: "Agent",
+        taskKind: "subagent",
+        childSessionId: CHILD,
+        cancellable: true,
+        description: "count the entries",
+        status: "running",
+        terminalId: "agent_kid",
+      }),
+    ]);
+    await settle();
+    expect(
+      client.sessionUpdates(SESSION).filter((p) => p.update.sessionUpdate === "subagent_update")
+        .length,
+    ).toBe(1);
+
+    push([
+      ev("session.updated", {
+        taskId: "agent_kid",
+        toolCallId: "call_a",
+        toolName: "Agent",
+        taskKind: "subagent",
+        childSessionId: CHILD,
+        description: "count the entries",
+        status: "completed",
+        outputPath: "/tmp/agents/agent_kid/output.txt",
+        terminalId: "agent_kid",
+      }),
+    ]);
+    await settle();
+    const subs = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "subagent_update")
+      .map((p) => p.update);
+    expect(subs.at(-1)).toMatchObject({
+      sessionId: CHILD,
+      state: { state: "idle", stopReason: "end_turn" },
+    });
+    expect(states(client).at(-1)).toMatchObject({ background: [] });
+    expect(v2Kinds()).not.toContain("terminal_update");
+  });
+
+  it("is announced once when the task event comes before the spawn event", async () => {
+    const { client, ev, push } = await setup();
+    push([
+      ev("session.updated", {
+        taskId: "agent_kid",
+        toolCallId: "call_a",
+        toolName: "Agent",
+        taskKind: "subagent",
+        childSessionId: CHILD,
+        description: "count the entries",
+        status: "running",
+      }),
+      ev("session.updated", {
+        agentId: "agent_kid",
+        taskId: "agent_kid",
+        childSessionId: CHILD,
+        parentToolCallId: "call_a",
+        status: "running",
+      }),
+    ]);
+    await settle();
+    const subs = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "subagent_update");
+    expect(subs.length).toBe(1);
+    expect(states(client).at(-1)).toMatchObject({
+      background: [{ type: "subagent", sessionId: CHILD }],
+    });
+  });
+
+  it.each([
+    ["killed", "cancelled"],
+    ["stopped", "cancelled"],
+    ["lost", "error"],
+    ["failed", "error"],
+  ] as const)(
+    "settles an agent the upstream reports as %s with stopReason %s",
+    async (status, stopReason) => {
+      const { client, ev, push } = await setup();
+      push([
+        ev("session.updated", {
+          agentId: "agent_kid",
+          taskId: "agent_kid",
+          childSessionId: CHILD,
+          status: "running",
+        }),
+        ev("session.updated", {
+          taskId: "agent_kid",
+          toolCallId: "call_a",
+          taskKind: "subagent",
+          childSessionId: CHILD,
+          status,
+        }),
+      ]);
+      await settle();
+      const subs = client
+        .sessionUpdates(SESSION)
+        .filter((p) => p.update.sessionUpdate === "subagent_update")
+        .map((p) => p.update);
+      expect(subs.at(-1)).toMatchObject({ sessionId: CHILD, state: { state: "idle", stopReason } });
+      expect(states(client).at(-1)).toMatchObject({ background: [] });
+    },
+  );
 
   it("mirrors the child's v4 conversation rows as updates addressed to the child", async () => {
     const { client, ev, push } = await setup();
@@ -341,6 +627,7 @@ describe("v2 subagents", () => {
       sessionId: CHILD,
       capabilities: { cancel: {} },
       state: { state: "running" },
+      _meta: { zcode: { taskId: "agent_kid", replayed: true } },
     });
     const updates = joiner.notifications("session/update");
     const announceAt = updates.findIndex(
@@ -396,6 +683,305 @@ describe("v2 subagents", () => {
       cwd: process.env.HOME!,
     });
     expect(response.error).toMatchObject({ code: -32602 });
+  });
+});
+
+describe("v2 workflow runs", () => {
+  it("names the listener's task on the registration — live and on replay — so a client can map a run id to its tool call", async () => {
+    const { server, client, ev, push } = await setup();
+    push([
+      ev("session.updated", {
+        taskId: "run_42",
+        toolCallId: "call_wf",
+        taskKind: "workflow",
+        status: "running",
+        description: "nightly build",
+      }),
+    ]);
+    await settle();
+    // The registration is the one `tool_call_update` that carries cancel
+    // capabilities; its card is whatever the listener tracks the run under
+    // (the launch card, or a fresh one for a settings-launched run).
+    const registration = (c: TestClient) =>
+      c
+        .sessionUpdates(SESSION)
+        .find(
+          (p) =>
+            p.update.sessionUpdate === "tool_call_update" &&
+            (p.update.capabilities as { cancel?: unknown } | undefined)?.cancel !== undefined,
+        );
+    const live = registration(client);
+    expect(live?.update).toMatchObject({
+      status: "in_progress",
+      capabilities: { cancel: {} },
+      _meta: { zcode: { taskId: "run_42", title: "nightly build" } },
+    });
+    expect(states(client).at(-1)).toMatchObject({
+      background: [{ type: "tool_call", toolCallId: live?.update.toolCallId }],
+    });
+
+    // A late joiner's resume announces the same task under the same name.
+    const joiner = await connectV2(server);
+    const response = await joiner.request("session/resume", {
+      sessionId: SESSION,
+      cwd: process.env.HOME!,
+    });
+    expect(response.error).toBeUndefined();
+    expect(registration(joiner)?.update).toMatchObject({
+      toolCallId: live?.update.toolCallId,
+      status: "in_progress",
+      capabilities: { cancel: {} },
+      _meta: { zcode: { taskId: "run_42", title: "nightly build", replayed: true } },
+    });
+  });
+});
+
+describe("v2 background shell output file", () => {
+  // Upstream puts a background shell's output on the wire only with the task's
+  // end event; while the shell runs, its output is in the file every task
+  // event names, which the bridge reads as the file grows.
+  let dir: string;
+  let file: string;
+  const started = (path: string) => ({
+    taskId: "exec_f",
+    toolCallId: "call_f",
+    taskKind: "bash",
+    status: "running",
+    description: "dev server",
+    outputPath: path,
+  });
+  const chunksOf = (client: TestClient) =>
+    client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "terminal_output_chunk")
+      .map((p) => Buffer.from(String(p.update.data), "base64").toString("utf8"));
+  const chunkSizes = (client: TestClient) =>
+    client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "terminal_output_chunk")
+      .map((p) => Buffer.from(String(p.update.data), "base64").length);
+  /** The terminal's own frames alone, in order. */
+  const terminalKinds = (client: TestClient) =>
+    client
+      .updateKinds(SESSION)
+      .filter((k) => k === "terminal_update" || k === "terminal_output_chunk");
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "v2-shell-output-"));
+    file = join(dir, "toolu-stdout.log");
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("streams a running shell's output as its file grows, and the exit frame follows the last of it", async () => {
+    const { client, ev, push } = await setup();
+    push([ev("session.updated", started(file))]);
+    await settle();
+    expect(chunksOf(client)).toEqual([]);
+
+    appendFileSync(file, "tick 1\n");
+    await pollOutputFiles();
+    await settle();
+    expect(chunksOf(client)).toEqual(["tick 1\n"]);
+
+    // Nothing new, nothing sent.
+    await pollOutputFiles();
+    expect(chunksOf(client)).toEqual(["tick 1\n"]);
+
+    appendFileSync(file, "tick 2\n");
+    await pollOutputFiles();
+    await settle();
+    expect(chunksOf(client)).toEqual(["tick 1\n", "tick 2\n"]);
+
+    // The end event's tail is the HEAD of the same file: sent again, the
+    // client would have the output twice.
+    push([
+      ev("session.updated", {
+        taskId: "exec_f",
+        status: "completed",
+        outputTail: "tick 1\ntick 2\n",
+      }),
+    ]);
+    await settle();
+    expect(chunksOf(client)).toEqual(["tick 1\n", "tick 2\n"]);
+    expect(terminalKinds(client)).toEqual([
+      "terminal_update",
+      "terminal_output_chunk",
+      "terminal_output_chunk",
+      "terminal_update",
+    ]);
+    const end = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "terminal_update")
+      .at(-1)?.update;
+    expect(end).toMatchObject({ exitStatus: { exitCode: 0 }, capabilities: null });
+    expect(states(client).at(-1)).toMatchObject({ background: [] });
+
+    // Past the end, the file is no longer read.
+    appendFileSync(file, "late\n");
+    await pollOutputFiles();
+    expect(chunksOf(client)).toEqual(["tick 1\n", "tick 2\n"]);
+  });
+
+  it("delivers a short shell's whole output once when its start and end arrive back to back", async () => {
+    const { client, ev, push } = await setup();
+    appendFileSync(file, "quick\n");
+    push([
+      ev("session.updated", started(file)),
+      ev("session.updated", { taskId: "exec_f", status: "completed", outputTail: "quick\n" }),
+    ]);
+    await settle();
+    expect(chunksOf(client)).toEqual(["quick\n"]);
+    expect(terminalKinds(client)).toEqual([
+      "terminal_update",
+      "terminal_output_chunk",
+      "terminal_update",
+    ]);
+  });
+
+  it("never cuts a multi-byte character between two reads", async () => {
+    const { client, ev, push } = await setup();
+    push([ev("session.updated", started(file))]);
+    await settle();
+    // "中" is E4 B8 AD: two of its bytes now, the third with the next output.
+    appendFileSync(file, Buffer.from([0x61, 0xe4, 0xb8]));
+    await pollOutputFiles();
+    await settle();
+    expect(chunksOf(client)).toEqual(["a"]);
+    appendFileSync(file, Buffer.from([0xad, 0x62, 0x0a]));
+    await pollOutputFiles();
+    await settle();
+    expect(chunksOf(client)).toEqual(["a", "中b\n"]);
+  });
+
+  it("shows only the recent output of a shell first seen with a long log, cut to a line", async () => {
+    const { client, ev, push } = await setup();
+    const log = Array.from({ length: 12_000 }, (_, i) => `line ${i}\n`).join("");
+    appendFileSync(file, log);
+    push([ev("session.updated", started(file))]);
+    await settle();
+    await pollOutputFiles();
+    await settle();
+    const sent = chunksOf(client).join("");
+    expect(Buffer.byteLength(log)).toBeGreaterThan(64 * 1024);
+    expect(sent.length).toBeLessThanOrEqual(64 * 1024);
+    expect(sent.length).toBeGreaterThan(64 * 1024 - 12);
+    expect(sent.startsWith("line ")).toBe(true);
+    expect(log.endsWith(sent)).toBe(true);
+  });
+
+  it("splits a burst so no single chunk is huge, and still delivers all of it", async () => {
+    const { client, ev, push } = await setup();
+    appendFileSync(file, "start\n");
+    push([ev("session.updated", started(file))]);
+    await settle();
+    await pollOutputFiles();
+    const burst = `${"x".repeat(600 * 1024)}\n`;
+    appendFileSync(file, burst);
+    await pollOutputFiles();
+    await settle();
+    expect(Math.max(...chunkSizes(client))).toBe(256 * 1024);
+    expect(chunksOf(client).join("")).not.toBe(`start\n${burst}`);
+    for (let tick = 0; tick < 4; tick++) await pollOutputFiles();
+    await settle();
+    expect(chunksOf(client).join("")).toBe(`start\n${burst}`);
+  });
+
+  it("falls back to the end event's tail when the output file cannot be read", async () => {
+    const { client, ev, push } = await setup();
+    push([ev("session.updated", started(join(dir, "missing.log")))]);
+    await settle();
+    push([ev("session.updated", { taskId: "exec_f", status: "completed", outputTail: "done\n" })]);
+    await settle();
+    expect(chunksOf(client)).toEqual(["done\n"]);
+    expect(terminalKinds(client)).toEqual([
+      "terminal_update",
+      "terminal_output_chunk",
+      "terminal_update",
+    ]);
+  });
+
+  it("reads a file rewritten in place — shorter than what was read — as new output", async () => {
+    const { client, ev, push } = await setup();
+    appendFileSync(file, "first run\n");
+    push([ev("session.updated", started(file))]);
+    await settle();
+    await pollOutputFiles();
+    writeFileSync(file, "again\n");
+    await pollOutputFiles();
+    await settle();
+    expect(chunksOf(client)).toEqual(["first run\n", "again\n"]);
+  });
+
+  it("sends what a cancelled shell wrote before its exit frame", async () => {
+    const { server, client, ev, push } = await setup();
+    server.terminalSentData.set("call_f", "");
+    push([ev("session.updated", started(file))]);
+    await settle();
+    appendFileSync(file, "before stop\n");
+    const ok = await client.request("terminal/cancel", {
+      sessionId: SESSION,
+      terminalId: "call_f",
+    });
+    expect(ok.error).toBeUndefined();
+    await settle();
+    expect(chunksOf(client)).toEqual(["before stop\n"]);
+    expect(terminalKinds(client)).toEqual([
+      "terminal_update",
+      "terminal_output_chunk",
+      "terminal_update",
+    ]);
+    const end = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "terminal_update")
+      .at(-1)?.update;
+    expect(end).toMatchObject({
+      capabilities: null,
+      _meta: { zcode: { status: "cancelled" } },
+    });
+  });
+
+  it("keeps the replayed tail current while no V2 connection holds the session", async () => {
+    const { server, client, ev, push } = await setup();
+    server.terminalSentData.set("call_f", "");
+    server.clients.v2Handles()[0]!.attached.delete(SESSION);
+    push([ev("session.updated", started(file))]);
+    await settle();
+    appendFileSync(file, "written while unattended\n");
+    await pollOutputFiles();
+    await settle();
+    // Nobody holds the session: nothing went out, and nothing was lost either.
+    expect(chunksOf(client)).toEqual([]);
+
+    const joiner = await connectV2(server);
+    const response = await joiner.request("session/resume", {
+      sessionId: SESSION,
+      cwd: process.env.HOME!,
+    });
+    expect(response.error).toBeUndefined();
+    const replayed = joiner
+      .sessionUpdates(SESSION)
+      .find((p) => p.update.sessionUpdate === "terminal_update")?.update;
+    expect(replayed).toMatchObject({
+      terminalId: "call_f",
+      output: { data: "written while unattended\n" },
+      capabilities: { cancel: {} },
+      _meta: { zcode: { replayed: true } },
+    });
+  });
+});
+
+describe("completeUtf8Prefix", () => {
+  it("keeps an unfinished sequence back and passes complete ones through", () => {
+    const bytes = (...list: number[]) => Buffer.from(list);
+    expect(completeUtf8Prefix(bytes(0x61, 0x62))).toBe(2);
+    expect(completeUtf8Prefix(bytes(0xe4, 0xb8, 0xad))).toBe(3); // 中
+    expect(completeUtf8Prefix(bytes(0xf0, 0x9f, 0x98, 0x80))).toBe(4); // 😀
+    expect(completeUtf8Prefix(bytes(0x61, 0xe4))).toBe(1);
+    expect(completeUtf8Prefix(bytes(0x61, 0xe4, 0xb8))).toBe(1);
+    expect(completeUtf8Prefix(bytes(0x61, 0xf0, 0x9f, 0x98))).toBe(1);
+    // Continuation bytes with no lead in sight are not a sequence to wait for.
+    expect(completeUtf8Prefix(bytes(0x80, 0x80))).toBe(2);
+    expect(completeUtf8Prefix(Buffer.alloc(0))).toBe(0);
   });
 });
 

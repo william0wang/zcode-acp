@@ -72,14 +72,76 @@ function oauthLoginCredentialKey(family: CodingPlanFamily): string {
   return `oauth:${family}:access_token`;
 }
 
+/**
+ * Desktop 4.0's login is regional: a CN sign-in (`zai_cn`) stores no
+ * `oauth:bigmodel:access_token`. The BigModel plan of the account it is
+ * linked to rides `oauth:linked_bigmodel` instead — `{userId, customerId,
+ * accessToken}` as JSON — and the desktop honors it for the `bigmodel`
+ * family only while `userId` is the signed-in account's ZCode user id, which
+ * it reads from the active provider's `user_info` (a Z.ai provider persists
+ * the backend's raw profile, whose id is `user_id`;
+ * `oauthCredentialRepo.ts` `tokenSetFromSnapshot` / `materialFromSnapshot`,
+ * 4.0.0). It prefers that JWT over a direct `bigmodel` sign-in's own token.
+ * Nothing links a CN sign-in to the `zai` family: that login alone holds no
+ * plan (issue #456 — the ladder below found no key and every `account:*`
+ * model answered "Select a model before continuing").
+ */
+const OAUTH_LINKED_BIGMODEL_KEY = "oauth:linked_bigmodel";
+const OAUTH_ACTIVE_PROVIDER_KEY = "oauth:active_provider";
+
+function parseJsonObject(value: string | undefined): Record<string, unknown> | null {
+  if (!value) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The signed-in account's ZCode user id, as the desktop binds a link to it. */
+function activeAccountId(store: Record<string, string>): string | null {
+  const provider = store[OAUTH_ACTIVE_PROVIDER_KEY]?.trim();
+  if (!provider) return null;
+  const profile = parseJsonObject(store[`oauth:${provider}:user_info`]);
+  if (!profile) return null;
+  if (typeof profile.id === "string") return profile.id;
+  const zai = provider === "zai" || provider === "zai_cn";
+  return zai && typeof profile.user_id === "string" ? profile.user_id : null;
+}
+
+/** The linked BigModel plan's JWT, only while it is bound to the signed-in account. */
+function linkedBigModelToken(store: Record<string, string>): string | null {
+  const linked = parseJsonObject(store[OAUTH_LINKED_BIGMODEL_KEY]);
+  if (!linked || typeof linked.accessToken !== "string") return null;
+  const accountId = activeAccountId(store);
+  if (!accountId || linked.userId !== accountId) return null;
+  return linked.accessToken.trim() || null;
+}
+
+/**
+ * The desktop's Coding Plan login token for `family` (a business JWT, bare),
+ * or null when the user holds no plan sign-in there. The one reader every
+ * consumer goes through: entitlement, the project-token exchange, official
+ * MCP auth and the reset cards.
+ */
+export function codingPlanLoginToken(
+  store: Record<string, string>,
+  family: CodingPlanFamily,
+): string | null {
+  const direct = store[oauthLoginCredentialKey(family)]?.trim() || null;
+  const linked = family === "bigmodel" ? linkedBigModelToken(store) : null;
+  return linked ?? (direct?.replace(/^Bearer\s+/iu, "") || null);
+}
+
 /** Credential store key of the ZCode JWT the host folds into the account scope. */
 const ZCODE_JWT_CREDENTIAL_KEY = "zcodejwttoken";
 
 /** The desktop's login token for `family`, or null when the user never signed in there. */
 function readLoginToken(family: CodingPlanFamily): string | null {
-  const raw = readCredentialStoreSync()[oauthLoginCredentialKey(family)]?.trim();
-  if (!raw) return null;
-  return raw.replace(/^Bearer\s+/iu, "") || null;
+  return codingPlanLoginToken(readCredentialStoreSync(), family);
 }
 
 /** Whether the desktop holds an OAuth sign-in for `family` (no network, no decryption beyond the store read). */
