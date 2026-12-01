@@ -199,8 +199,14 @@ function isSubagentTask(task: TrackedTask): boolean {
 const RESULT_TEXT_MAX_CHARS = 4096;
 /** Char cap for the `_meta.backgroundTask.description` echoed on each update. */
 const META_DESCRIPTION_MAX_CHARS = 1000;
-/** Bytes in one resultText file read (the agent's final output; small in practice). */
-const RESULT_TEXT_FILE_MAX_BYTES = 64 * 1024;
+/**
+ * Bytes in one resultText file read from OFFSET 0: output.txt holds only the
+ * run's final message (writeCompletedAgentArtifacts joins the text blocks and
+ * overwrites on a resumed run), so the HEAD is the content and a 16 KiB bound
+ * covers any 4096-char resultText many times over - no tail window, no
+ * mid-character start, no U+FFFD seam.
+ */
+const RESULT_TEXT_FILE_MAX_BYTES = 16 * 1024;
 
 /**
  * Bound a text to `maxChars` keeping the head, WITHOUT splitting a UTF-16
@@ -227,20 +233,25 @@ function clampResultText(text: string): string {
  * writeCompletedAgentArtifacts). The notification turn's text is the PARENT
  * model's commentary ABOUT the result, not the result. Best-effort: a file
  * that cannot be read enriches nothing (the terminal status already
- * shipped). Files longer than the cap keep their TAIL — the final message is
- * the last thing written.
+ * shipped). Read from offset 0, bounded (see RESULT_TEXT_FILE_MAX_BYTES) —
+ * the file's head is at a character boundary by construction, so no UTF-8
+ * seam can put a U+FFFD at the head, and the head-kept clamp (4096 chars)
+ * keeps the same stretch either way. NOTE for hosts: a terminal but
+ * CANCELLED-family task also has a file — upstream writes the stopped-state
+ * message there (writeStoppedAgentArtifacts) — so "finished" keys off the
+ * STATUS, never off the presence of a resultText.
  */
 function readTaskResultText(path: string): string | undefined {
   let fd: number | undefined;
   try {
     fd = openSync(path, "r");
     const size = fstatSync(fd).size;
-    const start = size > RESULT_TEXT_FILE_MAX_BYTES ? size - RESULT_TEXT_FILE_MAX_BYTES : 0;
-    const length = size - start;
+    const length = Math.min(size, RESULT_TEXT_FILE_MAX_BYTES);
+    if (length === 0) return undefined;
     const buffer = Buffer.allocUnsafe(length);
     let read = 0;
     while (read < length) {
-      const bytesRead = readSync(fd, buffer, read, length - read, start + read);
+      const bytesRead = readSync(fd, buffer, read, length - read, read);
       if (bytesRead === 0) break;
       read += bytesRead;
     }
