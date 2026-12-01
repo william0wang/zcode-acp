@@ -42,6 +42,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 
 import type { EventListener } from "../backend/client.js";
 import type { ZcodeEvent } from "../backend/types.js";
@@ -97,6 +98,21 @@ interface TrackedTask {
   description: string;
   /** Last status we advertised to the client (to skip no-op updates). */
   lastStatus: string;
+  /** Backend tool name from the status payload ("Agent"/"Bash"/…), for the
+   * card's `_meta.backgroundTask.toolName` classifier field. */
+  toolName?: string;
+  /** Backend start timestamp (verbatim); surfaced via _zcode/pendingBackgroundWork. */
+  startedAt?: string;
+  /**
+   * The RAW upstream status spelling of the last `session.updated` sighting
+   * ("" until one arrives). `lastStatus` stores the ACP display mapping, so
+   * liveness decisions must NOT read it back through `v2TaskOutcome` (an ACP
+   * "in_progress" would map to failed — upstream's rule is terminal-by-default
+   * over its OWN vocabulary). Kept beside `lastStatus` so the outstanding
+   * filters, `toAcpStatus` and the V2 settle all judge liveness from the same
+   * shared rule instead of drifting copies.
+   */
+  rawStatus: string;
   /** messageId for the background-result message stream (allocated lazily). */
   messageId?: string;
   /**
@@ -147,11 +163,18 @@ interface TrackedTask {
   streamedOutput?: string;
 }
 
-/** Map a zcode background task status string to an ACP ToolCallStatus. */
+/**
+ * Map a zcode background task status string to an ACP ToolCallStatus.
+ *
+ * Terminal-by-default, mirroring upstream's own rule (`v2TaskOutcome`,
+ * src/v2/background.ts): anything not KNOWN to mean live is terminal —
+ * `timed_out`/`spawn_error`/`lost`/`stopped`/`killed` must not leave a card
+ * spinning forever the way the old closed-set mapping did.
+ */
 function toAcpStatus(status: string | undefined): "in_progress" | "completed" | "failed" {
+  if (v2TaskOutcome(status) === undefined) return "in_progress"; // running / pending / no status yet
   if (status === "completed") return "completed";
-  if (status === "failed" || status === "error" || status === "cancelled") return "failed";
-  return "in_progress"; // running / pending / unknown
+  return "failed";
 }
 
 /** Build the card title for a background task. */
@@ -170,6 +193,100 @@ function cardTitle(description: string | undefined): string {
  */
 function isSubagentTask(task: TrackedTask): boolean {
   return task.taskKind === "subagent" || (!task.taskKind && !!task.childSessionId);
+}
+
+/** Char cap for a card's terminal `resultText`. */
+const RESULT_TEXT_MAX_CHARS = 4096;
+/** Char cap for the `_meta.backgroundTask.description` echoed on each update. */
+const META_DESCRIPTION_MAX_CHARS = 1000;
+/**
+ * Bytes in one resultText file read from OFFSET 0: output.txt holds only the
+ * run's final message (writeCompletedAgentArtifacts joins the text blocks and
+ * overwrites on a resumed run), so the HEAD is the content and a 16 KiB bound
+ * covers any 4096-char resultText many times over - no tail window, no
+ * mid-character start, no U+FFFD seam.
+ */
+const RESULT_TEXT_FILE_MAX_BYTES = 16 * 1024;
+
+/**
+ * Bound a text to `maxChars` keeping the head, WITHOUT splitting a UTF-16
+ * surrogate pair: a cut landing between a high and a low surrogate would put
+ * a lone surrogate escape on the wire, which strict JSON parsers (the product
+ * clients are Rust/serde_json) reject.
+ */
+function clampText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let cut = text.slice(0, maxChars);
+  const last = cut.charCodeAt(cut.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1); // lone high surrogate
+  return `${cut}…`;
+}
+
+/** Bound a result text; keeps the head (the outcome is stated first). */
+function clampResultText(text: string): string {
+  return clampText(text, RESULT_TEXT_MAX_CHARS);
+}
+
+/**
+ * The agent's actual result, read from the output file its terminal event
+ * names (`outputPath`; upstream writes the run's final output there —
+ * writeCompletedAgentArtifacts). The notification turn's text is the PARENT
+ * model's commentary ABOUT the result, not the result. Best-effort: a file
+ * that cannot be read enriches nothing (the terminal status already
+ * shipped). Read from offset 0, bounded (see RESULT_TEXT_FILE_MAX_BYTES) —
+ * the file's head is at a character boundary by construction, so no UTF-8
+ * seam can put a U+FFFD at the head, and the head-kept clamp (4096 chars)
+ * keeps the same stretch either way. NOTE for hosts: a terminal but
+ * CANCELLED-family task also has a file — upstream writes the stopped-state
+ * message there (writeStoppedAgentArtifacts) — so "finished" keys off the
+ * STATUS, never off the presence of a resultText.
+ */
+function readTaskResultText(path: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    const size = fstatSync(fd).size;
+    const length = Math.min(size, RESULT_TEXT_FILE_MAX_BYTES);
+    if (length === 0) return undefined;
+    const buffer = Buffer.allocUnsafe(length);
+    let read = 0;
+    while (read < length) {
+      const bytesRead = readSync(fd, buffer, read, length - read, read);
+      if (bytesRead === 0) break;
+      read += bytesRead;
+    }
+    const text = buffer.subarray(0, read).toString("utf8").trim();
+    return text || undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * The `_meta.backgroundTask` object this listener advertises for a task's
+ * card. Classifier fields (`toolName`, `description`) ride EVERY update — a
+ * tool_call_update's `_meta` is read whole, not merged, so any single update
+ * must carry them for a host-side classifier (t3code extractSubagentUpdate).
+ * The description echo is bounded: a subagent's prompt can be multi-KB and
+ * would otherwise ride every status event verbatim.
+ */
+function backgroundTaskMeta(
+  taskId: string,
+  task: TrackedTask,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    backgroundTask: {
+      taskId,
+      ...(task.toolName ? { toolName: task.toolName } : {}),
+      ...(task.description
+        ? { description: clampText(task.description, META_DESCRIPTION_MAX_CHARS) }
+        : {}),
+      ...extra,
+    },
+  };
 }
 
 /**
@@ -279,16 +396,17 @@ export class BackgroundTaskListener implements EventListener {
   }
 
   /**
-   * True while at least one SUBAGENT-kind background task is still running:
-   * the held-prompt turn loop keeps `session/prompt` open for exactly this
-   * work (the backend auto-triggers a result turn per finished task). Terminal
-   * states are the ACP spellings `lastStatus` stores ("completed"/"failed");
-   * a fresh card with no status yet ("") counts as running.
+   * True while at least one subagent background task is still running: the
+   * held-prompt turn loop keeps `session/prompt` open for exactly this work
+   * (the backend auto-triggers a result turn per finished task). Liveness is
+   * upstream's own rule (`v2TaskOutcome` — anything not known to mean live is
+   * terminal, so `timed_out`/`spawn_error`/`lost`/`stopped`/`killed` do NOT
+   * hold the session); a fresh card with no status yet counts as running.
    */
   subagentWorkOutstanding(): boolean {
     for (const task of this.tasks.values()) {
       if (!isSubagentTask(task)) continue;
-      if (task.lastStatus !== "completed" && task.lastStatus !== "failed") return true;
+      if (v2TaskOutcome(task.rawStatus) === undefined) return true;
     }
     return false;
   }
@@ -299,10 +417,37 @@ export class BackgroundTaskListener implements EventListener {
     const ids: string[] = [];
     for (const task of this.tasks.values()) {
       if (!isSubagentTask(task)) continue;
-      if (task.lastStatus === "completed" || task.lastStatus === "failed") continue;
+      if (v2TaskOutcome(task.rawStatus) !== undefined) continue;
       ids.push(task.acpCallId);
     }
     return ids;
+  }
+
+  /**
+   * Detail rows for the outstanding subagent tasks (the
+   * `_zcode/pendingBackgroundWork` query's `tasks[]`): card id, backend tool
+   * name, the advertised title and the backend start timestamp. Same
+   * filtering as {@link outstandingSubagentCallIds}.
+   */
+  outstandingSubagentTaskSummaries(): Array<{
+    callId: string;
+    toolName?: string;
+    title?: string;
+    startedAt?: string;
+  }> {
+    const rows: Array<{ callId: string; toolName?: string; title?: string; startedAt?: string }> =
+      [];
+    for (const task of this.tasks.values()) {
+      if (!isSubagentTask(task)) continue;
+      if (v2TaskOutcome(task.rawStatus) !== undefined) continue;
+      rows.push({
+        callId: task.acpCallId,
+        ...(task.toolName ? { toolName: task.toolName } : {}),
+        title: cardTitle(task.description),
+        ...(task.startedAt ? { startedAt: task.startedAt } : {}),
+      });
+    }
+    return rows;
   }
 
   /**
@@ -318,8 +463,9 @@ export class BackgroundTaskListener implements EventListener {
     let flipped = 0;
     for (const task of this.tasks.values()) {
       if (!isSubagentTask(task)) continue;
-      if (task.lastStatus === "completed" || task.lastStatus === "failed") continue;
+      if (v2TaskOutcome(task.rawStatus) !== undefined) continue;
       task.lastStatus = "failed";
+      task.rawStatus = "failed";
       flipped++;
     }
     if (flipped > 0) {
@@ -722,6 +868,7 @@ export class BackgroundTaskListener implements EventListener {
       if (p.childSessionId && !tracked.childSessionId) {
         tracked.childSessionId = p.childSessionId;
       }
+      tracked.rawStatus = status; // the liveness authority stays current (see rawStatus)
     }
     // Dynamic-workflow run (taskKind "workflow"; taskId ≡ runId upstream).
     // The fold-vs-fallback decision is made ONCE at first sight and stored on
@@ -750,8 +897,11 @@ export class BackgroundTaskListener implements EventListener {
             reusesLaunchCard: false,
             description: p.description ?? "",
             lastStatus: "",
+            rawStatus: status,
             taskKind: p.taskKind,
             childSessionId: p.childSessionId,
+            ...(p.toolName ? { toolName: p.toolName } : {}),
+            ...(p.startedAt ? { startedAt: p.startedAt } : {}),
           });
           if (acpStatus !== "in_progress") stopWorkflowRunPoller(taskId);
           else {
@@ -790,8 +940,11 @@ export class BackgroundTaskListener implements EventListener {
           reusesLaunchCard: true,
           description: p.description ?? "",
           lastStatus: "",
+          rawStatus: status,
           taskKind: p.taskKind,
           childSessionId: p.childSessionId,
+          ...(p.toolName ? { toolName: p.toolName } : {}),
+          ...(p.startedAt ? { startedAt: p.startedAt } : {}),
         };
         this.tasks.set(taskId, task);
         // The launch card already exists (dispatch created it in the main
@@ -809,18 +962,30 @@ export class BackgroundTaskListener implements EventListener {
         reusesLaunchCard: false,
         description: p.description ?? "",
         lastStatus: "",
+        rawStatus: status,
         taskKind: p.taskKind,
         childSessionId: p.childSessionId,
+        ...(p.toolName ? { toolName: p.toolName } : {}),
+        ...(p.startedAt ? { startedAt: p.startedAt } : {}),
       };
       this.tasks.set(taskId, task);
-      const meta: Record<string, unknown> = {
-        backgroundTask: {
-          taskId,
-          agentId: p.terminalId ?? undefined,
-          outputPath: p.outputPath ?? undefined,
-          sourceToolCallId: p.toolCallId ?? undefined,
-        },
-      };
+      // First sight already terminal and carrying output: the result rides
+      // the mint card — a subagent's from its output file, anything else's
+      // from the event tail (same split as the update path below).
+      const mintResult =
+        acpStatus !== "in_progress"
+          ? isSubagentTask(task)
+            ? p.outputPath
+              ? readTaskResultText(p.outputPath)
+              : undefined
+            : (p.outputTail ?? p.stdoutTail)
+          : undefined;
+      const meta: Record<string, unknown> = backgroundTaskMeta(taskId, task, {
+        agentId: p.terminalId ?? undefined,
+        outputPath: p.outputPath ?? undefined,
+        sourceToolCallId: p.toolCallId ?? undefined,
+        ...(mintResult ? { resultText: clampResultText(mintResult) } : {}),
+      });
       const ok = await this.server.notifyByZcodeSid(this.zcodeSid, {
         sessionUpdate: "tool_call",
         toolCallId: task.acpCallId,
@@ -889,12 +1054,28 @@ export class BackgroundTaskListener implements EventListener {
     // Skip no-op status updates (same as last advertised).
     if (task.lastStatus === acpStatus && !task.reusesLaunchCard) return;
 
-    const meta: Record<string, unknown> = {
-      backgroundTask: { taskId: p.taskId },
-    };
-    if (p.outputPath) (meta.backgroundTask as Record<string, unknown>)["outputPath"] = p.outputPath;
+    // Backfill fields a first sighting's payload lacked (defensive — the mint
+    // sites capture them, but an earlier-registered task may predate the
+    // field on some payload shapes).
+    if (p.toolName && !task.toolName) task.toolName = p.toolName;
+    if (p.startedAt && !task.startedAt) task.startedAt = p.startedAt;
 
     const isTerminal = acpStatus === "completed" || acpStatus === "failed";
+    // A terminal card's `resultText`: a subagent's ACTUAL result comes from
+    // the output file its terminal event names (the notification turn's text
+    // is the parent model's commentary ABOUT the result — see
+    // readTaskResultText); anything else carries its event tail (bash).
+    const resultText = isTerminal
+      ? isSubagentTask(task)
+        ? p.outputPath
+          ? readTaskResultText(p.outputPath)
+          : undefined
+        : (p.outputTail ?? p.stdoutTail)
+      : undefined;
+    const meta: Record<string, unknown> = backgroundTaskMeta(p.taskId, task, {
+      ...(p.outputPath ? { outputPath: p.outputPath } : {}),
+      ...(resultText ? { resultText: clampResultText(resultText) } : {}),
+    });
 
     // Background Bash closing a launch terminal card: stream final output +
     // emit terminal_exit so Zed's terminal UI finalises. The terminal_output

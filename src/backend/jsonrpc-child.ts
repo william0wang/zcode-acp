@@ -37,6 +37,72 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
+/** Ring cap for the backend's stderr (~256KB — a crash tail always fits). */
+const STDERR_RING_CAP_BYTES = 256 * 1024;
+/** Lines in one exit dump (a stderr flood must not flood the diary). */
+const STDERR_DUMP_MAX_LINES = 40;
+/** Total bytes in one exit dump. */
+const STDERR_DUMP_MAX_BYTES = 8 * 1024;
+/** Char cap for ONE dumped line (a CR-progress line must not ride whole). */
+const STDERR_DUMP_LINE_MAX_CHARS = 512;
+
+/**
+ * Best-effort scrub of credential-looking assignments before a stderr line
+ * is persisted (the dump lands in the diary — and, for serve bridges, in the
+ * hub's copy). Only assignment/`key: value` SHAPES are redacted; stack frames
+ * and prose pass through untouched.
+ */
+const STDERR_SECRET_PATTERN =
+  /(api[_-]?key|token|secret|authorization|password|passwd|credential)s?\s*[:=]\s*\S+/gi;
+
+/**
+ * Bounded FIFO byte ring that keeps the LAST `capBytes` of a stream. Feeds the
+ * backend's stderr observability: stderr used to be spawned with `"ignore"`,
+ * so a backend crash left nothing on record beyond the exit code. The ring is
+ * drained continuously (flowing 'data' mode) so the pipe never fills and
+ * blocks the child, and the cap bounds memory.
+ */
+export class BoundedTailRing {
+  private chunks: Buffer[] = [];
+  private bytes = 0;
+
+  constructor(readonly capBytes: number) {}
+
+  push(chunk: Buffer): void {
+    if (chunk.length === 0) return;
+    this.chunks.push(chunk);
+    this.bytes += chunk.length;
+    // Evict whole oldest chunks; a single chunk larger than the cap IS the
+    // buffer (splitting it would be pure overhead).
+    while (this.bytes > this.capBytes && this.chunks.length > 1) {
+      this.bytes -= this.chunks[0]!.length;
+      this.chunks.shift();
+    }
+  }
+
+  /**
+   * The last `maxLines` lines (newest last), within a total of `maxBytes`
+   * (overflow drops from the head). Trailing blank lines are dropped. Lines
+   * split on CR as well as LF - a bare-CR progress spinner must not ride
+   * into the dump as one whole (up to the ring cap) line.
+   */
+  tailLines(maxLines: number, maxBytes: number): string[] {
+    if (this.chunks.length === 0) return [];
+    const text = Buffer.concat(this.chunks).toString("utf8");
+    let lines = text.split(/\r\n|\r|\n/);
+    while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop();
+    if (lines.length > maxLines) lines = lines.slice(-maxLines);
+    while (lines.length > 1 && Buffer.byteLength(lines.join("\n"), "utf8") > maxBytes) {
+      lines.shift();
+    }
+    return lines;
+  }
+
+  get byteLength(): number {
+    return this.bytes;
+  }
+}
+
 export interface JsonRpcChildOptions {
   argv: string[];
   env: NodeJS.ProcessEnv;
@@ -64,6 +130,17 @@ export abstract class JsonRpcChild implements BackendAdapter {
   // is delivered to every registered listener for the session.
   private readonly listeners = new Map<string, Set<EventListener>>();
   private readerDead = false;
+  /**
+   * True from the moment close() starts killing a LIVE tree — the exit log's
+   * "bridge-initiated teardown" attribution. A close() that finds the process
+   * already gone must NOT claim it: the exit event fired earlier as a
+   * self-exit, and that is the verdict the log should carry (the backend-dead
+   * → shutdown flow runs close() on a corpse and must stay a self-exit in the
+   * record — the tree died outside any bridge-initiated close).
+   */
+  private teardownPending = false;
+  /** Last ~256KB of the backend's stderr, for the exit dump (see class doc). */
+  private readonly stderrRing = new BoundedTailRing(STDERR_RING_CAP_BYTES);
   /** Monotonic id for fire-and-forget sends (send()). Uses a high range to
    *  avoid collisions with the server's request ids (low range). */
   private sendIdCounter = 1_000_000_000;
@@ -73,7 +150,10 @@ export abstract class JsonRpcChild implements BackendAdapter {
   protected constructor(opts: JsonRpcChildOptions) {
     this.name = opts.name;
     this.proc = spawn(opts.argv[0]!, opts.argv.slice(1), {
-      stdio: ["pipe", "pipe", "ignore"],
+      // stderr is a PIPE, not "ignore": the tail is kept in stderrRing and
+      // dumped into the diary on exit. All of it stays on OUR stderr (via
+      // warn()) — never stdout, which is the ACP JSON-RPC stream.
+      stdio: ["pipe", "pipe", "pipe"],
       env: opts.env,
       detached: true, // own process group → kill(-pid) reaps the whole tree
       windowsHide: process.platform === "win32", // headless GUI-bridge child: suppress the console flash
@@ -97,9 +177,56 @@ export abstract class JsonRpcChild implements BackendAdapter {
       this.readerDead = true;
       warn(`backend: stdin error: ${err.message}`);
     });
+    // Backend stderr: drain continuously into the bounded ring (never block
+    // the child on a full pipe) and dump the tail once at exit.
+    this.proc.stderr?.on("data", (chunk: Buffer) => {
+      this.stderrRing.push(chunk);
+    });
+    // Exit observability: code/signal + deliberate-teardown vs self-exit
+    // attribution. Without this the only trace of a dead backend was the
+    // later "reader exited (stdout closed)" — indistinguishable from a crash.
+    this.proc.on("exit", (code, signal) => this.onBackendExit(code, signal));
+    // The stderr dump rides 'close', not 'exit': exit can fire while stdio
+    // still has buffered output, close is emitted only once every stream is
+    // drained — the tail would otherwise lose its final lines. It is gated to
+    // a SELF-exit below: a bridge-initiated teardown is deliberate, dumps
+    // nothing new (the child was killed, not crashed), and racing this
+    // process's own exit(0) silently loses the dump.
+    this.proc.on("close", () => this.dumpStderrTail());
     this.startReader();
     this.startWatchdog(opts.sanitizeWatchdog === true);
     log(`backend: started ${opts.logLabel} (pid=${this.proc.pid})`);
+  }
+
+  /** The exit log: code/signal + the deliberate-teardown vs self-exit verdict. */
+  private onBackendExit(code: number | null, signal: string | null): void {
+    const attribution = this.teardownPending
+      ? "bridge-initiated teardown (backend killed by close())"
+      : "self-exit (no bridge-initiated close in flight)";
+    warn(
+      `backend: ${this.name} exited code=${code ?? "null"} signal=${signal ?? "null"} ` +
+        `(${attribution})`,
+    );
+  }
+
+  /**
+   * Dump the stderr ring's tail (bounded, scrubbed) — 'close' handler, see
+   * above. SELF-EXITS ONLY: a bridge-initiated teardown is deliberate (the
+   * child was killed by close(), not crashed), so its dump would be pure
+   * shutdown noise racing this process's own `process.exit(0)` — the race
+   * silently lost the dump on a fraction of teardown runs. A self-exit is
+   * the diagnostic case and has no exit(0) racing it (the bridge-dead poller
+   * gives the 'close' event a 2s window).
+   */
+  private dumpStderrTail(): void {
+    if (this.teardownPending) return;
+    for (const raw of this.stderrRing.tailLines(STDERR_DUMP_MAX_LINES, STDERR_DUMP_MAX_BYTES)) {
+      const line =
+        raw.length > STDERR_DUMP_LINE_MAX_CHARS
+          ? `${raw.slice(0, STDERR_DUMP_LINE_MAX_CHARS)}…`
+          : raw;
+      warn(`backend: stderr| ${line.replace(STDERR_SECRET_PATTERN, "$1: <redacted>")}`);
+    }
   }
 
   /**
@@ -398,6 +525,11 @@ export abstract class JsonRpcChild implements BackendAdapter {
   async close(): Promise<void> {
     const proc = this.proc;
     if (!proc.pid) return;
+    // Attribution arm (see teardownPending): only a close that will actually
+    // kill a LIVE tree counts as a bridge-initiated teardown. The backend-dead
+    // shutdown path runs close() on an already-exited process — that close is
+    // a consequence, and the exit event has already logged the self-exit.
+    if (proc.exitCode === null && !proc.signalCode) this.teardownPending = true;
     if (isWindows()) {
       // Windows has no process groups: taskkill /T /F reaps the whole tree in
       // one shot (a graceful stage has no console-app equivalent).

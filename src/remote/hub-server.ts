@@ -905,7 +905,14 @@ async function defaultSpawnServe(opts: {
   child.stderr?.setEncoding("utf8");
   child.stderr?.on("data", (d: string) => {
     for (const line of d.split("\n")) {
-      if (line.trim()) warn(`serve-bridge[${opts.cwd}]: ${line}`);
+      if (!line.trim()) continue;
+      // The backend-stderr dump (`backend: stderr| …`) is already persisted by
+      // the bridge's own warn() → diary; re-emitting it here would land every
+      // line TWICE in the same daily diary file (both processes append to
+      // ~/.zcode/cli/log/zcode-acp-<date>.log). Ordinary bridge warn lines
+      // keep the re-emit — that doubling predates this filter.
+      if (line.includes("backend: stderr|")) continue;
+      warn(`serve-bridge[${opts.cwd}]: ${line}`);
     }
   });
   child.once("error", (e) => warn(`serve-bridge[${opts.cwd}] spawn failed: ${e.message}`));

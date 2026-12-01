@@ -44,6 +44,7 @@ import {
 } from "./config/workflow-gate.js";
 import { BackgroundTaskListener } from "./handlers/background-tasks.js";
 import { emitSessionTurnState, enqueueSessionSend, TURN_STATE_METHODS } from "./handlers/io.js";
+import { PENDING_BACKGROUND_WORK_METHOD } from "./handlers/pending-background-work.js";
 import { SandboxRestartBatcher, flushSandboxGrants } from "./handlers/sandbox-allow.js";
 import {
   answerOfficialMcpAuthHeaders,
@@ -1903,6 +1904,15 @@ export class ZcodeAcpServer {
             fs: true,
             turnState: [...TURN_STATE_METHODS],
             ...(rewindBundleSupported() ? { rewind: true } : {}),
+            // Pending-background-work signal (t3code idle-teardown contract,
+            // 2026-11-30): the value IS the read-only query method's name
+            // (`_zcode/pendingBackgroundWork`, handlers/pending-background-
+            // work.ts). A host that releases idle sessions can probe it —
+            // plus the inline `_meta.zcode.pendingBackgroundWork` count the
+            // held loop's bg_* card heartbeat carries — and pin the session
+            // while background subagents still hold work, instead of tearing
+            // the bridge + backend tree down under them.
+            pendingBackgroundWork: PENDING_BACKGROUND_WORK_METHOD,
           },
         },
       },

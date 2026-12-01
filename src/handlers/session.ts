@@ -20,6 +20,7 @@ import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
 import { convertPromptContent, type NativePromptAttachment } from "./prompt-content.js";
+import { pendingWorkMeta } from "./pending-background-work.js";
 
 import { backendCapabilities } from "../backend/adapter.js";
 import type { ZcodeBackend } from "../backend/client.js";
@@ -5284,12 +5285,18 @@ export async function runEventTurn(
           lastHoldHeartbeatAt = Date.now();
           // Keep clients' ~300s idle deadlines fed: refresh the outstanding
           // bg_* cards, then poll the roster for the stale-outstanding net.
-          for (const cardId of bgTasks?.outstandingSubagentCallIds() ?? []) {
+          const outstandingIds = bgTasks?.outstandingSubagentCallIds() ?? [];
+          for (const cardId of outstandingIds) {
             try {
               await sendSessionUpdate(cx, acpSid, {
                 sessionUpdate: "tool_call_update",
                 toolCallId: cardId,
                 status: "in_progress",
+                // Inline pending-work signal (t3code idle-teardown contract):
+                // a host that settled its run while this prompt is still
+                // pending reads the count off the heartbeat without querying
+                // _zcode/pendingBackgroundWork.
+                _meta: pendingWorkMeta(outstandingIds.length),
               });
             } catch (e) {
               warn(
