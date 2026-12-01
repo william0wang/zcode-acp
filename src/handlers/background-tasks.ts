@@ -105,12 +105,20 @@ interface TrackedTask {
    */
   sourceToolCallId?: string;
   /**
-   * Backend task kind from the first `session.updated` sighting
+   * Backend task kind as last seen on a `session.updated` for this task
    * (`taskKind`), verbatim: "subagent" (Agent/Task runs — the held-prompt
-   * chain waits on these), "workflow", "bash", … Undefined on entries
-   * created before the field existed.
+   * chain waits on these), "workflow", "bash", … Undefined until a sighting
+   * carries it: a subagent's SPAWN event names no kind (only the task event
+   * that follows it does), so a task tracked from its spawn event starts out
+   * kindless and is classified through `isSubagentTask` meanwhile.
    */
   taskKind?: string;
+  /**
+   * The child session a subagent runs in, as last named on a sighting. The
+   * spawn event is the one carrier that reaches the wire before any taskKind
+   * does (the child is ready before the Agent call returns).
+   */
+  childSessionId?: string;
   /**
    * True when acpCallId === sourceToolCallId (background Bash reusing the
    * launch terminal card). Drives the terminal_exit + terminalSentData cleanup
@@ -149,6 +157,19 @@ function toAcpStatus(status: string | undefined): "in_progress" | "completed" | 
 /** Build the card title for a background task. */
 function cardTitle(description: string | undefined): string {
   return messages().backgroundTaskTitle((description ?? "").trim());
+}
+
+/**
+ * True when a tracked task is a subagent run (the kind the held-prompt chain
+ * waits on). Read on every check, never frozen at first sight: on 4.0 the
+ * first event for a subagent is its SPAWN (`SubagentSpawned`, a generic
+ * `session.updated` carrying `childSessionId` and NO `taskKind` — the child
+ * is ready before the Agent call returns), and `taskKind: "subagent"` only
+ * rides the task event that follows. The V2 face classifies the same way
+ * (`kindOf`, v2/background.ts); a taskKind that IS present always wins.
+ */
+function isSubagentTask(task: TrackedTask): boolean {
+  return task.taskKind === "subagent" || (!task.taskKind && !!task.childSessionId);
 }
 
 /**
@@ -266,7 +287,7 @@ export class BackgroundTaskListener implements EventListener {
    */
   subagentWorkOutstanding(): boolean {
     for (const task of this.tasks.values()) {
-      if (task.taskKind !== "subagent") continue;
+      if (!isSubagentTask(task)) continue;
       if (task.lastStatus !== "completed" && task.lastStatus !== "failed") return true;
     }
     return false;
@@ -277,7 +298,7 @@ export class BackgroundTaskListener implements EventListener {
   outstandingSubagentCallIds(): string[] {
     const ids: string[] = [];
     for (const task of this.tasks.values()) {
-      if (task.taskKind !== "subagent") continue;
+      if (!isSubagentTask(task)) continue;
       if (task.lastStatus === "completed" || task.lastStatus === "failed") continue;
       ids.push(task.acpCallId);
     }
@@ -296,7 +317,7 @@ export class BackgroundTaskListener implements EventListener {
   markOutstandingSubagentsTerminal(): number {
     let flipped = 0;
     for (const task of this.tasks.values()) {
-      if (task.taskKind !== "subagent") continue;
+      if (!isSubagentTask(task)) continue;
       if (task.lastStatus === "completed" || task.lastStatus === "failed") continue;
       task.lastStatus = "failed";
       flipped++;
@@ -691,6 +712,17 @@ export class BackgroundTaskListener implements EventListener {
     const taskId = p.taskId;
     const status = p.status ?? "running";
     const acpStatus = toAcpStatus(status);
+    // Keep the classification inputs current on EVERY sighting, before any
+    // path returns: a task tracked from its spawn event (no taskKind) learns
+    // its kind from the task event that follows, and a task event that is the
+    // first sighting still has to remember the child session.
+    const tracked = this.tasks.get(taskId);
+    if (tracked) {
+      if (p.taskKind && !tracked.taskKind) tracked.taskKind = p.taskKind;
+      if (p.childSessionId && !tracked.childSessionId) {
+        tracked.childSessionId = p.childSessionId;
+      }
+    }
     // Dynamic-workflow run (taskKind "workflow"; taskId ≡ runId upstream).
     // The fold-vs-fallback decision is made ONCE at first sight and stored on
     // the tracked task — never re-evaluated against dispatchedToolCalls on
@@ -719,6 +751,7 @@ export class BackgroundTaskListener implements EventListener {
             description: p.description ?? "",
             lastStatus: "",
             taskKind: p.taskKind,
+            childSessionId: p.childSessionId,
           });
           if (acpStatus !== "in_progress") stopWorkflowRunPoller(taskId);
           else {
@@ -758,6 +791,7 @@ export class BackgroundTaskListener implements EventListener {
           description: p.description ?? "",
           lastStatus: "",
           taskKind: p.taskKind,
+          childSessionId: p.childSessionId,
         };
         this.tasks.set(taskId, task);
         // The launch card already exists (dispatch created it in the main
@@ -776,6 +810,7 @@ export class BackgroundTaskListener implements EventListener {
         description: p.description ?? "",
         lastStatus: "",
         taskKind: p.taskKind,
+        childSessionId: p.childSessionId,
       };
       this.tasks.set(taskId, task);
       const meta: Record<string, unknown> = {
