@@ -290,7 +290,7 @@ async function runRewind(
   zcodeSid: string,
   buildRequest: (snapshot: RowsRangeSnapshot) => RewindRequest,
 ): Promise<Record<string, unknown>> {
-  const listener = await server.ensureBackgroundListener(zcodeSid);
+  const listener = await server.ensureBackgroundListener(zcodeSid, { subscribe: true });
   let accepted = false;
   let claimToken: number | null = null;
   await emitSessionTurnState(server, acpSid, true);

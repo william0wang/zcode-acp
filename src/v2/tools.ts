@@ -23,6 +23,7 @@ import { z } from "zod";
 
 import { buildConfigOptions } from "../config/options.js";
 import { pendingBackgroundWork } from "../handlers/pending-background-work.js";
+import { pushAskNotice, pushSourceLabel } from "../push/push.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log } from "../utils.js";
@@ -211,13 +212,15 @@ function inputPredictionEnabled(): boolean {
   return value === "" || value === "1";
 }
 
+type PredictionResult = Record<string, unknown> | null;
+
 /** One read-only query; every failure is "no prediction". */
-async function inputPrediction(
+async function requestPrediction(
   server: ZcodeAcpServer,
   zcodeSid: string,
   draft: string | undefined,
   requestId: string,
-): Promise<Record<string, unknown> | null> {
+): Promise<PredictionResult> {
   if (!inputPredictionEnabled()) return null;
   const backend = await server.ensureBackend();
   const state = conversationOf(zcodeSid);
@@ -236,7 +239,50 @@ async function inputPrediction(
     log(`input prediction unavailable: ${resp.error.message ?? ""}`);
     return null;
   }
-  return (resp.result ?? null) as Record<string, unknown> | null;
+  return (resp.result ?? null) as PredictionResult;
+}
+
+/** The session's prediction in flight, and the newest ask waiting for it. */
+const predictionInFlight = new Map<string, Promise<PredictionResult>>();
+const predictionWaiting = new Map<
+  string,
+  {
+    draft: string | undefined;
+    requestId: string;
+    settle: (result: PredictionResult | PromiseLike<PredictionResult>) => void;
+  }
+>();
+
+/**
+ * One prediction per session in flight, the newest draft wins. Upstream
+ * aborts an older request's MODEL call when a newer one arrives, but every
+ * request first loads the WHOLE transcript from the store, and that load is
+ * neither abortable nor cheap on a big session: the app asks after every
+ * typing pause, and on a 4900-message session those loads queued ahead of
+ * the reads a re-attach and a prompt depend on (session/messages and
+ * session/subscribe read the same store — observed as 45s and 11s timeouts
+ * and a failed turn). A superseded ask is released at once with no
+ * prediction: its caller has moved on to the newer draft.
+ */
+function inputPrediction(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+  draft: string | undefined,
+  requestId: string,
+): Promise<PredictionResult> {
+  if (predictionInFlight.has(zcodeSid)) {
+    predictionWaiting.get(zcodeSid)?.settle(null);
+    return new Promise((settle) => predictionWaiting.set(zcodeSid, { draft, requestId, settle }));
+  }
+  const running = requestPrediction(server, zcodeSid, draft, requestId).finally(() => {
+    predictionInFlight.delete(zcodeSid);
+    const next = predictionWaiting.get(zcodeSid);
+    if (!next) return;
+    predictionWaiting.delete(zcodeSid);
+    next.settle(inputPrediction(server, zcodeSid, next.draft, next.requestId));
+  });
+  predictionInFlight.set(zcodeSid, running);
+  return running;
 }
 
 /**
@@ -512,6 +558,12 @@ export async function checkMcpAuthorization(server: ZcodeAcpServer, acpSid: stri
     clearTimeout(openFallback);
     entry.openedLocal = true;
     openLocalBrowser(entry.url);
+    pushAskNotice({
+      kind: "permission",
+      label: pushSourceLabel(server, acpSid),
+      title: "MCP authorization required",
+      body: `Authorize "${entry.serverName}" in browser`,
+    });
     void emitV2Private(server, acpSid, "_zcode/mcp_authorization", {
       serverName: entry.serverName,
       openedLocal: true,
@@ -589,6 +641,8 @@ export function resetToolsForTests(): void {
   observed.clear();
   turnHeaders.clear();
   pendingMcpAuths.clear();
+  predictionInFlight.clear();
+  predictionWaiting.clear();
 }
 
 // ---------------------------------------------------------------------------

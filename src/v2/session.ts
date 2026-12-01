@@ -25,13 +25,14 @@ import {
   type PromptRunOptions,
 } from "../handlers/session.js";
 import { reportInsertedUserMessage } from "../handlers/io.js";
+import { noteUserActivity } from "../push/push.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import { announceSessionClosed, retireSession } from "../remote/session-close-endpoint.js";
 import { asClientContext, type CommandList } from "./app.js";
 import { submitV4Prompt } from "./commands.js";
 import { projectCommand, projectConfigOption } from "./project.js";
 import { lookupPromptKey, rememberPromptKey } from "./prompt-keys.js";
-import { hasQueuedInput, releaseV4Conversation } from "./queue.js";
+import { hasQueuedInput, isV4ForegroundActive, releaseV4Conversation } from "./queue.js";
 import { attachV4Conversation, checkMcpAuthorization } from "./tools.js";
 import { cancelV2Background, forgetBackground, parentOfChild } from "./background.js";
 
@@ -149,6 +150,7 @@ export async function promptV2(
   if (!Array.isArray(params.prompt) || params.prompt.length === 0) {
     throw new RequestError(-32602, "prompt must not be empty");
   }
+  noteUserActivity(server);
   const acpSid = params.sessionId;
   const zcodeSid = server.resolveSid(acpSid);
   if (params.idempotencyKey) {
@@ -186,7 +188,9 @@ async function submitPrompt(
       (t) => t.zcodeSid === ctx.zcodeSid && !(t.face === "v2" && t.holding),
     );
   const held =
-    (ctx.zcodeSid !== undefined && hasQueuedInput(ctx.zcodeSid)) || server.v2.busy(server, acpSid);
+    (ctx.zcodeSid !== undefined &&
+      (hasQueuedInput(ctx.zcodeSid) || isV4ForegroundActive(ctx.zcodeSid))) ||
+    server.v2.busy(server, acpSid);
 
   // The v4 `sendText` carries text alone — its attachments are host-registered
   // refs the bridge cannot mint — so an input with images that would ride it
@@ -331,9 +335,18 @@ async function runTurnPrompt(
     });
   }
   if (delivery === "queued" || delivery === "guided") {
-    const commandId = (outcome.result._meta as { zcode?: { commandId?: string } } | undefined)
-      ?.zcode?.commandId;
-    return { messageId: provisionalId(commandId), _meta: { zcode: { delivery } } };
+    const zcodeMeta = (
+      outcome.result._meta as { zcode?: { commandId?: string; queueItemId?: string } } | undefined
+    )?.zcode;
+    return {
+      messageId: provisionalId(zcodeMeta?.commandId),
+      _meta: {
+        zcode: {
+          delivery,
+          ...(zcodeMeta?.queueItemId ? { queueItemId: zcodeMeta.queueItemId } : {}),
+        },
+      },
+    };
   }
   // A local command (slash) answered without a backend turn.
   return { messageId: provisionalId() };

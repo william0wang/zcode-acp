@@ -22,11 +22,12 @@ import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { EventStreamListener, TurnMonitor } from "../backend/listener.js";
 import type { ZcodeEvent } from "../backend/types.js";
 import { emitSessionTurnState, reportInsertedUserMessage } from "../handlers/io.js";
+import { pushSettled, pushSourceLabel } from "../push/push.js";
 import { forceRefreshQuota } from "../quota/live.js";
 import type { PendingTurn, ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
 import { nudgeV4QueueDrain } from "./queue.js";
-import { noteV2TurnClocks } from "./state.js";
+import { noteV2TurnClocks, noteV2TurnEnd } from "./state.js";
 import { offerPromptSuggestions } from "./tools.js";
 
 /** The turn loop entry and the session differ (shared with the prompt path). */
@@ -85,27 +86,46 @@ export async function runOrphanTurn(
   // Registered before the first await so a concurrent turn.started for the
   // same session sees a live loop and is not adopted twice.
   server.pendingTurns.set(requestId, turn);
-  const backend = await server.ensureBackend();
-  const cx = server.clients.broadcast() as unknown as acp.AgentContext;
-  const listener = new EventStreamListener(backend, zcodeSid);
-  const monitor = new TurnMonitor(backend, zcodeSid, () => server.nextId());
+  // `started` just arrived from the live backend's already-subscribed event
+  // stream: attach our listener synchronously before any await so subsequent
+  // chunks arrive directly with zero subscribe/replay RPC round trips (which
+  // timed out on saturated multi-thousand-message sessions and stranded the
+  // running turn outside pendingTurns). Fall back to ensureBackend + subscribe
+  // only when server.backend is absent/dead.
+  let backend = server.backend && !server.backend.isDead ? server.backend : null;
+  let listener: EventStreamListener | null = null;
+  if (backend) {
+    listener = new EventStreamListener(backend, zcodeSid);
+    listener.subscribed = true;
+    listener.handleEvent(started);
+    backend.registerEventListener(zcodeSid, listener);
+  }
   const differ = getOrCreateDiffer(server, zcodeSid);
   const startedAt = Date.now();
   let turnStartedAt = startedAt;
   let lastUsage: acp.Usage | undefined;
   let lastLlmMs: number | undefined;
   let stopReason = "end_turn";
+  let enteredLoop = false;
+  let errorMessage: string | undefined;
   try {
-    await listener.subscribe(() => server.nextId());
-    const replayed = await listener.replayFrom(started.seq, () => server.nextId());
-    if (!replayed) listener.handleEvent(started);
-    backend.registerEventListener(zcodeSid, listener);
+    if (!backend || !listener) {
+      backend = await server.ensureBackend();
+      listener = new EventStreamListener(backend, zcodeSid);
+      await listener.subscribe(() => server.nextId());
+      const replayed = await listener.replayFrom(started.seq, () => server.nextId());
+      if (!replayed) listener.handleEvent(started);
+      backend.registerEventListener(zcodeSid, listener);
+    }
+    const monitor = new TurnMonitor(backend, zcodeSid, () => server.nextId());
+    const cx = server.clients.broadcast() as unknown as acp.AgentContext;
     server.markBackendLoaded(acpSid);
     server.markSessionActive(acpSid);
     log(`  [v2] adopted backend turn ${started.turnId?.slice(-8) ?? "?"} into the full turn path`);
     // The loop is registered, so the transition reads `running` on both faces.
     await emitSessionTurnState(server, acpSid, true);
     for (;;) {
+      enteredLoop = true;
       const result = await runEventTurn(
         server,
         listener,
@@ -133,13 +153,29 @@ export async function runOrphanTurn(
       turnStartedAt = Date.now();
     }
   } catch (e) {
+    errorMessage = e instanceof Error ? e.message : String(e);
     warn(
       `  [v2] backend-owned turn ${started.turnId?.slice(-8) ?? "?"} failed in the turn path: ` +
-        `${e instanceof Error ? e.message : String(e)}`,
+        errorMessage,
     );
     stopReason = "error";
+    if (!enteredLoop && !turn.cancelled && started.turnId && backend !== null && !backend.isDead) {
+      // Setup failed before entering the turn loop while the backend turn is
+      // still live — hand liveness back to foreignActiveTurns so the session
+      // does NOT broadcast a false idle or nudge the queue into preempting it.
+      server.foreignActiveTurns.set(zcodeSid, started.turnId);
+    } else if (enteredLoop) {
+      // runEventTurn threw (TurnFailedError or dead reader): the turn already
+      // terminated upstream. Record the error stop on the idle snapshot.
+      noteV2TurnEnd(
+        server,
+        acpSid,
+        { stopReason: "error", error: { message: errorMessage } },
+        null,
+      );
+    }
   } finally {
-    backend.unregisterEventListener(zcodeSid, listener);
+    if (backend && listener) backend.unregisterEventListener(zcodeSid, listener);
     server.pendingTurns.delete(requestId);
     if (!server.wasDiscoveryRetiredSince(acpSid, startedAt)) server.markSessionActive(acpSid);
     void forceRefreshQuota();
@@ -149,14 +185,31 @@ export async function runOrphanTurn(
     // An adopted turn has no prompt pipeline finally to record its clocks:
     // without this the idle snapshot kept the previous turn's turnMs / llmMs
     // (observed live: a 12s queued turn reporting its predecessor's 4s).
-    noteV2TurnClocks(
-      server,
-      acpSid,
-      lastUsage ? { turnMs: Date.now() - turnStartedAt, llmMs: lastLlmMs } : {},
-    );
+    if (!stillBusy) {
+      noteV2TurnClocks(
+        server,
+        acpSid,
+        lastUsage ? { turnMs: Date.now() - turnStartedAt, llmMs: lastLlmMs } : {},
+      );
+    }
     await emitSessionTurnState(server, acpSid, stillBusy);
-    void nudgeV4QueueDrain(server, zcodeSid);
-    void offerPromptSuggestions(server, acpSid).catch(() => undefined);
+    if (!stillBusy && enteredLoop) {
+      pushSettled(server, {
+        kind: "turn",
+        label: pushSourceLabel(server, acpSid),
+        title:
+          stopReason === "error"
+            ? "turn failed"
+            : stopReason === "end_turn"
+              ? "turn completed"
+              : `turn ended (${stopReason})`,
+        ...(errorMessage ? { body: errorMessage } : {}),
+      });
+    }
+    if (!stillBusy && stopReason !== "error") {
+      void nudgeV4QueueDrain(server, zcodeSid);
+      void offerPromptSuggestions(server, acpSid).catch(() => undefined);
+    }
   }
   log(`  [v2] backend turn chain ended (${stopReason})`);
 }

@@ -57,7 +57,7 @@ import { pushInteractionIfOffline } from "./push/push.js";
 import { ClientRegistry } from "./remote/broadcast.js";
 import { envWithLoginShell } from "./remote/login-shell-env.js";
 import { V2StateStore, noteStartupProgress, settleV2Compaction } from "./v2/state.js";
-import { ingestV4Frame } from "./v2/queue.js";
+import { clearV4ConversationState, ingestV4Frame } from "./v2/queue.js";
 import { stopAllWorkflowRunPollers } from "./workflow/poller.js";
 import { AGENT_INFO, clientConnectionRoot, PROTOCOL_VERSION, log, warn } from "./utils.js";
 
@@ -730,6 +730,19 @@ export class ZcodeAcpServer {
    */
   readonly backgroundListenerBackend = new Map<string, ZcodeBackend>();
   /**
+   * Backend instance each session has an active `session/subscribe` push on.
+   * Upstream turns on `session/event` push only once `session/subscribe` has
+   * been called for a live runtime — a bridge that only called `session/load`
+   * after a restart never received `turn.started` for rewind or backend-owned
+   * turns until a prompt subscribed. Cleared on respawn, runtime unload, and
+   * remote session/close eviction.
+   */
+  readonly backendSubscribedSessions = new Map<string, ZcodeBackend>();
+  private readonly backendSubscribeFlights = new Map<
+    string,
+    { backend: ZcodeBackend; promise: Promise<void> }
+  >();
+  /**
    * Sessions (zcodeSid) whose background NOTIFICATION turn (the model
    * summarising a finished background task) is currently running, → start
    * time. Maintained by BackgroundTaskListener; read by the prompt path to
@@ -1203,6 +1216,8 @@ export class ZcodeAcpServer {
     // (the backend's "Session is not active" is swallowed by fetchMessages),
     // or a prefix when a sibling client's re-resume was still hydrating.
     this.backendLoadedSessions.clear();
+    this.invalidateSessionSubscription();
+    clearV4ConversationState();
     // …and the foreign-turn tracking: the turns it holds ran on the dead
     // process and no terminal event will ever arrive for them. Best-effort
     // settle broadcast so a client left mid-"running" by the crash doesn't
@@ -1350,6 +1365,8 @@ export class ZcodeAcpServer {
    */
   applyLifecycleSnapshot(snap: ZcodeLifecycleSnapshot): void {
     if (snap.state === "ready") return;
+    this.invalidateSessionSubscription(snap.sessionId);
+    clearV4ConversationState(snap.sessionId);
     let touched = false;
     for (const [acpSid, zcodeSid] of this.sessionMap) {
       if (zcodeSid !== snap.sessionId) continue;
@@ -1629,21 +1646,103 @@ export class ZcodeAcpServer {
    * forwarded to the client. The turn loop's own listener coexists via the
    * backend's per-session listener Set.
    */
-  async ensureBackgroundListener(zcodeSid: string): Promise<BackgroundTaskListener> {
+  /** Record that `session/subscribe` succeeded for `zcodeSid` on `backend`. */
+  markSessionSubscribed(backend: ZcodeBackend, zcodeSid: string): void {
+    if (this.backend === backend && !backend.isDead) {
+      this.backendSubscribedSessions.set(zcodeSid, backend);
+    }
+  }
+
+  /** Drop cached event-stream subscription state (all sessions on respawn, or one on unload/close). */
+  invalidateSessionSubscription(zcodeSid?: string): void {
+    if (zcodeSid === undefined) {
+      this.backendSubscribedSessions.clear();
+      this.backendSubscribeFlights.clear();
+      return;
+    }
+    this.backendSubscribedSessions.delete(zcodeSid);
+    this.backendSubscribeFlights.delete(zcodeSid);
+  }
+
+  /**
+   * Best-effort `session/subscribe` (without snapshot) once per live backend
+   * runtime so out-of-band listeners (`BackgroundTaskListener`, title pushes,
+   * V2 orphan adoption) receive `turn.started` / task events even before the
+   * first `session/prompt` on this bridge process.
+   */
+  private async ensureSessionEventStream(backend: ZcodeBackend, zcodeSid: string): Promise<void> {
+    if (this.backendSubscribedSessions.get(zcodeSid) === backend) return;
+    const inflight = this.backendSubscribeFlights.get(zcodeSid);
+    if (inflight && inflight.backend === backend) {
+      await inflight.promise;
+      return;
+    }
+    let entry!: { backend: ZcodeBackend; promise: Promise<void> };
+    const promise = (async () => {
+      try {
+        const resp = await backend.request(
+          this.nextId(),
+          "session/subscribe",
+          {
+            sessionId: zcodeSid,
+            deliveryKind: "desktop-continuous",
+            includeSnapshot: false,
+          },
+          5000,
+        );
+        if (!resp.error) {
+          if (
+            this.backend === backend &&
+            !backend.isDead &&
+            this.backendSubscribeFlights.get(zcodeSid) === entry
+          ) {
+            this.backendSubscribedSessions.set(zcodeSid, backend);
+          }
+        } else {
+          log(`  [bg] session/subscribe skipped for ${zcodeSid}: ${resp.error.message ?? ""}`);
+        }
+      } catch (e) {
+        log(
+          `  [bg] session/subscribe failed for ${zcodeSid}: ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        );
+      }
+    })();
+    entry = { backend, promise };
+    this.backendSubscribeFlights.set(zcodeSid, entry);
+    try {
+      await promise;
+    } finally {
+      if (this.backendSubscribeFlights.get(zcodeSid) === entry) {
+        this.backendSubscribeFlights.delete(zcodeSid);
+      }
+    }
+  }
+
+  async ensureBackgroundListener(
+    zcodeSid: string,
+    opts?: { subscribe?: boolean },
+  ): Promise<BackgroundTaskListener> {
     const backend = await this.ensureBackend();
     const existing = this.backgroundListeners.get(zcodeSid);
-    if (existing && this.backgroundListenerBackend.get(zcodeSid) === backend) return existing;
-    // Fresh session, or the backend was respawned since registration —
-    // (re-)register on the CURRENT instance; the old instance's listener set
-    // died with it, so there is no duplicate-registration risk.
-    const listener = existing ?? new BackgroundTaskListener(this, zcodeSid);
-    this.backgroundListeners.set(zcodeSid, listener);
-    backend.registerEventListener(zcodeSid, listener);
-    // The session-scoped title listener rides the same registration site and
-    // lifetime: one registration covers both out-of-band consumers.
-    backend.registerEventListener(zcodeSid, new SessionTitleListener(this, zcodeSid));
-    this.backgroundListenerBackend.set(zcodeSid, backend);
-    log(`  [bg] background listener registered for ${zcodeSid}`);
+    let listener: BackgroundTaskListener;
+    if (existing && this.backgroundListenerBackend.get(zcodeSid) === backend) {
+      listener = existing;
+    } else {
+      // Fresh session, or the backend was respawned since registration —
+      // (re-)register on the CURRENT instance; the old instance's listener set
+      // died with it, so there is no duplicate-registration risk.
+      listener = existing ?? new BackgroundTaskListener(this, zcodeSid);
+      this.backgroundListeners.set(zcodeSid, listener);
+      backend.registerEventListener(zcodeSid, listener);
+      // The session-scoped title listener rides the same registration site and
+      // lifetime: one registration covers both out-of-band consumers.
+      backend.registerEventListener(zcodeSid, new SessionTitleListener(this, zcodeSid));
+      this.backgroundListenerBackend.set(zcodeSid, backend);
+      log(`  [bg] background listener registered for ${zcodeSid}`);
+    }
+    if (opts?.subscribe) await this.ensureSessionEventStream(backend, zcodeSid);
     return listener;
   }
 

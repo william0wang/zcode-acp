@@ -207,6 +207,19 @@ export function pushTerminalNotification(data: PushEventData & { kind: "terminal
 }
 
 /**
+ * Push an interactive/authorization notice that needs human attention even when
+ * a remote client is connected (e.g. V2 MCP OAuth fallback opening the browser
+ * on the host machine while the user is on mobile). Gated by `push.notify.ask`.
+ */
+export function pushAskNotice(data: PushEventData & { kind: "permission" | "question" }): void {
+  const cfg = pushConfig();
+  if (!cfg || !cfg.notify.ask) return;
+  const s = pushSender();
+  if (!s) return;
+  dispatchPush(cfg, s, data);
+}
+
+/**
  * Derive the permission/question payload from the wire method+params (§4/§5.1)
  * — shared by the zero-clients push and the unanswered-ask watchdog. `label`
  * is the `<project> / <session>` source tag every other push carries; without
