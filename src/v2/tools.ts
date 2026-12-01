@@ -22,6 +22,7 @@ import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { z } from "zod";
 
 import { buildConfigOptions } from "../config/options.js";
+import { pendingBackgroundWork } from "../handlers/pending-background-work.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log } from "../utils.js";
@@ -620,6 +621,19 @@ export function privateMethods(server: ZcodeAcpServer) {
     "_zcode/turn_summaries": {
       parser: passthrough,
       run: (p: Record<string, unknown>) => turnSummariesV2(server, String(p.sessionId)),
+    },
+    // Read-only pending-background-work probe (t3code idle-teardown contract,
+    // 2026-11-30): answers whether background subagent work is still
+    // outstanding so a host releasing an idle session can pin it instead of
+    // tearing the bridge + backend tree down under the work. Strictly
+    // read-only — an unknown session answers empty, never materializes a
+    // lazy placeholder. Declared in `_meta.zcode` on BOTH faces (the V1
+    // initialize in server.ts and v2AgentCapabilities below-side twin) so a
+    // host can query it on whichever face it negotiated.
+    "_zcode/pendingBackgroundWork": {
+      parser: passthrough,
+      run: (p: Record<string, unknown>) =>
+        pendingBackgroundWork(server, { sessionId: String(p.sessionId) }),
     },
     "_zcode/queue/edit": {
       parser: passthrough,

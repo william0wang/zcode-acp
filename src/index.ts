@@ -45,6 +45,7 @@ import {
   setThoughtLevel,
 } from "./handlers/extensions.js";
 import { echoUserPromptToOthers, sendAvailableCommandsDeferred } from "./handlers/io.js";
+import { pendingBackgroundWork } from "./handlers/pending-background-work.js";
 import { loadEarlier } from "./handlers/replay.js";
 import { editUserMessage, retryTurn } from "./handlers/rewind.js";
 import { steering } from "./handlers/steering.js";
@@ -365,6 +366,16 @@ export function buildV1App(
       // mode.
       .onRequest("session/set_mode", extParams, (ctx) =>
         setMode(server, ctx.params, server.clients.broadcast()),
+      )
+      // Read-only pending-background-work probe (t3code idle-teardown
+      // contract, 2026-11-30): answers whether background subagent work is
+      // still outstanding so a host releasing an idle session can pin it
+      // instead of tearing the bridge + backend tree down under the work.
+      // Strictly read-only — an unknown session answers empty, never
+      // materializes a lazy placeholder. Declared in _meta.zcode (server.ts
+      // initialize, value = this method's name).
+      .onRequest("_zcode/pendingBackgroundWork", extParams, (ctx) =>
+        pendingBackgroundWork(server, ctx.params),
       )
       // Cross-adapter steering extension (codex-acp / claude-agent-acp
       // convention, #352): inject text into the running turn via the v4

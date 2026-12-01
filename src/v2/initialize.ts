@@ -11,6 +11,7 @@
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 
 import { rewindBundleSupported } from "../config/deferred-probe-capability.js";
+import { PENDING_BACKGROUND_WORK_METHOD } from "../handlers/pending-background-work.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { AGENT_INFO, log } from "../utils.js";
@@ -36,6 +37,15 @@ export function v2AgentCapabilities(): v2.AgentCapabilities {
         // Read-only session file access: the loopback /fs endpoint, hub-proxied.
         fs: true,
         ...(rewindBundleSupported() ? { rewind: true } : {}),
+        // Pending-background-work signal (t3code idle-teardown contract,
+        // 2026-11-30): the value IS the read-only query method's name
+        // (`_zcode/pendingBackgroundWork`, registered in the V2 private
+        // table, src/v2/tools.ts privateMethods). Mirrors the V1 face's
+        // declaration (server.ts initialize) so a host can probe pending
+        // background subagent work — and pin an otherwise-idle session
+        // instead of tearing the bridge + backend tree down under it — on
+        // whichever face it negotiated.
+        pendingBackgroundWork: PENDING_BACKGROUND_WORK_METHOD,
       },
     },
   };

@@ -673,3 +673,44 @@ describe("v2 MCP authorization", () => {
     expect(client.notifications("elicitation/complete")).toHaveLength(0);
   });
 });
+
+describe("v2 pendingBackgroundWork", () => {
+  it("is declared in the V2 capabilities _meta.zcode", async () => {
+    const { v2AgentCapabilities } = await import("../src/v2/initialize.js");
+    expect(v2AgentCapabilities()._meta?.zcode).toMatchObject({
+      pendingBackgroundWork: "_zcode/pendingBackgroundWork",
+    });
+  });
+
+  it("answers the read-only probe over the V2 face", async () => {
+    const { BackgroundTaskListener } = await import("../src/handlers/background-tasks.js");
+    const { server, client } = await setup();
+    // Outstanding subagent work, tracked exactly as the live listener does.
+    const listener = new BackgroundTaskListener(server, ZSID);
+    server.backgroundListeners.set(ZSID, listener);
+    listener.handleEvent({
+      sessionId: ZSID,
+      seq: 0,
+      type: "session.updated",
+      payload: { taskId: "t1", taskKind: "subagent", toolName: "Agent", status: "running" },
+    } as never);
+    await Promise.resolve();
+
+    const response = await client.request("_zcode/pendingBackgroundWork", {
+      sessionId: SESSION,
+    });
+    expect(response.result).toMatchObject({ subagentsOutstanding: true, count: 1 });
+    expect((response.result as { callIds: string[] }).callIds[0]).toMatch(/^bg_/);
+
+    // Strictly read-only: an unknown session answers empty (no materialize).
+    const ghost = await client.request("_zcode/pendingBackgroundWork", {
+      sessionId: "sess_ghost",
+    });
+    expect(ghost.result).toEqual({
+      subagentsOutstanding: false,
+      count: 0,
+      callIds: [],
+      tasks: [],
+    });
+  });
+});
