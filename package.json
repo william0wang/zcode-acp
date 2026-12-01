@@ -53,7 +53,7 @@
     "@agentclientprotocol/sdk": "2.12.0",
     "@napi-rs/keyring": "^2.1.2",
     "ws": "^8.21.3",
-    "zcode-acp-martty": "0.3.1-zcode.1"
+    "zcode-acp-martty": "0.3.1-zcode.2"
   },
   "peerDependencies": {
     "zod": "^3.25.0 || ^4.0.0"

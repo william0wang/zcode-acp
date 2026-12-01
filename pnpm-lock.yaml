@@ -18,8 +18,8 @@ importers:
         specifier: ^8.21.3
         version: 8.21.3
       zcode-acp-martty:
-        specifier: 0.3.1-zcode.1
-        version: 0.3.1-zcode.1
+        specifier: 0.3.1-zcode.2
+        version: 0.3.1-zcode.2
     devDependencies:
       '@eslint/js':
         specifier: ^9.0.0
@@ -1304,38 +1304,38 @@ packages:
     resolution: {integrity: sha512-rVksvsnNCdJ/ohGc6xgPwyN8eheCxsiLM8mxuE/t/mOVqJewPuO1miLpTHQiRgTKCLexL4MeAFVagts7HmNZ2Q==}
     engines: {node: '>=10'}
 
-  zcode-acp-martty-darwin-arm64@0.3.1-zcode.1:
-    resolution: {integrity: sha512-QSPSBBjHZohKfrI08+NVaHT3HQ1OHZ3ZHPqZt9JdKLXJkriEPdOyxMidtn0bA1dp1JaSivU8mwn5w6uKbL3f2A==}
+  zcode-acp-martty-darwin-arm64@0.3.1-zcode.2:
+    resolution: {integrity: sha512-R5c/P2ohPPFfpQjSMdvIE5wpynsUBHVeduBKaWO3nkcCjzZj5oYQg1/M1fEBwh99Moi4gpxJgF+cmm2zSpFjng==}
     engines: {node: '>=22.19.0'}
     cpu: [arm64]
     os: [darwin]
 
-  zcode-acp-martty-darwin-x64@0.3.1-zcode.1:
-    resolution: {integrity: sha512-cnlcD3gvxnhgIxNJQezLC0ElZda4a0zta+z1kbE2UdCD8+lqx1TVCe3Hxgg5LI1mNrnO5D9BDnGgr/SHdwLwmw==}
+  zcode-acp-martty-darwin-x64@0.3.1-zcode.2:
+    resolution: {integrity: sha512-quVA58dwBRwERt2yx8GadtEJTTtfnF9luC+QFqNIMk9ARyEXJkJorCD9mJ+okUEJ9U4XJxllOOQCq9WcQyR/+w==}
     engines: {node: '>=22.19.0'}
     cpu: [x64]
     os: [darwin]
 
-  zcode-acp-martty-linux-arm64@0.3.1-zcode.1:
-    resolution: {integrity: sha512-EpV/PrnIpe+fnpubvrIOOXWfZCi0vVhavS32vDZHmlFa6S0FRhjIl/ySTfGyG5JwU11Q8geEI5cR+fLkWenUgQ==}
+  zcode-acp-martty-linux-arm64@0.3.1-zcode.2:
+    resolution: {integrity: sha512-exjuyWI/MoBoluGtS+ymI5f3ULsMotFx+7hT4Ir69QJPtJoMVzVBuVUkNfliFbyAsUzr5FUNdUwTAyI0c4N9lw==}
     engines: {node: '>=22.19.0'}
     cpu: [arm64]
     os: [linux]
 
-  zcode-acp-martty-linux-x64@0.3.1-zcode.1:
-    resolution: {integrity: sha512-W2GkamAGvfOiN8xlIyjYXJ5Hb8uVrfsPEZh1Wrs0PJzRx1Eqdi3/fs1Sjahk91TikDw5MBB67Kh6Hth4Ymjsvw==}
+  zcode-acp-martty-linux-x64@0.3.1-zcode.2:
+    resolution: {integrity: sha512-LBGAoLmMofHbKIYSGkR8IlshYfnJghvgJ+FEY5saSu0w7mt7u7fnG7bZtEGaw8Axakq2rIIbJmmuHsUiOXEkAQ==}
     engines: {node: '>=22.19.0'}
     cpu: [x64]
     os: [linux]
 
-  zcode-acp-martty-win32-x64@0.3.1-zcode.1:
-    resolution: {integrity: sha512-j3nOFFu6iHv6Tr/CX1BWhPeVcuPbh7Q84/70+Ui7b2d15f1c2nqjxj3wBJkAhNvEqyMUgddLNe5a1N6VfwyWPA==}
+  zcode-acp-martty-win32-x64@0.3.1-zcode.2:
+    resolution: {integrity: sha512-0kd6lLLhksmsxckC6GDPD07dILjHXvHh7rK+5M+pmv540mvlIkJSMKqQb0gpdYJPCoGHiv05NKMvzPj3ZR0CJQ==}
     engines: {node: '>=22.19.0'}
     cpu: [x64]
     os: [win32]
 
-  zcode-acp-martty@0.3.1-zcode.1:
-    resolution: {integrity: sha512-KM4S90AMrkfYGkQXy60P5v7XSQMB0tW3unhQV8vMh78BCd73KDdfZOTMvzefVR9ytXY8MjpzE9By1UAb2DfYUQ==}
+  zcode-acp-martty@0.3.1-zcode.2:
+    resolution: {integrity: sha512-cZqNUb3brMRGWNtsbIc13PLP+oqZOHa3LJsY6hg31BinyRpr4HpMFlWAXS53tUJTF7HOThQRwuh9sf7Bbgxh3w==}
     engines: {node: '>=22.19.0'}
     hasBin: true
 
@@ -2387,22 +2387,22 @@ snapshots:
 
   yocto-queue@0.1.0: {}
 
-  zcode-acp-martty-darwin-arm64@0.3.1-zcode.1:
+  zcode-acp-martty-darwin-arm64@0.3.1-zcode.2:
     optional: true
 
-  zcode-acp-martty-darwin-x64@0.3.1-zcode.1:
+  zcode-acp-martty-darwin-x64@0.3.1-zcode.2:
     optional: true
 
-  zcode-acp-martty-linux-arm64@0.3.1-zcode.1:
+  zcode-acp-martty-linux-arm64@0.3.1-zcode.2:
     optional: true
 
-  zcode-acp-martty-linux-x64@0.3.1-zcode.1:
+  zcode-acp-martty-linux-x64@0.3.1-zcode.2:
     optional: true
 
-  zcode-acp-martty-win32-x64@0.3.1-zcode.1:
+  zcode-acp-martty-win32-x64@0.3.1-zcode.2:
     optional: true
 
-  zcode-acp-martty@0.3.1-zcode.1:
+  zcode-acp-martty@0.3.1-zcode.2:
     dependencies:
       '@deepseek-ai/cordis': 4.0.2
       '@lobehub/icons-static-svg': 1.95.0
@@ -2411,11 +2411,11 @@ snapshots:
       cross-spawn: 7.0.6
       node-downloader-helper: 2.1.11
     optionalDependencies:
-      zcode-acp-martty-darwin-arm64: 0.3.1-zcode.1
-      zcode-acp-martty-darwin-x64: 0.3.1-zcode.1
-      zcode-acp-martty-linux-arm64: 0.3.1-zcode.1
-      zcode-acp-martty-linux-x64: 0.3.1-zcode.1
-      zcode-acp-martty-win32-x64: 0.3.1-zcode.1
+      zcode-acp-martty-darwin-arm64: 0.3.1-zcode.2
+      zcode-acp-martty-darwin-x64: 0.3.1-zcode.2
+      zcode-acp-martty-linux-arm64: 0.3.1-zcode.2
+      zcode-acp-martty-linux-x64: 0.3.1-zcode.2
+      zcode-acp-martty-win32-x64: 0.3.1-zcode.2
     transitivePeerDependencies:
       - '@deepseek-ai/cordis-plugin-include'
       - '@deepseek-ai/cordis-plugin-loader'
