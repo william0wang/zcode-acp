@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.100.0](https://github.com/william0wang/zcode-acp/compare/v0.99.0...v0.100.0) (2026-12-01)
+
+
+### Features
+
+* backend exit observability + explicit pending-background-work signal ([#453](https://github.com/william0wang/zcode-acp/issues/453)) ([026ab25](https://github.com/william0wang/zcode-acp/commit/026ab25852e069e0c254b6c38de546f5ba7711b6))
+
+
+### Bug Fixes
+
+* classify a subagent from its spawn event so the held prompt waits for it ([#461](https://github.com/william0wang/zcode-acp/issues/461)) ([715a309](https://github.com/william0wang/zcode-acp/commit/715a30904a6f25057126455aa188da3466751270))
+
 ## [0.99.0](https://github.com/william0wang/zcode-acp/compare/v0.98.0...v0.99.0) (2026-12-01)
 
 
