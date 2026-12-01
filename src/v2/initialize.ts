@@ -24,8 +24,9 @@ export function v2AgentCapabilities(): v2.AgentCapabilities {
   return {
     session: {
       prompt: { image: {}, embeddedContext: {} },
-      // http MCP configs are forwarded verbatim to the backend, as on V1.
-      mcp: { http: {} },
+      // Both transports the backend serves; entries reach it in its wire
+      // shape (config/client-mcp-servers.ts).
+      mcp: { stdio: {}, http: {} },
       // session/fork at a cursor the bridge announced, session/archive + unarchive.
       fork: {},
       archive: {},

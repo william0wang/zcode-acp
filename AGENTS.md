@@ -323,6 +323,32 @@ ZCode protocol types into ACP notifications directly — always translate.
     legacy send. A `noop` queue-command ACK is a success (`sendV4Command`
     with `noopOk`), and `_zcode/queue/lockEdit` / `releaseEdit` are the
     upstream edit lock behind in-place queue editing.
+  - **A client's `mcpServers` are converted to the backend's wire shape, on
+    both faces** (2026-12-01, #457): the backend's `session/create·resume`
+    take ONE shape (strict zod, `zcodeProtocolMcpServerSchema`) — a stdio
+    entry `{name, command, args, env}` with `env` a REQUIRED `[{name,
+value}]` array and no `type`, an http/sse entry `{name, type, url,
+headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
+    (0.98.0), T3 Code's V2 `{type: "stdio", …}` failed every session's
+    create with `Unrecognized key: "type"`, and so did a V2 entry carrying
+    the `_meta` its own schema allows. The SDK 2.12.0 bump ALSO dropped the
+    SDK 1.x spelling (`env` / `headers` as string maps, fields optional)
+    from its V1 schema — the shape every V1 client written against SDK 1.x
+    sends — so 0.98.0's V1 `session/new` answered -32602 where 0.97.0's
+    took it. Two pieces (`src/config/client-mcp-servers.ts`): the V1
+    routes `session/new|resume|load` parse `mcpServers` themselves
+    (`v1SessionParams`, index.ts — the rest of each request keeps the SDK's
+    required fields), and every face converts where it remembers the list
+    (`toWireMcpServers` at the top of `newSession` / `resumeSession` /
+    `loadSession`, before any state is recorded, so a malformed entry
+    leaves no placeholder). The stored list is wire-valid by construction
+    and every later create / resume / reload sends it as is. A `type` the
+    backend has no field for (V2's schema passes unknown transports
+    through) is a -32602 at `session/new`, never a create failure later;
+    the V2 face advertises `session.mcp.stdio` and `session.mcp.http`. Do
+    not forward a client entry again — the shape matrix was measured live
+    against 4.0.0 (`.zcode/scratch/v2-probes/live/mcp-shapes.live.ts`, no
+    model call).
   - **A child transcript replay goes to the connection that resumed, never
     around** (the history-replay rule): `replayBackground` re-announces each
     live subagent with a `subagent_update` that CARRIES `capabilities` — the

@@ -402,8 +402,10 @@ ws(s)://<hub-host>/acp?instance=<id>&token=<token>
    - `session/load { sessionId, cwd, mcpServers }` with an id from discovery —
      replays the conversation history (text + tool summaries) as
      `session/update`s, so a freshly attached client can render the full
-     story. `cwd` and `mcpServers` (even `[]`) are required — the SDK's params
-     schema rejects the request without them.
+     story. `cwd` is required — the params parser rejects the request
+     without it — and `mcpServers` (even `[]`) is sent as the ACP schemas
+     expect; both of its spellings are taken (`env` / `headers` as string
+     maps or as `[{name, value}]`).
    - `session/new { cwd? }` — a new session on that bridge.
    - `session/list` enumerates the bridge's known sessions.
 3. Drive: `session/prompt`, `session/cancel`, `session/set_config_option`

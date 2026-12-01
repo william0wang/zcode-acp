@@ -243,12 +243,10 @@ export class ZcodeAcpServer {
     {
       cwd: string;
       creating?: Promise<string>;
-      /** Client-provided MCP servers from session/new, replayed verbatim into
-       * the backend's session/create when the lazy session materializes. The
-       * backend's mcpServers schema matches the ACP array shape (stdio entries
-       * carry command/args/env; remote entries carry type/url), so entries are
-       * passed through unchanged. */
-      mcpServers?: acp.McpServer[];
+      /** Client-declared MCP servers from session/new, in the backend's wire
+       * shape (config/client-mcp-servers.ts), replayed into the backend's
+       * session/create when the lazy session materializes. */
+      mcpServers?: import("./backend/types.js").ZcodeMcpServer[];
       /**
        * The model configOption `currentValue` last advertised to the client for
        * this placeholder (`session/new` response, or the catalog-probe update
@@ -279,7 +277,7 @@ export class ZcodeAcpServer {
    * in at send time (never stored here, so a config edit reaches the next
    * create/resume).
    */
-  readonly sessionMcpServers = new Map<string, acp.McpServer[]>();
+  readonly sessionMcpServers = new Map<string, import("./backend/types.js").ZcodeMcpServer[]>();
   /**
    * In-flight `session/resume` single-flight, keyed by backend session id
    * (ADR-0017 first-entry race): the hub answers the App's incubation request

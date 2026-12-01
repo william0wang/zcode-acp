@@ -49,6 +49,7 @@ import { loadEarlier } from "./handlers/replay.js";
 import { editUserMessage, retryTurn } from "./handlers/rewind.js";
 import { steering } from "./handlers/steering.js";
 import { resendPendingInteractions } from "./handlers/server-requests.js";
+import { v1SessionParams } from "./config/client-mcp-servers.js";
 import { loadPluginCommands } from "./config/plugin-commands.js";
 import { loadSkillCommands } from "./config/skill-discovery.js";
 import { filterWorkflowCommands } from "./config/workflow-gate.js";
@@ -206,6 +207,12 @@ export function buildV1App(
   server.allCommands = allCommands;
   /** Passthrough params parser for the ZCode-specific extension methods. */
   const extParams = z.object({ sessionId: z.string() }).passthrough();
+  // session/new, resume and load take `mcpServers`, and both its spellings are
+  // the bridge's to parse (config/client-mcp-servers.ts): the SDK's 2.12.0
+  // schema dropped the SDK 1.x one every V1 client written against it sends.
+  // The rest of each request keeps the SDK's own required fields.
+  const newSessionParams = v1SessionParams({ cwd: z.string() });
+  const resumeSessionParams = v1SessionParams({ sessionId: z.string(), cwd: z.string() });
 
   return (
     acp
@@ -215,8 +222,8 @@ export function buildV1App(
       // it answered -32601. Readiness check only — the bridge never takes
       // editor-side credentials (see handlers/authenticate.ts).
       .onRequest("authenticate", (ctx) => authenticate(ctx.params))
-      .onRequest("session/new", async (ctx) => {
-        const result = await newSession(server, ctx.params, ctx.client);
+      .onRequest("session/new", newSessionParams, async (ctx) => {
+        const result = await newSession(server, ctx.params as acp.NewSessionRequest, ctx.client);
         // Holder bookkeeping (ADR-0039 B5): a V2 session/close stops the work
         // only when no connection of either face still holds the conversation.
         server.clients.attach(ctx.client, result.sessionId);
@@ -230,16 +237,17 @@ export function buildV1App(
         return result;
       })
       .onRequest("session/list", (ctx) => listSessions(server, ctx.params))
-      .onRequest("session/resume", async (ctx) => {
+      .onRequest("session/resume", resumeSessionParams, async (ctx) => {
+        const params = ctx.params as acp.ResumeSessionRequest;
         // Replays target the REQUESTING connection only (ctx.client, not the
         // broadcast proxy): a replay is per-client rendering state, and
         // fanning it out appends the whole history to every OTHER attached
         // client's transcript at the bottom — the "replay disorder" report
         // (editor + TUI + app sharing one bridge through the hub). Live turn
         // updates keep fanning out via prompt()'s broadcast cx.
-        const result = await resumeSession(server, ctx.params, ctx.client);
-        server.clients.attach(ctx.client, ctx.params.sessionId);
-        for (const sid of server.sessionAliases(ctx.params.sessionId)) {
+        const result = await resumeSession(server, params, ctx.client);
+        server.clients.attach(ctx.client, params.sessionId);
+        for (const sid of server.sessionAliases(params.sessionId)) {
           sendAvailableCommandsDeferred(
             server.clients,
             sid,
@@ -249,21 +257,22 @@ export function buildV1App(
         // A client that (re)connects catches up via resume/load; any interaction
         // request still waiting for an answer is re-sent to it so a question
         // fired while it was offline becomes answerable there.
-        resendPendingInteractions(server, ctx.client, ctx.params.sessionId);
+        resendPendingInteractions(server, ctx.client, params.sessionId);
         return result;
       })
-      .onRequest("session/load", async (ctx) => {
+      .onRequest("session/load", resumeSessionParams, async (ctx) => {
+        const params = ctx.params as acp.LoadSessionRequest;
         // Targeted replay — see the session/resume comment above.
-        const result = await loadSession(server, ctx.params, ctx.client);
-        server.clients.attach(ctx.client, ctx.params.sessionId);
-        for (const sid of server.sessionAliases(ctx.params.sessionId)) {
+        const result = await loadSession(server, params, ctx.client);
+        server.clients.attach(ctx.client, params.sessionId);
+        for (const sid of server.sessionAliases(params.sessionId)) {
           sendAvailableCommandsDeferred(
             server.clients,
             sid,
             filterWorkflowCommands(server, allCommands),
           );
         }
-        resendPendingInteractions(server, ctx.client, ctx.params.sessionId);
+        resendPendingInteractions(server, ctx.client, params.sessionId);
         return result;
       })
       // Tail-replay pagination (non-standard; Proposal 0001) — params stay
