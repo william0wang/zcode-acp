@@ -47,6 +47,33 @@ const DEFAULT_SNAPSHOT: Record<string, unknown> = {
   atSeq: 4,
 };
 
+/** A 4.0 row window, read live (rowsRange of a one-turn session): the turn
+ * opens with a `turnHeader` row carrying the USER message's id, and the
+ * reply's `reasoning` row carries the ASSISTANT message's id — the first id
+ * match is never the row an edit or a retry targets. */
+const ROWS_40: Record<string, unknown> = {
+  rows: [
+    { rowId: 1, kind: "turnHeader", entityId: "msg_u1" },
+    {
+      rowId: 2,
+      kind: "userInput",
+      entityId: "msg_u1",
+      actions: { canEdit: true, editDisposition: "rewind" },
+    },
+    { rowId: 3, kind: "reasoning", entityId: "msg_a1" },
+    {
+      rowId: 4,
+      kind: "assistantText",
+      entityId: "msg_a1",
+      actions: { canFork: true, canRetry: true },
+    },
+  ],
+  atRevision: 9,
+  atLogEpoch: "epoch-1",
+  hasMore: false,
+  atSeq: 4,
+};
+
 function fakeBackend(): ZcodeBackend {
   return {
     isDead: false,
@@ -148,6 +175,18 @@ describe("session/edit_user_message", () => {
     });
   });
 
+  it("addresses the user's own row in a 4.0 window, where a turn's rows share its id", async () => {
+    const server = setup();
+    rowsResults = [ROWS_40, ROWS_40, ROWS_40];
+    const result = await editUserMessage(server, {
+      sessionId: "sess_rw",
+      messageId: "msg_u1",
+      newText: "edited question",
+    });
+    expect(result).toEqual({ ok: true, rewoundMessageId: "msg_u1" });
+    expect(commands[0]!.payload).toMatchObject({ target: { rowId: 2, entityId: "msg_u1" } });
+  });
+
   it("rejects a non-editable / unknown mid before any command", async () => {
     const server = setup();
     await expect(
@@ -189,6 +228,14 @@ describe("session/retry_turn", () => {
     const result = await retryTurn(server, { sessionId: "sess_rw" });
     expect(result).toEqual({ ok: true, rewoundMessageId: "msg_a1" });
     expect(commands[0]!.payload).toEqual({ target: { rowId: 2, entityId: "msg_a1" } });
+  });
+
+  it("addresses the reply's own row in a 4.0 window, where its reasoning row shares its id", async () => {
+    const server = setup();
+    rowsResults = [ROWS_40, ROWS_40, ROWS_40];
+    const result = await retryTurn(server, { sessionId: "sess_rw", messageId: "msg_a1" });
+    expect(result).toEqual({ ok: true, rewoundMessageId: "msg_a1" });
+    expect(commands[0]!.payload).toEqual({ target: { rowId: 4, entityId: "msg_a1" } });
   });
 
   it("rejects a non-retryable mid", async () => {

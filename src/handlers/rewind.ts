@@ -19,6 +19,11 @@
  *   (product-projection.ts `entityId = messageId ?? pendingInputId`;
  *   transcript-hydration.ts `entityId: String(message.info.id)`), i.e. the
  *   same id the bridge replays as `_meta.zcode.mid` / top-level `messageId`.
+ *   A message's id is also carried by the turn's OTHER rows (4.0 opens a turn
+ *   with a `turnHeader` under the user message's id; a reply's `reasoning`
+ *   row carries the reply's id) — a handle is resolved by kind too
+ *   (`rowsOfMessage`), never by the first id match (which made every edit on
+ *   4.0 answer "only the latest user message can be edited").
  * - `editUserQuery` is latest-real-user-query only, `retryTurn` latest
  *   assistant row only (upstream guards `latestQueryEditOnly` /
  *   `latestAssistantRetryOnly`); the rows' `actions.canEdit` / `canRetry`
@@ -138,12 +143,22 @@ function rowNotFound(messageId: string): RequestError {
   );
 }
 
+/** Every row of the message a client handle names. A turn's rows share the
+ * entityId of the message they belong to — 4.0 leads a turn with a
+ * `turnHeader` row under the user message's id, and a reply's reasoning row
+ * carries the reply's id — so a handle is addressed by kind too, never by
+ * the first id match. */
+function rowsOfMessage(snapshot: RowsRangeSnapshot, messageId: string): RewindRow[] {
+  return snapshot.rows.filter((r) => r.entityId === messageId);
+}
+
 /** The edit target: the userInput row whose entityId is the client-supplied
  * message handle, and which the projection still marks editable. */
 function resolveEditRow(snapshot: RowsRangeSnapshot, messageId: string): RewindRow {
-  const row = snapshot.rows.find((r) => r.entityId === messageId);
-  if (!row) throw rowNotFound(messageId);
-  if (row.kind !== "userInput" || !row.canEdit) {
+  const own = rowsOfMessage(snapshot, messageId);
+  if (own.length === 0) throw rowNotFound(messageId);
+  const row = own.find((r) => r.kind === "userInput");
+  if (!row || !row.canEdit) {
     throw new RequestError(
       -32602,
       "only the latest user message can be edited (backend guard: guard.actionUnavailable)",
@@ -156,9 +171,10 @@ function resolveEditRow(snapshot: RowsRangeSnapshot, messageId: string): RewindR
  * newest retryable assistant row = the latest turn. */
 function resolveRetryRow(snapshot: RowsRangeSnapshot, messageId?: string): RewindRow {
   if (messageId) {
-    const row = snapshot.rows.find((r) => r.entityId === messageId);
-    if (!row) throw rowNotFound(messageId);
-    if (row.kind !== "assistantText" || !row.canRetry) {
+    const own = rowsOfMessage(snapshot, messageId);
+    if (own.length === 0) throw rowNotFound(messageId);
+    const row = own.find((r) => r.kind === "assistantText");
+    if (!row || !row.canRetry) {
       throw new RequestError(
         -32602,
         "only the latest assistant reply can be regenerated (backend guard: guard.actionUnavailable)",
