@@ -70,6 +70,7 @@ const SNAPSHOT = {
 class FakeBackend {
   isDead = false;
   calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  snapshot: unknown = SNAPSHOT;
 
   async request(
     id: number,
@@ -84,7 +85,7 @@ class FakeBackend {
           forkedSessionId: FORK,
           parentSessionId: SOURCE_ZCODE,
           response: "",
-          snapshot: SNAPSHOT,
+          snapshot: this.snapshot,
         },
       };
     }
@@ -170,6 +171,28 @@ describe("shared fork() core", () => {
     expect(result.forkedSessionId).toBe(FORK);
     expect(result).not.toHaveProperty("sessionId");
     expect(backend.calls.map((c) => c.method)).toEqual(["session/fork"]);
+  });
+
+  it("caches the fork snapshot's model list for the fork", async () => {
+    const { server, backend } = makeServer();
+    // The fork result carries no top-level settings: they live in its snapshot.
+    backend.snapshot = {
+      ...SNAPSHOT,
+      settings: {
+        model: {
+          available: [
+            {
+              ref: { providerId: "builtin:bigmodel-coding-plan", modelId: "GLM-5.3" },
+              reasoning: { defaultLevel: "high", levels: [{ value: "low" }, { value: "high" }] },
+            },
+          ],
+        },
+      },
+    };
+    await fork(server, { sessionId: SOURCE_ACP });
+    expect(server.modelAvailability.get(FORK)).toMatchObject([
+      { providerId: "builtin:bigmodel-coding-plan", modelId: "GLM-5.3", defaultLevel: "high" },
+    ]);
   });
 });
 

@@ -100,7 +100,9 @@ export async function fork(server: ZcodeAcpServer, params: ExtensionParams): Pro
     // The fork response carries a full session snapshot (the backend's fork
     // handler builds one without options) — mine it for the model-availability
     // list so switches on the fork resolve reasoning levels like create does.
-    cacheModelAvailability(server, result.forkedSessionId, result);
+    // The settings sit under `snapshot`, never at the top level
+    // (`zcodeSessionForkResultSchema`).
+    cacheModelAvailability(server, result.forkedSessionId, result.snapshot ?? {});
     server.registerSession(result.forkedSessionId, result.forkedSessionId);
     // The fork is live in THIS backend already (session/fork created it) —
     // mark it loaded or a first-use ensureRealSession treats it as evicted
