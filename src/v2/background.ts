@@ -34,6 +34,8 @@ export interface BackgroundTask {
   done?: boolean;
   /** Last output of a shell task (what a resume replays for it). */
   outputTail?: string;
+  /** The last output snapshot upstream sent for a shell task, diffed against the next. */
+  outputSnapshot?: string;
   mirror?: ChildMirror;
   /** The mirror's start, shared by everyone who asks for it at the same time. */
   mirrorStart?: Promise<ChildMirror>;
@@ -149,6 +151,66 @@ async function publish(server: ZcodeAcpServer, zcodeSid: string): Promise<void> 
   await emitV2State(server, acpSid);
 }
 
+/** The kind of work a task is, from the listener's `session.updated` payload. */
+function kindOf(payload: { taskKind?: string; childSessionId?: string }): BackgroundTask["kind"] {
+  if (
+    payload.taskKind === "subagent" ||
+    payload.taskKind === "workflow" ||
+    payload.taskKind === "bash"
+  ) {
+    return payload.taskKind;
+  }
+  // A subagent's spawn event names no taskKind — only the task event that
+  // follows it does — but it is the one other carrier of a child session id,
+  // and it reaches the wire FIRST (the child is ready before the Agent call
+  // returns). Without this the task is filed as "other" for good.
+  if (!payload.taskKind && payload.childSessionId) return "subagent";
+  return "other";
+}
+
+/**
+ * The V2 outcome of an upstream task status; undefined while the task is
+ * still live. Upstream's terminal spellings go beyond failed/cancelled
+ * (killed, stopped, lost, timed_out, …): anything not known to mean "live"
+ * ends the item, so no status wording can strand it in the list.
+ */
+export function v2TaskOutcome(
+  status: string | undefined,
+): "completed" | "failed" | "cancelled" | undefined {
+  switch (status) {
+    case undefined:
+    case "":
+    case "pending":
+    case "running":
+      return undefined;
+    case "completed":
+      return "completed";
+    case "cancelled":
+    case "killed":
+    case "stopped":
+      return "cancelled";
+    default:
+      return "failed";
+  }
+}
+
+/**
+ * What a cumulative output snapshot adds over the previous one. Upstream's
+ * tails are bounded windows over a growing stream: once the output outgrows
+ * the window, the next snapshot no longer extends the last one — it has
+ * scrolled past it — so the delta is the part after the longest overlap.
+ */
+export function snapshotDelta(previous: string | undefined, next: string): string {
+  if (!previous) return next;
+  if (next.startsWith(previous)) return next.slice(previous.length);
+  if (previous.endsWith(next)) return "";
+  const max = Math.min(previous.length, next.length);
+  for (let size = max; size > 0; size--) {
+    if (previous.endsWith(next.slice(0, size))) return next.slice(size);
+  }
+  return next;
+}
+
 /**
  * First sighting of a background task on a session a V2 connection holds:
  * announce it in its V2 form and list it. `payload` is the listener's
@@ -171,12 +233,7 @@ export async function noteV2TaskRegistered(
     tasks.set(zcodeSid, byTask);
   }
   if (byTask.has(payload.taskId)) return;
-  const kind =
-    payload.taskKind === "subagent" ||
-    payload.taskKind === "workflow" ||
-    payload.taskKind === "bash"
-      ? payload.taskKind
-      : "other";
+  const kind = kindOf(payload);
   const task: BackgroundTask = {
     zcodeSid,
     taskId: payload.taskId,
@@ -207,6 +264,9 @@ export async function noteV2TaskRegistered(
       title: task.title || "Subagent",
       capabilities: { cancel: {} },
       state: { state: "running" },
+      // The listener's task id (a workflow run's is its run id): the one
+      // link between a V2 item and the task the hub's workflow routes name.
+      _meta: { zcode: { taskId: task.taskId } },
     });
     await mirrorFor(server, acpSid, task);
   }
@@ -216,23 +276,32 @@ export async function noteV2TaskRegistered(
       toolCallId: task.toolCallId,
       status: "in_progress",
       capabilities: { cancel: {} },
+      _meta: { zcode: { taskId: task.taskId, title: task.title } },
     });
   }
   await publish(server, zcodeSid);
   log(`  [v2] background task listed: ${payload.taskId.slice(-12)} (${kind})`);
 }
 
-/** A shell task produced output (already diffed by the listener). */
+/**
+ * A shell task's output as upstream last reported it: a CUMULATIVE snapshot
+ * (`outputTail` / `stdoutTail` / `stderrTail` of a task event), not a delta.
+ * Only the part newer than the last snapshot goes out as a chunk, and the
+ * tail a resume replays is kept whether or not a V2 connection is held.
+ */
 export async function noteV2TerminalOutput(
   server: ZcodeAcpServer,
   zcodeSid: string,
   taskId: string,
-  delta: string,
+  snapshot: string | undefined,
 ): Promise<void> {
   const task = tasks.get(zcodeSid)?.get(taskId);
-  const acpSid = acpSidOf(server, zcodeSid);
-  if (!task?.terminalId) return;
+  if (!task?.terminalId || !snapshot) return;
+  const delta = snapshotDelta(task.outputSnapshot, snapshot);
+  task.outputSnapshot = snapshot;
+  if (!delta) return;
   task.outputTail = ((task.outputTail ?? "") + delta).slice(-8192);
+  const acpSid = acpSidOf(server, zcodeSid);
   if (!acpSid || !server.v2?.held(server, acpSid)) return;
   await emit(server, acpSid, {
     sessionUpdate: "terminal_output_chunk",
@@ -404,6 +473,7 @@ export async function replayBackground(
         title: task.title || "Subagent",
         capabilities: { cancel: {} },
         state: { state: task.mirror?.state ?? "running" },
+        _meta: { zcode: { taskId: task.taskId, replayed: true } },
       });
       for (const update of task.mirror?.replayRows() ?? []) send(task.childSessionId, update);
       if (task.mirror) send(task.childSessionId, task.mirror.stateUpdate());
@@ -413,6 +483,7 @@ export async function replayBackground(
         toolCallId: task.toolCallId,
         status: "in_progress",
         capabilities: { cancel: {} },
+        _meta: { zcode: { taskId: task.taskId, title: task.title, replayed: true } },
       });
     }
   }

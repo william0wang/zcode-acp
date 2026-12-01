@@ -57,6 +57,7 @@ import {
   noteV2TaskRegistered,
   noteV2TaskTerminal,
   noteV2TerminalOutput,
+  v2TaskOutcome,
 } from "../v2/background.js";
 
 /** Shape of a `session.updated` payload that reports a background task state. */
@@ -630,19 +631,45 @@ export class BackgroundTaskListener implements EventListener {
 
   /**
    * V2 view of the same task (ADR-0039 B6): announce it in its V2 form on
-   * first sight, end it when the listener saw a terminal status. Runs after
-   * the listener tracked the card, so the card id is known.
+   * first sight, stream its output, end it when the listener saw a terminal
+   * status. Runs after the listener tracked the card, so the card id is
+   * known, and strictly in event order: the handlers of two task events may
+   * settle out of order, and a V2 note landing late would stream an older
+   * output snapshot over a newer one.
    */
+  private v2Notes: Promise<void> = Promise.resolve();
+
   private noteV2(p: TaskStatusPayload): void {
+    if (!this.server.v2) return;
+    this.v2Notes = this.v2Notes
+      .then(() => this.settleV2(p))
+      .catch((e: unknown) =>
+        warn(`  [v2] background note failed: ${e instanceof Error ? e.message : String(e)}`),
+      );
+  }
+
+  private async settleV2(p: TaskStatusPayload): Promise<void> {
     const task = this.tasks.get(p.taskId);
-    if (!task || !this.server.v2) return;
-    const acpStatus = toAcpStatus(p.status);
-    void noteV2TaskRegistered(this.server, this.zcodeSid, p, task.acpCallId).catch((e: unknown) =>
-      warn(`  [v2] background register failed: ${e instanceof Error ? e.message : String(e)}`),
+    if (!task) return;
+    await noteV2TaskRegistered(this.server, this.zcodeSid, p, task.acpCallId);
+    // Every task event carries the output as a cumulative tail (a shell's
+    // stdout, else stderr); the V2 side diffs it and streams what is new.
+    // Rides the events rather than the launch-card path below, which only a
+    // client that declared terminal output ever takes.
+    await noteV2TerminalOutput(
+      this.server,
+      this.zcodeSid,
+      p.taskId,
+      p.outputTail ?? p.stdoutTail ?? p.stderrTail,
     );
-    if (acpStatus !== "in_progress") {
-      void noteV2TaskTerminal(this.server, this.zcodeSid, p.taskId, acpStatus, acpStatus === "failed" ? 1 : 0).catch(
-        (e: unknown) => warn(`  [v2] background settle failed: ${e instanceof Error ? e.message : String(e)}`),
+    const outcome = v2TaskOutcome(p.status);
+    if (outcome) {
+      await noteV2TaskTerminal(
+        this.server,
+        this.zcodeSid,
+        p.taskId,
+        outcome,
+        outcome === "completed" ? 0 : 1,
       );
     }
   }
@@ -850,8 +877,6 @@ export class BackgroundTaskListener implements EventListener {
             toolCallId: task.sourceToolCallId,
             _meta: { terminal_output: { terminal_id: task.sourceToolCallId, data: delta } },
           });
-          // The same delta as a V2 terminal chunk (ADR-0039 B6).
-          void noteV2TerminalOutput(this.server, this.zcodeSid, p.taskId, delta).catch(() => undefined);
         }
       }
       // terminal_exit only fires on a terminal status. A non-terminal (running)
