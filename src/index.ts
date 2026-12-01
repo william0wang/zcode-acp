@@ -38,7 +38,7 @@ import {
 import {
   cancelBackgroundTask,
   compact,
-  fork,
+  forkV1,
   goal,
   setMode,
   setModel,
@@ -207,12 +207,14 @@ export function buildV1App(
   server.allCommands = allCommands;
   /** Passthrough params parser for the ZCode-specific extension methods. */
   const extParams = z.object({ sessionId: z.string() }).passthrough();
-  // session/new, resume and load take `mcpServers`, and both its spellings are
-  // the bridge's to parse (config/client-mcp-servers.ts): the SDK's 2.12.0
-  // schema dropped the SDK 1.x one every V1 client written against it sends.
-  // The rest of each request keeps the SDK's own required fields.
+  // session/new, resume, load and fork take `mcpServers`, and both its
+  // spellings are the bridge's to parse (config/client-mcp-servers.ts): the
+  // SDK's 2.12.0 schema dropped the SDK 1.x one every V1 client written
+  // against it sends. The rest of each request keeps the SDK's own required
+  // fields.
   const newSessionParams = v1SessionParams({ cwd: z.string() });
   const resumeSessionParams = v1SessionParams({ sessionId: z.string(), cwd: z.string() });
+  const forkSessionParams = v1SessionParams({ sessionId: z.string() });
 
   return (
     acp
@@ -318,7 +320,22 @@ export function buildV1App(
       // v4 sendText (#352, `_session/steering`); rewind comes back as
       // edit-and-resend / regenerate over v4 editUserQuery / retryTurn
       // (handlers/rewind.ts), capability-gated by `_meta.zcode.rewind`.
-      .onRequest("session/fork", extParams, (ctx) => fork(server, ctx.params))
+      // session/fork is the one entry here that is also an ACP draft method:
+      // its request takes the draft's params and its response the draft's shape.
+      // `mcpServers` is parsed here exactly as session/new's, and the passthrough
+      // keeps the bridge extension params (`target`, `checkpointId`).
+      .onRequest("session/fork", forkSessionParams, async (ctx) => {
+        const result = await forkV1(server, ctx.params as acp.ForkSessionRequest, ctx.client);
+        server.clients.attach(ctx.client, result.sessionId);
+        for (const sid of server.sessionAliases(result.sessionId)) {
+          sendAvailableCommandsDeferred(
+            server.clients,
+            sid,
+            filterWorkflowCommands(server, allCommands),
+          );
+        }
+        return result;
+      })
       .onRequest("session/edit_user_message", extParams, (ctx) =>
         editUserMessage(server, ctx.params),
       )
