@@ -204,6 +204,10 @@ ZCode protocol types into ACP notifications directly — always translate.
   state store, whose phase is DERIVED from engine facts at emit time, never
   counted at the emit points). Invariants that will bite anyone "simplifying"
   either side:
+  - **The V2 face targets ZCode 4.0 and later ONLY** (user, 2026-12-01):
+    no compat branch for a pre-4.0 backend is added on this face — the V1
+    face keeps its own compatibility paths. The V2 facts below were read
+    from the 4.0.0 source, not probed from the bundle.
   - **`turn.face` gating**: `runEventTurn` settles V2 turns through
     `noteV2TurnEnd` on EVERY terminal — early cancel exits included
     (`cancelledResult`, session.ts ~4937). A `cancelledResult` call must
@@ -263,6 +267,80 @@ ZCode protocol types into ACP notifications directly — always translate.
     `session/list` filter, the hub heartbeat and the `/sessions` rows; ANY
     bridge can flip it (remote/session-archive-endpoint.ts) because the
     bridge that lists a project is seldom the one holding the conversation.
+    Archiving also has an HTTP path — `POST /api/instances/{id}/sessions/
+{sid}/archive|unarchive`, relayed by the hub to the bridge's route —
+    because the session list and the history dialog hold no ACP connection.
+  - **A background shell's output is NOT on the wire while it runs** (source
+    2026-12-01, 4.0.0): the Bash execution adapter watches output progress
+    for FOREGROUND runs alone (`file.watchProgress` only when the run is not
+    backgrounded, node-execution-adapter-run.ts), and a background record's
+    bytes and tails come from progress events alone
+    (`updateBackgroundTaskRecordFromEvent`) — so a backgrounded shell emits
+    no `BackgroundTaskUpdated` while it runs, and the END event's
+    `outputTail` is `result.stdout.text`, the HEAD of the output file
+    (`readBashOutput(path, maxBytes, tail=false)`, the inline limit — 10 MiB
+    by default), never its tail. No RPC reads a running task's output either
+    (`readBackgroundBashOutput` is an internal port method behind the
+    TaskOutput tool). `v2/background.ts` therefore reads the task's output
+    file itself — every task event names it (`outputPath`; a Bash task's
+    stdout and stderr are MERGED into one file under
+    `$TMPDIR/zcode-bash-*/<session>/<toolCall>-stdout.log`, else
+    `<~/.zcode | ZCODE_STORAGE_DIR>/cli/exec/<session>/…`): every 500 ms
+    while the task is live, the first read catches up the last 64 KiB cut to
+    a line start, a chunk is at most 256 KiB and never split inside a UTF-8
+    sequence, the file is read to its end BEFORE the exit frame
+    (`flushV2OutputFile`), and once the file delivered anything the end
+    event's tail is NOT sent — it would repeat output the client already
+    has. The event-tail path (`noteV2TerminalOutput`, snapshot diffing)
+    remains only for a file that could not be read. Tailing runs whether or
+    not a V2 connection holds the session (the 8 KiB tail a resume replays
+    stays current for a late joiner); chunks go to whoever holds it. Live
+    2026-12-01: a tick-per-second shell reached the client as one chunk per
+    second, exit frame last.
+  - **A background agent's first event is `SubagentSpawned`, which names no
+    `taskKind`** (source 2026-12-01): a generic `session.updated` carrying
+    `taskId`, `childSessionId` and `background: true`, written when the
+    child is ready — BEFORE the Agent call returns; `BackgroundTaskStarted`
+    with `taskKind: "subagent"` follows. A task is classified by its
+    `taskKind`, else by a `childSessionId` (`kindOf`): by first sighting
+    alone it was filed as "other" for good (a fake terminal plus a
+    cancellable tool call, no child transcript). Upstream's terminal
+    statuses are `completed`, `failed`, `timed_out`, `cancelled`,
+    `spawn_error`, `lost` (+ runtime `killed` / `stopped`): anything not
+    known to mean live ends the V2 item (`v2TaskOutcome`), so no wording can
+    strand it in the `background` list.
+  - **Only a client that declared `_meta.terminal_output` (Zed) reuses the
+    launch card** — `terminalSentData` is seeded by `dispatchTerminalUpdate`
+    alone — so the product clients' tasks mint `bg_<uuid>` cards, and those
+    are the V2 `terminalId`s. Anything forwarded on the reused-launch-card
+    path alone never reaches React / GPUI; V2 output rides every task event
+    (and the file above) instead, and V2 notes settle per session in event
+    order (`settleV2`) so two task events cannot land out of order.
+  - **`session/prompt` on a busy or paused session answers
+    `attachmentsNotQueued`** (`-32603`, `reasonCode` in the error data) when
+    the prompt carries non-text blocks: that path is the v4 `sendText` (see
+    above), which would drop the images; the client keeps the input for the
+    legacy send. A `noop` queue-command ACK is a success (`sendV4Command`
+    with `noopOk`), and `_zcode/queue/lockEdit` / `releaseEdit` are the
+    upstream edit lock behind in-place queue editing.
+  - **A child transcript replay goes to the connection that resumed, never
+    around** (the history-replay rule): `replayBackground` re-announces each
+    live subagent with a `subagent_update` that CARRIES `capabilities` — the
+    clients' signal to clear the child transcript they hold — then the rows
+    the mirror has sent so far (≤ 2000), then the child's state.
+  - **MCP authorization's URL form is offered only to a connection that
+    declared BOTH `elicitation.url` and same-machine** (the OAuth callback
+    is the backend's loopback); nobody local, everybody declining, or 10 s
+    unanswered → the bridge opens the browser on its own machine and tells
+    the holders through `_zcode/mcp_authorization {openedLocal: true}`; a
+    finished flow clears that fallback (it used to pop a browser 10 s after
+    the client had completed the authorization).
+  - **`_zcode/rewind/*` reads are v4 QUERIES with the CAS watermark**
+    (`sendV4Query`: ensure the topic subscription, carry
+    `baseRevision` / `baseLogEpoch`, refresh and retry on a stale verdict)
+    — the v4 gateway schema is strict and rejected the earlier bare reads;
+    `_zcode/turn_summaries {sessionId}` lets a re-entering client read back
+    the file-change summaries of the turns already in its row window.
 - **ZCode backend version drift**: the backend may change event payloads between
   releases. When diff display or event handling breaks, check the raw backend
   event with `ZCODE_ACP_DEBUG=1` before changing translator code.
