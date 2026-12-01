@@ -6,9 +6,8 @@
  * - `targetOrigin` must match the authoritative ZCode API origin (credentials
  *   must never leak to an untrusted domain);
  * - reads `zcodejwttoken` (-> `Authorization: Bearer ...`) and the active
- *   Coding Plan family's MaaS login JWT `oauth:<family>:access_token`
- *   (-> `X-Bigmodel-Authorization: Bearer ...` plus scope headers) from the
- *   local encrypted credential store;
+ *   Coding Plan family's plan login JWT (-> `X-Bigmodel-Authorization: Bearer
+ *   ...` plus scope headers) from the local encrypted credential store;
  * - team plans follow the upstream wire rules: a bigmodel team sends
  *   `Bigmodel-Target-Type: TEAM` with organization/project as an atomic pair,
  *   a zai team sends the plan token with NO scope headers;
@@ -21,7 +20,11 @@ import process from "node:process";
 
 import { readCredentialStoreSync } from "../backend/credential-store.js";
 import { ZCODE_CREDS_PATH } from "../utils.js";
-import { isCodingPlanFamily, type CodingPlanFamily } from "./project-token.js";
+import {
+  codingPlanLoginToken,
+  isCodingPlanFamily,
+  type CodingPlanFamily,
+} from "./project-token.js";
 
 /** Default production ZCode service origin, used for plugin `${ZCODE_BASE_URL}` expansion and origin trust. */
 export const DEFAULT_ZCODE_BASE_URL = "https://zcode.z.ai";
@@ -37,9 +40,7 @@ export const OFFICIAL_MCP_AUTH_HEADER_NAMES = {
 
 /** Official MCP auth failure reasons (aligned with the `interaction/requestOfficialMcpAuthHeaders` reply schema in `zcode.cjs`). */
 export type OfficialMcpAuthFailureReason =
-  | "official_auth_unavailable"
-  | "official_auth_plan_required"
-  | "official_mcp_origin_untrusted";
+  "official_auth_unavailable" | "official_auth_plan_required" | "official_mcp_origin_untrusted";
 
 /** The reply shape for `interaction/requestOfficialMcpAuthHeaders`. */
 export type OfficialMcpAuthHeadersOutcome =
@@ -177,12 +178,16 @@ function readDesktopSetting(credsDir: string): DesktopSettingSnapshot | null {
   }
 }
 
-/** Read a family's MaaS OAuth login token (bare value) from the credential store. */
+/**
+ * A family's plan login JWT (bare value) through the shared reader: the
+ * store's `oauth:<family>:access_token`, or desktop 4.0's linked
+ * `oauth:linked_bigmodel` for a CN sign-in bound to a BigModel account.
+ */
 function readFamilyOAuthToken(
   store: Record<string, string>,
   family: CodingPlanFamily,
 ): string | null {
-  return stripBearerPrefix(store[`oauth:${family}:access_token`]);
+  return codingPlanLoginToken(store, family);
 }
 
 /**

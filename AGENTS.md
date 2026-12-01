@@ -434,7 +434,17 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
   unions in UNCONDITIONALLY — both signals only exist on 3.15+ layouts, so
   nothing older can speak against it; `setting.json`'s
   `modelProviderFamilySelectedKeys` is a _selection_ record, not an
-  entitlement — only as a last resort when both are empty.
+  entitlement — only as a last resort when both are empty. Desktop 4.0's
+  regional login (#456): a CN sign-in is `zai_cn` and stores no
+  `oauth:bigmodel:access_token` — the BigModel plan it is linked to rides
+  `oauth:linked_bigmodel` (`{userId, customerId, accessToken}`), honored
+  only while `userId` is the active profile's ZCode user id and preferred
+  over a direct sign-in's own token, exactly as upstream's
+  `materialFromSnapshot`; `codingPlanLoginToken` (config/project-token.ts)
+  is the ONE reader of a family's plan login JWT (entitlement, the
+  project-token exchange, official MCP auth, the reset cards) — never read
+  `oauth:<family>:access_token` directly again. A `zai_cn` login alone
+  holds no plan (upstream derives no `zai` material from it either).
   `coding-plan-cache.json` (the 3.12–3.14 verdict) is deliberately NOT read —
   transitional releases, and a leftover cache surviving a 3.15+ upgrade would
   suppress the OAuth union (#359). A bridge account
