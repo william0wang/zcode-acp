@@ -397,3 +397,127 @@ describe("BackgroundTaskListener foreign turn running state", () => {
     expect(server.turnStates.map((t) => t.running)).toEqual([false, false]);
   });
 });
+
+/**
+ * Subagent classification on the 4.0 event order (review 2026-12-01, #453).
+ *
+ * A subagent's first event is its SPAWN — a generic `session.updated` with
+ * `childSessionId` and NO `taskKind` (the child is ready before the Agent call
+ * returns; `subagent/runner.ts` emitSubagentEvent SubagentSpawned). The kind
+ * only rides the task event that follows. The listener used to freeze the kind
+ * at first sight, so every real subagent task stayed kindless for good: the
+ * held-prompt chain read "nothing outstanding" and `session/prompt` returned
+ * while the agent was still running (live 2026-12-01: prompt resolved at
+ * t+9.3s, the agent's card completed at t+15s).
+ */
+describe("BackgroundTaskListener subagent classification (4.0 spawn-first order)", () => {
+  /** Flush the async card emission. */
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  /** The spawn event as 4.0 writes it (runner.ts:353-369). */
+  const spawnEvent = (taskId: string) =>
+    zcodeEvent("session.updated", {
+      taskId,
+      childSessionId: `sess_child_${taskId}`,
+      description: "alpha",
+      status: "running",
+      background: true,
+    });
+  /** The task event that follows, with the kind. */
+  const taskEvent = (taskId: string, status: string) =>
+    zcodeEvent("session.updated", {
+      taskId,
+      taskKind: "subagent",
+      toolName: "Agent",
+      description: "alpha",
+      status,
+    });
+
+  it("counts a kindless spawn as outstanding, and keeps counting it after the task event", async () => {
+    const server = makeServer();
+    const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");
+    l.handleEvent(spawnEvent("agent_1"));
+    await flush();
+    // Spawn only: already outstanding — the Agent call has not even returned.
+    expect(l.subagentWorkOutstanding()).toBe(true);
+    expect(l.outstandingSubagentCallIds()).toHaveLength(1);
+    l.handleEvent(taskEvent("agent_1", "running"));
+    await flush();
+    expect(l.subagentWorkOutstanding()).toBe(true);
+    expect(l.outstandingSubagentCallIds()).toHaveLength(1);
+    // One card for the whole life — the task event never mints a second.
+    const cards = server.calls.filter((c) => c.update["sessionUpdate"] === "tool_call");
+    expect(cards).toHaveLength(1);
+  });
+
+  it("settles when the spawn-tracked task reaches a terminal status", async () => {
+    const server = makeServer();
+    const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");
+    l.handleEvent(spawnEvent("agent_1"));
+    await flush();
+    l.handleEvent(taskEvent("agent_1", "completed"));
+    await flush();
+    expect(l.subagentWorkOutstanding()).toBe(false);
+    expect(l.outstandingSubagentCallIds()).toEqual([]);
+  });
+
+  it("a task-kind-first sighting still classifies (the kind wins as before)", async () => {
+    const server = makeServer();
+    const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");
+    l.handleEvent(taskEvent("agent_1", "running"));
+    await flush();
+    expect(l.subagentWorkOutstanding()).toBe(true);
+  });
+
+  it("a kindless task with no child session is NOT a subagent", async () => {
+    const server = makeServer();
+    const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");
+    // A plain background shell that carries neither field (older shape).
+    l.handleEvent(zcodeEvent("session.updated", { taskId: "exec_1", status: "running" }));
+    await flush();
+    expect(l.subagentWorkOutstanding()).toBe(false);
+    expect(l.outstandingSubagentCallIds()).toEqual([]);
+  });
+
+  it("a present taskKind other than subagent wins over a child session id", async () => {
+    const server = makeServer();
+    const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");
+    // A background shell that happens to name a child session: the explicit
+    // kind rules, the child id is only the fallback for a KINDLESS task.
+    l.handleEvent(
+      zcodeEvent("session.updated", {
+        taskId: "exec_1",
+        taskKind: "bash",
+        childSessionId: "sess_child_x",
+        status: "running",
+      }),
+    );
+    await flush();
+    expect(l.subagentWorkOutstanding()).toBe(false);
+  });
+
+  it("the safety net flips a spawn-tracked task too", async () => {
+    const server = makeServer();
+    const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");
+    l.handleEvent(spawnEvent("agent_1"));
+    await flush();
+    expect(l.markOutstandingSubagentsTerminal()).toBe(1);
+    expect(l.subagentWorkOutstanding()).toBe(false);
+  });
+
+  it("a task first seen without any kind becomes a subagent once a later sighting names it", async () => {
+    const server = makeServer();
+    const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");
+    // Listener attached mid-run: the first sighting carries neither field
+    // (an older shape, or a spawn whose child id was dropped).
+    l.handleEvent(zcodeEvent("session.updated", { taskId: "agent_1", status: "running" }));
+    await flush();
+    expect(l.subagentWorkOutstanding()).toBe(false);
+    // The next event names the kind → the SAME tracked task is re-classified,
+    // and the outstanding verdict follows.
+    l.handleEvent(taskEvent("agent_1", "running"));
+    await flush();
+    expect(l.subagentWorkOutstanding()).toBe(true);
+    expect(l.outstandingSubagentCallIds()).toHaveLength(1);
+  });
+});
