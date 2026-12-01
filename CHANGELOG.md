@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.99.0](https://github.com/william0wang/zcode-acp/compare/v0.98.0...v0.99.0) (2026-12-01)
+
+
+### Features
+
+* stream background shell output live and convert client MCP servers to the backend's wire shape ([#459](https://github.com/william0wang/zcode-acp/issues/459)) ([9658d52](https://github.com/william0wang/zcode-acp/commit/9658d522b32117489f798ab236887166e6acc249))
+
+
+### Bug Fixes
+
+* answer V1 session/fork in the ACP draft's shape and populate fork scope ([#455](https://github.com/william0wang/zcode-acp/issues/455)) ([d841252](https://github.com/william0wang/zcode-acp/commit/d841252862162af729f6e4940d68e0bf13e5cf25))
+* take zcode-acp-martty 0.3.1-zcode.2 so the TUI routes a fork's first prompt ([#460](https://github.com/william0wang/zcode-acp/issues/460)) ([5b5e84f](https://github.com/william0wang/zcode-acp/commit/5b5e84ffea5d33901bfba80d7f37c4acb32e610c))
+
 ## [0.98.0](https://github.com/william0wang/zcode-acp/compare/v0.97.0...v0.98.0) (2026-11-30)
 
 
