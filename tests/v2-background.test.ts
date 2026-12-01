@@ -7,12 +7,20 @@
  * it does for V1; the V2 emissions hang off it.
  */
 
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent } from "../src/backend/types.js";
 import { ZcodeAcpServer } from "../src/server.js";
-import { resetBackgroundForTests, snapshotDelta } from "../src/v2/background.js";
+import {
+  completeUtf8Prefix,
+  pollOutputFiles,
+  resetBackgroundForTests,
+  snapshotDelta,
+} from "../src/v2/background.js";
 import { ingestV4Frame, resetV4TrackerForTests } from "../src/v2/queue.js";
 import { connectV2, type TestClient } from "./v2-helpers.js";
 
@@ -725,6 +733,255 @@ describe("v2 workflow runs", () => {
       capabilities: { cancel: {} },
       _meta: { zcode: { taskId: "run_42", title: "nightly build", replayed: true } },
     });
+  });
+});
+
+describe("v2 background shell output file", () => {
+  // Upstream puts a background shell's output on the wire only with the task's
+  // end event; while the shell runs, its output is in the file every task
+  // event names, which the bridge reads as the file grows.
+  let dir: string;
+  let file: string;
+  const started = (path: string) => ({
+    taskId: "exec_f",
+    toolCallId: "call_f",
+    taskKind: "bash",
+    status: "running",
+    description: "dev server",
+    outputPath: path,
+  });
+  const chunksOf = (client: TestClient) =>
+    client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "terminal_output_chunk")
+      .map((p) => Buffer.from(String(p.update.data), "base64").toString("utf8"));
+  const chunkSizes = (client: TestClient) =>
+    client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "terminal_output_chunk")
+      .map((p) => Buffer.from(String(p.update.data), "base64").length);
+  /** The terminal's own frames alone, in order. */
+  const terminalKinds = (client: TestClient) =>
+    client
+      .updateKinds(SESSION)
+      .filter((k) => k === "terminal_update" || k === "terminal_output_chunk");
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "v2-shell-output-"));
+    file = join(dir, "toolu-stdout.log");
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("streams a running shell's output as its file grows, and the exit frame follows the last of it", async () => {
+    const { client, ev, push } = await setup();
+    push([ev("session.updated", started(file))]);
+    await settle();
+    expect(chunksOf(client)).toEqual([]);
+
+    appendFileSync(file, "tick 1\n");
+    await pollOutputFiles();
+    await settle();
+    expect(chunksOf(client)).toEqual(["tick 1\n"]);
+
+    // Nothing new, nothing sent.
+    await pollOutputFiles();
+    expect(chunksOf(client)).toEqual(["tick 1\n"]);
+
+    appendFileSync(file, "tick 2\n");
+    await pollOutputFiles();
+    await settle();
+    expect(chunksOf(client)).toEqual(["tick 1\n", "tick 2\n"]);
+
+    // The end event's tail is the HEAD of the same file: sent again, the
+    // client would have the output twice.
+    push([
+      ev("session.updated", {
+        taskId: "exec_f",
+        status: "completed",
+        outputTail: "tick 1\ntick 2\n",
+      }),
+    ]);
+    await settle();
+    expect(chunksOf(client)).toEqual(["tick 1\n", "tick 2\n"]);
+    expect(terminalKinds(client)).toEqual([
+      "terminal_update",
+      "terminal_output_chunk",
+      "terminal_output_chunk",
+      "terminal_update",
+    ]);
+    const end = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "terminal_update")
+      .at(-1)?.update;
+    expect(end).toMatchObject({ exitStatus: { exitCode: 0 }, capabilities: null });
+    expect(states(client).at(-1)).toMatchObject({ background: [] });
+
+    // Past the end, the file is no longer read.
+    appendFileSync(file, "late\n");
+    await pollOutputFiles();
+    expect(chunksOf(client)).toEqual(["tick 1\n", "tick 2\n"]);
+  });
+
+  it("delivers a short shell's whole output once when its start and end arrive back to back", async () => {
+    const { client, ev, push } = await setup();
+    appendFileSync(file, "quick\n");
+    push([
+      ev("session.updated", started(file)),
+      ev("session.updated", { taskId: "exec_f", status: "completed", outputTail: "quick\n" }),
+    ]);
+    await settle();
+    expect(chunksOf(client)).toEqual(["quick\n"]);
+    expect(terminalKinds(client)).toEqual([
+      "terminal_update",
+      "terminal_output_chunk",
+      "terminal_update",
+    ]);
+  });
+
+  it("never cuts a multi-byte character between two reads", async () => {
+    const { client, ev, push } = await setup();
+    push([ev("session.updated", started(file))]);
+    await settle();
+    // "中" is E4 B8 AD: two of its bytes now, the third with the next output.
+    appendFileSync(file, Buffer.from([0x61, 0xe4, 0xb8]));
+    await pollOutputFiles();
+    await settle();
+    expect(chunksOf(client)).toEqual(["a"]);
+    appendFileSync(file, Buffer.from([0xad, 0x62, 0x0a]));
+    await pollOutputFiles();
+    await settle();
+    expect(chunksOf(client)).toEqual(["a", "中b\n"]);
+  });
+
+  it("shows only the recent output of a shell first seen with a long log, cut to a line", async () => {
+    const { client, ev, push } = await setup();
+    const log = Array.from({ length: 12_000 }, (_, i) => `line ${i}\n`).join("");
+    appendFileSync(file, log);
+    push([ev("session.updated", started(file))]);
+    await settle();
+    await pollOutputFiles();
+    await settle();
+    const sent = chunksOf(client).join("");
+    expect(Buffer.byteLength(log)).toBeGreaterThan(64 * 1024);
+    expect(sent.length).toBeLessThanOrEqual(64 * 1024);
+    expect(sent.length).toBeGreaterThan(64 * 1024 - 12);
+    expect(sent.startsWith("line ")).toBe(true);
+    expect(log.endsWith(sent)).toBe(true);
+  });
+
+  it("splits a burst so no single chunk is huge, and still delivers all of it", async () => {
+    const { client, ev, push } = await setup();
+    appendFileSync(file, "start\n");
+    push([ev("session.updated", started(file))]);
+    await settle();
+    await pollOutputFiles();
+    const burst = `${"x".repeat(600 * 1024)}\n`;
+    appendFileSync(file, burst);
+    await pollOutputFiles();
+    await settle();
+    expect(Math.max(...chunkSizes(client))).toBe(256 * 1024);
+    expect(chunksOf(client).join("")).not.toBe(`start\n${burst}`);
+    for (let tick = 0; tick < 4; tick++) await pollOutputFiles();
+    await settle();
+    expect(chunksOf(client).join("")).toBe(`start\n${burst}`);
+  });
+
+  it("falls back to the end event's tail when the output file cannot be read", async () => {
+    const { client, ev, push } = await setup();
+    push([ev("session.updated", started(join(dir, "missing.log")))]);
+    await settle();
+    push([ev("session.updated", { taskId: "exec_f", status: "completed", outputTail: "done\n" })]);
+    await settle();
+    expect(chunksOf(client)).toEqual(["done\n"]);
+    expect(terminalKinds(client)).toEqual([
+      "terminal_update",
+      "terminal_output_chunk",
+      "terminal_update",
+    ]);
+  });
+
+  it("reads a file rewritten in place — shorter than what was read — as new output", async () => {
+    const { client, ev, push } = await setup();
+    appendFileSync(file, "first run\n");
+    push([ev("session.updated", started(file))]);
+    await settle();
+    await pollOutputFiles();
+    writeFileSync(file, "again\n");
+    await pollOutputFiles();
+    await settle();
+    expect(chunksOf(client)).toEqual(["first run\n", "again\n"]);
+  });
+
+  it("sends what a cancelled shell wrote before its exit frame", async () => {
+    const { server, client, ev, push } = await setup();
+    server.terminalSentData.set("call_f", "");
+    push([ev("session.updated", started(file))]);
+    await settle();
+    appendFileSync(file, "before stop\n");
+    const ok = await client.request("terminal/cancel", {
+      sessionId: SESSION,
+      terminalId: "call_f",
+    });
+    expect(ok.error).toBeUndefined();
+    await settle();
+    expect(chunksOf(client)).toEqual(["before stop\n"]);
+    expect(terminalKinds(client)).toEqual([
+      "terminal_update",
+      "terminal_output_chunk",
+      "terminal_update",
+    ]);
+    const end = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "terminal_update")
+      .at(-1)?.update;
+    expect(end).toMatchObject({
+      capabilities: null,
+      _meta: { zcode: { status: "cancelled" } },
+    });
+  });
+
+  it("keeps the replayed tail current while no V2 connection holds the session", async () => {
+    const { server, client, ev, push } = await setup();
+    server.terminalSentData.set("call_f", "");
+    server.clients.v2Handles()[0]!.attached.delete(SESSION);
+    push([ev("session.updated", started(file))]);
+    await settle();
+    appendFileSync(file, "written while unattended\n");
+    await pollOutputFiles();
+    await settle();
+    // Nobody holds the session: nothing went out, and nothing was lost either.
+    expect(chunksOf(client)).toEqual([]);
+
+    const joiner = await connectV2(server);
+    const response = await joiner.request("session/resume", {
+      sessionId: SESSION,
+      cwd: process.env.HOME!,
+    });
+    expect(response.error).toBeUndefined();
+    const replayed = joiner
+      .sessionUpdates(SESSION)
+      .find((p) => p.update.sessionUpdate === "terminal_update")?.update;
+    expect(replayed).toMatchObject({
+      terminalId: "call_f",
+      output: { data: "written while unattended\n" },
+      capabilities: { cancel: {} },
+      _meta: { zcode: { replayed: true } },
+    });
+  });
+});
+
+describe("completeUtf8Prefix", () => {
+  it("keeps an unfinished sequence back and passes complete ones through", () => {
+    const bytes = (...list: number[]) => Buffer.from(list);
+    expect(completeUtf8Prefix(bytes(0x61, 0x62))).toBe(2);
+    expect(completeUtf8Prefix(bytes(0xe4, 0xb8, 0xad))).toBe(3); // 中
+    expect(completeUtf8Prefix(bytes(0xf0, 0x9f, 0x98, 0x80))).toBe(4); // 😀
+    expect(completeUtf8Prefix(bytes(0x61, 0xe4))).toBe(1);
+    expect(completeUtf8Prefix(bytes(0x61, 0xe4, 0xb8))).toBe(1);
+    expect(completeUtf8Prefix(bytes(0x61, 0xf0, 0x9f, 0x98))).toBe(1);
+    // Continuation bytes with no lead in sight are not a sequence to wait for.
+    expect(completeUtf8Prefix(bytes(0x80, 0x80))).toBe(2);
+    expect(completeUtf8Prefix(Buffer.alloc(0))).toBe(0);
   });
 });
 

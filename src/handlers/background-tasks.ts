@@ -54,9 +54,12 @@ import { echoSteeredInputs, emitSessionTurnState } from "./io.js";
 import { dispatchEvent } from "./dispatch.js";
 import { isAdoptableTurnStarted, runOrphanTurn } from "../v2/orphan.js";
 import {
+  flushV2OutputFile,
+  noteV2OutputFile,
   noteV2TaskRegistered,
   noteV2TaskTerminal,
   noteV2TerminalOutput,
+  streamedFromOutputFile,
   v2TaskOutcome,
 } from "../v2/background.js";
 
@@ -652,17 +655,26 @@ export class BackgroundTaskListener implements EventListener {
     const task = this.tasks.get(p.taskId);
     if (!task) return;
     await noteV2TaskRegistered(this.server, this.zcodeSid, p, task.acpCallId);
-    // Every task event carries the output as a cumulative tail (a shell's
-    // stdout, else stderr); the V2 side diffs it and streams what is new.
-    // Rides the events rather than the launch-card path below, which only a
-    // client that declared terminal output ever takes.
-    await noteV2TerminalOutput(
-      this.server,
-      this.zcodeSid,
-      p.taskId,
-      p.outputTail ?? p.stdoutTail ?? p.stderrTail,
-    );
+    // A running shell's output is in the file every task event names, not on
+    // the wire (upstream sends it with the end event alone).
+    noteV2OutputFile(this.server, this.zcodeSid, p.taskId, p.outputPath);
     const outcome = v2TaskOutcome(p.status);
+    // The shell's last output goes out before its exit frame.
+    if (outcome) await flushV2OutputFile(this.zcodeSid, p.taskId);
+    // A task event also carries the output as a cumulative tail (a shell's
+    // stdout, else stderr), which the V2 side diffs and streams — the path
+    // for a shell whose file could not be read; once the file was read, that
+    // tail is the head of the same output. Rides the events rather than the
+    // launch-card path below, which only a client that declared terminal
+    // output ever takes.
+    if (!streamedFromOutputFile(this.zcodeSid, p.taskId)) {
+      await noteV2TerminalOutput(
+        this.server,
+        this.zcodeSid,
+        p.taskId,
+        p.outputTail ?? p.stdoutTail ?? p.stderrTail,
+      );
+    }
     if (outcome) {
       await noteV2TaskTerminal(
         this.server,
