@@ -218,12 +218,31 @@ describe("session/fork scope", () => {
     expect(server.sessionCwds.get(FORK)).toBe("/tmp/fork-ws");
   });
 
-  it("remembers the draft's mcpServers for the fork", async () => {
+  it("remembers the draft's mcpServers for the fork, in the backend's wire shape", async () => {
     const { server } = makeServer();
     server.sessionMcpServers.set(SOURCE_ACP, SOURCE_MCP);
-    const forkMcp: acp.McpServer[] = [{ name: "fork-mcp", command: "fork-cmd" }];
-    await forkV1(server, { sessionId: SOURCE_ACP, mcpServers: forkMcp });
-    expect(server.sessionMcpServers.get(FORK)).toEqual(forkMcp);
+    // The SDK 1.x spelling (env as a string map, args absent) and the typed
+    // V2 one both land as what session/create would take.
+    await forkV1(server, {
+      sessionId: SOURCE_ACP,
+      mcpServers: [
+        { name: "fork-mcp", command: "fork-cmd", env: { FORK: "1" } },
+        { type: "stdio", name: "typed-mcp", command: "typed-cmd" },
+      ],
+    });
+    expect(server.sessionMcpServers.get(FORK)).toEqual([
+      { name: "fork-mcp", command: "fork-cmd", args: [], env: [{ name: "FORK", value: "1" }] },
+      { name: "typed-mcp", command: "typed-cmd", args: [], env: [] },
+    ]);
+  });
+
+  it("rejects an entry the backend has no field for, before forking", async () => {
+    const { server, backend } = makeServer();
+    await expect(
+      forkV1(server, { sessionId: SOURCE_ACP, mcpServers: [{ bogus: true }] }),
+    ).rejects.toMatchObject({ code: -32602 });
+    expect(backend.calls).toEqual([]);
+    expect(server.sessionMcpServers.has(FORK)).toBe(false);
   });
 
   it("keeps the source's MCP servers when the draft's list is empty or absent", async () => {
@@ -281,6 +300,7 @@ describe("session/fork V1 router", () => {
         mcpServers: [{ bogus: true }],
       });
       expect(resp.error).toMatchObject({ code: -32602 });
+      expect(resp.error?.message).toContain("mcpServers.0");
       expect(backend.calls).toEqual([]);
     } finally {
       c.close();

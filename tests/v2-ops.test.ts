@@ -176,23 +176,54 @@ describe("v2 session/fork", () => {
     }
   });
 
-  it("remembers mcpServers including custom transport entries", async () => {
+  it("remembers mcpServers in the backend's wire shape", async () => {
     const { backend } = fakeBackend();
     const server = setup(backend);
     server.sessionMcpServers.set(SESSION, [{ name: "source-mcp", command: "source-cmd" }]);
-    const forkMcp = [
-      { type: "_custom", name: "custom-mcp", endpoint: "custom://local" },
-      { type: "stdio", name: "v2-fork-mcp", command: "/usr/bin/fork-cmd" },
-    ];
     const c = await client(server);
     try {
       const response = await c.request("session/fork", {
         sessionId: SESSION,
         cwd: "/tmp/elsewhere",
-        mcpServers: forkMcp,
+        mcpServers: [
+          {
+            type: "stdio",
+            name: "v2-fork-mcp",
+            command: "/usr/bin/fork-cmd",
+            env: [{ name: "K", value: "1" }],
+          },
+        ],
       });
       expect(response.result).toMatchObject({ sessionId: "sess_fork" });
-      expect(server.sessionMcpServers.get("sess_fork")).toEqual(forkMcp);
+      expect(server.sessionMcpServers.get("sess_fork")).toEqual([
+        {
+          name: "v2-fork-mcp",
+          command: "/usr/bin/fork-cmd",
+          args: [],
+          env: [{ name: "K", value: "1" }],
+        },
+      ]);
+    } finally {
+      c.close();
+    }
+  });
+
+  it("rejects a transport the backend has no field for, before forking", async () => {
+    const { backend, calls } = fakeBackend();
+    const server = setup(backend);
+    const c = await client(server);
+    try {
+      const response = await c.request("session/fork", {
+        sessionId: SESSION,
+        cwd: "/tmp/elsewhere",
+        // The V2 schema passes an unknown transport through; the backend's
+        // strict one has no field for it (#457).
+        mcpServers: [{ type: "_custom", name: "custom-mcp", endpoint: "custom://local" }],
+      });
+      expect(response.error).toMatchObject({ code: -32602 });
+      expect(response.error?.message).toContain("mcpServers.0");
+      expect(calls.filter((x) => x.method === "session/fork")).toEqual([]);
+      expect(server.sessionMcpServers.has("sess_fork")).toBe(false);
     } finally {
       c.close();
     }

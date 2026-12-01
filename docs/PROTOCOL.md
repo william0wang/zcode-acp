@@ -759,7 +759,10 @@ A fork continues the source conversation, so it keeps the source session's
 working directory and MCP servers. This is the rule `session/resume` already
 applies: the session root never comes from the client. `cwd` is accepted but
 not applied. A non-empty `mcpServers` is remembered for the fork and re-sent
-on its next load; an empty one keeps the source's servers. On V1, `cursorId`,
+on its next load; an empty one keeps the source's servers. Both of its
+spellings are taken and the list is kept in the backend's wire shape, as on
+`session/new`; an entry the backend has no field for (an unknown `type`) is a
+`-32602` before anything is forked. On V1, `cursorId`,
 `systemPrompt` and `configOptions` ride on capabilities the V1 face does not
 advertise and are ignored (the ACP V2 face handles `cursorId` separately).
 

@@ -24,6 +24,7 @@
 
 import * as acp from "@agentclientprotocol/sdk/unstable";
 
+import { toWireMcpServers } from "../config/client-mcp-servers.js";
 import { emitInitialUsage, readContextUsed } from "../config/model-cache.js";
 import { applyModelSwitch, lastSwitchedModelValue } from "../config/runtime-model.js";
 import {
@@ -79,6 +80,10 @@ type Result = Record<string, unknown>;
  * (`forkedSessionId`, `snapshot`, etc.) without building ACP response options.
  */
 export async function fork(server: ZcodeAcpServer, params: ExtensionParams): Promise<Result> {
+  // Converted first: a malformed entry must neither fork in the backend nor
+  // leave anything recorded, and every later reload of the fork sends what is
+  // remembered as is (#457 — the same rule as session/new).
+  const mcpServers = toWireMcpServers(params.mcpServers);
   const zcodeSid = await resolveSidOrThrow(server, params);
   const backend = await server.ensureBackend();
   const resp = await backend.request(
@@ -109,7 +114,7 @@ export async function fork(server: ZcodeAcpServer, params: ExtensionParams): Pro
       server,
       params.sessionId,
       result.forkedSessionId,
-      params.mcpServers,
+      mcpServers,
       result.snapshot,
     );
     await server.ensureBackgroundListener(result.forkedSessionId);

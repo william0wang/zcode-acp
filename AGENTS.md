@@ -336,15 +336,17 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     from its V1 schema — the shape every V1 client written against SDK 1.x
     sends — so 0.98.0's V1 `session/new` answered -32602 where 0.97.0's
     took it. Two pieces (`src/config/client-mcp-servers.ts`): the V1
-    routes `session/new|resume|load` parse `mcpServers` themselves
+    routes `session/new|resume|load|fork` parse `mcpServers` themselves
     (`v1SessionParams`, index.ts — the rest of each request keeps the SDK's
     required fields), and every face converts where it remembers the list
     (`toWireMcpServers` at the top of `newSession` / `resumeSession` /
-    `loadSession`, before any state is recorded, so a malformed entry
-    leaves no placeholder). The stored list is wire-valid by construction
+    `loadSession` and of the shared `fork()`, before any state is recorded
+    and before the backend forks, so a malformed entry leaves no
+    placeholder behind). The stored list is wire-valid by construction
     and every later create / resume / reload sends it as is. A `type` the
     backend has no field for (V2's schema passes unknown transports
-    through) is a -32602 at `session/new`, never a create failure later;
+    through) is a -32602 at `session/new` / `session/fork`, never a create
+    failure later;
     the V2 face advertises `session.mcp.stdio` and `session.mcp.http`. Do
     not forward a client entry again — the shape matrix was measured live
     against 4.0.0 (`.zcode/scratch/v2-probes/live/mcp-shapes.live.ts`, no
