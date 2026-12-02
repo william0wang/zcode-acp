@@ -9,16 +9,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ZcodeResponse } from "../src/backend/types.js";
+import { beginCompaction, failCompaction, settleCompaction } from "../src/handlers/compaction.js";
 import { runningZcodeSids } from "../src/remote/status-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import { resetV4TrackerForTests } from "../src/v2/queue.js";
-import {
-  beginV2Compaction,
-  markV2Resuming,
-  settleV2Compaction,
-} from "../src/v2/state.js";
+import { markV2Resuming } from "../src/v2/state.js";
 import { replayKindOf } from "../src/v2/resume.js";
-import { connectV2, type TestClient } from "./v2-helpers.js";
+import { connect, connectV2, faces, type TestClient } from "./v2-helpers.js";
 
 const SESSION = "sess_v2";
 const ZSID = "zs_v2";
@@ -59,6 +56,25 @@ function setup(history: History = []): ZcodeAcpServer {
 
 async function v2Client(server: ZcodeAcpServer): Promise<TestClient> {
   return connectV2(server);
+}
+
+/** A V1 connection over the wire that advertised `session.compaction`. */
+async function compactionAdvertiser(server: ZcodeAcpServer): Promise<TestClient> {
+  const client = connect(faces(server));
+  const response = await client.request("initialize", {
+    protocolVersion: 1,
+    clientCapabilities: { session: { compaction: {} } },
+  });
+  expect(response.result).toMatchObject({ protocolVersion: 1 });
+  return client;
+}
+
+/** The `compaction_update` payloads a client received for the test session, in order. */
+function compactionUpdates(client: TestClient): Array<Record<string, unknown>> {
+  return client
+    .sessionUpdates(SESSION)
+    .filter((p) => p.update.sessionUpdate === "compaction_update")
+    .map((p) => p.update);
 }
 
 const HISTORY: History = [
@@ -192,9 +208,9 @@ describe("v2 compaction lifecycle", () => {
     const client = await v2Client(server);
     server.clients.v2Handles()[0]!.attached.add(SESSION);
 
-    beginV2Compaction(server, SESSION);
+    beginCompaction(server, SESSION);
     await vi.waitFor(() => expect(client.updateKinds(SESSION)).toContain("compaction_update"));
-    settleV2Compaction(server, ZSID, "session_compact_failed");
+    settleCompaction(server, ZSID, "session_compact_failed");
     await vi.waitFor(() =>
       expect(client.updateKinds(SESSION).filter((k) => k === "compaction_update")).toHaveLength(2),
     );
@@ -205,6 +221,82 @@ describe("v2 compaction lifecycle", () => {
     expect(updates[0]).toMatchObject({ status: "in_progress" });
     expect(updates[0]?.compactionId).toBe(updates[1]?.compactionId);
     expect(updates[1]).toMatchObject({ status: "failed" });
+    // A plain string, as on V1: the V2 schema types `error` as `string | null`
+    // too, and an SDK client parses anything else to undefined.
+    expect(updates[1]?.error).toBe("context was not compressed");
+  });
+
+  it("each face gets the lifecycle once, under the same compactionId", async () => {
+    const server = setup([]);
+    const client = await v2Client(server);
+    server.clients.v2Handles()[0]!.attached.add(SESSION);
+    const v1 = await compactionAdvertiser(server);
+
+    beginCompaction(server, SESSION);
+    settleCompaction(server, ZSID, "session_compacted");
+
+    await vi.waitFor(() =>
+      expect(compactionUpdates(client).map((u) => u.status)).toEqual(["in_progress", "completed"]),
+    );
+    // Once per face: the V1 fan-out skips V2 handles, V2 rides `emitV2`.
+    expect(v1.updateKinds(SESSION)).toEqual(["compaction_update", "compaction_update"]);
+    expect(compactionUpdates(v1).map((u) => u.compactionId)).toEqual(
+      compactionUpdates(client).map((u) => u.compactionId),
+    );
+  });
+
+  it("sends one and the same failed update to both faces, error included", async () => {
+    const server = setup([]);
+    const client = await v2Client(server);
+    server.clients.v2Handles()[0]!.attached.add(SESSION);
+    const v1 = await compactionAdvertiser(server);
+
+    beginCompaction(server, SESSION);
+    settleCompaction(server, ZSID, "session_compact_failed");
+
+    await vi.waitFor(() =>
+      expect(compactionUpdates(v1).map((u) => u.status)).toEqual(["in_progress", "failed"]),
+    );
+    await vi.waitFor(() =>
+      expect(compactionUpdates(client).map((u) => u.status)).toEqual(["in_progress", "failed"]),
+    );
+    // `error` is a plain string on both faces: the V2 schema types it as
+    // `string | null` too, and an SDK client parses anything else to undefined.
+    expect(compactionUpdates(v1)[1]).toEqual({
+      sessionUpdate: "compaction_update",
+      compactionId: compactionUpdates(v1)[0]?.compactionId,
+      status: "failed",
+      error: "context was not compressed",
+    });
+    expect(compactionUpdates(client)).toEqual(compactionUpdates(v1));
+  });
+
+  it("ends as failed, on both faces, a compaction the bridge itself could not start", async () => {
+    const server = setup([]);
+    const client = await v2Client(server);
+    server.clients.v2Handles()[0]!.attached.add(SESSION);
+    const v1 = await compactionAdvertiser(server);
+
+    const id = beginCompaction(server, SESSION);
+    failCompaction(server, SESSION, id, "compact failed: backend offline");
+
+    await vi.waitFor(() => expect(compactionUpdates(v1)).toHaveLength(2));
+    expect(compactionUpdates(v1)[1]).toEqual({
+      sessionUpdate: "compaction_update",
+      compactionId: id,
+      status: "failed",
+      error: "compact failed: backend offline",
+    });
+    await vi.waitFor(() =>
+      expect(compactionUpdates(client).map((u) => u.status)).toEqual(["in_progress", "failed"]),
+    );
+    expect(compactionUpdates(client)).toEqual(compactionUpdates(v1));
+
+    // Ended: a repeat report adds nothing under this id.
+    failCompaction(server, SESSION, id, "compact failed: again");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(compactionUpdates(v1)).toHaveLength(2);
+    expect(compactionUpdates(client)).toHaveLength(2);
   });
 
   it("reports replayMeta.turnActive and /status running while a compaction is in flight", async () => {

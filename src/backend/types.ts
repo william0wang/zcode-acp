@@ -29,6 +29,8 @@ export interface ZcodeResponse {
   id: number;
   result?: unknown;
   error?: { message: string; code?: number | string; detail?: unknown };
+  /** Set locally when the bridge stops waiting for a reply. */
+  transportError?: "timeout";
 }
 
 /** Any inbound message from the ZCode subprocess. */

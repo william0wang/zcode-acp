@@ -24,6 +24,7 @@
 
 import * as acp from "@agentclientprotocol/sdk/unstable";
 
+import type { ZcodeBackend } from "../backend/client.js";
 import { toWireMcpServers } from "../config/client-mcp-servers.js";
 import { emitInitialUsage, readContextUsed } from "../config/model-cache.js";
 import { applyModelSwitch, lastSwitchedModelValue } from "../config/runtime-model.js";
@@ -36,8 +37,8 @@ import { autoCompactThreshold } from "../config/settings.js";
 import { ProjectionDiffer } from "../translators/projection-differ.js";
 import { log, warn } from "../utils.js";
 import type { ZcodeAcpServer } from "../server.js";
+import { beginCompaction, failCompaction } from "./compaction.js";
 import { emitSessionTurnState } from "./io.js";
-import { beginV2Compaction } from "../v2/state.js";
 import {
   adoptForkedSessionScope,
   cacheModelAvailability,
@@ -150,17 +151,26 @@ export async function goal(server: ZcodeAcpServer, params: ExtensionParams): Pro
   if ((action === "set" || action === "replace") && params.objective !== undefined) {
     zcParams.objective = params.objective;
   }
-  const resp = await (
-    await server.ensureBackend()
-  ).request(server.nextId(), "session/goal", zcParams, 15000);
+  const backend = await server.ensureBackend();
+  const resp = await backend.request(server.nextId(), "session/goal", zcParams, 15000);
   if (resp.error) throw new Error(`goal failed: ${resp.error.message}`);
   // set/replace start an internal AI turn → wait for the prompt lock to release.
   if (action === "set" || action === "replace") {
     // timeout is in MILLISECONDS here (Date.now()-based), not seconds — Python's
     // timeout=60 becomes 60000. A bare 60 would expire on the first probe.
-    const released = await waitForTurnIdle(server, zcodeSid, 60_000, "session/goal", false);
+    const released = await waitForTurnIdle(
+      server,
+      zcodeSid,
+      60_000,
+      "session/goal",
+      false,
+      undefined,
+      backend,
+    );
     if (released) {
       log(`session/goal action=${action} → ok (lock released)`);
+    } else if (backend.isDead) {
+      warn(`session/goal action=${action} → backend disconnected`);
     } else {
       warn(`session/goal action=${action} → ⚠ lock wait timeout`);
     }
@@ -236,12 +246,30 @@ export async function compact(
 ): Promise<Result> {
   const acpSid = params.sessionId;
   const zcodeSid = await resolveSidOrThrow(server, params);
-  server.autoCompactInFlight.add(zcodeSid);
-  await emitSessionTurnState(server, acpSid, true);
-  // V2 reads the window as a compaction lifecycle (ADR-0039 B8).
-  beginV2Compaction(server, acpSid);
+  const active = server.compactFlights.get(zcodeSid);
+  if (active) return { ...(await active), __alreadyRunning: true };
+
+  const flight = compactWithTurnState(server, params, cx, acpSid, zcodeSid, opts?.threshold);
+  server.compactFlights.set(zcodeSid, flight);
   try {
-    return await runCompact(server, params, cx, acpSid, zcodeSid, opts?.threshold);
+    return await flight;
+  } finally {
+    server.compactFlights.delete(zcodeSid);
+  }
+}
+
+async function compactWithTurnState(
+  server: ZcodeAcpServer,
+  params: ExtensionParams,
+  cx: acp.AgentContext,
+  acpSid: string,
+  zcodeSid: string,
+  threshold: number | undefined,
+): Promise<Result> {
+  server.autoCompactInFlight.add(zcodeSid);
+  try {
+    await emitSessionTurnState(server, acpSid, true);
+    return await runCompact(server, params, cx, acpSid, zcodeSid, threshold);
   } finally {
     // Both releases are safe to be last-write-wins: the lock the compaction
     // held is gone by the time we get here, and an auto-compact caller that
@@ -280,9 +308,11 @@ async function runCompact(
     instructions: custom || DEFAULT_COMPACT_INSTRUCTIONS,
   };
   const startedAt = Date.now();
-  const backend = await server.ensureBackend();
   // Occupancy before the compaction — one half of the verdict reported below.
   const preUsed = await readContextUsed(server, zcodeSid);
+  const backend = await server.ensureBackend();
+  const trackingEarlierRequest = server.activeCompactions.get(zcodeSid)?.backend === backend;
+  const compactionId = beginCompaction(server, acpSid);
   let resp = await backend.request(server.nextId(), "session/compact", zcParams, 30000);
   // The backend refuses a compaction while a prompt is running. A turn the
   // user cancelled finalises AFTER its stop, and the post-turn compaction is
@@ -300,7 +330,15 @@ async function runCompact(
     await new Promise((resolve) => setTimeout(resolve, COMPACT_BUSY_INTERVAL_MS));
     resp = await backend.request(server.nextId(), "session/compact", zcParams, 30000);
   }
-  if (resp.error) throw new Error(`compact failed: ${resp.error.message}`);
+  if (resp.error) {
+    const message = `compact failed: ${resp.error.message}`;
+    // ZCode starts the turn before building its RPC reply. A transport timeout
+    // leaves the lifecycle open for the backend outcome or disconnect.
+    if (backend.isDead || (!trackingEarlierRequest && resp.transportError !== "timeout")) {
+      failCompaction(server, acpSid, compactionId, message);
+    }
+    throw new Error(message);
+  }
   const ack = ((resp.result ?? {}) as { compact?: { state?: string } }).compact?.state;
   const alreadyRunning = ack === "already_running";
   if (alreadyRunning) {
@@ -313,7 +351,15 @@ async function runCompact(
   // timeout is in MILLISECONDS (Date.now()-based), not seconds — Python's
   // timeout=300 becomes 300000. A bare 300 expires on the first probe sleep,
   // making compact return "✓" while the internal turn lock is still held.
-  const released = await waitForTurnIdle(server, zcodeSid, 300_000, "session/goal", true);
+  const released = await waitForTurnIdle(
+    server,
+    zcodeSid,
+    300_000,
+    "session/goal",
+    true,
+    undefined,
+    backend,
+  );
   // The RPC ack is "accepted", never whether the background turn SUCCEEDED —
   // failures are swallowed into a state.updated notification (source:
   // runCompactTurnInBackground → afterStateMutation). Read the recorded
@@ -321,13 +367,18 @@ async function runCompact(
   // accept outcomes from shortly before our own RPC onward. Optional chaining:
   // test harnesses build partial servers without this map.
   const outcome = server.compactOutcomes?.get(zcodeSid);
+  const disconnected = !released && backend.isDead;
   const failed =
-    released === true &&
-    outcome !== undefined &&
-    outcome.at >= startedAt - 1500 &&
-    (outcome.reason === "session_compact_failed" || outcome.reason === "session_compact_cancelled");
-  if (failed) {
-    warn(`session/compact → backend reported ${outcome!.reason} (context NOT compressed)`);
+    disconnected ||
+    (released &&
+      outcome !== undefined &&
+      outcome.at >= startedAt - 1500 &&
+      (outcome.reason === "session_compact_failed" ||
+        outcome.reason === "session_compact_cancelled"));
+  if (disconnected) {
+    warn("session/compact → backend disconnected");
+  } else if (failed) {
+    warn(`session/compact → backend reported ${outcome?.reason} (context NOT compressed)`);
   } else if (released) {
     log("session/compact → ok (lock released)");
   } else {
@@ -371,7 +422,7 @@ async function runCompact(
   // pair is what the verdict is judged on.
   return {
     ...((resp.result ?? {}) as Result),
-    __lockTimeout: !released,
+    __lockTimeout: !released && !disconnected,
     __compactFailed: failed,
     __alreadyRunning: alreadyRunning,
     __preUsed: preUsed,
@@ -527,8 +578,9 @@ export async function waitForTurnIdle(
   probeMethod: string,
   expectLock: boolean,
   graceMs = 30_000,
+  backend?: ZcodeBackend,
 ): Promise<boolean> {
-  const backend = await server.ensureBackend();
+  backend ??= await server.ensureBackend();
   const t0 = Date.now();
   let lockSeen = !expectLock;
   let probeCount = 0;
@@ -545,6 +597,15 @@ export async function waitForTurnIdle(
       10000,
     );
     const errMsg = resp.error?.message ?? "";
+    // A dead backend is NOT a release — the internal turn died with the
+    // backend (stdout close, stdin error, or broken-pipe write), and reading
+    // it as "released" reported a false "✓ compressed" on backend loss
+    // (sandbox allow-restart, crash). Fail honestly; the next end_turn re-arms
+    // the compaction on the respawned backend.
+    if (resp.error && (backend.isDead || errMsg.includes("backend reader exited"))) {
+      log(`  [probe] #${probeCount} @${elapsed}s: backend reader DEAD → not released`);
+      return false;
+    }
     // 0.16.5 spelled the busy lock "…prompt is running…"; 0.16.9 says
     // "A prompt is already running for this session" — match both (source:
     // server-operations.ts sendPrompt's -32010).
@@ -562,14 +623,6 @@ export async function waitForTurnIdle(
       continue;
     }
     if (resp.error) {
-      // A dead reader is NOT a release — the internal turn died with the
-      // backend, and reading it as "released" reported a false "✓ compressed"
-      // on backend loss (sandbox allow-restart, crash). Fail honestly; the
-      // next end_turn re-arms the compaction on the respawned backend.
-      if (errMsg.includes("backend reader exited")) {
-        log(`  [probe] #${probeCount} @${elapsed}s: backend reader DEAD → not released`);
-        return false;
-      }
       if (lockSeen) {
         log(
           `  [probe] #${probeCount} @${elapsed}s: NON-LOCK error after lock → released (err="${errMsg.slice(0, 50)}")`,

@@ -43,6 +43,7 @@ import {
   type WorkflowGate,
 } from "./config/workflow-gate.js";
 import { BackgroundTaskListener } from "./handlers/background-tasks.js";
+import { failBackendCompactions, settleCompaction } from "./handlers/compaction.js";
 import { emitSessionTurnState, enqueueSessionSend, TURN_STATE_METHODS } from "./handlers/io.js";
 import { PENDING_BACKGROUND_WORK_METHOD } from "./handlers/pending-background-work.js";
 import { SandboxRestartBatcher, flushSandboxGrants } from "./handlers/sandbox-allow.js";
@@ -56,7 +57,7 @@ import { isSessionGoneError } from "./handlers/session.js";
 import { pushInteractionIfOffline } from "./push/push.js";
 import { ClientRegistry } from "./remote/broadcast.js";
 import { envWithLoginShell } from "./remote/login-shell-env.js";
-import { V2StateStore, noteStartupProgress, settleV2Compaction } from "./v2/state.js";
+import { V2StateStore, noteStartupProgress } from "./v2/state.js";
 import { clearV4ConversationState, ingestV4Frame } from "./v2/queue.js";
 import { stopAllWorkflowRunPollers } from "./workflow/poller.js";
 import { AGENT_INFO, clientConnectionRoot, PROTOCOL_VERSION, log, warn } from "./utils.js";
@@ -326,6 +327,8 @@ export class ZcodeAcpServer {
    * settle bound instead of failing.
    */
   readonly autoCompactInFlight = new Set<string>();
+  readonly compactFlights = new Map<string, Promise<Record<string, unknown>>>();
+  readonly activeCompactions = new Map<string, { id: string; backend: ZcodeBackend | null }>();
 
   /**
    * Workflow display names for run-settle push titles (runId → name). Set at
@@ -1095,9 +1098,11 @@ export class ZcodeAcpServer {
     // reads the entry after its lock wait to detect failures the RPC never
     // reports.
     backend.onCompactOutcome = (sid, reason) => {
+      if (backend !== this.backend || backend.isDead) return;
       this.compactOutcomes.set(sid, { reason, at: Date.now() });
-      settleV2Compaction(this, sid, reason);
+      settleCompaction(this, sid, reason);
     };
+    backend.onReaderDead = () => failBackendCompactions(this, backend);
     // Feed `session/lifecycle/changed` pushes (>= 0.17.1) into the
     // backend-loaded stamps: a resident teardown (idle TTL / LRU eviction,
     // close) voids the stamps the moment it happens instead of at the next

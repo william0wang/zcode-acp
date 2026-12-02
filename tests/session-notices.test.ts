@@ -1,10 +1,20 @@
 /**
- * V1 session capabilities belong to the connection that initialized them.
- * Turn status lines use a notice when supported and a message chunk otherwise.
+ * V1 per-connection session capabilities: `notice` and `compaction_update`
+ * reach only the connections that advertised `session.notices` /
+ * `session.compaction` at initialize; the others keep the pre-existing form.
+ *
+ * The gate rests on three pieces, each pinned here: `initialize` records
+ * `clientCapabilities.session` PER CONNECTION (keyed by the connection root —
+ * the merged copy in `server.clientCapabilities` leaves it out, it was
+ * last-wins), the wire path through the SDK's own connection contexts
+ * resolves that record, and the status line / compaction lifecycle pick per
+ * receiving connection. The both-faces assertions live with the V2 face, in
+ * the v2-* test files.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { beginCompaction, failCompaction, settleCompaction } from "../src/handlers/compaction.js";
 import { dispatchEvent } from "../src/handlers/dispatch.js";
 import type { ClientLike } from "../src/remote/broadcast.js";
 import { ZcodeAcpServer } from "../src/server.js";
@@ -168,6 +178,45 @@ describe("V1 session.notices gate", () => {
   });
 });
 
+describe("V1 session.compaction gate", () => {
+  it("sends the compaction lifecycle only to connections that advertised it", async () => {
+    const server = setup();
+    const plain = fakeClient(server, { notices: {} });
+    const compacting = fakeClient(server, { compaction: {} });
+
+    beginCompaction(server, SESSION);
+    settleCompaction(server, ZSID, "session_compact_failed");
+
+    await vi.waitFor(() => expect(compacting.updates).toHaveLength(2));
+    expect(compacting.updates[0]).toMatchObject({
+      sessionUpdate: "compaction_update",
+      status: "in_progress",
+    });
+    expect(compacting.updates[1]).toMatchObject({
+      sessionUpdate: "compaction_update",
+      status: "failed",
+      error: "context was not compressed",
+    });
+    expect(compacting.updates[0]!.compactionId).toBe(compacting.updates[1]!.compactionId);
+    expect(plain.updates).toEqual([]);
+  });
+
+  it("settles a completed compaction without an error field", async () => {
+    const server = setup();
+    const compacting = fakeClient(server, { compaction: {} });
+
+    beginCompaction(server, SESSION);
+    settleCompaction(server, ZSID, "session_compacted");
+
+    await vi.waitFor(() => expect(compacting.updates).toHaveLength(2));
+    expect(compacting.updates[1]).toEqual({
+      sessionUpdate: "compaction_update",
+      compactionId: compacting.updates[0]!.compactionId,
+      status: "completed",
+    });
+  });
+});
+
 describe("session capabilities are recorded per connection at initialize", () => {
   it("records each connection's `session` capabilities on its own", async () => {
     const server = setup();
@@ -235,7 +284,7 @@ describe("V1 initialize over the wire", () => {
     const f = faces(server);
     const advertising: TestClient = connect(f);
     const plain: TestClient = connect(f);
-    await advertising.request("initialize", initializeParams({ notices: {} }));
+    await advertising.request("initialize", initializeParams({ notices: {}, compaction: {} }));
     await plain.request("initialize", initializeParams());
 
     await dispatchEvent(
@@ -245,10 +294,14 @@ describe("V1 initialize over the wire", () => {
       { kind: "TurnInfo", resultType: "error_max_turns" },
       "m5",
     );
+    beginCompaction(server, SESSION);
+    settleCompaction(server, ZSID, "session_compact_cancelled");
 
-    await vi.waitFor(() => expect(advertising.sessionUpdates(SESSION)).toHaveLength(1));
+    await vi.waitFor(() => expect(advertising.sessionUpdates(SESSION)).toHaveLength(3));
     expect(advertising.sessionUpdates(SESSION).map((p) => p.update)).toEqual([
       expect.objectContaining({ sessionUpdate: "notice", severity: "warning" }),
+      expect.objectContaining({ sessionUpdate: "compaction_update", status: "in_progress" }),
+      expect.objectContaining({ sessionUpdate: "compaction_update", status: "cancelled" }),
     ]);
     expect(plain.sessionUpdates(SESSION).map((p) => p.update)).toEqual([
       expect.objectContaining({
@@ -256,5 +309,39 @@ describe("V1 initialize over the wire", () => {
         messageId: "turninfo_m5",
       }),
     ]);
+  });
+});
+
+describe("the lifecycle ends exactly once", () => {
+  /** Let queued session sends land before asserting that nothing more arrives. */
+  const settleSends = async (): Promise<void> => {
+    for (let i = 0; i < 4; i++) await new Promise<void>((r) => setImmediate(r));
+  };
+
+  /** The status of every update received, in order. */
+  const statusesOf = (updates: Update[]) => updates.map((u) => u.status);
+
+  it("ignores a failure report for a compaction that is no longer current", async () => {
+    const server = setup();
+    const compacting = fakeClient(server, { compaction: {} });
+
+    const first = beginCompaction(server, SESSION);
+    settleCompaction(server, ZSID, "session_compacted");
+    const second = beginCompaction(server, SESSION);
+    await vi.waitFor(() => expect(compacting.updates).toHaveLength(3));
+
+    // The first attempt's report arrives after a newer compaction began.
+    failCompaction(server, SESSION, first, "compact failed: late report");
+    await settleSends();
+    expect(statusesOf(compacting.updates)).toEqual(["in_progress", "completed", "in_progress"]);
+
+    failCompaction(server, SESSION, second, "compact failed: refused");
+    await vi.waitFor(() => expect(compacting.updates).toHaveLength(4));
+    expect(compacting.updates[3]).toEqual({
+      sessionUpdate: "compaction_update",
+      compactionId: second,
+      status: "failed",
+      error: "compact failed: refused",
+    });
   });
 });

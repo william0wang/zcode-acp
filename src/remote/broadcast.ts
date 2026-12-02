@@ -230,7 +230,13 @@ export class ClientRegistry {
     if (typeof root === "object" && root !== null) this.sessionCaps.set(root, caps ?? {});
   }
 
-  /** Did this V1 connection advertise `session.<kind>`? */
+  /**
+   * Did this V1 connection advertise `session.<kind>`? V2 handles answer false:
+   * the V2 face needs no capability for either update — the compaction
+   * lifecycle reaches its holders through `emitV2` (handlers/compaction.ts),
+   * never through the V1 fan-out, and the status-line notice is picked per
+   * face in `dispatchTurnInfo` (handlers/dispatch.ts).
+   */
   advertisesSession(cx: ClientLike, kind: "notices" | "compaction"): boolean {
     if (faceOf(cx) === "v2") return false;
     const root = clientConnectionRoot(cx);
