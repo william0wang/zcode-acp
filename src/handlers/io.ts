@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
-import type { ClientRegistry } from "../remote/broadcast.js";
+import type { ClientLike, ClientRegistry } from "../remote/broadcast.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
 import { userMessageCursor } from "../v2/ops.js";
@@ -28,6 +28,29 @@ export function sendSessionUpdate(
   update: acp.SessionUpdate,
 ): Promise<void> {
   return enqueueSessionSend(sessionId, () => cx.notify("session/update", { sessionId, update }));
+}
+
+/**
+ * Send a `session/update` whose kind depends on the receiving connection
+ * (`pick` returns null to skip one). A broadcast-proxy cx fans out per client
+ * on one FIFO slot; a per-connection cx gets its own pick.
+ */
+export function sendSessionUpdatePerClient(
+  server: ZcodeAcpServer,
+  cx: acp.AgentContext,
+  sessionId: string,
+  pick: (client: ClientLike) => acp.SessionUpdate | null,
+): Promise<void> {
+  if (!isBroadcastSource(cx)) {
+    const update = pick(cx);
+    return update ? sendSessionUpdate(cx, sessionId, update) : Promise.resolve();
+  }
+  return enqueueSessionSend(sessionId, () =>
+    server.clients.notifyEach("session/update", (_name, client) => {
+      const update = pick(client);
+      return update ? { sessionId, update } : null;
+    }),
+  );
 }
 
 /** Per-session replay guard: a FIFO chain of notification sends. */

@@ -1948,6 +1948,9 @@ export class ZcodeAcpServer {
       url: cur.elicitation?.url || caps.elicitation?.url,
     };
     if (cur._meta || caps._meta) next._meta = { ...cur._meta, ...caps._meta };
+    // The spread copies `session` too; it is per connection only
+    // (`ClientRegistry.recordSessionCapabilities`), a merged copy would be last-wins.
+    delete (next as { session?: unknown }).session;
     this.clientCapabilities = next;
   }
 
@@ -1961,7 +1964,13 @@ export class ZcodeAcpServer {
   ): Promise<acp.InitializeResponse> {
     const clientInfo = (params.clientInfo as { name?: string; version?: string } | null) ?? null;
     this.clientName = clientInfo?.name ?? null;
-    if (client) this.clients.nameConnection(client, this.clientName ?? "");
+    if (client) {
+      this.clients.nameConnection(client, this.clientName ?? "");
+      this.clients.recordSessionCapabilities(
+        client,
+        params.clientCapabilities?.session ?? undefined,
+      );
+    }
     if ((this.clientName ?? "").toLowerCase().includes("martty")) {
       this.marttyClientSeen = true;
       const root = clientConnectionRoot(client);
