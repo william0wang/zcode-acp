@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.101.0](https://github.com/william0wang/zcode-acp/compare/v0.100.3...v0.101.0) (2026-12-02)
+
+
+### Features
+
+* add ACP session notices and fix compaction updates ([#469](https://github.com/william0wang/zcode-acp/issues/469)) ([30fe072](https://github.com/william0wang/zcode-acp/commit/30fe07260d37cdc2a4b9aa75281070d6dcd25035))
+
 ## [0.100.3](https://github.com/william0wang/zcode-acp/compare/v0.100.2...v0.100.3) (2026-12-02)
 
 
