@@ -460,6 +460,34 @@ describe("ToolCall.name on tool_call updates", () => {
     expect(sent[0]).not.toHaveProperty("name");
   });
 
+  it.each([false, true])(
+    "sets a late Bash name once (terminal output: %s)",
+    async (terminalOutput) => {
+      const { cx, sent } = mockContext();
+      const server = makeServer(terminalOutput);
+      const translator = new EventTranslator();
+      for (const payload of [
+        { kind: "started", startedAt: 1 },
+        { kind: "progress", toolName: "bash", stdoutTail: "output" },
+        { kind: "progress", toolName: "Bash", stdoutTail: "output\nmore" },
+        { kind: "result", result: { content: "output\nmore" }, duration: 10 },
+      ]) {
+        const events = translator.translate({
+          type: "tool.updated",
+          payload: { ...payload, toolCallId: "c_late" },
+        });
+        for (const event of events) await dispatchEvent(server, cx, SID, event, CHUNK);
+      }
+
+      expect(sent[0]).toMatchObject({ sessionUpdate: "tool_call", toolCallId: "c_late" });
+      const named = sent.filter((update) => "name" in update);
+      expect(named).toEqual([
+        { sessionUpdate: "tool_call_update", toolCallId: "c_late", name: "bash" },
+      ]);
+      expect(sent.at(-1)).toMatchObject({ toolCallId: "c_late", status: "completed" });
+    },
+  );
+
   it("sets standard name for genuine upstream tool names and preserves _meta.claudeCode.toolName", async () => {
     const { cx, sent } = mockContext();
     const server = makeServer(false);

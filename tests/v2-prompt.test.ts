@@ -14,7 +14,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ZcodeBackend } from "../src/backend/client.js";
+import type { ServerRequest, ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent } from "../src/backend/types.js";
 import { dispatchEvent } from "../src/handlers/dispatch.js";
 import {
@@ -52,6 +52,8 @@ interface V4Reply {
 interface FakeOptions {
   /** Events pushed synchronously when the prompt's session/send is accepted. */
   onSend?: () => ZcodeEvent[];
+  /** Backend → bridge requests served once, after the prompt's send is accepted. */
+  serverRequests?: ServerRequest[];
   /** Make the legacy session/send answer this error. */
   sendError?: { code: number; message: string };
   /** Answers a v4 command; may push events through the returned `push`. */
@@ -69,6 +71,8 @@ function fakeBackend(opts: FakeOptions = {}) {
     [];
   const log: ZcodeEvent[] = [];
   const listeners: Array<{ handleEvent: (e: ZcodeEvent) => void }> = [];
+  const pendingRequests: ServerRequest[] = [];
+  const replies: Array<{ id: number; result: unknown }> = [];
   const push = (events: ZcodeEvent[]): void => {
     for (const e of events) {
       log.push(e);
@@ -117,6 +121,7 @@ function fakeBackend(opts: FakeOptions = {}) {
           return { error: { message: "backend reader exited" } };
         case "session/send": {
           if (opts.sendError) return { error: opts.sendError };
+          pendingRequests.push(...(opts.serverRequests ?? []));
           if (opts.onSend) push(opts.onSend());
           return { result: { accepted: true } };
         }
@@ -146,7 +151,9 @@ function fakeBackend(opts: FakeOptions = {}) {
       }
     },
     send: () => undefined,
-    pollServerRequests: () => [],
+    pollServerRequests: () => pendingRequests.splice(0),
+    requeueServerRequests: (reqs: ServerRequest[]) => pendingRequests.unshift(...reqs),
+    sendReply: (id: number, result: unknown) => replies.push({ id, result }),
     registerEventListener: (_sid: string, l: { handleEvent: (e: ZcodeEvent) => void }) => {
       listeners.push(l);
     },
@@ -155,7 +162,15 @@ function fakeBackend(opts: FakeOptions = {}) {
       if (idx >= 0) listeners.splice(idx, 1);
     },
   } as unknown as ZcodeBackend;
-  return { backend, calls, v4Commands, push, ev, listenerCount: () => listeners.length };
+  return {
+    backend,
+    calls,
+    v4Commands,
+    replies,
+    push,
+    ev,
+    listenerCount: () => listeners.length,
+  };
 }
 
 function setup(backend: ZcodeAcpServer["backend"]): ZcodeAcpServer {
@@ -195,6 +210,77 @@ afterEach(() => {
 });
 
 describe("v2 session/prompt on an idle session", () => {
+  it("keeps the permission's canonical name when a queued scheduled alias and denial follow", async () => {
+    const callId = "c_write";
+    const fake = fakeBackend({
+      serverRequests: [
+        {
+          id: 7,
+          method: "interaction/requestPermission",
+          params: {
+            requestId: "req_w",
+            sessionId: ZSID,
+            toolCallId: callId,
+            toolName: "Write",
+            input: { file_path: "/tmp/x" },
+            options: [
+              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
+            ],
+          },
+        } as ServerRequest,
+      ],
+      onSend: () => [
+        fake.ev("turn.started", "T1", { messageId: "msg_1", input: "hello" }),
+        fake.ev("model.streaming", "T1", {
+          kind: "text_delta",
+          delta: "writing",
+          assistantMessageId: "m_a",
+        }),
+        fake.ev("tool.updated", "T1", {
+          kind: "scheduled",
+          toolCallId: callId,
+          toolName: "AliasWrite",
+        }),
+        fake.ev("tool.updated", "T1", {
+          kind: "error",
+          toolCallId: callId,
+          error: { message: "permission denied" },
+        }),
+        fake.ev("turn.completed", "T1", { resultType: "success" }),
+      ],
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    client.autoAnswer = () => ({ outcome: { outcome: "selected", optionId: "reject_once" } });
+    await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+    await vi.waitFor(() => {
+      const states = client
+        .sessionUpdates(SESSION)
+        .filter((p) => p.update.sessionUpdate === "state_update");
+      expect(states.some((p) => p.update.state === "running")).toBe(true);
+      expect(states.at(-1)?.update.state).toBe("idle");
+    });
+
+    expect(fake.replies).toHaveLength(1);
+    expect(client.asked).toMatchObject([
+      {
+        method: "session/request_permission",
+        params: { subject: { toolCall: { name: "Write" } } },
+      },
+    ]);
+    const card = client
+      .sessionUpdates(SESSION)
+      .map((p) => p.update)
+      .filter((update) => update.toolCallId === callId);
+    // The queued `scheduled` may still re-emit the card (a known duplicate), but never the alias.
+    expect(new Set(card.flatMap((update) => update.name ?? []))).toEqual(new Set(["Write"]));
+    expect(card.filter((update) => update.status).at(-1)?.status).toBe("failed");
+  });
+
   it("answers at insertion with the backend's message id and ends idle with end_turn", async () => {
     const fake = fakeBackend({ onSend: () => plainTurn(fake.ev) });
     const server = setup(fake.backend);

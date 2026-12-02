@@ -338,53 +338,73 @@ describe("ToolCall.name across interaction builders and server-requests", () => 
     } as unknown as ZcodeBackend;
   }
 
-  it("emits name on prerequisite tool_call and request_permission.toolCall for tool permissions", async () => {
-    const { server, cx, updates, requests } = makeHarness({
-      elicitationForm: false,
-      reply: { outcome: { outcome: "selected", optionId: "allow_once" } },
-    });
-    const backend = singleRequestBackend({
-      id: 10,
-      method: "interaction/requestPermission",
-      params: {
-        requestId: "req_p1",
-        toolCallId: "tc_p1",
-        toolName: "Bash",
-        input: { command: "ls" },
-        options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }],
-      },
-    });
-    await handleServerRequests(server, backend, cx, "acp_1");
-    expect(updates[0]).toMatchObject({
-      sessionUpdate: "tool_call",
-      toolCallId: "tc_p1",
-      name: "Bash",
-    });
-    expect(requests[0]?.method).toBe("session/request_permission");
-    expect((requests[0]?.params.toolCall as Record<string, unknown>).name).toBe("Bash");
-  });
+  it.each([
+    { toolName: "Bash", named: true },
+    { toolName: " \t ", named: false },
+  ])(
+    "names the permission card and request_permission.toolCall ($toolName)",
+    async ({ toolName, named }) => {
+      const { server, cx, updates, requests } = makeHarness({
+        elicitationForm: false,
+        reply: { outcome: { outcome: "selected", optionId: "allow_once" } },
+      });
+      const backend = singleRequestBackend({
+        id: 10,
+        method: "interaction/requestPermission",
+        params: {
+          requestId: "req_p1",
+          toolCallId: "tc_p1",
+          toolName,
+          input: { command: "ls" },
+          options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }],
+        },
+      });
+      // The canonical name must be recorded before the card goes out, or a
+      // queued `scheduled` alias could still rename it.
+      const noteCanonical = vi.fn(() => expect(updates).toEqual([]));
+      await handleServerRequests(server, backend, cx, "acp_1", undefined, noteCanonical);
+      const card = updates[0]!;
+      const toolCall = requests[0]?.params.toolCall as Record<string, unknown>;
+      expect(card).toMatchObject({ sessionUpdate: "tool_call", toolCallId: "tc_p1" });
+      expect(requests[0]?.method).toBe("session/request_permission");
+      if (named) {
+        expect(noteCanonical.mock.calls).toEqual([["tc_p1", "Bash"]]);
+        expect(card).toMatchObject({ name: "Bash", _meta: { claudeCode: { toolName: "Bash" } } });
+        expect(toolCall.name).toBe("Bash");
+      } else {
+        expect(noteCanonical).not.toHaveBeenCalled();
+        expect("name" in card).toBe(false);
+        expect("_meta" in card).toBe(false);
+        expect("name" in toolCall).toBe(false);
+      }
+    },
+  );
 
-  it("omits name and legacy meta on prerequisite tool_call and request_permission.toolCall for a blank toolName", async () => {
+  it("auto-allowed permissions emit no card and leave naming to started", async () => {
     const { server, cx, updates, requests } = makeHarness({
       elicitationForm: false,
       reply: { outcome: { outcome: "selected", optionId: "allow_once" } },
     });
-    const backend = singleRequestBackend({
-      id: 11,
+    const noteCanonical = vi.fn();
+    server.sessionMap.set("acp_1", "zs_1");
+    server.sessionAutoAllows.set("zs_1", new Set(["ToolSearch"]));
+    const autoBackend = singleRequestBackend({
+      id: 23,
       method: "interaction/requestPermission",
       params: {
-        requestId: "req_p2",
-        toolCallId: "tc_p2",
-        toolName: " \t ",
-        input: {},
+        requestId: "req_auto",
+        toolCallId: "tc_auto",
+        toolName: "ToolSearch",
+        input: { query: "grep" },
         options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }],
       },
     });
-    await handleServerRequests(server, backend, cx, "acp_1");
-    expect(updates[0]?.sessionUpdate).toBe("tool_call");
-    expect("name" in updates[0]!).toBe(false);
-    expect("_meta" in updates[0]!).toBe(false);
-    expect("name" in (requests[0]?.params.toolCall as Record<string, unknown>)).toBe(false);
+    const sendReply = vi.spyOn(autoBackend, "sendReply");
+    await handleServerRequests(server, autoBackend, cx, "acp_1", undefined, noteCanonical);
+    expect(sendReply).toHaveBeenCalledWith(23, expect.objectContaining({ decision: "allow" }));
+    expect(updates).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(noteCanonical).not.toHaveBeenCalled();
   });
 
   it("emits ExitPlanMode on prerequisite tool_call and request_permission.toolCall", async () => {
@@ -402,7 +422,9 @@ describe("ToolCall.name across interaction builders and server-requests", () => 
         input: { plan: "# Steps" },
       },
     });
-    await handleServerRequests(server, backend, cx, "acp_1");
+    const noteCanonical = vi.fn();
+    await handleServerRequests(server, backend, cx, "acp_1", undefined, noteCanonical);
+    expect(noteCanonical).not.toHaveBeenCalled();
     expect(updates[0]).toMatchObject({
       sessionUpdate: "tool_call",
       toolCallId: "tc_epm",

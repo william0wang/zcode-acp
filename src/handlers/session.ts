@@ -5442,7 +5442,9 @@ export async function runEventTurn(
       // prompt response with it); warn and keep draining instead.
       let handled = false;
       try {
-        handled = await handleServerRequests(server, backend, cx, acpSid, turn);
+        handled = await handleServerRequests(server, backend, cx, acpSid, turn, (callId, name) =>
+          translator.confirmToolName(callId, name),
+        );
       } catch (e) {
         warn(`handleServerRequests threw: ${e instanceof Error ? e.message : String(e)}`);
       }

@@ -114,6 +114,13 @@ export async function dispatchEvent(
       case "ToolCallUpdate":
         await dispatchToolCallUpdate(server, cx, sid, ev);
         break;
+      case "ToolCallName":
+        await sendSessionUpdate(cx, sid, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: ev.callId,
+          name: ev.name,
+        });
+        break;
       case "UsageDelta":
         await dispatchUsageDelta(server, cx, sid, ev);
         break;

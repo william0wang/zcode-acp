@@ -353,6 +353,7 @@ export async function handleServerRequests(
   cx: acp.AgentContext,
   acpSid: string,
   turn?: PendingTurn,
+  noteCanonicalToolName?: (callId: string, name: string) => void,
 ): Promise<boolean> {
   const pending = getPendingInteractions(server);
   let handled = false;
@@ -397,7 +398,7 @@ export async function handleServerRequests(
     if (mySid === undefined) {
       for (const req of all) {
         handled = true;
-        await handleOne(server, backend, cx, acpSid, req, pending, turn);
+        await handleOne(server, backend, cx, acpSid, req, pending, turn, noteCanonicalToolName);
       }
       continue;
     }
@@ -418,7 +419,7 @@ export async function handleServerRequests(
     if (others.length > 0) backend.requeueServerRequests(others);
     if (!mine) return handled;
     handled = true;
-    await handleOne(server, backend, cx, acpSid, mine, pending, turn);
+    await handleOne(server, backend, cx, acpSid, mine, pending, turn, noteCanonicalToolName);
   }
 }
 
@@ -430,6 +431,7 @@ async function handleOne(
   req: ServerRequest,
   pending: Map<string, DedupEntry>,
   turn?: PendingTurn,
+  noteCanonicalToolName?: (callId: string, name: string) => void,
 ): Promise<void> {
   const method = req.method;
   const zcodeReqId = req.id;
@@ -527,7 +529,16 @@ async function handleOne(
         turn,
       );
     } else {
-      zcodeResp = await handleSinglePermission(server, cx, acpSid, params, epm, perm, turn);
+      zcodeResp = await handleSinglePermission(
+        server,
+        cx,
+        acpSid,
+        params,
+        epm,
+        perm,
+        turn,
+        noteCanonicalToolName,
+      );
     }
   } catch (e) {
     warn(`  ⚠ interaction forward threw, declining: ${e instanceof Error ? e.message : String(e)}`);
@@ -701,6 +712,7 @@ async function handleSinglePermission(
   epm: boolean,
   perm: boolean,
   turn?: PendingTurn,
+  noteCanonicalToolName?: (callId: string, name: string) => void,
 ): Promise<ZcodeInteractionResponse> {
   const p = params as ZcodeInteractionPermissionParams & ZcodeInteractionUserInputParams;
   const requestedToolName = validToolName(p.toolName);
@@ -734,6 +746,9 @@ async function handleSinglePermission(
       : m.popupTitleInteraction;
   const tcKind = epm ? "switch_mode" : "other";
   const toolName = epm ? "ExitPlanMode" : requestedToolName;
+  if (perm && !epm && toolCallId && toolName) {
+    noteCanonicalToolName?.(toolCallId, toolName);
+  }
   const tcUpdate: acp.SessionUpdate = {
     sessionUpdate: "tool_call",
     toolCallId,

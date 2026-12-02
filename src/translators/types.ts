@@ -163,6 +163,7 @@ export type InternalEvent =
   | ToolInputDeltaEvent
   | ToolCallNewEvent
   | ToolCallUpdateEvent
+  | { kind: "ToolCallName"; callId: string; name: string }
   | UsageDeltaEvent
   | TurnInfoEvent
   | TextDeltaEvent

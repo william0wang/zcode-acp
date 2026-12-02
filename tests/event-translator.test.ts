@@ -456,6 +456,144 @@ describe("EventTranslator tool name lifecycle", () => {
     ]);
   });
 
+  it.each(["permission.requested", "permission.resolved"])(
+    "confirms a name from %s on the event's own tool ID",
+    (type) => {
+      const t = new EventTranslator();
+      const callId = "tool_subagent_agent_child";
+      const permission = ev(type, { toolCallId: callId, toolName: "TaskStop" });
+      t.translate(
+        ev("tool.updated", { kind: "scheduled", toolCallId: callId, toolName: "KillShell" }),
+      );
+      t.translate(
+        ev("tool.updated", { kind: "scheduled", toolCallId: "child", toolName: "KillShell" }),
+      );
+
+      expect(t.translate(permission)).toEqual([{ kind: "ToolCallName", callId, name: "TaskStop" }]);
+      expect(t.translate(permission)).toEqual([]);
+      expect(t.toolNames.get("child")).toBe("KillShell");
+      expect(
+        t.translate(ev("permission.resolved", { toolCallId: callId, decision: "deny" })),
+      ).toEqual([]);
+    },
+  );
+
+  it("promotes an aliased tool name to its canonical name once on started", () => {
+    const t = new EventTranslator();
+    const sched = t.translate(
+      ev("tool.updated", {
+        kind: "scheduled",
+        toolCallId: "c_alias",
+        toolName: "LocalToolSearch",
+        input: { query: "grep" },
+      }),
+    );
+    expect(sched).toEqual([
+      expect.objectContaining({
+        kind: "ToolCallNew",
+        callId: "c_alias",
+        tool: "LocalToolSearch",
+        status: "pending",
+      }),
+    ]);
+
+    const started = t.translate(
+      ev("tool.updated", {
+        kind: "started",
+        toolCallId: "c_alias",
+        toolName: "ToolSearch",
+      }),
+    );
+    expect(started).toEqual([
+      { kind: "ToolCallName", callId: "c_alias", name: "ToolSearch" },
+      { kind: "ToolCallUpdate", callId: "c_alias", status: "in_progress" },
+    ]);
+
+    const res = t.translate(
+      ev("tool.updated", { kind: "result", toolCallId: "c_alias", result: { tools: [] } }),
+    );
+    expect(res).toEqual([
+      expect.objectContaining({
+        kind: "ToolCallUpdate",
+        callId: "c_alias",
+        tool: "ToolSearch",
+        status: "completed",
+      }),
+    ]);
+  });
+
+  it("keeps permission-confirmed canonical name across inverted scheduled and denied error", () => {
+    const t = new EventTranslator();
+    // Queue inversion: permission arrives before queued scheduled(alias), then user denies (no started).
+    t.confirmToolName("c_inv", "ToolSearch");
+
+    const sched = t.translate(
+      ev("tool.updated", {
+        kind: "scheduled",
+        toolCallId: "c_inv",
+        toolName: "LocalToolSearch",
+        input: { query: "foo" },
+      }),
+    );
+    expect(sched).toEqual([
+      expect.objectContaining({
+        kind: "ToolCallNew",
+        callId: "c_inv",
+        tool: "ToolSearch",
+        status: "pending",
+      }),
+    ]);
+
+    const err = t.translate(
+      ev("tool.updated", {
+        kind: "error",
+        toolCallId: "c_inv",
+        error: { message: "Permission denied" },
+      }),
+    );
+    expect(err).toEqual([
+      expect.objectContaining({
+        kind: "ToolCallUpdate",
+        callId: "c_inv",
+        tool: "ToolSearch",
+        status: "failed",
+      }),
+    ]);
+  });
+
+  it("does not emit a duplicate ToolCallName on started when permission already confirmed it", () => {
+    const t = new EventTranslator();
+    t.translate(
+      ev("tool.updated", {
+        kind: "scheduled",
+        toolCallId: "c_perm",
+        toolName: "LocalToolSearch",
+      }),
+    );
+    t.confirmToolName("c_perm", "ToolSearch");
+
+    const started = t.translate(
+      ev("tool.updated", {
+        kind: "started",
+        toolCallId: "c_perm",
+        toolName: "ToolSearch",
+      }),
+    );
+    expect(started).toEqual([{ kind: "ToolCallUpdate", callId: "c_perm", status: "in_progress" }]);
+
+    const res = t.translate(
+      ev("tool.updated", { kind: "result", toolCallId: "c_perm", result: "ok" }),
+    );
+    expect(res).toEqual([
+      expect.objectContaining({
+        kind: "ToolCallUpdate",
+        callId: "c_perm",
+        tool: "ToolSearch",
+        status: "completed",
+      }),
+    ]);
+  });
+
   it("preserves cached tool name against differing progress names and whitespace-only follow-ups", () => {
     const t = new EventTranslator();
     t.translate(ev("tool.updated", { kind: "scheduled", toolCallId: "c_bash", toolName: "bash" }));
