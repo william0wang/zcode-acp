@@ -178,7 +178,8 @@ export class ClientRegistry {
         continue;
       }
       const root = clientConnectionRoot(cx);
-      const set = typeof root === "object" && root !== null ? this.attachments.get(root) : undefined;
+      const set =
+        typeof root === "object" && root !== null ? this.attachments.get(root) : undefined;
       if (set) {
         for (const sid of set) {
           if (wanted.has(sid)) {
@@ -359,10 +360,7 @@ export class ClientRegistry {
  * handlers call them with V1-shaped messages, and the projection turns those
  * into V2 wire messages through the connection's current sender.
  */
-function createV2Handle(
-  root: object,
-  sender: { current: v2.AgentContext },
-): ClientHandle {
+function createV2Handle(root: object, sender: { current: v2.AgentContext }): ClientHandle {
   const handle: ClientHandle = {
     face: "v2",
     connectionContext: root,
@@ -371,8 +369,7 @@ function createV2Handle(
     attached: new Set(),
     closed: new Set(),
     notify: (method, params) => projectNotify(handle, sender.current, method, params),
-    request: (method, params, options) =>
-      projectRequest(sender.current, method, params, options),
+    request: (method, params, options) => projectRequest(sender.current, method, params, options),
   };
   return handle;
 }
@@ -410,7 +407,9 @@ async function projectNotify(
       rowMeta.zcode.mid &&
       rowMeta.zcode.earlierPage !== true
     ) {
-      return sent.then(() => notify(target, { ...p, update: userMessageCursor(rowMeta.zcode!.mid as string) }));
+      return sent.then(() =>
+        notify(target, { ...p, update: userMessageCursor(rowMeta.zcode!.mid as string) }),
+      );
     }
     return sent;
   }
