@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.100.3](https://github.com/william0wang/zcode-acp/compare/v0.100.2...v0.100.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* stabilize V2 turn sync, compaction visibility, and manual /compact feedback ([#467](https://github.com/william0wang/zcode-acp/issues/467)) ([69154b4](https://github.com/william0wang/zcode-acp/commit/69154b4e0824f67b1ba45f9c1d9218fc315dd485))
+
 ## [0.100.2](https://github.com/william0wang/zcode-acp/compare/v0.100.1...v0.100.2) (2026-12-02)
 
 
