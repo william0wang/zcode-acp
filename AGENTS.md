@@ -705,6 +705,17 @@ required for`); any other error aborts. Display side, `buildConfigOptions`
   of assuming success from the RPC ack.) Invariants that must stay: single-flight per sid
   (`server.autoCompactInFlight` — keyed by the BACKEND sid and covering manual
   /compact too, not just auto) and the drain gate exempt while it runs. The
+  flag is set at ARMING, a below-threshold check included, and V2 reads it as
+  `running` (`phaseOf` → `busy`): the settled turn's idle-only follow-up —
+  `offerPromptSuggestions` — therefore chains on the promise
+  `runAutoCompactDetached` returns; offered straight after the arming it saw
+  that flag and was dropped after EVERY `end_turn` (2026-12-02 — the App's
+  next-input suggestions had not appeared behind a settled turn since the V2
+  face shipped). Backend-owned turns arm the compaction under the same rule
+  as `runOneTurn` (`runOrphanTurn`'s finally: end_turn or a user cancel, never
+  a stall-recovered end, only when nothing else took the session) — until
+  2026-12-02 that path armed nothing, and on the V2 face most turns are
+  backend-owned, so the threshold was never reached from there. The
   compaction window is reported as BUSY by `compact()` itself (extensions.ts:
   broadcast `running:true` at entry — every client, every entry path — settle
   in the finally; `maybeAutoCompact` no longer raises its own indicator) —

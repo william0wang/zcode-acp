@@ -66,6 +66,7 @@ import {
 } from "../quota/live.js";
 import { warmStartPlanVerdict } from "../quota/startplan.js";
 import { noteUserActivity, pushSettled, pushSourceLabel } from "../push/push.js";
+import { goalLoopModules } from "../goal-loop/lazy.js";
 import { buildProviderRegistry } from "../config/provider-registry.js";
 import { configProviderIdFor, pushAccountProviderConfig } from "../config/account-provider.js";
 import { initialSessionMode, pinAdvertisedModel } from "../config/settings.js";
@@ -2380,8 +2381,7 @@ export async function loadSession(
   // (running without a driver = the bridge died mid-loop) gets the
   // interrupted wording; user-visible paused states get a neutral line.
   {
-    const { GoalLoopDriver } = await import("../goal-loop/driver.js");
-    const { readGoalState } = await import("../goal-loop/state.js");
+    const { GoalLoopDriver, readGoalState } = await goalLoopModules();
     if (!GoalLoopDriver.live(server, zcodeSid) && !server.goalLoopLoadHints.has(zcodeSid)) {
       const prior = readGoalState(cwd, zcodeSid);
       const interrupted = prior?.status === "running";
@@ -3340,10 +3340,11 @@ export async function runOneTurn(
     // register while the cancelled loop is still unwinding. That prompt is
     // already on its way — a compaction armed now would meet it at the send
     // gate and bounce it. Its own end arms the next one.
+    let compaction: Promise<void> | undefined;
     if (autoCompactDue && !(userCancelArmed && stillBusy)) {
       try {
         const { runAutoCompactDetached } = await import("../config/auto-compact.js");
-        runAutoCompactDetached(server, cx, acpSid, zcodeSid);
+        compaction = runAutoCompactDetached(server, cx, acpSid, zcodeSid);
       } catch (e) {
         // Never let the arming failure mask the completed turn's result.
         warn(`auto-compact arming failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -3353,7 +3354,13 @@ export async function runOneTurn(
     // this turn was not one when it came through the legacy send.
     if (turn.face === "v2") {
       void nudgeV4QueueDrain(server, zcodeSid);
-      void offerPromptSuggestions(server, acpSid).catch(() => undefined);
+      // The suggestions are an idle-only offer, and the armed compaction's
+      // in-flight flag reads as `running` until its check settles (a
+      // below-threshold one included): offered straight after the arming, the
+      // offer was dropped after every end_turn.
+      void (compaction ?? Promise.resolve())
+        .then(() => offerPromptSuggestions(server, acpSid))
+        .catch(() => undefined);
     }
   }
 }

@@ -91,6 +91,47 @@ export function isStdoutPipeBreak(reason: unknown): boolean {
   return typeof err?.message === "string" && /\bEPIPE\b/i.test(err.message);
 }
 
+let stderrBroken = false;
+let stderrWatchInstalled = false;
+
+/** True once process.stderr failed — log()/warn() write to the diary alone. */
+export function stderrIsBroken(): boolean {
+  return stderrBroken;
+}
+
+/**
+ * Flag stderr as dead. Every hub-spawned bridge logs through a stderr pipe to
+ * the hub, and the hub's self-restart on an upgrade breaks that pipe while the
+ * bridge keeps serving (observed 2026-12-01: after the 0.100.1 hub restart
+ * every `log()` line vanished and each write surfaced as a suppressed EPIPE
+ * rejection). Node reports the break ONLY as an async 'error' event on the
+ * stream — write() returns normally and `destroyed` / `writable` stay normal —
+ * so this is fed by one 'error' listener, and by a synchronous throw for a
+ * runtime that fails that way instead.
+ */
+export function noteStderrBroken(reason: unknown): void {
+  if (stderrBroken) return;
+  stderrBroken = true;
+  appendDiary(
+    `stderr write failed; diagnostics continue in this diary only (${describeError(reason)})`,
+  );
+}
+
+/** Test seam: forget a recorded stderr failure. */
+export function resetStderrBrokenForTest(): void {
+  stderrBroken = false;
+}
+
+/** A guard's own report line — never touches a stderr that already failed. */
+function reportOnStderr(line: string): void {
+  if (stderrBroken) return;
+  try {
+    process.stderr.write(`[zcode-acp] ⚠ ${line}\n`);
+  } catch (err) {
+    noteStderrBroken(err);
+  }
+}
+
 let installed = false;
 /** Unhandled-rejection flood control: at most one stack per second, counted. */
 let lastRejectLogAt = 0;
@@ -105,6 +146,11 @@ export function installCrashGuards(): void {
   if (installed) return;
   installed = true;
 
+  if (!stderrWatchInstalled) {
+    stderrWatchInstalled = true;
+    process.stderr.on("error", noteStderrBroken);
+  }
+
   process.on("unhandledRejection", (reason) => {
     const now = Date.now();
     if (now - lastRejectLogAt < 1000) {
@@ -116,7 +162,7 @@ export function installCrashGuards(): void {
     lastRejectLogAt = now;
     const line = `unhandled rejection (suppressed ${skipped} earlier): ` + describeError(reason);
     appendDiary(line);
-    process.stderr.write(`[zcode-acp] ⚠ ${line}\n`);
+    reportOnStderr(line);
   });
 
   process.on("uncaughtException", (err) => {
@@ -127,7 +173,7 @@ export function installCrashGuards(): void {
       process.exit(0);
     }
     appendDiary(`uncaught exception: ${describeError(err)}`);
-    process.stderr.write(`[zcode-acp] ⚠ uncaught exception: ${describeError(err)}\n`);
+    reportOnStderr(`uncaught exception: ${describeError(err)}`);
   });
 }
 

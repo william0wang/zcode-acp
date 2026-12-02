@@ -133,8 +133,8 @@ describe("runAutoCompactDetached (single-flight)", () => {
     compactCalls.mockReturnValue(gate.then(() => ({})));
 
     // Two arms while the first still runs — one compaction, flag held.
-    runAutoCompactDetached(server, mockContext(), "acp_1", "zc_1");
-    runAutoCompactDetached(server, mockContext(), "acp_1", "zc_1");
+    void runAutoCompactDetached(server, mockContext(), "acp_1", "zc_1");
+    void runAutoCompactDetached(server, mockContext(), "acp_1", "zc_1");
     await vi.waitFor(() => expect(compactCalls).toHaveBeenCalledTimes(1));
     expect(server.autoCompactInFlight.has("zc_1")).toBe(true);
 
@@ -143,9 +143,46 @@ describe("runAutoCompactDetached (single-flight)", () => {
 
     // Flag cleared → a later arm runs again.
     compactCalls.mockResolvedValue({});
-    runAutoCompactDetached(server, mockContext(), "acp_1", "zc_1");
+    void runAutoCompactDetached(server, mockContext(), "acp_1", "zc_1");
     await vi.waitFor(() => expect(compactCalls).toHaveBeenCalledTimes(2));
     await vi.waitFor(() => expect(server.autoCompactInFlight.has("zc_1")).toBe(false));
+  });
+
+  it("settles the promise it returns only once the session is free again", async () => {
+    // V2 reads the in-flight flag as `running`, so a caller's idle-only
+    // follow-up (the suggestions offer) chains on this promise.
+    process.env.ZCODE_ACP_AUTO_COMPACT_THRESHOLD = "100000";
+    const { server, compactCalls } = makeServerWithProjection(150_000);
+    let release!: (v: unknown) => void;
+    const gate = new Promise((r) => (release = r));
+    compactCalls.mockReset();
+    compactCalls.mockReturnValue(gate.then(() => ({})));
+
+    let settled = false;
+    const run = runAutoCompactDetached(server, mockContext(), "acp_1", "zc_1").then(() => {
+      settled = true;
+    });
+    await vi.waitFor(() => expect(compactCalls).toHaveBeenCalledTimes(1));
+    expect(settled).toBe(false);
+    release({});
+    await run;
+    expect(server.autoCompactInFlight.has("zc_1")).toBe(false);
+
+    // A swallowed arm settles with the running one.
+    let second!: (v: unknown) => void;
+    const held = new Promise((r) => (second = r));
+    compactCalls.mockReturnValue(held.then(() => ({})));
+    void runAutoCompactDetached(server, mockContext(), "acp_1", "zc_1");
+    await vi.waitFor(() => expect(compactCalls).toHaveBeenCalledTimes(2));
+    let swallowedSettled = false;
+    const swallowed = runAutoCompactDetached(server, mockContext(), "acp_1", "zc_1").then(() => {
+      swallowedSettled = true;
+    });
+    expect(compactCalls).toHaveBeenCalledTimes(2);
+    second({});
+    await swallowed;
+    expect(swallowedSettled).toBe(true);
+    expect(server.autoCompactInFlight.has("zc_1")).toBe(false);
   });
 });
 

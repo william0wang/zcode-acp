@@ -18,7 +18,10 @@ import {
   installCrashGuards,
   isStdoutPipeBreak,
   resetCrashGuardsForTest,
+  resetStderrBrokenForTest,
+  stderrIsBroken,
 } from "../src/crash-guards.js";
+import { log, warn } from "../src/utils.js";
 
 let home: string;
 
@@ -105,4 +108,44 @@ describe("installCrashGuards", () => {
     expect(res.stdout).toContain("SURVIVED");
     expect(res.stderr).toContain("uncaught rejection under test");
   }, 15_000);
+});
+
+describe("stderr pipe break (a hub restart leaves the bridge's stderr dead)", () => {
+  afterEach(() => {
+    resetStderrBrokenForTest();
+  });
+
+  it("routes warn() and log() to the diary alone once stderr has errored", () => {
+    resetCrashGuardsForTest();
+    installCrashGuards(); // owns the one 'error' listener on process.stderr
+    const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    delete process.env.VITEST;
+    vi.stubEnv("ZCODE_ACP_DEBUG", "1");
+
+    // Healthy pipe: warn() → stderr + diary, log() → stderr only.
+    warn("healthy warn");
+    log("healthy debug");
+    expect(write).toHaveBeenCalledTimes(2);
+
+    // The hub restarted onto a new build: the pipe's reader is gone and the
+    // stream reports the break as an 'error' event (verified on Node 22).
+    process.stderr.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+    expect(stderrIsBroken()).toBe(true);
+    write.mockClear();
+
+    warn("warn after the break");
+    log("debug after the break");
+    expect(write).not.toHaveBeenCalled();
+
+    const day = new Date().toISOString().slice(0, 10);
+    const text = readFileSync(path.join(home, "cli", "log", `zcode-acp-${day}.log`), "utf8");
+    expect(text).toContain("stderr write failed");
+    expect(text).toContain("healthy warn");
+    expect(text).not.toContain("healthy debug");
+    expect(text).toContain("warn after the break");
+    expect(text).toContain("debug after the break");
+
+    write.mockRestore();
+    process.env.VITEST = "true";
+  });
 });
