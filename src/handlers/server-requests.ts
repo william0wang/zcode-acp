@@ -154,6 +154,7 @@ interface ActiveInteraction {
   readonly method: string;
   readonly params: unknown;
   readonly label: string;
+  readonly formSessionId?: string;
   /** Abort controller per in-flight client attempt; aborting dismisses that client's dialog. */
   readonly controllers: Set<AbortController>;
   /** Set once any attempt answered or the wait was interrupted — no further attempts join. */
@@ -180,6 +181,7 @@ function createActiveInteraction(
   method: string,
   params: unknown,
   label: string,
+  formSessionId?: string,
 ): ActiveInteraction {
   let resolve!: (value: unknown) => void;
   let reject!: (err: unknown) => void;
@@ -191,6 +193,7 @@ function createActiveInteraction(
     method,
     params,
     label,
+    formSessionId,
     controllers: new Set(),
     settled: false,
     inFlight: 0,
@@ -201,11 +204,23 @@ function createActiveInteraction(
   };
 }
 
+/** Choose one addressable session ID per form-capable connection. */
+function formTargets(server: ZcodeAcpServer, sessionId: string): Map<ClientLike, string> {
+  const targets = new Map<ClientLike, string>();
+  for (const alias of new Set([sessionId, ...server.sessionAliases(sessionId)])) {
+    for (const client of server.clients.holdersOf([alias])) {
+      if (!targets.has(client) && server.clients.advertisesForm(client)) {
+        targets.set(client, alias);
+      }
+    }
+  }
+  return targets;
+}
+
 /**
- * Fire one attempt of an interaction race. The first attempt goes through the
- * broadcast proxy (itself a first-response-wins race across the currently
- * connected clients); later attempts are targeted re-sends at clients that
- * attached mid-wait. The first attempt to answer resolves the race and aborts
+ * Fire one attempt of an interaction race. Initial attempts use either the
+ * broadcast proxy or individual form-capable session holders. Re-sends add
+ * clients that attached mid-wait. The first answer resolves the race and aborts
  * every other attempt's controller; when all in-flight attempts fail instead,
  * the race rejects with the first error (surfaces like a single-client failure)
  * — UNLESS nobody is left to answer, in which case it HOLDS.
@@ -252,8 +267,12 @@ function fireInteractionAttempt(
         // lifetime; the escapes stay the answer, the turn cancel, and an
         // explicit timeoutMs (requestWithTimeout's cleanup still deregisters
         // the entry if one of those wins).
-        if (server.clients.size === 0) {
-          log(`  ⏸ ${entry.label} unanswered with no clients — holding for reconnect`);
+        if (
+          entry.formSessionId
+            ? formTargets(server, entry.formSessionId).size === 0
+            : server.clients.size === 0
+        ) {
+          log(`  ⏸ ${entry.label} unanswered with no eligible clients — holding for reconnect`);
           return;
         }
         entry.settled = true;
@@ -289,12 +308,25 @@ export function resendPendingInteractions(
   for (const entry of [...active]) {
     if (entry.settled) continue;
     const sid = (entry.params as { sessionId?: string }).sessionId;
-    if (sid !== acpSid) continue;
+    if (entry.formSessionId) {
+      if (!server.sessionAliases(entry.formSessionId).includes(acpSid)) continue;
+      if (!server.clients.advertisesForm(client)) continue;
+    } else if (sid !== acpSid) continue;
     log(`  ⟳ ${entry.label} still unanswered, re-sending to reconnected client (sid=${acpSid})`);
     const timer = setTimeout(() => {
       if (entry.settled) return;
+      if (
+        entry.formSessionId &&
+        !server.clients
+          .holdersOf([acpSid])
+          .some((holder) => clientConnectionRoot(holder) === clientConnectionRoot(client))
+      )
+        return;
+      const params = entry.formSessionId
+        ? { ...(entry.params as object), sessionId: acpSid }
+        : entry.params;
       fireInteractionAttempt(entry, server, (options) =>
-        client.request(entry.method, entry.params, options),
+        client.request(entry.method, params, options),
       );
     }, RESEND_DELAY_MS);
     timer.unref?.();
@@ -807,7 +839,7 @@ export async function handleAskUserQuestion(
   const rawInput = params.input;
 
   // Preferred path: form-based elicitation renders all questions in one form.
-  if (server.supportsElicitationForm()) {
+  if (formTargets(server, acpSid).size > 0) {
     return handleAskUserViaElicitation(server, cx, acpSid, params, toolCallId, rawInput, turn);
   }
 
@@ -889,16 +921,16 @@ async function handleAskUserViaElicitation(
   rawInput: unknown,
   turn?: PendingTurn,
 ): Promise<ZcodeInteractionResponse> {
-  const toolName = "AskUserQuestion";
-  await sendSessionUpdate(cx, acpSid, {
+  const card: acp.SessionUpdate = {
     sessionUpdate: "tool_call",
     toolCallId,
     title: messages().askQuestionsTitle,
     kind: "other",
     status: "pending",
     rawInput,
-    _meta: { claudeCode: { toolName } },
-  });
+    _meta: { claudeCode: { toolName: "AskUserQuestion" } },
+  };
+  await Promise.all(server.sessionAliases(acpSid).map((sid) => sendSessionUpdate(cx, sid, card)));
   const formParams = buildAskUserElicitationForm(params, acpSid, toolCallId || undefined);
   log(
     `  ⟳ AskUserQuestion forwarding elicitation/create (form, ${Object.keys(formParams.requestedSchema.properties).length} fields)`,
@@ -911,6 +943,7 @@ async function handleAskUserViaElicitation(
     "elicitation/create",
     undefined,
     turn,
+    acpSid,
   );
   if (acpResp === INTERRUPTED) {
     return onInteractionInterrupted(cx, acpSid, toolCallId, turn);
@@ -1012,7 +1045,7 @@ export async function askSessionPick(
   items: SessionPickItem[],
 ): Promise<string | null> {
   if (items.length === 0) return null;
-  if (server.supportsElicitationForm()) {
+  if (formTargets(server, acpSid).size > 0) {
     const resp = await requestWithTimeout(
       server,
       cx,
@@ -1039,6 +1072,9 @@ export async function askSessionPick(
         },
       },
       "session pick (elicitation)",
+      undefined,
+      undefined,
+      acpSid,
     );
     if (resp === null || resp === INTERRUPTED) return null;
     const picked = (resp as { content?: { session?: unknown } }).content?.session;
@@ -1173,6 +1209,7 @@ export async function requestWithTimeout(
   label: string,
   timeoutMs = INTERACTION_TIMEOUT_MS,
   turn?: PendingTurn,
+  formSessionId?: string,
 ): Promise<InteractionResult> {
   // Each racer may register timers / listeners that outlive the race. Collect
   // disposers so we can tear them all down once ANY racer wins — otherwise the
@@ -1186,7 +1223,7 @@ export async function requestWithTimeout(
   // reconnect re-sends). Failures surface as null, matching a single client
   // request that errors.
   const active = getActiveInteractions(server);
-  const entry = createActiveInteraction(method, params, label);
+  const entry = createActiveInteraction(method, params, label, formSessionId);
   active.add(entry);
   // V2: an open ask makes the session `requires_action` until it settles.
   const askSid = (params as { sessionId?: string } | undefined)?.sessionId;
@@ -1197,7 +1234,17 @@ export async function requestWithTimeout(
       return null;
     }),
   ];
-  fireInteractionAttempt(entry, server, (options) => cx.request(method, params as never, options));
+  if (formSessionId) {
+    for (const [client, sessionId] of formTargets(server, formSessionId)) {
+      fireInteractionAttempt(entry, server, (options) =>
+        client.request(method, { ...(params as object), sessionId }, options),
+      );
+    }
+  } else {
+    fireInteractionAttempt(entry, server, (options) =>
+      cx.request(method, params as never, options),
+    );
+  }
 
   // Connection-close detection: replaces the old finite timeout as the crash
   // guard. `cx.signal` is an AbortSignal that fires when the stream closes;

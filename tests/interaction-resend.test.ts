@@ -31,14 +31,20 @@ import {
 } from "../src/handlers/server-requests.js";
 import { ClientRegistry, type ClientLike } from "../src/remote/broadcast.js";
 
-/** Minimal server stub: elicitation form supported (preferred AskUser path). */
+/** Minimal server stub for the shared interaction race. */
 function makeServer(): ZcodeAcpServer {
   return {
-    supportsElicitationForm: () => true,
     nextId: () => 1,
     clients: new ClientRegistry(),
     sessionAliases: (sid: string) => [sid],
   } as unknown as ZcodeAcpServer;
+}
+
+function attachClient(server: ZcodeAcpServer, client: ClientLike, sid = "s1", form = true): void {
+  Object.assign(client, { connectionContext: {}, notify: async () => {} });
+  server.clients.add(client);
+  server.clients.attach(client, sid);
+  server.clients.recordFormCapability(client, form);
 }
 
 /** A client whose `request` never settles — a dialog left open, nobody answers. */
@@ -113,6 +119,7 @@ function startPendingAsk(
   cx: acp.AgentContext,
   turn?: PendingTurn,
 ): Promise<{ action: string }> {
+  attachClient(server, cx);
   return handleAskUserQuestion(server, cx, "s1", askParams(), turn) as Promise<{
     action: string;
   }>;
@@ -134,6 +141,7 @@ describe("reconnect resend of undecided interactions", () => {
     expect(zed.request).toHaveBeenCalledTimes(1);
 
     const phone = makeAnsweringClient(elicitAccept("TS"));
+    attachClient(server, phone.client);
     resendPendingInteractions(server, phone.client, "s1");
     await vi.advanceTimersByTimeAsync(300);
 
@@ -155,6 +163,60 @@ describe("reconnect resend of undecided interactions", () => {
     expect(zed.signal()?.aborted).toBe(true);
   });
 
+  it("holds after the form client disconnects and skips a popup-only reconnect", async () => {
+    const server = makeServer();
+    let disconnect!: (err: Error) => void;
+    const original = {
+      request: vi.fn(
+        () =>
+          new Promise((_, reject) => {
+            disconnect = reject;
+          }),
+      ),
+    } as unknown as acp.AgentContext;
+    const result = startPendingAsk(server, original);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const popup = makeAnsweringClient(elicitAccept("JS"));
+    attachClient(server, popup.client, "s1", false);
+    server.clients.remove(original);
+    disconnect(new Error("connection closed"));
+    resendPendingInteractions(server, popup.client, "s1");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(popup.request).not.toHaveBeenCalled();
+
+    const phone = makeAnsweringClient(elicitAccept("TS"));
+    attachClient(server, phone.client);
+    resendPendingInteractions(server, phone.client, "s1");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(await result).toMatchObject({
+      action: "accept",
+      content: { answers: { "Language?": "TS" } },
+    });
+  });
+
+  it("re-sends a form under the reconnecting alias, unless that client leaves first", async () => {
+    const server = makeServer();
+    server.sessionAliases = () => ["s1", "s1_alias"];
+    const zed = makeSilentClient();
+    const result = startPendingAsk(server, zed.client as unknown as acp.AgentContext);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const gone = makeAnsweringClient(elicitAccept("JS"));
+    attachClient(server, gone.client, "s1_alias");
+    resendPendingInteractions(server, gone.client, "s1_alias");
+    server.clients.remove(gone.client);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(gone.request).not.toHaveBeenCalled();
+
+    const phone = makeAnsweringClient(elicitAccept("TS"));
+    attachClient(server, phone.client, "s1_alias");
+    resendPendingInteractions(server, phone.client, "s1_alias");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(phone.request.mock.calls[0]?.[1]).toMatchObject({ sessionId: "s1_alias" });
+    expect(await result).toMatchObject({ action: "accept" });
+  });
+
   it("ignores other sessions' pending interactions", async () => {
     const server = makeServer();
     const zed = makeSilentClient();
@@ -162,6 +224,7 @@ describe("reconnect resend of undecided interactions", () => {
     await vi.advanceTimersByTimeAsync(0);
 
     const phone = makeAnsweringClient(elicitAccept("TS"));
+    attachClient(server, phone.client, "s2");
     resendPendingInteractions(server, phone.client, "s2"); // different session
     await vi.advanceTimersByTimeAsync(300);
     expect(phone.request).not.toHaveBeenCalled();
@@ -185,6 +248,7 @@ describe("reconnect resend of undecided interactions", () => {
     await vi.advanceTimersByTimeAsync(0);
 
     const phone = makeSilentClient();
+    attachClient(server, phone.client);
     resendPendingInteractions(server, phone.client, "s1");
     await vi.advanceTimersByTimeAsync(300);
     expect(phone.request).toHaveBeenCalledTimes(1);
@@ -212,6 +276,7 @@ describe("reconnect resend of undecided interactions", () => {
     expect(await resultP).toMatchObject({ action: "decline" });
 
     const phone = makeAnsweringClient(elicitAccept("TS"));
+    attachClient(server, phone.client);
     resendPendingInteractions(server, phone.client, "s1");
     await vi.advanceTimersByTimeAsync(300);
     expect(phone.request).not.toHaveBeenCalled();
@@ -225,6 +290,7 @@ describe("reconnect resend of undecided interactions", () => {
     expect(await resultP).toMatchObject({ action: "accept" });
 
     const phone = makeAnsweringClient(elicitAccept("JS"));
+    attachClient(server, phone.client);
     resendPendingInteractions(server, phone.client, "s1");
     await vi.advanceTimersByTimeAsync(300);
     expect(phone.request).not.toHaveBeenCalled();
@@ -255,6 +321,7 @@ describe("reconnect resend of undecided interactions", () => {
         throw new Error("connection closed");
       }),
     } as unknown as ClientLike;
+    attachClient(server, boom);
     resendPendingInteractions(server, boom, "s1");
     await vi.advanceTimersByTimeAsync(300);
     expect(boom.request).toHaveBeenCalledTimes(1);

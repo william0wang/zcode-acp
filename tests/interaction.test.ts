@@ -6,6 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { askSessionPick } from "../src/handlers/server-requests.js";
 import {
   acpPermissionResponseToExitPlanMode,
   acpPermissionResponseToZcode,
@@ -17,6 +18,8 @@ import {
   splitAskUserQuestions,
   zcodePermissionToAcp,
 } from "../src/interaction/adapter.js";
+import { ZcodeAcpServer } from "../src/server.js";
+import { connect, connectV2, faces } from "./v2-helpers.js";
 
 // Asserts English popup option names; pin the language regardless of host env.
 beforeEach(() => {
@@ -293,3 +296,52 @@ describe("elicitation form: AskUserQuestion", () => {
 // ExitPlanMode has two client paths, both covered above: form-capable clients
 // get the elicitation form (plan markdown in the field description); everyone
 // else gets session/request_permission with the plan in toolCall.content.
+
+describe("form routing over ACP", () => {
+  it.each(["v1", "v2", "none"] as const)(
+    "sends the resume picker form only to a capable session holder (capable: %s)",
+    async (capable) => {
+      const server = new ZcodeAcpServer();
+      const v1 = connect(faces(server));
+      await v1.request("initialize", {
+        protocolVersion: 1,
+        clientCapabilities: capable === "v1" ? { elicitation: { form: {} } } : {},
+      });
+      const v2 = await connectV2(server, capable === "v2" ? { elicitation: { form: {} } } : {});
+      // A form-capable connection holding a different session must never be asked.
+      const other = await connectV2(server, { elicitation: { form: {} } });
+      server.registerSession("acp_1", "zs1");
+      server.registerSession("acp_alias", "zs1");
+      const [v1Handle, v2Handle, otherHandle] = server.clients.snapshot();
+      server.clients.attach(v1Handle!, "acp_1");
+      server.clients.attach(v2Handle!, "acp_alias");
+      server.clients.attach(otherHandle!, "acp_other");
+      const pick = (method: string) =>
+        method === "elicitation/create"
+          ? { action: "accept", content: { session: "past" } }
+          : { outcome: { outcome: "selected", optionId: "past" } };
+      v1.autoAnswer = pick;
+      v2.autoAnswer = pick;
+      other.autoAnswer = pick;
+
+      expect(
+        await askSessionPick(server, server.clients.broadcast(), "acp_1", [
+          { sessionId: "past", label: "Past session" },
+        ]),
+      ).toBe("past");
+      expect(other.asked.filter((a) => a.method === "elicitation/create")).toEqual([]);
+      if (capable === "none") {
+        expect([...v1.asked, ...v2.asked].map((a) => a.method)).toContain(
+          "session/request_permission",
+        );
+        expect([...v1.asked, ...v2.asked].map((a) => a.method)).not.toContain("elicitation/create");
+        return;
+      }
+      const [holder, bystander, sid] = capable === "v1" ? [v1, v2, "acp_1"] : [v2, v1, "acp_alias"];
+      expect(holder.asked).toMatchObject([
+        { method: "elicitation/create", params: { sessionId: sid } },
+      ]);
+      expect(bystander.asked).toEqual([]);
+    },
+  );
+});

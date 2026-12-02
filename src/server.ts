@@ -1911,16 +1911,6 @@ export class ZcodeAcpServer {
   }
 
   /**
-   * Whether the client supports form-based elicitation (`clientCapabilities.
-   * elicitation.form`). When true, AskUserQuestion / ExitPlanMode can use the
-   * richer `elicitation/create` form UI; otherwise they fall back to
-   * `session/request_permission`.
-   */
-  supportsElicitationForm(): boolean {
-    return this.clientCapabilities.elicitation?.form != null;
-  }
-
-  /**
    * Whether a martty TUI is (or was) attached to this bridge process. Same
    * semantics as session.ts's isMarttyClient: the sticky flag wins because
    * clientName is last-write-wins across multi-client attaches. Used to gate
@@ -1971,6 +1961,10 @@ export class ZcodeAcpServer {
     this.clientName = clientInfo?.name ?? null;
     if (client) {
       this.clients.nameConnection(client, this.clientName ?? "");
+      this.clients.recordFormCapability(
+        client,
+        params.clientCapabilities?.elicitation?.form != null,
+      );
       this.clients.recordSessionCapabilities(
         client,
         params.clientCapabilities?.session ?? undefined,

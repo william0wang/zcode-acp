@@ -17,6 +17,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent } from "../src/backend/types.js";
 import { dispatchEvent } from "../src/handlers/dispatch.js";
+import {
+  handleAskUserQuestion,
+  resendPendingInteractions,
+} from "../src/handlers/server-requests.js";
 import { messages } from "../src/i18n.js";
 import { faceOf } from "../src/remote/client-handle.js";
 import { ZcodeAcpServer } from "../src/server.js";
@@ -1054,6 +1058,64 @@ describe("state store", () => {
     expect(state.config).toMatchObject({ followupMode: "queue" });
     expect(hasQueuedInput(ZSID)).toBe(true);
     expect(revisionSource(ZSID)()).toEqual({ revision: 9, logEpoch: "e1" });
+  });
+});
+
+describe("v2 form routing", () => {
+  it.each([true, false])(
+    "uses the V2 connection's advertised form capability (%s)",
+    async (form) => {
+      const server = new ZcodeAcpServer();
+      const client = await connectV2(server, form ? { elicitation: { form: {} } } : {});
+      const [handle] = server.clients.snapshot();
+      server.clients.attach(handle!, "acp_1");
+      client.autoAnswer = (method) =>
+        method === "elicitation/create"
+          ? { action: "accept", content: { q_0: "TS" } }
+          : { outcome: { outcome: "selected", optionId: "TS" } };
+
+      const result = await handleAskUserQuestion(server, server.clients.broadcast(), "acp_1", {
+        requestId: "ask",
+        sessionId: "zs1",
+        toolCallId: "call_1",
+        questions: [{ question: "Language?", options: [{ label: "TS" }, { label: "JS" }] }],
+      });
+      expect(result).toMatchObject({
+        action: "accept",
+        content: { answers: { "Language?": "TS" } },
+      });
+      expect(client.asked.map((entry) => entry.method)).toEqual([
+        form ? "elicitation/create" : "session/request_permission",
+      ]);
+    },
+  );
+
+  it("re-sends a live form after its V2 transport closes", async () => {
+    const server = new ZcodeAcpServer();
+    const original = await connectV2(server);
+    const [first] = server.clients.snapshot();
+    server.clients.attach(first!, "acp_1");
+    const result = handleAskUserQuestion(server, server.clients.broadcast(), "acp_1", {
+      requestId: "ask",
+      sessionId: "zs1",
+      toolCallId: "call_1",
+      questions: [{ question: "Language?", options: [{ label: "TS" }] }],
+    });
+    await vi.waitFor(() => expect(original.asked).toHaveLength(1));
+    original.close();
+    await vi.waitFor(() => expect(server.clients.size).toBe(0));
+
+    const next = await connectV2(server);
+    const [handle] = server.clients.snapshot();
+    server.clients.attach(handle!, "acp_1");
+    next.autoAnswer = () => ({ action: "accept", content: { q_0: "TS" } });
+    resendPendingInteractions(server, handle!, "acp_1");
+
+    expect(await result).toMatchObject({
+      action: "accept",
+      content: { answers: { "Language?": "TS" } },
+    });
+    expect(next.asked).toMatchObject([{ method: "elicitation/create" }]);
   });
 });
 
