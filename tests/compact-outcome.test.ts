@@ -482,3 +482,198 @@ describe("compact() busy retry", () => {
     expect(compactRequests()).toBe(1);
   });
 });
+
+/**
+ * A refused compaction must END the `compaction_update` lifecycle it began.
+ * The backend refuses `session/compact` before it starts any background run
+ * (prompt running, restore warning, model unavailable), so no state.updated
+ * outcome can follow: the bridge is the only one left to settle it.
+ */
+describe("compact() refusal ends the compaction lifecycle", () => {
+  const ACCEPTED = { response: "", compact: { state: "accepted" } };
+  const BUSY = { code: -32010, message: "Cannot compact while a prompt is running" };
+
+  /** A V1 connection that advertised `session.compaction`; reads its compaction updates. */
+  function compactionClient(server: ZcodeAcpServer): () => Array<Record<string, unknown>> {
+    const updates: Array<Record<string, unknown>> = [];
+    const cx = {
+      connectionContext: {},
+      notify: async (method: string, params?: unknown) => {
+        const update = (params as { update?: Record<string, unknown> } | undefined)?.update;
+        if (method === "session/update" && update?.sessionUpdate === "compaction_update") {
+          updates.push(update);
+        }
+      },
+      request: async () => undefined,
+    };
+    server.clients.add(cx);
+    server.clients.recordSessionCapabilities(cx, { compaction: {} });
+    return () => updates;
+  }
+
+  it("ends as failed when the RPC itself fails, with the reason the caller reports", async () => {
+    const { server } = makeServer({
+      compactResult: ACCEPTED,
+      compactErrors: [{ code: -32000, message: "boom" }],
+    });
+    const updates = compactionClient(server);
+
+    await expect(compact(server, { sessionId: SID_A }, cx)).rejects.toThrow("compact failed: boom");
+
+    await vi.waitFor(() => expect(updates()).toHaveLength(2));
+    expect(updates()[0]).toMatchObject({
+      sessionUpdate: "compaction_update",
+      status: "in_progress",
+    });
+    expect(updates()[1]).toEqual({
+      sessionUpdate: "compaction_update",
+      compactionId: updates()[0]!.compactionId,
+      status: "failed",
+      error: "compact failed: boom",
+    });
+  });
+
+  it("ends as failed on the prompt-running refusal (a bridge turn is registered)", async () => {
+    const { server } = makeServer({ compactResult: ACCEPTED, compactErrors: [BUSY] });
+    const updates = compactionClient(server);
+    server.pendingTurns.set(1, { zcodeSid: SID_Z, cancelled: false } as never);
+
+    await expect(compact(server, { sessionId: SID_A }, cx)).rejects.toThrow(
+      "Cannot compact while a prompt is running",
+    );
+
+    await vi.waitFor(() => expect(updates()).toHaveLength(2));
+    expect(updates()[1]).toEqual({
+      sessionUpdate: "compaction_update",
+      compactionId: updates()[0]!.compactionId,
+      status: "failed",
+      error: "compact failed: Cannot compact while a prompt is running",
+    });
+  });
+
+  it("never ends an ACCEPTED compaction itself: the backend's outcome does, under the same id", async () => {
+    const { server } = makeServer({ compactResult: ACCEPTED });
+    server.wireBackendHooks(server.backend!);
+    const updates = compactionClient(server);
+
+    const res = (await compact(server, { sessionId: SID_A }, cx)) as CompactOutcome;
+    expect(res.__compactFailed).toBe(false);
+
+    // Accepted and the lock released, but no outcome yet: still in progress.
+    await vi.waitFor(() => expect(updates()).toHaveLength(1));
+    expect(updates()[0]).toMatchObject({ status: "in_progress" });
+
+    // The backend's state.updated, through the wiring a spawned backend gets.
+    server.backend!.onCompactOutcome?.(SID_Z, "session_compacted");
+    await vi.waitFor(() => expect(updates()).toHaveLength(2));
+    expect(updates()[1]).toEqual({
+      sessionUpdate: "compaction_update",
+      compactionId: updates()[0]!.compactionId,
+      status: "completed",
+    });
+  });
+
+  it("joins an in-flight compaction through another alias", async () => {
+    const { server, compactRequests } = makeServer({ compactResult: ACCEPTED });
+    server.registerSession("acp-alias", SID_Z);
+    server.markBackendLoaded("acp-alias");
+    server.wireBackendHooks(server.backend!);
+    const updates = compactionClient(server);
+
+    const first = compact(server, { sessionId: SID_A }, cx);
+    await vi.waitFor(() => expect(compactRequests()).toBe(1));
+    const second = compact(server, { sessionId: "acp-alias" }, cx);
+    server.backend!.onCompactOutcome?.(SID_Z, "session_compacted");
+    await expect(second).resolves.toMatchObject({ __alreadyRunning: true });
+    await first;
+
+    expect(compactRequests()).toBe(1);
+    const id = updates()[0]!.compactionId;
+    expect(updates().map((update) => [update.status, update.compactionId])).toEqual([
+      ["in_progress", id],
+      ["in_progress", id],
+      ["completed", id],
+      ["completed", id],
+    ]);
+  });
+
+  it("ends the lifecycle when the backend reader closes after accepting", async () => {
+    const { server } = makeServer({ compactResult: ACCEPTED });
+    const backend = server.backend!;
+    server.wireBackendHooks(backend);
+    const updates = compactionClient(server);
+    const request = backend.request.bind(backend);
+    vi.spyOn(backend, "request").mockImplementation(async (id, method, params) => {
+      if (method === "session/goal") {
+        Object.defineProperty(backend, "isDead", { value: true });
+        backend.onReaderDead?.();
+        return { id, error: { message: "zcode backend reader exited (backend dead)" } };
+      }
+      return request(id, method, params);
+    });
+
+    await expect(compact(server, { sessionId: SID_A }, cx)).resolves.toMatchObject({
+      __compactFailed: true,
+      __lockTimeout: false,
+    });
+    expect(updates().map((update) => [update.status, update.compactionId])).toEqual([
+      ["in_progress", updates()[0]!.compactionId],
+      ["failed", updates()[0]!.compactionId],
+    ]);
+  });
+
+  it("treats a broken-pipe probe after lockSeen as backend disconnect, not release", async () => {
+    const { server } = makeServer({ compactResult: ACCEPTED });
+    const backend = server.backend!;
+    server.wireBackendHooks(backend);
+    const updates = compactionClient(server);
+    const request = backend.request.bind(backend);
+    let probes = 0;
+    vi.spyOn(backend, "request").mockImplementation(async (id, method, params) => {
+      if (method === "session/goal") {
+        probes++;
+        if (probes === 1) {
+          return {
+            id,
+            error: { code: -32010, message: "Cannot manage goals while a prompt is running" },
+          };
+        }
+        Object.defineProperty(backend, "isDead", { value: true });
+        backend.onReaderDead?.();
+        return { id, error: { message: "zcode backend pipe broken: stdin closed" } };
+      }
+      return request(id, method, params);
+    });
+
+    await expect(compact(server, { sessionId: SID_A }, cx)).resolves.toMatchObject({
+      __compactFailed: true,
+      __lockTimeout: false,
+    });
+    expect(updates().map((update) => [update.status, update.compactionId])).toEqual([
+      ["in_progress", updates()[0]!.compactionId],
+      ["failed", updates()[0]!.compactionId],
+    ]);
+  });
+
+  it("keeps the ID for a late outcome after the RPC response times out", async () => {
+    const { server } = makeServer({ compactResult: ACCEPTED });
+    const backend = server.backend!;
+    server.wireBackendHooks(backend);
+    const updates = compactionClient(server);
+    const request = backend.request.bind(backend);
+    vi.spyOn(backend, "request").mockImplementation((id, method, params) =>
+      method === "session/compact"
+        ? Promise.resolve({ id, error: { message: "timeout" }, transportError: "timeout" })
+        : request(id, method, params),
+    );
+
+    await expect(compact(server, { sessionId: SID_A }, cx)).rejects.toThrow(
+      "compact failed: timeout",
+    );
+    backend.onCompactOutcome?.(SID_Z, "session_compacted");
+    expect(updates().map((update) => [update.status, update.compactionId])).toEqual([
+      ["in_progress", updates()[0]!.compactionId],
+      ["completed", updates()[0]!.compactionId],
+    ]);
+  });
+});

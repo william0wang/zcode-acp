@@ -97,7 +97,11 @@ describe("ZcodeBackend reader routing (unit)", () => {
     const b = makeRoutingSubject();
     const resp = await b.request(2, "ping", {}, 200);
     expect(resp.error?.message).toBe("timeout");
-    b.close();
+    expect(resp.transportError).toBe("timeout");
+    const onReaderDead = vi.fn();
+    b.onReaderDead = onReaderDead;
+    await b.close();
+    await vi.waitFor(() => expect(onReaderDead).toHaveBeenCalledTimes(1));
   });
 
   it("fails fast with pipe broken when stdin is already closed", async () => {
@@ -354,6 +358,34 @@ describe("ZcodeBackend reader routing (unit)", () => {
     expect(reqs).toHaveLength(1);
     expect(reqs[0]!.id).toBe("server-9");
     expect(reqs[0]!.method).toBe("interaction/requestPermission");
+    b.close();
+  });
+
+  it("fires onCompactOutcome for session_compacted as well as failed/cancelled", () => {
+    const b = makeRoutingSubject();
+    const seen: Array<[string, string]> = [];
+    b.onCompactOutcome = (sid, reason) => seen.push([sid, reason]);
+
+    for (const reason of [
+      "session_compacted",
+      "session_compact_failed",
+      "session_compact_cancelled",
+      "session_compact_started",
+      "compact_started",
+      "prompt_completed",
+      "settings_updated",
+    ]) {
+      b.route({
+        method: "state.updated",
+        params: { sessionId: "sess_c", reason },
+      });
+    }
+
+    expect(seen).toEqual([
+      ["sess_c", "session_compacted"],
+      ["sess_c", "session_compact_failed"],
+      ["sess_c", "session_compact_cancelled"],
+    ]);
     b.close();
   });
 });

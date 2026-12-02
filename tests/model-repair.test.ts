@@ -29,10 +29,32 @@ const FAKE_CONFIG = {
   },
 };
 
+// Hermetic provider table, the same rule as tests/fork-response.test.ts: the
+// fixed-list expectations below hold only while FAKE_CONFIG is the whole
+// catalog. On a machine with ZCode installed the real lookup finds the live
+// table (the installed CLI's, the bridge-injected
+// ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, or the desktop bundle's), loadAllModels()
+// unions its catalog into the entitled coding plan, and providerDefault()
+// picks the newer model (observed 2026-12-02: GLM-5.4 over the expected
+// GLM-5.3, failing only on such a machine).
+vi.mock("../src/backend/resolve.js", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  builtinProviderEnv: () => ({}),
+}));
+
+// A direct delete, not vi.stubEnv: this file's afterEach runs
+// vi.unstubAllEnvs(), which would resurrect the var after the first test.
+delete process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE;
+
 vi.mock("node:fs", async () => {
   const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
   return {
     ...actual,
+    // builtinTablePath()'s last resort probes the desktop bundle's table.
+    existsSync: (p: string) => {
+      if (typeof p === "string" && p.includes("zcode-builtin.json")) return false;
+      return actual.existsSync(p);
+    },
     readFileSync: (p: string) => {
       if (p === ZCODE_CREDS_PATH) return JSON.stringify(FAKE_CONFIG);
       return actual.readFileSync(p);

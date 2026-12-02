@@ -130,6 +130,7 @@ export abstract class JsonRpcChild implements BackendAdapter {
   // is delivered to every registered listener for the session.
   private readonly listeners = new Map<string, Set<EventListener>>();
   private readerDead = false;
+  onReaderDead?: () => void;
   /**
    * True from the moment close() starts killing a LIVE tree — the exit log's
    * "bridge-initiated teardown" attribution. A close() that finds the process
@@ -174,8 +175,7 @@ export abstract class JsonRpcChild implements BackendAdapter {
     // crashes with an unhandled 'error' event. Catch them here and mark the
     // reader dead so the rest of the bridge stops talking to a gone backend.
     this.proc.stdin?.on("error", (err) => {
-      this.readerDead = true;
-      warn(`backend: stdin error: ${err.message}`);
+      this.markReaderDead(`stdin error: ${err.message}`);
     });
     // Backend stderr: drain continuously into the bounded ring (never block
     // the child on a full pipe) and dump the tail once at exit.
@@ -373,6 +373,11 @@ export abstract class JsonRpcChild implements BackendAdapter {
       });
     }
     this.pending.clear();
+    try {
+      this.onReaderDead?.();
+    } catch (e) {
+      warn(`backend: reader shutdown hook failed: ${String(e)}`);
+    }
   }
 
   // ---------- dialect hooks ----------
@@ -486,7 +491,7 @@ export abstract class JsonRpcChild implements BackendAdapter {
     const promise = new Promise<ZcodeResponse>((resolve) => {
       const timer = setTimeout(() => {
         if (this.pending.delete(id)) {
-          resolve({ id, error: { message: "timeout" } });
+          resolve({ id, error: { message: "timeout" }, transportError: "timeout" });
         }
       }, timeoutMs);
       this.pending.set(id, { resolve, timer });
@@ -499,8 +504,9 @@ export abstract class JsonRpcChild implements BackendAdapter {
       if (!stdin || stdin.destroyed) throw new Error("stdin closed");
       this.writeFrame({ id, method, params: params ?? {} });
     } catch (e) {
+      clearTimeout(this.pending.get(id)?.timer);
       this.pending.delete(id);
-      this.readerDead = true;
+      this.markReaderDead(`stdin write failed: ${String(e)}`);
       return {
         id,
         error: {

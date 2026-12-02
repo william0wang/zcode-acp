@@ -306,56 +306,6 @@ export function noteV2TurnClocks(
   else delete state.llmMs;
 }
 
-// ---------- live compaction (ADR-0039 B8) ----------
-
-/** compactionId of the compaction in flight per backend session. */
-const compactions = new Map<string, string>();
-
-/** A compaction started on the session (manual /compact or the auto one): V2 reads it as a lifecycle. */
-export function beginV2Compaction(server: ZcodeAcpServer, acpSid: string): void {
-  const zcodeSid = server.resolveSid(acpSid) ?? acpSid;
-  const compactionId = `compact_${Date.now().toString(36)}_${compactions.size}`;
-  compactions.set(zcodeSid, compactionId);
-  if (!server.v2?.held(server, acpSid)) return;
-  void emitV2(server, acpSid, {
-    sessionUpdate: "compaction_update",
-    compactionId,
-    status: "in_progress",
-  }).catch(() => undefined);
-}
-
-/** The backend reported how the session's compaction ended (`state.updated` reasons). */
-export function settleV2Compaction(
-  server: ZcodeAcpServer,
-  zcodeSid: string,
-  reason: string,
-): void {
-  const status =
-    reason === "session_compacted"
-      ? "completed"
-      : reason === "session_compact_failed"
-        ? "failed"
-        : reason === "session_compact_cancelled"
-          ? "cancelled"
-          : null;
-  if (!status || !server.v2) return;
-  const acpSid = server.resolveAcpSid(zcodeSid);
-  if (!acpSid || !server.v2.held(server, acpSid)) {
-    compactions.delete(zcodeSid);
-    return;
-  }
-  const compactionId = compactions.get(zcodeSid) ?? `compact_${Date.now().toString(36)}`;
-  compactions.delete(zcodeSid);
-  void emitV2(server, acpSid, {
-    sessionUpdate: "compaction_update",
-    compactionId,
-    status,
-    ...(status === "failed"
-      ? { error: { message: "context was not compressed" } }
-      : {}),
-  }).catch(() => undefined);
-}
-
 // ---------- loading progress (ADR-0039 B4) ----------
 
 /** Backend sessions with a resume in flight (the next startup frames are theirs). */

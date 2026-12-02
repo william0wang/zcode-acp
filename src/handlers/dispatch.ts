@@ -22,6 +22,7 @@ import {
   usageWindowSize,
 } from "../config/options.js";
 import { showCompletionStatus } from "../config/settings.js";
+import { faceOf } from "../remote/client-handle.js";
 import {
   extractExitCode,
   parseSubagentMetadata,
@@ -31,7 +32,7 @@ import { messages } from "../i18n.js";
 import type { InternalEvent } from "../translators/types.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { clientConnectionRoot, warn } from "../utils.js";
-import { sendSessionUpdate } from "./io.js";
+import { sendSessionUpdate, sendSessionUpdatePerClient } from "./io.js";
 import { emitV2 } from "../v2/state.js";
 
 /** True once the EPERM hint fired for this process — throttled to one shot. */
@@ -436,11 +437,22 @@ async function dispatchTurnInfo(
   } else {
     line = m.turnStoppedEarly(ev.resultType);
   }
-  await sendSessionUpdate(cx, acpSid, {
+  const chunk: acp.SessionUpdate = {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: line },
     messageId: `turninfo_${chunkMsgId}`,
-  });
+  };
+  // The line goes as a notice (live only, never part of the reply or the
+  // history) to V2 connections — V2 needs no capability for it — and to V1
+  // connections that advertised `session.notices`.
+  const notice: acp.SessionUpdate = {
+    sessionUpdate: "notice",
+    severity: ev.resultType === "success" ? "info" : "warning",
+    title: line,
+  };
+  await sendSessionUpdatePerClient(server, cx, acpSid, (client) =>
+    faceOf(client) === "v2" || server.clients.advertisesSession(client, "notices") ? notice : chunk,
+  );
 }
 
 /** Compact token-count rendering for status lines: 12300 → "12.3k", 999 → "999". */

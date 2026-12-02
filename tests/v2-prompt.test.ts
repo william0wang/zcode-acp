@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent } from "../src/backend/types.js";
+import { dispatchEvent } from "../src/handlers/dispatch.js";
 import { messages } from "../src/i18n.js";
 import { faceOf } from "../src/remote/client-handle.js";
 import { ZcodeAcpServer } from "../src/server.js";
@@ -1118,5 +1119,59 @@ describe("a legacy (V1) client beside V2 clients", () => {
     const closed = await v2Client.request("session/close", { sessionId: SESSION });
     expect(closed.result).toEqual({});
     expect(server.clients.holdersOf([SESSION])).toHaveLength(1);
+  });
+});
+
+describe("v2 turn status line", () => {
+  it("arrives as a notice, no capability needed, never as message text", async () => {
+    const server = setup(fakeBackend().backend);
+    const client = await attachedClient(server);
+
+    await dispatchEvent(
+      server,
+      server.clients.broadcast(),
+      SESSION,
+      { kind: "TurnInfo", resultType: "error_max_turns" },
+      "m1",
+    );
+
+    await vi.waitFor(() => expect(client.updateKinds(SESSION)).toContain("notice"));
+    expect(client.updateKinds(SESSION)).not.toContain("agent_message_chunk");
+  });
+
+  it("reaches every kind of connection in its own form, once", async () => {
+    const server = setup(fakeBackend().backend);
+    const client = await attachedClient(server);
+    // A V1 connection over the wire, initialized with the given capabilities.
+    const v1Connection = async (clientCapabilities: Record<string, unknown>) => {
+      const v1 = connect(faces(server));
+      const response = await v1.request("initialize", { protocolVersion: 1, clientCapabilities });
+      expect(response.result).toMatchObject({ protocolVersion: 1 });
+      return v1;
+    };
+    const advertising = await v1Connection({ session: { notices: {} } });
+    const plain = await v1Connection({});
+
+    await dispatchEvent(
+      server,
+      server.clients.broadcast(),
+      SESSION,
+      { kind: "TurnInfo", resultType: "error_max_turns" },
+      "m2",
+    );
+
+    await vi.waitFor(() => expect(plain.sessionUpdates(SESSION)).toHaveLength(1));
+    // V2 needs no capability for a notice; a V1 connection needs `session.notices`.
+    expect(client.updateKinds(SESSION)).toContain("notice");
+    expect(client.updateKinds(SESSION)).not.toContain("agent_message_chunk");
+    expect(advertising.updateKinds(SESSION)).toEqual(["notice"]);
+    expect(plain.sessionUpdates(SESSION)).toEqual([
+      expect.objectContaining({
+        update: expect.objectContaining({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "turninfo_m2",
+        }),
+      }),
+    ]);
   });
 });

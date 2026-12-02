@@ -118,7 +118,12 @@ export class ZcodeBackend extends JsonRpcChild {
       //   { patch: {mode, model, thoughtLevel, …}, reason, revision, sessionId }
       // Wrap as a ZcodeEvent so it flows through the same listener pipeline.
       const reason = typeof params["reason"] === "string" ? params["reason"] : "";
-      if (reason.startsWith("session_compact_") && params["sessionId"] !== undefined) {
+      if (
+        (reason === "session_compacted" ||
+          reason === "session_compact_failed" ||
+          reason === "session_compact_cancelled") &&
+        params["sessionId"] !== undefined
+      ) {
         this.onCompactOutcome?.(String(params["sessionId"]), reason);
       }
       const ev: ZcodeEvent = {

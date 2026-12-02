@@ -86,6 +86,8 @@ export class ClientRegistry {
   private proxy: acp.AgentContext | null = null;
   /** clientInfo name per connection root (see `nameConnection`). */
   private readonly names = new WeakMap<object, string>();
+  /** V1 `clientCapabilities.session` per connection root (see `recordSessionCapabilities`). */
+  private readonly sessionCaps = new WeakMap<object, acp.ClientSessionCapabilities>();
   /** V2 handles by connection root. */
   private readonly v2 = new Map<object, ClientHandle>();
   /** Each V2 handle's current sender — the connect handle's context once seen. */
@@ -218,6 +220,31 @@ export class ClientRegistry {
   }
 
   /**
+   * Record a V1 connection's `clientCapabilities.session` at initialize, keyed
+   * like `nameConnection`. The process-wide merge (`mergeClientCapabilities`)
+   * leaves `session` out: the capabilities that gate sending a session update
+   * kind (`notices`, `compaction`) are read per connection here.
+   */
+  recordSessionCapabilities(cx: ClientLike, caps: acp.ClientSessionCapabilities | undefined): void {
+    const root = clientConnectionRoot(cx);
+    if (typeof root === "object" && root !== null) this.sessionCaps.set(root, caps ?? {});
+  }
+
+  /**
+   * Did this V1 connection advertise `session.<kind>`? V2 handles answer false:
+   * the V2 face needs no capability for either update — the compaction
+   * lifecycle reaches its holders through `emitV2` (handlers/compaction.ts),
+   * never through the V1 fan-out, and the status-line notice is picked per
+   * face in `dispatchTurnInfo` (handlers/dispatch.ts).
+   */
+  advertisesSession(cx: ClientLike, kind: "notices" | "compaction"): boolean {
+    if (faceOf(cx) === "v2") return false;
+    const root = clientConnectionRoot(cx);
+    if (typeof root !== "object" || root === null) return false;
+    return this.sessionCaps.get(root)?.[kind] != null;
+  }
+
+  /**
    * Fan out a notification whose payload is built PER CLIENT from its recorded
    * name (null payload = skip that client). Used for `available_commands_update`:
    * editors keep the `$` skill grouping, martty and unnamed clients get the
@@ -225,12 +252,12 @@ export class ClientRegistry {
    */
   async notifyEach(
     method: string,
-    build: (name: string | null) => Record<string, unknown> | null,
+    build: (name: string | null, cx: ClientLike) => Record<string, unknown> | null,
   ): Promise<void> {
     // racedNotify: per-client failure/stall isolation (see notifyAll).
     await Promise.all(
       this.snapshot().map((cx) => {
-        const params = build(this.nameOf(cx));
+        const params = build(this.nameOf(cx), cx);
         return params ? racedNotify(cx, method, cx.notify(method, params)) : Promise.resolve();
       }),
     );
