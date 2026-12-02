@@ -2478,7 +2478,8 @@ export async function loadSession(
   // subagent_message; tracked by the background listener).
   const turnActive =
     [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
-    server.foreignActiveTurns.has(zcodeSid);
+    server.foreignActiveTurns.has(zcodeSid) ||
+    server.autoCompactInFlight.has(zcodeSid);
   const result = {
     ...sessionOptions,
     // Additive replay metadata — the anchor for load_earlier pagination.
@@ -5521,18 +5522,31 @@ export async function runEventTurn(
         Date.now() - lastStallCheck > 15_000
       ) {
         lastStallCheck = Date.now();
-        // Authoritative terminal broadcast (0.16.9): the protocol layer's
-        // state.updated {reason:"prompt_completed"|"prompt_failed"}
-        // (server-operations.ts:2469/:2445) proves the backend finished our
-        // turn even though turn.completed was lost. End now instead of
-        // waiting out the double-idle probe or STALE_FREEZE_MS (10 min).
-        if (translator.sawPromptCompleted || translator.sawPromptFailed) {
-          return await recoverLostTerminalTurn();
-        }
         const proj = await monitor.pollOnce();
         noteWatermark(proj);
         await forwardAuthoritativeProgress();
         await pollSubagentsOnce();
+        // Authoritative terminal broadcast (0.16.9): the protocol layer's
+        // state.updated {reason:"prompt_completed"|"prompt_failed"}
+        // (server-operations.ts:2469/:2445) proves the backend finished our
+        // turn even though turn.completed was lost. `state.updated` carries no
+        // turnId, though, so a late `prompt_failed` from a just-interrupted
+        // turn can land right after the new turn's `turn.started` (observed
+        // live 2026-12-02: killed a live turn after 20s as "turn produced no
+        // output"). Confirm against the live projection before ending: if the
+        // backend is still running, the broadcast was stale residue — drop it.
+        if (translator.sawPromptCompleted || translator.sawPromptFailed) {
+          if (proj?.status === "running") {
+            log(
+              "  [event] ignoring stale state.updated terminal broadcast — backend projection is still running",
+            );
+            translator.sawPromptCompleted = false;
+            translator.sawPromptFailed = false;
+            await listener.resubscribe(() => server.nextId());
+            continue;
+          }
+          return await recoverLostTerminalTurn();
+        }
         if (proj?.status === "idle") {
           // A single idle probe can also fire mid-work: the backend is silent
           // during the model's thinking/connection phase and may report idle

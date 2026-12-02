@@ -18,6 +18,8 @@ import {
   waitForAutoCompactIdle,
 } from "../src/config/auto-compact.js";
 import { DEFAULT_COMPACT_INSTRUCTIONS, compact } from "../src/handlers/extensions.js";
+import { handleSlashCommand } from "../src/handlers/slash.js";
+import { messages } from "../src/i18n.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import type { ZcodeResponse } from "../src/backend/types.js";
 
@@ -36,6 +38,12 @@ interface CompactCase {
    * lock release.
    */
   used?: { before: number; after: number; lag?: number };
+}
+
+/** The `agent_message_chunk` updates a slash command's feedback rides on. */
+interface TextChunkUpdate {
+  messageId?: string;
+  content?: { text?: string };
 }
 
 /**
@@ -346,6 +354,38 @@ describe("compact() busy window (manual /compact)", () => {
     await expect(running).rejects.toThrow("compact failed");
     expect(client.turnStates()).toEqual([true, false]);
     expect(server.autoCompactInFlight.has(SID_Z)).toBe(false);
+  });
+
+  it("/compact opens the window with a status line — the verdict lands under the same id", async () => {
+    const { server, gate } = makeGatedServer({ compactResult: ACCEPTED });
+    const notify = vi.fn().mockResolvedValue(undefined);
+    const textChunks = () =>
+      notify.mock.calls
+        .map(([, params]) => (params as { update?: TextChunkUpdate }).update)
+        .filter((u) => u?.content?.text !== undefined)
+        .map((u) => ({ messageId: u!.messageId, text: u!.content!.text! }));
+    const running = handleSlashCommand(
+      server,
+      { notify } as unknown as acp.AgentContext,
+      SID_A,
+      SID_Z,
+      "/compact",
+    );
+    await flush();
+    await flush();
+    // Mid-window, RPC still held: the line is already on the wire — the only
+    // sign a V1 client gets between the command and its verdict (the busy
+    // flag alone read as "nothing happened", the V1 desktop, 2026-12-02).
+    expect(textChunks()).toEqual([
+      { messageId: expect.any(String), text: messages().slashCompacting },
+    ]);
+    gate.releaseCompact({ id: 1, result: ACCEPTED } as ZcodeResponse);
+    expect(await running).toEqual({ stopReason: "end_turn" });
+    const chunks = textChunks();
+    expect(chunks).toHaveLength(2);
+    expect(chunks[1].messageId).toBe(chunks[0].messageId);
+    // The gated server's occupancy never moves: 1 → 1 reads as notShrunk.
+    expect(chunks[1].text).toBe(messages().slashCompactNotShrunk("1"));
   });
 });
 

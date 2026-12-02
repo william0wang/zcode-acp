@@ -22,12 +22,13 @@ import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { EventStreamListener, TurnMonitor } from "../backend/listener.js";
 import type { ZcodeEvent } from "../backend/types.js";
 import { emitSessionTurnState, reportInsertedUserMessage } from "../handlers/io.js";
+import { messages } from "../i18n.js";
 import { pushSettled, pushSourceLabel } from "../push/push.js";
 import { forceRefreshQuota } from "../quota/live.js";
 import type { PendingTurn, ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
 import { nudgeV4QueueDrain } from "./queue.js";
-import { noteV2TurnClocks, noteV2TurnEnd } from "./state.js";
+import { emitV2, noteV2TurnClocks, noteV2TurnEnd } from "./state.js";
 import { offerPromptSuggestions } from "./tools.js";
 
 /** The turn loop entry and the session differ (shared with the prompt path). */
@@ -168,13 +169,19 @@ export async function runOrphanTurn(
       server.foreignActiveTurns.set(zcodeSid, started.turnId);
     } else if (enteredLoop) {
       // runEventTurn threw (TurnFailedError or dead reader): the turn already
-      // terminated upstream. Record the error stop on the idle snapshot.
+      // terminated upstream. Record the error stop on the idle snapshot and
+      // emit a visible error notice so V2 clients always surface why it failed.
       noteV2TurnEnd(
         server,
         acpSid,
         { stopReason: "error", error: { message: errorMessage } },
         null,
       );
+      await emitV2(server, acpSid, {
+        sessionUpdate: "notice",
+        severity: "error",
+        title: messages().turnFailed(errorMessage),
+      }).catch(() => undefined);
     }
   } finally {
     if (backend && listener) backend.unregisterEventListener(zcodeSid, listener);

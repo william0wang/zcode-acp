@@ -426,6 +426,12 @@ export async function handleSlashCommand(
       case "compact": {
         // `/compact <focus…>` forwards the argument as compact instructions; a
         // bare /compact sends the must-keep list instead (compact() decides).
+        // The window opens with a status line, as the auto path's does: the
+        // internal turn runs for minutes on a long conversation and a V1
+        // client has no lifecycle for it beyond the busy flag — answered only
+        // at the end, the command read as "nothing happened" (the V1 desktop,
+        // 2026-12-02).
+        await feedback(messages().slashCompacting);
         const result = (await compact(
           server,
           { sessionId: acpSid, instructions: arg || undefined },

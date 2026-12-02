@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent } from "../src/backend/types.js";
+import { messages } from "../src/i18n.js";
 import { faceOf } from "../src/remote/client-handle.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import {
@@ -258,6 +259,43 @@ describe("v2 session/prompt on an idle session", () => {
         .filter((p) => p.update.sessionUpdate === "prompt_suggestions_update")
         .at(-1)?.update,
     ).toMatchObject({ suggestions: [] });
+  });
+
+  it("opens a manual /compact with the status line and the in-progress lifecycle", async () => {
+    // The command's request stays open for the whole compaction; what the
+    // client sees first is the status line, then the lifecycle row — never
+    // the verdict alone.
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "/compact" }],
+    });
+    expect(response.error).toBeUndefined();
+    await vi.waitFor(() => {
+      const texts = client
+        .sessionUpdates(SESSION)
+        .filter((p) => p.update.sessionUpdate === "agent_message_chunk");
+      expect(texts.length).toBeGreaterThanOrEqual(2);
+    });
+    const kinds = client.updateKinds(SESSION);
+    const lifecycleAt = kinds.indexOf("compaction_update");
+    expect(lifecycleAt).toBeGreaterThan(kinds.indexOf("agent_message_chunk"));
+    expect(lifecycleAt).toBeLessThan(kinds.lastIndexOf("agent_message_chunk"));
+    expect(client.sessionUpdates(SESSION)[lifecycleAt]?.update).toMatchObject({
+      status: "in_progress",
+    });
+    const texts = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "agent_message_chunk")
+      .map((p) => (p.update.content as { text: string }).text);
+    // The fake backend's lock probe reads as a dead reader: the verdict is
+    // the timeout line, under the status line's message id.
+    expect(texts[0]).toBe(messages().slashCompacting);
+    expect(texts.at(-1)).toBe(messages().slashCompactTimeout);
+    expect(fake.calls).toContain("session/compact");
   });
 
   it("surfaces a failure before the send as the request's error", async () => {
@@ -599,7 +637,7 @@ describe("v2 backend-owned turns", () => {
           }
         : origReq(id, method, params)) as typeof fake.backend.request;
     const server = setup(fake.backend);
-    await attachedClient(server);
+    const client = await attachedClient(server);
     await server.ensureBackgroundListener(ZSID);
 
     const notifications = (turn: string) => [
@@ -621,7 +659,8 @@ describe("v2 backend-owned turns", () => {
     const compactions = () => fake.calls.filter((m) => m === "session/compact").length;
     expect(compactions()).toBe(1);
 
-    // A turn that FAILS arms nothing (same rule as the prompt pipeline).
+    // A turn that FAILS arms nothing (same rule as the prompt pipeline) and
+    // emits a visible error notice carrying the failure reason before idle.
     fake.push([fake.ev("turn.started", "N2", { inputSource: "background_task" })]);
     await vi.waitFor(() => expect(fake.listenerCount()).toBe(3));
     fake.push([
@@ -635,6 +674,14 @@ describe("v2 backend-owned turns", () => {
     await vi.waitFor(() =>
       expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
     );
+    const notices = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "notice");
+    expect(notices.at(-1)?.update).toMatchObject({
+      sessionUpdate: "notice",
+      severity: "error",
+      title: expect.stringContaining("boom"),
+    });
     // Give a wrongly-armed compaction time to reach the wire.
     await new Promise((r) => setTimeout(r, 150));
     expect(compactions()).toBe(1);
