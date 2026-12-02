@@ -536,6 +536,34 @@ describe("v2 draft completion", () => {
       suggestions: [{ prompt: [{ type: "text", text: "Summarize the changes" }] }],
     });
   });
+
+  it("skips inputPrediction while foreground work or compaction is active on the backend", async () => {
+    const { server, client, calls } = await setup({
+      answers: {
+        "v4/conversation/inputPrediction": () => ({
+          decision: "show",
+          candidates: [{ text: "should not run", confidence: 0.9 }],
+        }),
+      },
+    });
+    server.pendingTurns.set("req-busy", { zcodeSid: "zs_other", cancelled: false });
+    const duringTurn = await client.request("_zcode/input_prediction", {
+      sessionId: SESSION,
+      draft: "fix",
+    });
+    expect(duringTurn.result).toMatchObject({ decision: "unavailable", candidates: [] });
+    server.pendingTurns.clear();
+
+    server.autoCompactInFlight.add(ZSID);
+    const duringCompact = await client.request("_zcode/input_prediction", {
+      sessionId: SESSION,
+      draft: "fix",
+    });
+    expect(duringCompact.result).toMatchObject({ decision: "unavailable", candidates: [] });
+    server.autoCompactInFlight.clear();
+
+    expect(calls.some((c) => c.method === "v4/conversation/inputPrediction")).toBe(false);
+  });
 });
 
 describe("v2 selection side chat", () => {

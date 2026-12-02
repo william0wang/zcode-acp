@@ -317,6 +317,33 @@ describe("stall termination policy (watermark-based)", () => {
     expect(control.goalProbes).not.toHaveBeenCalled();
   });
 
+  it("ignores a stale state.updated (prompt_failed) when the backend projection is still running", async () => {
+    // Observed live 2026-12-02: after interrupting a previous turn, its late
+    // turnId-less `state.updated (prompt_failed)` landed right after the new
+    // turn's `turn.started`. Blindly trusting that flag at the 15s stall check
+    // killed the live new turn as "turn produced no output".
+    const control = staleRunningBackend();
+    control.setWatermarkMode("advance");
+    const turn = prompt(setup(control.backend), params, cx, 7);
+    let settled: acp.PromptResponse | undefined;
+    void turn.then((value) => {
+      settled = value;
+    });
+    await waitForSend(control.sendRequests);
+
+    // Late prompt_failed from the prior interrupted turn arrives right after start.
+    control.emit({ type: "state.updated", payload: { reason: "prompt_failed" } });
+    // Advance past the 15s stall check (20s of silent thinking before first token).
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(settled).toBeUndefined();
+    expect(control.backend.send).not.toHaveBeenCalled();
+
+    control.emit({ type: "turn.completed", payload: { resultType: "success" } });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(turn).resolves.toEqual({ stopReason: "end_turn" });
+    expect(control.backend.send).not.toHaveBeenCalled();
+  });
+
   it("ends a watermark-frozen turn gently when output was already delivered", async () => {
     // Same freeze, but a completed tool card was already streamed: the turn
     // is treated as completed-but-terminal-event-lost — end_turn, no backend

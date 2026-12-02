@@ -78,6 +78,12 @@ export class EventStreamListener {
     // observed 3.8s at 267 messages, 38s at 3500 messages) and is the primary
     // cause of subscribe timeouts. The eventSeq watermark is all we need.
     const MAX_ATTEMPTS = 2;
+    // Upstream's stdio transport serializes `v4/conversation/inputPrediction`
+    // (up to 20s model call) ahead of `session/subscribe` in the same queue:
+    // 5s×2 (~10.5s) timed out and killed turns whenever a user pressed Send
+    // right after typing (observed 4× on 2026-12-02). 15s×2 (~30.5s) rides out
+    // a queued prediction while non-timeout errors still fail fast.
+    const SUBSCRIBE_TIMEOUT_MS = 15_000;
     const backoffMs = (attempt: number): number => 500 * attempt; // 0.5s
     let resp: ZcodeResponse;
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -95,14 +101,14 @@ export class EventStreamListener {
           // (O(session length); observed costly on multi-thousand-message
           // sessions). The eventSeq watermark below is all we need.
         },
-        5000,
+        SUBSCRIBE_TIMEOUT_MS,
       );
       if (!resp.error) break; // success
       const isTimeout = resp.error.message === "timeout";
       if (!isTimeout || attempt === MAX_ATTEMPTS) {
         if (isTimeout) {
           warn(
-            `subscribe: all ${MAX_ATTEMPTS} attempts timed out (backend unresponsive for ~${Math.round((MAX_ATTEMPTS * 5000 + 500) / 1000)}s)`,
+            `subscribe: all ${MAX_ATTEMPTS} attempts timed out (backend unresponsive for ~${Math.round((MAX_ATTEMPTS * SUBSCRIBE_TIMEOUT_MS + 500) / 1000)}s)`,
           );
         }
         throw new Error(formatSubscribeError(resp));

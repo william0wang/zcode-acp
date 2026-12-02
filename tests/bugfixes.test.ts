@@ -132,6 +132,9 @@ describe("subscribe retries transient timeout (preempt busy window)", () => {
     expect(listener.subscribed).toBe(true);
     expect(listener.lastSeq).toBe(5);
     expect(requestSpy).toHaveBeenCalledTimes(2);
+    // Timeout must be wide enough to ride out upstream's serial-queued
+    // `v4/conversation/inputPrediction` calls (13–20s).
+    expect(requestSpy.mock.calls[0]?.[3]).toBeGreaterThanOrEqual(15_000);
   });
 
   it("does NOT retry on non-transient errors (reader dead)", async () => {

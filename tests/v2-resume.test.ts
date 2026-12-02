@@ -9,6 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ZcodeResponse } from "../src/backend/types.js";
+import { runningZcodeSids } from "../src/remote/status-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import { resetV4TrackerForTests } from "../src/v2/queue.js";
 import {
@@ -204,6 +205,25 @@ describe("v2 compaction lifecycle", () => {
     expect(updates[0]).toMatchObject({ status: "in_progress" });
     expect(updates[0]?.compactionId).toBe(updates[1]?.compactionId);
     expect(updates[1]).toMatchObject({ status: "failed" });
+  });
+
+  it("reports replayMeta.turnActive and /status running while a compaction is in flight", async () => {
+    const server = setup([]);
+    const client = await v2Client(server);
+    server.autoCompactInFlight.add(ZSID);
+
+    const res = await client.request("session/resume", { sessionId: SESSION, cwd: "/tmp" });
+    const replayMeta = (
+      res.result as { _meta?: { zcode?: { replayMeta?: { turnActive?: boolean } } } }
+    )?._meta?.zcode?.replayMeta;
+    expect(replayMeta?.turnActive).toBe(true);
+    expect(runningZcodeSids(server).has(ZSID)).toBe(true);
+    // And the V2 state snapshot agrees.
+    const state = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "state_update")
+      .at(-1)?.update;
+    expect(state).toMatchObject({ state: "running" });
   });
 });
 

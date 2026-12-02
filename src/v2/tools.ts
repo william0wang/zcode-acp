@@ -214,6 +214,15 @@ function inputPredictionEnabled(): boolean {
 
 type PredictionResult = Record<string, unknown> | null;
 
+/** True when any session on this backend has foreground work in flight. */
+function backendHasForegroundWork(server: ZcodeAcpServer): boolean {
+  return (
+    server.pendingTurns.size > 0 ||
+    server.foreignActiveTurns.size > 0 ||
+    server.autoCompactInFlight.size > 0
+  );
+}
+
 /** One read-only query; every failure is "no prediction". */
 async function requestPrediction(
   server: ZcodeAcpServer,
@@ -222,6 +231,11 @@ async function requestPrediction(
   requestId: string,
 ): Promise<PredictionResult> {
   if (!inputPredictionEnabled()) return null;
+  // Upstream runs `v4/conversation/inputPrediction` inside the single serial
+  // stdio processing queue (transport.ts), where a 13–20s model call stalls
+  // every subsequent session/subscribe, session/load, and session/send on this
+  // backend. Skip predictions while foreground work is already running.
+  if (backendHasForegroundWork(server)) return null;
   const backend = await server.ensureBackend();
   const state = conversationOf(zcodeSid);
   const resp = await backend.request(

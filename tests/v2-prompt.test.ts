@@ -637,7 +637,7 @@ describe("v2 backend-owned turns", () => {
           }
         : origReq(id, method, params)) as typeof fake.backend.request;
     const server = setup(fake.backend);
-    await attachedClient(server);
+    const client = await attachedClient(server);
     await server.ensureBackgroundListener(ZSID);
 
     const notifications = (turn: string) => [
@@ -659,7 +659,8 @@ describe("v2 backend-owned turns", () => {
     const compactions = () => fake.calls.filter((m) => m === "session/compact").length;
     expect(compactions()).toBe(1);
 
-    // A turn that FAILS arms nothing (same rule as the prompt pipeline).
+    // A turn that FAILS arms nothing (same rule as the prompt pipeline) and
+    // emits a visible error notice carrying the failure reason before idle.
     fake.push([fake.ev("turn.started", "N2", { inputSource: "background_task" })]);
     await vi.waitFor(() => expect(fake.listenerCount()).toBe(3));
     fake.push([
@@ -673,6 +674,14 @@ describe("v2 backend-owned turns", () => {
     await vi.waitFor(() =>
       expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
     );
+    const notices = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "notice");
+    expect(notices.at(-1)?.update).toMatchObject({
+      sessionUpdate: "notice",
+      severity: "error",
+      title: expect.stringContaining("boom"),
+    });
     // Give a wrongly-armed compaction time to reach the wire.
     await new Promise((r) => setTimeout(r, 150));
     expect(compactions()).toBe(1);

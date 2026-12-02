@@ -44,6 +44,7 @@ export function runningZcodeSids(server: ZcodeAcpServer): Set<string> {
   const running = new Set<string>();
   for (const turn of server.pendingTurns.values()) running.add(turn.zcodeSid);
   for (const zcodeSid of server.foreignActiveTurns.keys()) running.add(zcodeSid);
+  for (const zcodeSid of server.autoCompactInFlight) running.add(zcodeSid);
   return running;
 }
 
