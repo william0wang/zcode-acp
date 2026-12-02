@@ -320,7 +320,9 @@ describe("v2 session/prompt on an idle session", () => {
     let ev!: ReturnType<typeof fakeBackend>["ev"];
     // The turn starts and never completes on its own.
     const fake = fakeBackend({
-      onSend: () => [ev("turn.started", "T1", { messageId: "msg_1", foregroundExecutionId: "fx_1" })],
+      onSend: () => [
+        ev("turn.started", "T1", { messageId: "msg_1", foregroundExecutionId: "fx_1" }),
+      ],
     });
     ev = fake.ev;
     const server = setup(fake.backend);
@@ -889,6 +891,7 @@ describe("projection", () => {
       projectUpdate({
         sessionUpdate: "tool_call",
         toolCallId: "c1",
+        name: "edit",
         title: "Edit",
         kind: "edit",
         status: "pending",
@@ -897,7 +900,7 @@ describe("projection", () => {
       }),
     ).toMatchObject({
       sessionUpdate: "tool_call_update",
-      name: "Edit",
+      name: "edit",
       content: [
         {
           type: "diff",
@@ -953,7 +956,7 @@ describe("projection", () => {
   it("completes a permission request with title, subject and option kinds", () => {
     const mapped = projectRequest("session/request_permission", {
       sessionId: "s",
-      toolCall: { toolCallId: "c1", title: "Run rm" },
+      toolCall: { toolCallId: "c1", name: "Bash", title: "Run rm" },
       options: [
         { optionId: "allow_once", name: "Allow" },
         { optionId: "reject", name: "No" },
@@ -962,13 +965,31 @@ describe("projection", () => {
     expect(mapped.title).toBe("Run rm");
     expect(mapped.subject).toEqual({
       type: "tool_call",
-      toolCall: { toolCallId: "c1", title: "Run rm" },
+      toolCall: { toolCallId: "c1", name: "Bash", title: "Run rm" },
     });
     expect(mapped.options).toEqual([
       { optionId: "allow_once", name: "Allow", kind: "allow_once" },
       { optionId: "reject", name: "No", kind: "reject_once" },
     ]);
     expect(projectRequest("elicitation/create", { mode: "form" })).toEqual({ mode: "form" });
+  });
+
+  it.each([
+    { label: "omitted", name: undefined },
+    { label: "explicit", name: "bash" },
+    { label: "null", name: null },
+  ])("never derives name from _meta.claudeCode.toolName ($label)", ({ name }) => {
+    // Background-task updates hardcode "Bash"; promoting it would rename a "bash" card.
+    const update = projectUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "c_lower",
+      status: "completed",
+      ...(name === undefined ? {} : { name }),
+      _meta: { claudeCode: { toolName: "Bash" } },
+    });
+    expect(update).not.toBeNull();
+    if (name === undefined) expect("name" in update!).toBe(false);
+    else expect(update!.name).toBe(name);
   });
 });
 

@@ -42,6 +42,16 @@ export const TOOL_KIND_MAP: Record<string, ToolKind> = {
 };
 
 /**
+ * Return a non-blank upstream tool name verbatim, or `undefined` when missing
+ * or whitespace-only. Display-only fallbacks ("unknown", "other") live only in
+ * titles, never in `ToolCallNewEvent.tool` or ACP `ToolCall.name`.
+ */
+export function validToolName(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  return raw;
+}
+
+/**
  * zcode store/event tool status → ACP ToolCallStatus. Shared by the snapshot
  * (ProjectionDiffer) and history-replay paths so both spell in_progress /
  * failed identically — the raw backend spellings ("running"/"error") are not

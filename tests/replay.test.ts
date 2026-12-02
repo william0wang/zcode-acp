@@ -241,6 +241,7 @@ describe("replayMessages collapsed harness blocks", () => {
     const u = updates[0]!.update as Record<string, unknown>;
     expect(u.sessionUpdate).toBe("tool_call");
     expect(u.title).toBe("Compact summary");
+    expect(u).not.toHaveProperty("name");
     expect((u._meta as { zcode: { kind: string } }).zcode.kind).toBe("compact");
     // The hidden flag never suppresses the compaction card itself.
     expect((u.content as Array<{ content: { text: string } }>)[0]!.content.text).toBe(HANDOFF_TEXT);
@@ -402,14 +403,44 @@ describe("replayMessages _meta.zcode.mid (rewind addressing)", () => {
     ];
     await withReplayBatch("s", () => replayMessages(cx, "s", history));
     const tool = updates[1]!.update as Record<string, unknown>;
+    expect(tool.name).toBe("Bash");
     // tool_call keeps its claudeCode _meta and gains zcode.mid.
     const toolMeta = tool._meta as { claudeCode?: unknown; zcode?: { mid: string } };
     expect(toolMeta.claudeCode).toEqual({ toolName: "Bash" });
     expect(toolMeta.zcode).toEqual({ mid: "a1" });
 
     const { cx: cx2, updates: earlier } = collectCx();
-    await withReplayBatch("s", () => replayMessages(cx2, "s", history.slice(0, 1), { earlierPage: true }));
+    await withReplayBatch("s", () =>
+      replayMessages(cx2, "s", history.slice(0, 1), { earlierPage: true }),
+    );
     const pageMeta = meta(earlier[0]!).zcode as Record<string, unknown>;
     expect(pageMeta).toEqual({ mid: "u1", earlierPage: true });
+  });
+});
+
+describe("replayMessages ToolCall.name", () => {
+  it("omits ToolCall.name for missing and blank replayed tool names", async () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const cx = {
+      notify: async (_m: string, params: unknown) => {
+        updates.push((params as { update: Record<string, unknown> }).update);
+      },
+    };
+    await replayMessages(cx, "s", [
+      {
+        info: { id: "a_tools", role: "assistant" },
+        parts: [
+          { type: "tool", callId: "c_missing", state: { status: "completed" } },
+          { type: "tool", callId: "c_blank", tool: " \t ", state: { status: "completed" } },
+        ],
+      },
+    ]);
+    const cards = updates.filter((u) => u.sessionUpdate === "tool_call");
+    expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      expect(card).not.toHaveProperty("name");
+      expect(card._meta).not.toHaveProperty("claudeCode");
+      expect(card.title).toBe("tool call");
+    }
   });
 });

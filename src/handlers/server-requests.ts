@@ -75,6 +75,7 @@ import {
   pushSourceLabel,
 } from "../push/push.js";
 import { type ClientLike } from "../remote/broadcast.js";
+import { validToolName } from "../translators/tool-helpers.js";
 import { clientConnectionRoot, log, warn } from "../utils.js";
 import type { PendingTurn, ZcodeAcpServer } from "../server.js";
 import { emitV2StateSafe } from "../v2/state.js";
@@ -702,12 +703,13 @@ async function handleSinglePermission(
   turn?: PendingTurn,
 ): Promise<ZcodeInteractionResponse> {
   const p = params as ZcodeInteractionPermissionParams & ZcodeInteractionUserInputParams;
+  const requestedToolName = validToolName(p.toolName);
   // Session-scoped auto-allow for the workflow approval tools (the bridge
   // mirror of upstream's grantSessionPermission — the v3 wire cannot carry
   // the backend's own session tier): an ask for a tool this session already
   // granted answers here, before any card or client popup.
   if (perm && !epm) {
-    const grantedTool = p.toolName ?? "";
+    const grantedTool = requestedToolName ?? "";
     const grantSid = server.resolveSid(acpSid);
     if (grantedTool && grantSid && server.sessionAutoAllows.get(grantSid)?.has(grantedTool)) {
       log(`  ⟳ ${grantedTool} auto-allowed (session grant)`);
@@ -728,18 +730,19 @@ async function handleSinglePermission(
   const tcTitle = epm
     ? m.popupTitleExitPlan
     : perm
-      ? m.popupTitleToolPermission(p.toolName ?? "?")
+      ? m.popupTitleToolPermission(requestedToolName ?? "?")
       : m.popupTitleInteraction;
   const tcKind = epm ? "switch_mode" : "other";
-  const toolName = epm ? "ExitPlanMode" : (p.toolName ?? "");
+  const toolName = epm ? "ExitPlanMode" : requestedToolName;
   const tcUpdate: acp.SessionUpdate = {
     sessionUpdate: "tool_call",
     toolCallId,
+    ...(toolName ? { name: toolName } : {}),
     title: tcTitle,
     kind: tcKind,
     status: "pending",
     rawInput,
-    _meta: { claudeCode: { toolName } },
+    ...(toolName ? { _meta: { claudeCode: { toolName } } } : {}),
   };
   if (epm && rawInput && typeof rawInput === "object") {
     const planText = (rawInput as { plan?: string }).plan;
@@ -803,7 +806,7 @@ async function handleSinglePermission(
   // The injected session-always pick (bridge-side tier, adapter.ts): record
   // the grant so the NEXT ask for this tool in this session auto-allows.
   if (perm && isSessionAllowPick(acpResp)) {
-    const grantedTool = p.toolName ?? "";
+    const grantedTool = requestedToolName ?? "";
     const grantSid = server.resolveSid(acpSid);
     if (grantedTool && grantSid) {
       const set = server.sessionAutoAllows.get(grantSid) ?? new Set<string>();
@@ -850,9 +853,9 @@ export async function handleAskUserQuestion(
     const q = qs[idx]!;
     if (!q.multiSelect) {
       // Single-select: one popup.
-      await emitAskToolCall(cx, acpSid, toolCallId, idx, q.question, rawInput);
       const acpParams = buildAskUserAcpParams(params, acpSid, q.options, q.question);
       acpParams.toolCall.toolCallId = `${toolCallId}_${idx}`;
+      await emitAskToolCall(cx, acpSid, acpParams.toolCall, q.question);
       const resp = await askOnce(server, cx, acpParams, idx + 1, qs.length, q.question, turn);
       if (turn?.cancelled) {
         warn(`  ⚠ AskUserQuestion [${idx + 1}] aborted (turn cancelled), declining`);
@@ -878,9 +881,9 @@ export async function handleAskUserQuestion(
       for (let sub = 0; sub < pairs.length; sub++) {
         const { label, pair } = pairs[sub]!;
         const promptText = `${q.question}\n— include "${label}"?`;
-        await emitAskToolCall(cx, acpSid, toolCallId, `${idx}_${sub}`, promptText, rawInput);
         const acpParams = buildAskUserAcpParams(params, acpSid, pair, promptText);
         acpParams.toolCall.toolCallId = `${toolCallId}_${idx}_${sub}`;
+        await emitAskToolCall(cx, acpSid, acpParams.toolCall, promptText);
         const resp = await askOnce(server, cx, acpParams, idx + 1, qs.length, label, turn);
         // Abort the whole multi-select if the turn was cancelled (user sent a
         // new prompt) or the popup returned nothing — otherwise the remaining
@@ -921,17 +924,28 @@ async function handleAskUserViaElicitation(
   rawInput: unknown,
   turn?: PendingTurn,
 ): Promise<ZcodeInteractionResponse> {
-  const card: acp.SessionUpdate = {
-    sessionUpdate: "tool_call",
-    toolCallId,
-    title: messages().askQuestionsTitle,
-    kind: "other",
-    status: "pending",
-    rawInput,
-    _meta: { claudeCode: { toolName: "AskUserQuestion" } },
-  };
-  await Promise.all(server.sessionAliases(acpSid).map((sid) => sendSessionUpdate(cx, sid, card)));
-  const formParams = buildAskUserElicitationForm(params, acpSid, toolCallId || undefined);
+  const tracedMcpCall = Boolean(
+    params.schema?.interaction === "mcp_elicitation" &&
+    toolCallId &&
+    toolCallId !== params.requestId,
+  );
+  // The live tool's card may still be queued or absent from a reconnecting client's replay.
+  const formToolCallId = tracedMcpCall ? undefined : toolCallId || undefined;
+  if (!tracedMcpCall) {
+    const card: acp.SessionUpdate = {
+      sessionUpdate: "tool_call",
+      toolCallId,
+      name: validToolName(params.toolName) ?? "AskUserQuestion",
+      title: messages().askQuestionsTitle,
+      kind: "other",
+      status: "pending",
+      rawInput,
+      // Legacy clients key the question card on this exact value, MCP questions included.
+      _meta: { claudeCode: { toolName: "AskUserQuestion" } },
+    };
+    await Promise.all(server.sessionAliases(acpSid).map((sid) => sendSessionUpdate(cx, sid, card)));
+  }
+  const formParams = buildAskUserElicitationForm(params, acpSid, formToolCallId);
   log(
     `  ⟳ AskUserQuestion forwarding elicitation/create (form, ${Object.keys(formParams.requestedSchema.properties).length} fields)`,
   );
@@ -946,7 +960,10 @@ async function handleAskUserViaElicitation(
     acpSid,
   );
   if (acpResp === INTERRUPTED) {
-    return onInteractionInterrupted(cx, acpSid, toolCallId, turn);
+    const announcedCardId = tracedMcpCall
+      ? server.dispatchedToolCalls.get(toolCallId)
+      : formToolCallId;
+    return onInteractionInterrupted(cx, acpSid, announcedCardId ?? "", turn);
   }
   if (acpResp === null) {
     return { action: "decline", reason: "elicitation failed" };
@@ -1004,18 +1021,16 @@ async function handlePlanApprovalViaElicitation(
 async function emitAskToolCall(
   cx: acp.AgentContext,
   acpSid: string,
-  toolCallId: string,
-  idxSuffix: number | string,
+  toolCall: ReturnType<typeof buildAskUserAcpParams>["toolCall"],
   qText: string,
-  rawInput: unknown,
 ): Promise<void> {
   await sendSessionUpdate(cx, acpSid, {
     sessionUpdate: "tool_call",
-    toolCallId: `${toolCallId}_${idxSuffix}`,
+    ...toolCall,
     title: qText,
     kind: "other",
     status: "pending",
-    rawInput,
+    // Legacy clients key the question card on this exact value, MCP questions included.
     _meta: { claudeCode: { toolName: "AskUserQuestion" } },
     content: [{ type: "content", content: { type: "text", text: qText } }],
   });

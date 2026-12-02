@@ -18,7 +18,7 @@ import type { ZcodeMessage, ZcodeMessagesResult } from "../backend/types.js";
 // parameter that would shadow the plain import name.
 import { messages as i18nMessages } from "../i18n.js";
 import type { ZcodeAcpServer } from "../server.js";
-import { renderToolOutput, TOOL_STATUS_MAP } from "../translators/tool-helpers.js";
+import { renderToolOutput, TOOL_STATUS_MAP, validToolName } from "../translators/tool-helpers.js";
 import { log, warn } from "../utils.js";
 import { throwError, withReplayBatch } from "./io.js";
 
@@ -682,7 +682,7 @@ export async function replayMessages(
           };
         };
         const st = tp.state ?? {};
-        const histToolName = tp.tool ?? "";
+        const toolName = validToolName(tp.tool);
         // History tool parts carry their payload under `state` — the
         // invocation input and the full (backend-truncated) result text.
         // Attach both as content blocks so expanding a replayed call shows
@@ -716,11 +716,12 @@ export async function replayMessages(
             // The index-derived fallback keeps the id deterministic so
             // repeated replays of the same history replace, not duplicate.
             toolCallId: tp.callID ?? tp.callId ?? tp.id ?? `histtool_${mid}_${pi}`,
-            title: st.title ?? histToolName ?? i18nMessages().replayToolCallFallback,
+            ...(toolName ? { name: toolName } : {}),
+            title: st.title ?? toolName ?? i18nMessages().replayToolCallFallback,
             kind: "other",
             status: TOOL_STATUS_MAP[st.status ?? ""] ?? "completed",
             ...(content.length > 0 ? { content } : {}),
-            ...(histToolName ? { _meta: { claudeCode: { toolName: histToolName } } } : {}),
+            ...(toolName ? { _meta: { claudeCode: { toolName } } } : {}),
             // Key the card to its history message ONLY when that message also
             // carries text: clients then group the card with the text they
             // build under the same id. A prose-less tool-only step message

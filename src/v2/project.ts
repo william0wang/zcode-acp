@@ -15,7 +15,11 @@ export type WireUpdate = Record<string, unknown> & { sessionUpdate: string };
 
 /** V2 method name for a private bridge notification (both V1 spellings), null to drop. */
 export function v2PrivateMethod(method: string): string | null {
-  if (isTurnStateMethod(method) || method === "$/zcode/ask_settled" || method === "_zcode/ask_settled") {
+  if (
+    isTurnStateMethod(method) ||
+    method === "$/zcode/ask_settled" ||
+    method === "_zcode/ask_settled"
+  ) {
     return null; // V2 losers get the SDK's own $/cancel_request
   }
   const match = /^\$\/zcode\/(.+)$/.exec(method) ?? /^_zcode\/(.+)$/.exec(method);
@@ -107,7 +111,10 @@ export function projectUpdate(update: WireUpdate): WireUpdate | null {
       // A replayed compaction row (the replay collapses it into a tool card)
       // is a completed compaction on V2, with the summary as its content.
       const zcodeMeta = meta?.zcode as { collapsed?: boolean; kind?: string } | undefined;
-      if (zcodeMeta?.collapsed && (zcodeMeta.kind === "compact" || zcodeMeta.kind === "context-handoff")) {
+      if (
+        zcodeMeta?.collapsed &&
+        (zcodeMeta.kind === "compact" || zcodeMeta.kind === "context-handoff")
+      ) {
         const content = update.content as unknown[] | undefined;
         const text = content?.[0] as { type?: string; content?: unknown } | undefined;
         return {
@@ -118,7 +125,6 @@ export function projectUpdate(update: WireUpdate): WireUpdate | null {
           _meta: { zcode: { title: update.title ?? null, collapsed: zcodeMeta.kind } },
         };
       }
-      const toolName = (meta?.claudeCode as { toolName?: unknown } | undefined)?.toolName;
       const content = Array.isArray(update.content)
         ? update.content.map(projectToolCallContent)
         : undefined;
@@ -135,7 +141,6 @@ export function projectUpdate(update: WireUpdate): WireUpdate | null {
       return {
         ...update,
         sessionUpdate: "tool_call_update",
-        ...(typeof toolName === "string" && !update.name ? { name: toolName } : {}),
         ...(content ? { content } : {}),
         _meta: { ...restMeta, zcode },
       };
@@ -188,7 +193,10 @@ export function projectRequest(method: string, params: unknown): unknown {
   const options = Array.isArray(p.options) ? p.options : [];
   return {
     ...p,
-    title: typeof p.title === "string" && p.title ? p.title : (toolCall?.title as string) || "Permission required",
+    title:
+      typeof p.title === "string" && p.title
+        ? p.title
+        : (toolCall?.title as string) || "Permission required",
     ...(toolCall ? { subject: { type: "tool_call", toolCall } } : {}),
     options: options.map((o) => {
       const option = (o ?? {}) as Record<string, unknown>;

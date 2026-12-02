@@ -20,6 +20,7 @@ import {
   renderToolOutput,
   summarizeToolInput,
   TOOL_KIND_MAP,
+  validToolName,
 } from "./tool-helpers.js";
 import type { InternalEvent, TurnCacheStats } from "./types.js";
 
@@ -522,13 +523,18 @@ export class EventTranslator {
           ...(ownerId ? { messageId: ownerId } : {}),
         });
     } else if (kind === "tool_call") {
-      // Cache input + toolName for the later scheduled event.
+      // Cache input and name for the scheduled event.
       const callId = (payload["toolCallId"] as string) ?? "";
       if (callId) {
-        if (payload["toolName"]) this.toolNames.set(callId, payload["toolName"] as string);
+        const toolName = validToolName(payload["toolName"]);
+        if (toolName && !this.seenToolIds.has(callId)) this.toolNames.set(callId, toolName);
         if (payload["input"] !== undefined) this.toolInputs.set(callId, payload["input"]);
       }
-    } else if (kind === "tool_input_start" || kind === "tool_input_delta" || kind === "tool_input_end") {
+    } else if (
+      kind === "tool_input_start" ||
+      kind === "tool_input_delta" ||
+      kind === "tool_input_end"
+    ) {
       // Arguments streaming as raw text (before the parsed `tool_call` lands).
       const callId = (payload["toolCallId"] as string) ?? "";
       if (callId) {
@@ -585,7 +591,7 @@ export class EventTranslator {
         const newEv = this.createToolCall(callId, toolName, payload["input"], "in_progress");
         if (newEv) results.push(newEv);
         const output = payload["stdoutTail"] ?? payload["stderrTail"] ?? "";
-        const tn = (toolName || this.toolNames.get(callId)) ?? "";
+        const tn = this.toolNames.get(callId) ?? "";
         results.push({
           kind: "ToolCallUpdate",
           callId,
@@ -600,7 +606,7 @@ export class EventTranslator {
         const newEv = this.createToolCall(callId, toolName, payload["input"], "in_progress");
         if (newEv) results.push(newEv);
         const resultPayload = payload["result"];
-        const tn = (toolName || this.toolNames.get(callId)) ?? "";
+        const tn = this.toolNames.get(callId) ?? "";
         const ev: InternalEvent = {
           kind: "ToolCallUpdate",
           callId,
@@ -623,7 +629,7 @@ export class EventTranslator {
       if (callId) {
         const newEv = this.createToolCall(callId, toolName, payload["input"], "in_progress");
         if (newEv) results.push(newEv);
-        const tn = (toolName || this.toolNames.get(callId)) ?? "";
+        const tn = this.toolNames.get(callId) ?? "";
         const errPayload = payload["error"];
         const ev: InternalEvent = {
           kind: "ToolCallUpdate",
@@ -666,23 +672,24 @@ export class EventTranslator {
     if (!callId || this.seenToolIds.has(callId)) return null;
     this.seenToolIds.add(callId);
 
-    const toolName = eventToolName || this.toolNames.get(callId) || "unknown";
-    this.toolNames.set(callId, toolName);
+    const toolName = validToolName(eventToolName) ?? this.toolNames.get(callId);
+    if (toolName) this.toolNames.set(callId, toolName);
+    const displayTool = toolName ?? "unknown";
     const input = eventInput === undefined ? this.toolInputs.get(callId) : eventInput;
-    const summary = summarizeToolInput(toolName, input);
+    const summary = summarizeToolInput(displayTool, input);
     const isBackground = isBackgroundInput(input);
     if (isBackground) this.backgroundCallIds.add(callId);
     const newEv: Extract<InternalEvent, { kind: "ToolCallNew" }> = {
       kind: "ToolCallNew",
       callId,
-      tool: toolName,
-      acpKind: TOOL_KIND_MAP[toolName] ?? "execute",
+      ...(toolName ? { tool: toolName } : {}),
+      acpKind: (toolName ? TOOL_KIND_MAP[toolName] : undefined) ?? "execute",
       status,
-      title: summary ? `${toolName}: ${summary}` : toolName,
+      title: summary ? `${displayTool}: ${summary}` : displayTool,
       ...(isBackground ? { background: true } : {}),
     };
     if (input !== undefined) newEv.input = input;
-    const locations = extractLocations(toolName, input);
+    const locations = extractLocations(displayTool, input);
     if (locations.length > 0) newEv.locations = locations;
     return newEv;
   }

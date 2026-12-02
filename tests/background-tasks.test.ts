@@ -467,6 +467,12 @@ describe("BackgroundTaskListener subagent classification (4.0 spawn-first order)
     l.handleEvent(taskEvent("agent_1", "running"));
     await flush();
     expect(l.subagentWorkOutstanding()).toBe(true);
+    const card = server.calls.find((c) => c.update["sessionUpdate"] === "tool_call")?.update;
+    expect(card).toMatchObject({
+      toolCallId: expect.stringMatching(/^bg_/),
+      _meta: { backgroundTask: { toolName: "Agent" } },
+    });
+    expect(card).not.toHaveProperty("name");
   });
 
   it("a kindless task with no child session is NOT a subagent", async () => {

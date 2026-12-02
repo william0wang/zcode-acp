@@ -433,3 +433,64 @@ describe("EventTranslator protocol-layer terminal broadcast (state.updated)", ()
     expect(t.sawPromptCompleted).toBe(false);
   });
 });
+
+describe("EventTranslator tool name lifecycle", () => {
+  it("omits tool on an unnamed started call without caching 'unknown' for follow-up events", () => {
+    const t = new EventTranslator();
+    const started = t.translate(ev("tool.updated", { kind: "started", toolCallId: "c_noname" }));
+    expect(started).toHaveLength(1);
+    expect(started[0]).toMatchObject({ kind: "ToolCallNew", callId: "c_noname", title: "unknown" });
+    expect("tool" in started[0]!).toBe(false);
+
+    // Subsequent unnamed result must still have empty tool (proving "unknown" was never cached).
+    const res = t.translate(
+      ev("tool.updated", { kind: "result", toolCallId: "c_noname", result: "ok" }),
+    );
+    expect(res).toEqual([
+      expect.objectContaining({
+        kind: "ToolCallUpdate",
+        callId: "c_noname",
+        tool: "",
+        status: "completed",
+      }),
+    ]);
+  });
+
+  it("preserves cached tool name against differing progress names and whitespace-only follow-ups", () => {
+    const t = new EventTranslator();
+    t.translate(ev("tool.updated", { kind: "scheduled", toolCallId: "c_bash", toolName: "bash" }));
+    const prog = t.translate(
+      ev("tool.updated", {
+        kind: "progress",
+        toolCallId: "c_bash",
+        toolName: "Bash",
+        stdoutTail: "hi",
+      }),
+    );
+    expect(prog).toEqual([
+      expect.objectContaining({
+        kind: "ToolCallUpdate",
+        callId: "c_bash",
+        tool: "bash",
+        status: "in_progress",
+      }),
+    ]);
+
+    const blankRes = t.translate(
+      ev("tool.updated", {
+        kind: "result",
+        toolCallId: "c_bash",
+        toolName: " \t ",
+        result: { exitCode: 0 },
+      }),
+    );
+    expect(blankRes).toEqual([
+      expect.objectContaining({
+        kind: "ToolCallUpdate",
+        callId: "c_bash",
+        tool: "bash",
+        status: "completed",
+      }),
+    ]);
+  });
+});
