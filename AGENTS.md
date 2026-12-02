@@ -104,6 +104,7 @@ src/
 │   ├── slash.ts          Slash-command interception (/compact, /mcp, etc.)
 │   ├── account.ts        account/usage_stats — plan quota for remote clients
 │   ├── extensions.ts     ZCode extensions (fork, compact, goal, model, mode, …)
+│   ├── compaction.ts     compaction_update lifecycle for both faces (begin / settle / fail)
 │   ├── dispatch.ts       InternalEvent → ACP session/update dispatch
 │   ├── replay.ts         Tail replay: load limit, load_earlier pagination
 │   ├── io.ts             Client notification helpers
@@ -139,12 +140,12 @@ src/
 │   ├── child-mirror.ts   Subagent child transcript via the child's v4 topic
 │   ├── orphan.ts         Backend-owned turns through the shared turn loop
 │   ├── state.ts          V2 state store — phase derived from engine facts,
-│   │                    state_update snapshots, live compaction lifecycle
+│   │                    state_update snapshots, loading progress
 │   └── prompt-keys.ts    session/prompt idempotency keys (durable JSON store)
 ├── archive-store.ts      Archive flag per backend session (V2 session/list +
 │                         hub heartbeat + /sessions honor it; durable store)
 ├── remote/               Remote access (opt-in via ZCODE_ACP_REMOTE=1)
-│   ├── broadcast.ts      ClientRegistry + broadcast proxy (notify fan-out, request first-wins)
+│   ├── broadcast.ts      ClientRegistry + broadcast proxy (notify fan-out, request first-wins, per-connection session caps)
 │   ├── client-handle.ts  Per-connection V2 ClientHandle (face identity, holders)
 │   ├── config.ts         ENV parsing (gate, mandatory token, hub/bridge ports)
 │   ├── endpoint.ts       Loopback ACP endpoint + hub registration heartbeat
@@ -369,6 +370,72 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     — the v4 gateway schema is strict and rejected the earlier bare reads;
     `_zcode/turn_summaries {sessionId}` lets a re-entering client read back
     the file-change summaries of the turns already in its row window.
+- **`session.notices` / `session.compaction` are PER-CONNECTION V1 client
+  capabilities: gate `notice` and `compaction_update` per receiving
+  connection, and never merge `session` into the process-wide capabilities**:
+  V1 lets an agent send a `notice` only to a client that advertised
+  `session.notices`, and a `compaction_update` only with `session.compaction`
+  (`{}` advertises, omitted or `null` do not — SDK 2.12.0
+  `ClientSessionCapabilities` doc comments), and nothing downstream enforces
+  it: the SDK forwards both kinds unfiltered (1.3.0 through 2.12.0, measured),
+  so a client built on 1.3.0 drops them without a warning. Three pieces, each
+  pinned by a test that fails when it breaks (`tests/session-notices.test.ts`;
+  the V2 side of the pick in `tests/v2-*.test.ts`):
+  - **Record, per connection**: `initialize` (server.ts) hands the V1
+    connection's `clientCapabilities.session` to
+    `ClientRegistry.recordSessionCapabilities`, keyed by the connection ROOT
+    exactly like `nameConnection` — the handler receives a per-request
+    context while the registry holds the connection-level one, and only
+    `connectionContext` is shared between them.
+  - **Never merge**: `mergeClientCapabilities` DELETES `session` from the
+    merged copy. That union exists for "any attached client" switches (`fs`,
+    `terminal`, `elicitation.form`, `_meta.terminal_output`); `session` gates
+    a send to ONE connection, and the plain spread made it last-wins — a
+    trap for the next reader of `clientCapabilities.session`. V2 keeps no
+    record: `advertisesSession` answers false for V2 handles, and the V2 face
+    requires no capability for either update.
+  - **Read per receiving connection**: `sendSessionUpdatePerClient` (io.ts)
+    picks the update per client. `dispatchTurnInfo` sends the turn status
+    line as a `notice` (`info` on success, `warning` on an early stop; live
+    only — it enters neither the reply nor the history) to V2 connections
+    and V1 advertisers, and the `turninfo_` `agent_message_chunk` to everyone
+    else. martty, Paseo and zcode-acp-app advertise neither (checked
+    2026-11-30), so their screens are unchanged, and the on/off gate
+    (`showCompletionStatus() ?? hasMarttyClient()`) is untouched by the form.
+  - **The compaction lifecycle is ONE module for both faces**
+    (`handlers/compaction.ts`). Every entry path (/compact, the ACP method,
+    auto-compact, the goal loop) shares the same in-flight RPC and
+    `compactionId` per backend session, across ACP aliases.
+    `backend.onCompactOutcome` → `settleCompaction` ends it from the
+    backend's `state.updated` reason (`session_compacted` → `completed`,
+    `session_compact_cancelled` → `cancelled`, `session_compact_failed` →
+    `failed`; v4.0.0 `server-operations.ts:2375-2481`,
+    `goal-compact.ts:179-195`). V1 advertisers get each update through
+    `emitV1Compaction` (once per alias), V2 holders through `emitV2` — the
+    SAME object and id on both, never twice on one face. Three traps:
+    - The success reason does NOT share the failures' `session_compact_`
+      prefix: the reader's filter names `session_compacted` explicitly,
+      because a `startsWith("session_compact_")` filter drops exactly the
+      successes and stranded every good compaction at `in_progress`. The
+      filter is an explicit allowlist of the three terminal reasons, not a
+      prefix: a future non-terminal `session_compact_*` reason must never
+      overwrite a recorded failure in `compactOutcomes`.
+    - `error` is a plain STRING on both faces: the schema types it
+      `string | null` for V2 as well as V1, and an SDK client parses anything
+      else to `undefined` (the field is a catch schema), which silently
+      dropped every V2 failure reason while the V2 branch sent `{ message }`
+      (0.98.0 through 0.100.3). `WireUpdate` is an untyped record, so nothing
+      type-checks this — `tests/v2-resume.test.ts` does.
+    - An explicit preflight rejection of a new compaction ends its ID.
+      A transport timeout leaves the ID active because ZCode starts the
+      background turn before replying. The terminal event can still arrive
+      and must use that ID. Reader shutdown ends the remaining IDs for that
+      backend instance as `failed`; the lock probe stays on the instance
+      that received the compact request.
+      The accept-time `compact_started` reason is filtered on purpose; a
+      compaction the BACKEND started alone (the desktop app) therefore reaches
+      clients as a lone terminal update — legal, the first update for an id
+      creates the entity.
 - **ZCode backend version drift**: the backend may change event payloads between
   releases. When diff display or event handling breaks, check the raw backend
   event with `ZCODE_ACP_DEBUG=1` before changing translator code.
