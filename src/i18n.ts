@@ -164,7 +164,12 @@ export interface Messages {
   askSkipLabelOption: (label: string) => string;
   /** tool_call title for an AskUserQuestion turn in the transcript. */
   askQuestionsTitle: string;
-  /** Slash-command feedback lines rendered into the chat. */
+  /**
+   * Slash-command feedback lines rendered into the chat. The manual /compact
+   * window opens with a status line (minutes on a long conversation); it is
+   * sent under the verdict line's message id, so it ends with a line break.
+   */
+  slashCompacting: string;
   slashCompacted: string;
   /** Same, with the occupancy the verdict read: before → after. */
   slashCompactedWithUsage: (used: string, post: string) => string;
@@ -366,6 +371,7 @@ const zh: Messages = {
   askIncludeOption: (lb) => `包含：${lb}`,
   askSkipLabelOption: (lb) => `跳过：${lb}`,
   askQuestionsTitle: "问题",
+  slashCompacting: "🔄 正在压缩上下文…\n",
   slashCompacted: "✓ 已压缩对话上下文",
   slashCompactedWithUsage: (used, post) => `✓ 已压缩对话上下文 ${used} → ${post}`,
   slashCompactNotShrunk: (used) =>
@@ -551,6 +557,7 @@ const en: Messages = {
   askIncludeOption: (lb) => `Include: ${lb}`,
   askSkipLabelOption: (lb) => `Skip: ${lb}`,
   askQuestionsTitle: "questions",
+  slashCompacting: "🔄 compacting conversation context…\n",
   slashCompacted: "✓ compacted conversation context",
   slashCompactedWithUsage: (used, post) => `✓ compacted conversation context ${used} → ${post}`,
   slashCompactNotShrunk: (used) =>
