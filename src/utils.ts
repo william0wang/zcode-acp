@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
-import { appendDiary } from "./crash-guards.js";
+import { appendDiary, noteStderrBroken, stderrIsBroken } from "./crash-guards.js";
 import { debugEnabled } from "./config/settings.js";
 
 /** ACP protocol version this server speaks. */
@@ -223,17 +223,34 @@ function isDebug(): boolean {
   return debugEnabled();
 }
 
+/**
+ * One line to stderr. A hub-spawned bridge outlives its stderr pipe whenever
+ * the hub restarts itself onto a new build; the stream then fails per write
+ * (see crash-guards.ts), and both log levels continue in the diary alone —
+ * debug lines included, since stderr was the only thing keeping them out.
+ */
+function writeStderr(msg: string): boolean {
+  if (stderrIsBroken()) return false;
+  try {
+    process.stderr.write(`[zcode-acp] ${msg}\n`);
+    return true;
+  } catch (err) {
+    noteStderrBroken(err);
+    return false;
+  }
+}
+
 /** Verbose diagnostic log. Only emitted when `ZCODE_ACP_DEBUG=1`. */
 export function log(msg: string): void {
   if (!isDebug()) return;
-  process.stderr.write(`[zcode-acp] ${msg}\n`);
+  if (!writeStderr(msg)) appendDiary(msg);
 }
 
 /** Warning — always emitted. For perceivable failures. Also lands in the
  * daily on-disk diary (`~/.zcode/cli/log/zcode-acp-<date>.log`) so a crash
  * that takes stderr down still leaves a trace — see crash-guards.ts. */
 export function warn(msg: string): void {
-  process.stderr.write(`[zcode-acp] ${msg}\n`);
+  writeStderr(msg);
   appendDiary(msg);
 }
 

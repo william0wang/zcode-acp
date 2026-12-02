@@ -331,16 +331,24 @@ export async function maybeAutoCompact(
  * arms (the running one covers them). MUST be called only after the arming
  * turn's cleanup (pendingTurns delete + running:false) — runOneTurn's finally
  * guarantees that ordering. Fire-and-forget; never rejects.
+ *
+ * Resolves once no compaction of the session is in flight — a swallowed arm
+ * with the running one, an armed one when its run settled, a below-threshold
+ * check included. The in-flight flag reads as `running` on V2 for that whole
+ * span, so the arming turn's idle-only follow-up (the suggestions offer)
+ * chains on this promise instead of running straight after the arming.
  */
 export function runAutoCompactDetached(
   server: ZcodeAcpServer,
   cx: acp.AgentContext,
   acpSid: string,
   zcodeSid: string,
-): void {
-  if (server.autoCompactInFlight.has(zcodeSid)) return;
+): Promise<void> {
+  if (server.autoCompactInFlight.has(zcodeSid)) {
+    return waitForAutoCompactIdle(server, zcodeSid).then(() => undefined);
+  }
   server.autoCompactInFlight.add(zcodeSid);
-  void maybeAutoCompact(server, cx, acpSid, zcodeSid)
+  return maybeAutoCompact(server, cx, acpSid, zcodeSid)
     .catch((e) => {
       warn(`auto-compact: detached run failed (${e instanceof Error ? e.message : String(e)})`);
     })

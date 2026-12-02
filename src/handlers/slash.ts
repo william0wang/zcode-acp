@@ -61,6 +61,7 @@ import { loadPluginCommands } from "../config/plugin-commands.js";
 import { loadSkillCommands } from "../config/skill-discovery.js";
 import { goalModeIsBackend } from "../config/settings.js";
 import { effectiveWorkflowGateNow } from "../config/workflow-gate.js";
+import { goalLoopModules } from "../goal-loop/lazy.js";
 import { messages } from "../i18n.js";
 import { formatQuota, queryQuota } from "../quota/index.js";
 import { fetchMcpHealth } from "../settings/mcp-status.js";
@@ -186,8 +187,7 @@ async function autoFlow(
   label: "auto" | "goal",
   opts: { onStart?: (driver: unknown) => Promise<string> } = {},
 ): Promise<string> {
-  const { GoalLoopDriver } = await import("../goal-loop/driver.js");
-  const { readGoalState } = await import("../goal-loop/state.js");
+  const { GoalLoopDriver, readGoalState } = await goalLoopModules();
   const resumeHint = label === "goal" ? "/goal resume" : "/auto resume";
   const sub = arg.split(/\s+/)[0]?.toLowerCase() ?? "";
   if (sub === "pause") {

@@ -86,6 +86,9 @@ export async function runOrphanTurn(
   // Registered before the first await so a concurrent turn.started for the
   // same session sees a live loop and is not adopted twice.
   server.pendingTurns.set(requestId, turn);
+  // The progress lines and busy window of a compaction armed in the finally
+  // reach every face through the broadcast context.
+  const cx = server.clients.broadcast() as unknown as acp.AgentContext;
   // `started` just arrived from the live backend's already-subscribed event
   // stream: attach our listener synchronously before any await so subsequent
   // chunks arrive directly with zero subscribe/replay RPC round trips (which
@@ -118,7 +121,6 @@ export async function runOrphanTurn(
       backend.registerEventListener(zcodeSid, listener);
     }
     const monitor = new TurnMonitor(backend, zcodeSid, () => server.nextId());
-    const cx = server.clients.broadcast() as unknown as acp.AgentContext;
     server.markBackendLoaded(acpSid);
     server.markSessionActive(acpSid);
     log(`  [v2] adopted backend turn ${started.turnId?.slice(-8) ?? "?"} into the full turn path`);
@@ -193,6 +195,28 @@ export async function runOrphanTurn(
       );
     }
     await emitSessionTurnState(server, acpSid, stillBusy);
+    // Auto-compact: a backend-owned turn ends like any other — a queued
+    // prompt drained after the last one, a long notification turn, a
+    // `startNow` that preempted — and leaves the context just as full. Arm
+    // the DETACHED compaction where runOneTurn's finally arms it: after this
+    // chain's cleanup and the idle transition. Only when nothing else took
+    // the session (that loop's own end arms the next one), and never on a
+    // stall-recovered end (see runOneTurn). Until 2026-12-02 this path armed
+    // nothing, and on the V2 face most turns are backend-owned: the
+    // threshold was never reached from here.
+    const autoCompactDue =
+      enteredLoop &&
+      !turn.stallRecovered &&
+      (stopReason === "end_turn" || (stopReason === "cancelled" && turn.userCancelled === true));
+    let compaction: Promise<void> | undefined;
+    if (autoCompactDue && !stillBusy) {
+      try {
+        const { runAutoCompactDetached } = await import("../config/auto-compact.js");
+        compaction = runAutoCompactDetached(server, cx, acpSid, zcodeSid);
+      } catch (e) {
+        warn(`auto-compact arming failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
     if (!stillBusy && enteredLoop) {
       pushSettled(server, {
         kind: "turn",
@@ -208,7 +232,11 @@ export async function runOrphanTurn(
     }
     if (!stillBusy && stopReason !== "error") {
       void nudgeV4QueueDrain(server, zcodeSid);
-      void offerPromptSuggestions(server, acpSid).catch(() => undefined);
+      // An idle-only offer behind the armed compaction's in-flight flag, as in
+      // runOneTurn's finally.
+      void (compaction ?? Promise.resolve())
+        .then(() => offerPromptSuggestions(server, acpSid))
+        .catch(() => undefined);
     }
   }
   log(`  [v2] backend turn chain ended (${stopReason})`);

@@ -234,6 +234,32 @@ describe("v2 session/prompt on an idle session", () => {
     expect(fake.v4Commands).toHaveLength(0);
   });
 
+  it("offers next-input suggestions once the turn has settled", async () => {
+    // The settled turn arms the detached auto-compact first, and its in-flight
+    // flag reads as `running` until that check settles — offered synchronously
+    // after the arming, the suggestions were dropped after every end_turn.
+    const fake = fakeBackend({ onSend: () => plainTurn(fake.ev) });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+    await vi.waitFor(() => {
+      const kinds = client.updateKinds(SESSION);
+      expect(kinds.indexOf("prompt_suggestions_update")).toBeGreaterThan(
+        kinds.lastIndexOf("state_update"),
+      );
+    });
+    // The fake backend answers no prediction: the offer is the empty withdrawal.
+    expect(
+      client
+        .sessionUpdates(SESSION)
+        .filter((p) => p.update.sessionUpdate === "prompt_suggestions_update")
+        .at(-1)?.update,
+    ).toMatchObject({ suggestions: [] });
+  });
+
   it("surfaces a failure before the send as the request's error", async () => {
     const fake = fakeBackend({ sendError: { code: -32031, message: "permanent failure" } });
     const server = setup(fake.backend);
@@ -497,9 +523,15 @@ describe("v2 backend-owned turns", () => {
       .filter((p) => p.update.sessionUpdate === "state_update")
       .at(-1)?.update;
     expect(lastState).toMatchObject({ state: "idle" });
-    expect(kinds.indexOf("prompt_suggestions_update")).toBeGreaterThan(
-      kinds.lastIndexOf("state_update"),
-    );
+    // The withdrawal follows the idle snapshot — a tick later: the offer waits
+    // out the detached compaction check the chain's finally armed, and the
+    // turn deregisters before either lands.
+    await vi.waitFor(() => {
+      const settled = client.updateKinds(SESSION);
+      expect(settled.indexOf("prompt_suggestions_update")).toBeGreaterThan(
+        settled.lastIndexOf("state_update"),
+      );
+    });
     // Exactly one copy of the reply reached the client.
     expect(
       client.sessionUpdates(SESSION).filter((p) => JSON.stringify(p.update).includes("task done")),
@@ -548,6 +580,64 @@ describe("v2 backend-owned turns", () => {
     expect(meta.turnMs).toBeTypeOf("number");
     expect(meta.turnMs).not.toBe(4414);
     expect(meta.llmMs).not.toBe(4072);
+  });
+
+  it("arms the detached auto-compact when an adopted turn ends — but not on a failed one", async () => {
+    // On the V2 face most turns are backend-owned (queued prompts drained
+    // after the last turn, background-task notification turns, `startNow`
+    // preemptions). Until 2026-12-02 this path armed no compaction at all.
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", "100000");
+    const fake = fakeBackend();
+    const origReq = fake.backend.request.bind(fake.backend);
+    fake.backend.request = (async (id: number, method: string, params: Record<string, unknown>) =>
+      method === "session/read"
+        ? {
+            result: {
+              projection: { status: "idle", contextUsed: 250_000, contextWindow: 1_000_000 },
+              settings: {},
+            },
+          }
+        : origReq(id, method, params)) as typeof fake.backend.request;
+    const server = setup(fake.backend);
+    await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+
+    const notifications = (turn: string) => [
+      fake.ev("model.streaming", turn, {
+        kind: "text_delta",
+        delta: "task done",
+        assistantMessageId: "m_n",
+      }),
+      fake.ev("turn.completed", turn, { resultType: "success" }),
+    ];
+
+    // A background-task notification turn ends normally: the context read
+    // happens after the turn's idle transition and finds the threshold met.
+    fake.push([fake.ev("turn.started", "N1", { inputSource: "background_task" })]);
+    await vi.waitFor(() => expect(fake.listenerCount()).toBe(3));
+    fake.push(notifications("N1"));
+    await vi.waitFor(() => expect(fake.calls).toContain("session/compact"));
+    await vi.waitFor(() => expect(server.autoCompactInFlight.has(ZSID)).toBe(false));
+    const compactions = () => fake.calls.filter((m) => m === "session/compact").length;
+    expect(compactions()).toBe(1);
+
+    // A turn that FAILS arms nothing (same rule as the prompt pipeline).
+    fake.push([fake.ev("turn.started", "N2", { inputSource: "background_task" })]);
+    await vi.waitFor(() => expect(fake.listenerCount()).toBe(3));
+    fake.push([
+      fake.ev("model.streaming", "N2", {
+        kind: "text_delta",
+        delta: "half",
+        assistantMessageId: "m_n2",
+      }),
+      fake.ev("turn.failed", "N2", { error: { message: "boom" } }),
+    ]);
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    // Give a wrongly-armed compaction time to reach the wire.
+    await new Promise((r) => setTimeout(r, 150));
+    expect(compactions()).toBe(1);
   });
 
   it("adopts a live backend-owned turn synchronously without a blocking session/subscribe RPC", async () => {
