@@ -15,7 +15,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ServerRequest, ZcodeBackend } from "../src/backend/client.js";
-import type { ZcodeEvent } from "../src/backend/types.js";
+import type { ZcodeEvent, ZcodeMessage } from "../src/backend/types.js";
 import { dispatchEvent } from "../src/handlers/dispatch.js";
 import {
   handleAskUserQuestion,
@@ -52,6 +52,7 @@ interface V4Reply {
 interface FakeOptions {
   /** Events pushed synchronously when the prompt's session/send is accepted. */
   onSend?: () => ZcodeEvent[];
+  messages?: () => ZcodeMessage[];
   /** Backend → bridge requests served once, after the prompt's send is accepted. */
   serverRequests?: ServerRequest[];
   /** Make the legacy session/send answer this error. */
@@ -112,7 +113,7 @@ function fakeBackend(opts: FakeOptions = {}) {
         case "session/read":
           return { result: { projection: { status: "idle", contextUsed: 0 }, settings: {} } };
         case "session/messages":
-          return { result: { messages: [] } };
+          return { result: { messages: opts.messages?.() ?? [] } };
         case "session/subagents":
           return { error: { code: -32601, message: "Method not found" } };
         case "session/compact":
@@ -210,6 +211,96 @@ afterEach(() => {
 });
 
 describe("v2 session/prompt on an idle session", () => {
+  it.each([
+    { live: "LocalToolSearch", stored: "ToolSearch", terminal: "success" },
+    { live: "DeferredToolCall", stored: "DeferredMutation", terminal: "success" },
+    { live: "DeferredToolCall", stored: "DeferredMutation", terminal: "failed" },
+    { live: "DeferredToolCall", stored: "DeferredMutation", terminal: "cancelled" },
+    { live: "DeferredToolCall", stored: "DeferredToolCall", terminal: "success" },
+  ])("reconciles $live to $stored on $terminal", async ({ live, stored, terminal }) => {
+    const callId = "c1";
+    let accepted = false;
+    const fake = fakeBackend({
+      messages: () =>
+        accepted
+          ? [
+              {
+                info: { id: "m_a", role: "assistant" },
+                parts: [
+                  {
+                    type: "tool",
+                    callId: "unseen",
+                    tool: "OtherTool",
+                    state: { status: "error" },
+                  },
+                  {
+                    type: "tool",
+                    callId,
+                    tool: stored,
+                    state: { status: "error", error: "stored failure" },
+                  },
+                ],
+              },
+            ]
+          : [],
+      onSend: () => {
+        accepted = true;
+        return [
+          fake.ev("turn.started", "T1", { messageId: "msg_1", input: "hello" }),
+          fake.ev("model.streaming", "T1", {
+            kind: "text_delta",
+            delta: "working",
+            assistantMessageId: "m_a",
+          }),
+          live === "DeferredToolCall"
+            ? fake.ev("model.streaming", "T1", {
+                kind: "tool_call",
+                toolCallId: callId,
+                toolName: live,
+                input: { name: "DeferredMutation", input: {} },
+              })
+            : fake.ev("tool.updated", "T1", {
+                kind: "scheduled",
+                toolCallId: callId,
+                toolName: live,
+              }),
+          fake.ev("tool.updated", "T1", {
+            kind: "error",
+            toolCallId: callId,
+            error: { message: "tool failed" },
+          }),
+          terminal === "failed"
+            ? fake.ev("turn.failed", "T1", { error: { type: "Fatal", message: "turn failed" } })
+            : fake.ev("turn.completed", "T1", {
+                resultType: terminal === "cancelled" ? "cancelled" : "success",
+              }),
+        ];
+      },
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+    await vi.waitFor(() => {
+      const states = client
+        .sessionUpdates(SESSION)
+        .filter((p) => p.update.sessionUpdate === "state_update");
+      expect(states.some((p) => p.update.state === "running")).toBe(true);
+      expect(states.at(-1)?.update.state).toBe("idle");
+    });
+    const updates = client.sessionUpdates(SESSION).map((p) => p.update);
+    const card = updates.filter((update) => update.toolCallId === callId);
+    expect(card.flatMap((update) => update.name ?? [])).toEqual(
+      live === stored ? [live] : [live, stored],
+    );
+    expect(card.filter((update) => update.status).at(-1)?.status).toBe("failed");
+    if (terminal !== "success") {
+      expect(updates.some((update) => update.toolCallId === "unseen")).toBe(false);
+    }
+  });
+
   it("keeps the permission's canonical name when a queued scheduled alias and denial follow", async () => {
     const callId = "c_write";
     const fake = fakeBackend({

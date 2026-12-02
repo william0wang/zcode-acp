@@ -435,6 +435,35 @@ describe("EventTranslator protocol-layer terminal broadcast (state.updated)", ()
 });
 
 describe("EventTranslator tool name lifecycle", () => {
+  it("reconciles only unconfirmed, settled calls from stored history", () => {
+    const t = new EventTranslator();
+    t.translate(ev("tool.updated", { kind: "scheduled", toolCallId: "c_done", toolName: "Alias" }));
+    t.translate(ev("tool.updated", { kind: "scheduled", toolCallId: "c_run", toolName: "Alias" }));
+    t.translate(ev("tool.updated", { kind: "scheduled", toolCallId: "c_blank", toolName: " " }));
+    t.translate(ev("tool.updated", { kind: "scheduled", toolCallId: "c_perm", toolName: "Alias" }));
+    t.confirmToolName("c_perm", "Write");
+    const tool = (part: Record<string, unknown>) => ({ type: "tool", ...part });
+
+    const updates = t.reconcileToolNames([
+      {
+        info: { id: "m_a", role: "assistant" },
+        parts: [
+          tool({ callId: "c_done", tool: "Stored", state: { status: "completed" } }),
+          tool({ callId: "c_run", tool: "Stored", state: { status: "running" } }),
+          tool({ callID: "c_blank", tool: "Read", state: { status: "error" } }),
+          tool({ callId: "c_perm", tool: "Stored", state: { status: "completed" } }),
+          tool({ callId: "c_unseen", tool: "Stored", state: { status: "completed" } }),
+        ],
+      },
+    ] as never);
+
+    expect(updates).toEqual([
+      { kind: "ToolCallName", callId: "c_done", name: "Stored" },
+      { kind: "ToolCallName", callId: "c_blank", name: "Read" },
+    ]);
+    expect(t.hasUnconfirmedToolNames()).toBe(true); // c_run is still open
+  });
+
   it("omits tool on an unnamed started call without caching 'unknown' for follow-up events", () => {
     const t = new EventTranslator();
     const started = t.translate(ev("tool.updated", { kind: "started", toolCallId: "c_noname" }));

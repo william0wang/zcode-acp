@@ -13,6 +13,7 @@
  * it when `scheduled` arrives without input.
  */
 
+import type { ZcodeMessage } from "../backend/types.js";
 import { log, warn } from "../utils.js";
 import {
   buildResultContent,
@@ -680,6 +681,36 @@ export class EventTranslator {
    */
   confirmToolName(callId: string, raw: unknown): void {
     this.rememberToolName(callId, raw, true);
+  }
+
+  hasUnconfirmedToolNames(): boolean {
+    for (const callId of this.seenToolIds) {
+      if (!this.canonicalToolIds.has(callId)) return true;
+    }
+    return false;
+  }
+
+  reconcileToolNames(messages: readonly ZcodeMessage[]): InternalEvent[] {
+    const updates: InternalEvent[] = [];
+    if (!this.hasUnconfirmedToolNames()) return updates;
+    for (const message of messages) {
+      for (const part of message.parts ?? []) {
+        if (part?.type !== "tool") continue;
+        const callId = part.callID ?? part.callId;
+        const status = (part.state as { status?: unknown } | undefined)?.status;
+        if (
+          typeof callId !== "string" ||
+          !this.seenToolIds.has(callId) ||
+          this.canonicalToolIds.has(callId) ||
+          (status !== "completed" && status !== "error")
+        ) {
+          continue;
+        }
+        const update = this.rememberToolName(callId, part.tool, true);
+        if (update) updates.push(update);
+      }
+    }
+    return updates;
   }
 
   private rememberToolName(

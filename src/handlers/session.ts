@@ -5873,6 +5873,30 @@ export async function runEventTurn(
     }
 
     if (translator.turnDone) {
+      if (translator.turnFailed && !turn.cancelled) {
+        // Best-effort stop in case the failed turn left a residual lock.
+        void stopBackendTurn(server, turn.zcodeSid, turn);
+      }
+      if (
+        (translator.turnFailed || translator.turnResultType === "cancelled") &&
+        !turn.cancelled &&
+        !backend.isDead &&
+        translator.hasUnconfirmedToolNames()
+      ) {
+        // These terminal events bypass the normal history diff. Read only for
+        // names so a failed turn cannot replay output into a retry.
+        try {
+          const history = await fetchMessages(server, turn.zcodeSid, {
+            ...TURN_READ,
+            afterMessageId: differ.historyAnchor,
+          });
+          for (const update of translator.reconcileToolNames(history)) {
+            await dispatchEvent(server, cx, acpSid, update, chunkMsgId);
+          }
+        } catch (e) {
+          warn(`tool name reconciliation failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
       // User requested cancel (via cancel()/preempt). Whatever the backend's
       // terminal resultType (cancelled / success / failed), honour the user's
       // intent and report cancelled.
@@ -5880,8 +5904,6 @@ export async function runEventTurn(
         return cancelledResult();
       }
       if (translator.turnFailed) {
-        // Best-effort stop in case the failed turn left a residual lock.
-        void stopBackendTurn(server, turn.zcodeSid, turn);
         // Throw a TurnFailedError carrying the structured error so the caller
         // (prompt's retry loop) can classify transient vs fatal. The error
         // message is formatted for display when it ultimately reaches the user.
@@ -5923,6 +5945,9 @@ export async function runEventTurn(
         ...TURN_READ,
         afterMessageId: differ.historyAnchor,
       });
+      for (const update of translator.reconcileToolNames(snapshot.messages ?? [])) {
+        await dispatchEvent(server, cx, acpSid, update, chunkMsgId);
+      }
       const completionEvents = differ.diff(snapshot);
       for (const iev of completionEvents) {
         // Per-kind dedup (see deliveredReasoningMessageIds): text and reasoning
@@ -5989,12 +6014,7 @@ export async function runEventTurn(
         // V2: the backend turn ended, so the session is idle between chain
         // members (V1 keeps the whole chain running, ADR-0034).
         if (turn.face === "v2") {
-          noteV2TurnEnd(
-            server,
-            acpSid,
-            v2StopOf(translator),
-            toV2Usage(translator.turnUsage),
-          );
+          noteV2TurnEnd(server, acpSid, v2StopOf(translator), toV2Usage(translator.turnUsage));
           await emitV2State(server, acpSid);
         }
         continue;
