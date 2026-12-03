@@ -105,6 +105,7 @@ import {
   ProjectionDiffer,
 } from "../translators/index.js";
 import { clientConnectionRoot, log, warn, zcodeHomeDir } from "../utils.js";
+import { cancelV2Background, parentOfChild, replayV1Subagents } from "../v2/background.js";
 import type { PendingTurn, TurnStartedInfo, ZcodeAcpServer } from "../server.js";
 import { dispatchEvent } from "./dispatch.js";
 import {
@@ -1964,6 +1965,13 @@ export async function resumeSession(
   // resumed session (mirrors Python _on_session_resume → _emit_initial_usage).
   await emitInitialUsage(server, cx, acpSid, zcodeSid, getOrCreateDiffer(server, zcodeSid));
   scheduleQuotaDockBackstop(server);
+  if (server.clients.advertisesSubagents(cx)) {
+    setImmediate(() => {
+      void replayV1Subagents(server, acpSid, cx).catch((e: unknown) =>
+        warn(`v1 subagent replay failed: ${e instanceof Error ? e.message : String(e)}`),
+      );
+    });
+  }
   return resumedSessionOptions(server, cx, acpSid, zcodeSid, modeSnapshot);
 }
 
@@ -2490,6 +2498,16 @@ export async function loadSession(
     ...(retiredForAuto ? { _meta: { zcode: { sessionClosed: true } } } : {}),
   };
   scheduleQuotaDockBackstop(server);
+  if (server.clients.advertisesSubagents(cx)) {
+    // Replay live subagents AFTER the load response resolves: during
+    // pre-response replay, Zed strips `state` and `capabilities` from
+    // `subagent_update`.
+    setImmediate(() => {
+      void replayV1Subagents(server, acpSid, cx).catch((e: unknown) =>
+        warn(`v1 subagent replay failed: ${e instanceof Error ? e.message : String(e)}`),
+      );
+    });
+  }
   return result as acp.LoadSessionResponse;
 }
 
@@ -3790,6 +3808,21 @@ export async function cancel(
   // ESC is the user at the keyboard — stamp presence for the push quiet
   // window (the "turn ended (cancelled)" settle right after must not ping).
   noteUserActivity(server);
+  if (parentOfChild(params.sessionId)) {
+    // Child session cancel from a V1 client advertising `subagents`: route to
+    // the parent's background-task cancel path instead of looking up a top-level
+    // session id.
+    try {
+      await cancelV2Background(server, { childSessionId: params.sessionId });
+    } catch (e) {
+      warn(
+        `session/cancel (child ${params.sessionId.slice(0, 8)}): ${
+          e instanceof Error ? e.message : String(e)
+        }`,
+      );
+    }
+    return;
+  }
   const zcodeSid = server.resolveSid(params.sessionId);
   if (!zcodeSid) return;
   // userInitiated: the user is stopping the turn, so its end may arm the

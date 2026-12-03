@@ -89,6 +89,10 @@ export class ClientRegistry {
   /** V1 `clientCapabilities.session` per connection root (see `recordSessionCapabilities`). */
   private readonly sessionCaps = new WeakMap<object, acp.ClientSessionCapabilities>();
   private readonly formCaps = new WeakSet<object>();
+  /** V1 `clientCapabilities.subagents` per connection root (Zed PR #67291+). */
+  private readonly subagentCaps = new WeakSet<object>();
+  /** V1 `clientCapabilities.plan` per connection root (Zed PR #67291+). */
+  private readonly planCaps = new WeakSet<object>();
   /** V2 handles by connection root. */
   private readonly v2 = new Map<object, ClientHandle>();
   /** Each V2 handle's current sender — the connect handle's context once seen. */
@@ -260,6 +264,46 @@ export class ClientRegistry {
     const root = clientConnectionRoot(cx);
     if (typeof root !== "object" || root === null) return false;
     return this.sessionCaps.get(root)?.[kind] != null;
+  }
+
+  recordSubagentsCapability(cx: ClientLike, supported: boolean): void {
+    const root = clientConnectionRoot(cx);
+    if (typeof root !== "object" || root === null) return;
+    if (supported) this.subagentCaps.add(root);
+    else this.subagentCaps.delete(root);
+  }
+
+  /**
+   * Did this V1 connection advertise `clientCapabilities.subagents`? V2 handles
+   * answer false — V2 receives subagent updates through `server.v2`.
+   */
+  advertisesSubagents(cx: ClientLike): boolean {
+    if (faceOf(cx) === "v2") return false;
+    const root = clientConnectionRoot(cx);
+    return typeof root === "object" && root !== null && this.subagentCaps.has(root);
+  }
+
+  /** Connected V1 clients that advertised `clientCapabilities.subagents`. */
+  v1SubagentsClients(): ClientLike[] {
+    return this.snapshot().filter((cx) => this.advertisesSubagents(cx));
+  }
+
+  recordPlanCapability(cx: ClientLike, supported: boolean): void {
+    const root = clientConnectionRoot(cx);
+    if (typeof root !== "object" || root === null) return;
+    if (supported) this.planCaps.add(root);
+    else this.planCaps.delete(root);
+  }
+
+  /**
+   * Did this V1 connection advertise `clientCapabilities.plan` (`plan_update` /
+   * `plan_removed`)? V2 handles answer false — `v2/project.ts` projects legacy
+   * `plan` updates onto the V2 wire.
+   */
+  advertisesPlan(cx: ClientLike): boolean {
+    if (faceOf(cx) === "v2") return false;
+    const root = clientConnectionRoot(cx);
+    return typeof root === "object" && root !== null && this.planCaps.has(root);
   }
 
   /**

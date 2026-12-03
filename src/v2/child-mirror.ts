@@ -11,11 +11,14 @@
  * prompts, no asks (the parent owns those).
  */
 
+import type * as acp from "@agentclientprotocol/sdk/unstable";
+
+import { enqueueSessionSend } from "../handlers/io.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { warn } from "../utils.js";
-import { ensureV4Conversation, onV4Frames } from "./queue.js";
 import type { WireUpdate } from "./project.js";
-import { emitV2Child, type BackgroundWorkItem } from "./state.js";
+import { ensureV4Conversation, onV4Frames } from "./queue.js";
+import { type BackgroundWorkItem, emitV2Child } from "./state.js";
 
 /** One display row of the v4 conversation projection (fields this mirror reads). */
 interface Row {
@@ -100,10 +103,91 @@ function snapshotToolUpdate(row: Row): WireUpdate {
   };
 }
 
+/**
+ * Project one V2 child-session update onto the ACP V1 schema for V1 clients
+ * advertising `clientCapabilities.subagents`:
+ * - Whole messages (`user_message` / `agent_message` / `agent_thought`) become
+ *   their V1 `*_chunk` equivalents (empty entity-first headers are dropped).
+ * - First sighting of a `toolCallId` emits `tool_call` (required in V1); later
+ *   updates for the same id emit `tool_call_update`.
+ * - Child `state_update` is V2-only and dropped (V1 receives child state on
+ *   the parent's `subagent_update.state`).
+ */
+export function projectChildUpdateToV1(
+  update: WireUpdate,
+  seenToolCalls: Set<string>,
+): acp.SessionUpdate | null {
+  switch (update.sessionUpdate) {
+    case "user_message":
+    case "agent_message":
+    case "agent_thought": {
+      const blocks = Array.isArray(update.content) ? update.content : [];
+      const text = blocks
+        .flatMap((b) =>
+          b && typeof b === "object" && (b as { type?: unknown }).type === "text"
+            ? [String((b as { text?: unknown }).text ?? "")]
+            : [],
+        )
+        .join("");
+      if (!text) return null;
+      const sessionUpdate =
+        update.sessionUpdate === "user_message"
+          ? "user_message_chunk"
+          : update.sessionUpdate === "agent_message"
+            ? "agent_message_chunk"
+            : "agent_thought_chunk";
+      return {
+        sessionUpdate,
+        ...(typeof update.messageId === "string" ? { messageId: update.messageId } : {}),
+        content: { type: "text", text },
+      };
+    }
+    case "user_message_chunk":
+    case "agent_message_chunk":
+    case "agent_thought_chunk":
+      return update as unknown as acp.SessionUpdate;
+    case "tool_call_update": {
+      const toolCallId = String(update.toolCallId ?? "");
+      if (!toolCallId) return null;
+      if (!seenToolCalls.has(toolCallId)) {
+        seenToolCalls.add(toolCallId);
+        const name = typeof update.name === "string" && update.name ? update.name : undefined;
+        const title =
+          (typeof update.title === "string" && update.title ? update.title : undefined) ??
+          name ??
+          "Tool";
+        return {
+          sessionUpdate: "tool_call",
+          toolCallId,
+          title,
+          ...(name ? { name } : {}),
+          kind: "other",
+          status: (typeof update.status === "string"
+            ? update.status
+            : "pending") as acp.ToolCallStatus,
+          ...(update.rawInput !== undefined ? { rawInput: update.rawInput } : {}),
+          ...(update.rawOutput !== undefined ? { rawOutput: update.rawOutput } : {}),
+          ...(Array.isArray(update.content)
+            ? { content: update.content as acp.ToolCallContent[] }
+            : {}),
+          ...(update._meta ? { _meta: update._meta as Record<string, unknown> } : {}),
+        };
+      }
+      return update as unknown as acp.SessionUpdate;
+    }
+    case "state_update":
+      return null;
+    default:
+      return null;
+  }
+}
+
 export class ChildMirror {
   private readonly rows = new Map<number, RowTrack>();
   /** Row ids in first-seen order — the order a replay re-sends them in. */
   private readonly order: number[] = [];
+  /** Tool calls already announced via V1 `tool_call` on the live V1 stream. */
+  private readonly v1SeenTools = new Set<string>();
   private unsubscribe?: () => void;
   private stopped = false;
   /** The child's phase, mirrored into the parent's `subagent_update.state`. */
@@ -128,10 +212,30 @@ export class ChildMirror {
     this.unsubscribe = undefined;
   }
 
-  /** Send one update addressed to the child session to the parent's V2 holders. */
+  /** Send one update addressed to the child session to V2 holders and V1 subagents clients. */
   private async send(update: WireUpdate): Promise<void> {
     if (this.stopped) return;
     await emitV2Child(this.server, this.parentAcpSid, this.childSessionId, update);
+    const v1Clients = this.server.clients?.v1SubagentsClients?.() ?? [];
+    if (v1Clients.length === 0) return;
+    const v1Update = projectChildUpdateToV1(update, this.v1SeenTools);
+    if (!v1Update) return;
+    const sid = this.childSessionId;
+    await Promise.allSettled(
+      v1Clients.map((client) =>
+        enqueueSessionSend(sid, () =>
+          client
+            .notify("session/update", { sessionId: sid, update: v1Update })
+            .catch((e: unknown) => {
+              warn(
+                `v1 child emit failed (${v1Update.sessionUpdate}): ${
+                  e instanceof Error ? e.message : String(e)
+                }`,
+              );
+            }),
+        ),
+      ),
+    );
   }
 
   private onFrame(frame: unknown): void {
@@ -227,6 +331,17 @@ export class ChildMirror {
     for (const rowId of this.order) {
       const t = this.rows.get(rowId);
       if (t) out.push(this.wholeUpdate(t));
+    }
+    return out;
+  }
+
+  /** V1-projected replay rows for a V1 client advertising `subagents`. */
+  replayRowsV1(): acp.SessionUpdate[] {
+    const seenTools = new Set<string>();
+    const out: acp.SessionUpdate[] = [];
+    for (const row of this.replayRows()) {
+      const projected = projectChildUpdateToV1(row, seenTools);
+      if (projected) out.push(projected);
     }
     return out;
   }

@@ -313,6 +313,18 @@ describe("v2 subagents", () => {
       sessionId: ZSID,
       taskId: "agent_kid",
     });
+
+    // Terminal subagent_update clears capabilities via null (ACP patch semantics).
+    await settle();
+    const terminalSub = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "subagent_update")
+      .at(-1)?.update;
+    expect(terminalSub).toMatchObject({
+      sessionId: CHILD,
+      capabilities: null,
+      state: { state: "idle", stopReason: "cancelled" },
+    });
   });
 
   it("announces a background agent from its spawn event, which names the child session but no task kind", async () => {

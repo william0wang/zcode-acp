@@ -142,9 +142,20 @@ export async function dispatchEvent(
         });
         break;
       case "PlanUpdate":
-        await sendSessionUpdate(cx, sid, {
-          sessionUpdate: "plan",
-          entries: ev.entries,
+        await sendSessionUpdatePerClient(server, cx, sid, (client) => {
+          if (server.clients.advertisesPlan(client)) {
+            if (ev.entries.length === 0) {
+              return { sessionUpdate: "plan_removed", planId: "plan" } as acp.SessionUpdate;
+            }
+            return {
+              sessionUpdate: "plan_update",
+              plan: { type: "items", planId: "plan", entries: ev.entries },
+            } as acp.SessionUpdate;
+          }
+          return {
+            sessionUpdate: "plan",
+            entries: ev.entries,
+          };
         });
         break;
       case "FilesChanged":

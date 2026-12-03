@@ -52,7 +52,7 @@ import {
 import { SessionTitleListener } from "./handlers/session-titles.js";
 import { isSessionGoneError } from "./handlers/session.js";
 import { pushInteractionIfOffline } from "./push/push.js";
-import { ClientRegistry } from "./remote/broadcast.js";
+import { type ClientLike, ClientRegistry } from "./remote/broadcast.js";
 import { envWithLoginShell } from "./remote/login-shell-env.js";
 import { V2StateStore, noteStartupProgress } from "./v2/state.js";
 import { clearV4ConversationState, ingestV4Frame } from "./v2/queue.js";
@@ -1906,6 +1906,38 @@ export class ZcodeAcpServer {
     }
   }
 
+  /**
+   * Per-client variant of {@link notifyByZcodeSid}: `pick` selects the update
+   * per connected client (returning null skips that client).
+   */
+  async notifyByZcodeSidPerClient(
+    zcodeSid: string,
+    pick: (client: ClientLike) => acp.SessionUpdate | null,
+  ): Promise<boolean> {
+    if (this.clients.size === 0) return false;
+    const acpSid = this.resolveAcpSid(zcodeSid);
+    if (!acpSid) return false;
+    try {
+      let sent = false;
+      for (const alias of this.sessionAliases(acpSid)) {
+        await enqueueSessionSend(alias, () =>
+          this.clients.notifyEach("session/update", (_name, client) => {
+            const update = pick(client);
+            if (!update) return null;
+            sent = true;
+            return { sessionId: alias, update };
+          }),
+        );
+      }
+      return sent;
+    } catch (e) {
+      log(
+        `notifyByZcodeSidPerClient: session/update failed: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return false;
+    }
+  }
+
   /** Whether the client declared `_meta.terminal_output` (Zed's Bash UI hook). */
   supportsTerminalOutput(): boolean {
     const meta = this.clientCapabilities._meta ?? {};
@@ -1945,9 +1977,11 @@ export class ZcodeAcpServer {
       url: cur.elicitation?.url || caps.elicitation?.url,
     };
     if (cur._meta || caps._meta) next._meta = { ...cur._meta, ...caps._meta };
-    // The spread copies `session` too; it is per connection only
-    // (`ClientRegistry.recordSessionCapabilities`), a merged copy would be last-wins.
+    // The spread copies per-connection V1 capabilities too; they are tracked
+    // per connection on `ClientRegistry` only, never merged process-wide.
     delete (next as { session?: unknown }).session;
+    delete (next as { subagents?: unknown }).subagents;
+    delete (next as { plan?: unknown }).plan;
     this.clientCapabilities = next;
   }
 
@@ -1971,6 +2005,8 @@ export class ZcodeAcpServer {
         client,
         params.clientCapabilities?.session ?? undefined,
       );
+      this.clients.recordSubagentsCapability(client, params.clientCapabilities?.subagents != null);
+      this.clients.recordPlanCapability(client, params.clientCapabilities?.plan != null);
     }
     if ((this.clientName ?? "").toLowerCase().includes("martty")) {
       this.marttyClientSeen = true;
