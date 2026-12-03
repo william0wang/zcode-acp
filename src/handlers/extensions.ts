@@ -37,6 +37,7 @@ import { autoCompactThreshold } from "../config/settings.js";
 import { ProjectionDiffer } from "../translators/projection-differ.js";
 import { log, warn } from "../utils.js";
 import type { ZcodeAcpServer } from "../server.js";
+import { nudgeV4QueueDrain } from "../v2/queue.js";
 import { beginCompaction, failCompaction } from "./compaction.js";
 import { emitSessionTurnState } from "./io.js";
 import {
@@ -266,6 +267,12 @@ async function compactWithTurnState(
   zcodeSid: string,
   threshold: number | undefined,
 ): Promise<Result> {
+  // Detached auto-compact raises autoCompactInFlight before calling compact()
+  // and owns its own post-compaction queue nudge once its verdict text lands.
+  // A manual /compact owns the flag itself and nudges the v4 queue here (the
+  // legacy session/compact RPC calls afterStateMutation upstream, which does
+  // not re-evaluate v4 auto-drain on its own).
+  const ownedFlag = !server.autoCompactInFlight.has(zcodeSid);
   server.autoCompactInFlight.add(zcodeSid);
   try {
     await emitSessionTurnState(server, acpSid, true);
@@ -285,6 +292,9 @@ async function compactWithTurnState(
     );
     if (!promptTurnRegistered) {
       await emitSessionTurnState(server, acpSid, false);
+      if (ownedFlag && server.v2?.held(server, acpSid)) {
+        void nudgeV4QueueDrain(server, zcodeSid);
+      }
     }
   }
 }

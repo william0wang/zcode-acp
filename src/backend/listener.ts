@@ -159,6 +159,18 @@ export class EventStreamListener {
   }
 
   /**
+   * Extract the first queued `turn.started` together with every event queued
+   * after it (used when a finishing prompt loop hands an already-started
+   * chained backend turn to `runOrphanTurn` before unregistering).
+   */
+  takeQueuedTurnStarted(): { started: ZcodeEvent; rest: ZcodeEvent[] } | null {
+    const idx = this.queue.findIndex((ev) => ev.type === "turn.started");
+    if (idx < 0) return null;
+    const [started, ...rest] = this.queue.splice(idx);
+    return { started, rest };
+  }
+
+  /**
    * Replay the event log from `seq` on (inclusive) into this listener's
    * queue — for a turn that began BEFORE this listener subscribed, whose
    * `turn.started` was delivered only to listeners registered at the time.

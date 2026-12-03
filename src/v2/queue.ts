@@ -309,6 +309,7 @@ export async function nudgeV4QueueDrain(server: ZcodeAcpServer, zcodeSid: string
       (t) => t.zcodeSid === zcodeSid && !(t.face === "v2" && t.holding),
     ) ||
     server.foreignActiveTurns.has(zcodeSid) ||
+    server.autoCompactInFlight?.has(zcodeSid) ||
     isV4ForegroundActive(zcodeSid)
   ) {
     return;

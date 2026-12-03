@@ -35,6 +35,39 @@ import { offerPromptSuggestions } from "./tools.js";
 import { getOrCreateDiffer, runEventTurn } from "../handlers/session.js";
 
 /**
+ * Whether a `turn.started` belongs to a compaction / model-only maintenance
+ * turn that must neither be adopted as a user reply nor tracked in
+ * `foreignActiveTurns` (which would let ESC kill compaction).
+ *
+ * Upstream's compact internal turn always carries `inputVisibility: "model-only"`
+ * and NEVER carries a user `messageId` (compact.ts:64-75), whereas every real
+ * user turn — including a promoted v4 queue item — carries `messageId`
+ * (turn.ts:540). Distinguishing by shape ensures a queued user turn that lands
+ * while `autoCompactInFlight` is transiently set (e.g. during the pre-compact
+ * `session/read` check or post-lock settle) is NEVER silently dropped.
+ */
+export function isCompactionTurnStarted(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+  event: ZcodeEvent,
+): boolean {
+  if (!server.autoCompactInFlight?.has(zcodeSid)) return false;
+  const payload = (event.payload ?? {}) as {
+    input?: string;
+    inputSource?: string;
+    inputVisibility?: string;
+    messageId?: string;
+  };
+  if (payload.inputSource === "background_task") return false;
+  if (payload.inputVisibility === "model-only") return true;
+  if (typeof payload.input === "string" && /^\/compact(?:\s|$)/.test(payload.input.trim())) {
+    return true;
+  }
+  if (typeof payload.messageId === "string" && payload.messageId.length > 0) return false;
+  return true;
+}
+
+/**
  * Whether a backend-owned `turn.started` should run through the full turn
  * path: everything the hold filter of `runEventTurn` adopts, except control
  * turns and the manual /compact's internal turn (their text is not a reply).
@@ -44,11 +77,9 @@ export function isAdoptableTurnStarted(
   zcodeSid: string,
   event: ZcodeEvent,
 ): boolean {
-  const payload = (event.payload ?? {}) as { executionKind?: string; inputSource?: string };
+  const payload = (event.payload ?? {}) as { executionKind?: string };
   if (payload.executionKind === "controlOnly") return false;
-  if (payload.inputSource !== "background_task" && server.autoCompactInFlight.has(zcodeSid)) {
-    return false;
-  }
+  if (isCompactionTurnStarted(server, zcodeSid, event)) return false;
   return true;
 }
 
@@ -63,6 +94,7 @@ export async function runOrphanTurn(
   acpSid: string,
   zcodeSid: string,
   started: ZcodeEvent,
+  buffered: ZcodeEvent[] = [],
 ): Promise<void> {
   const requestId = `orphan-${randomUUID()}`;
   const turn: PendingTurn = {
@@ -102,6 +134,7 @@ export async function runOrphanTurn(
     listener = new EventStreamListener(backend, zcodeSid);
     listener.subscribed = true;
     listener.handleEvent(started);
+    for (const ev of buffered) listener.handleEvent(ev);
     backend.registerEventListener(zcodeSid, listener);
   }
   const differ = getOrCreateDiffer(server, zcodeSid);
@@ -238,11 +271,15 @@ export async function runOrphanTurn(
       });
     }
     if (!stillBusy && stopReason !== "error") {
-      void nudgeV4QueueDrain(server, zcodeSid);
-      // An idle-only offer behind the armed compaction's in-flight flag, as in
-      // runOneTurn's finally.
+      // Wait for any armed detached compaction (including a below-threshold
+      // check) before nudging the v4 queue or offering idle suggestions: an
+      // unchained nudge races autoCompactInFlight and promotes the queued turn
+      // while compaction is still active.
       void (compaction ?? Promise.resolve())
-        .then(() => offerPromptSuggestions(server, acpSid))
+        .then(async () => {
+          await nudgeV4QueueDrain(server, zcodeSid);
+          await offerPromptSuggestions(server, acpSid);
+        })
         .catch(() => undefined);
     }
   }
