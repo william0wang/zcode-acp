@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.103.1](https://github.com/william0wang/zcode-acp/compare/v0.103.0...v0.103.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* defer v4 queue drain until compaction settles and never drop queued turns ([#476](https://github.com/william0wang/zcode-acp/issues/476)) ([84c6bf0](https://github.com/william0wang/zcode-acp/commit/84c6bf0219c0fac4104eb456c6339e3ff6fe0a81))
+
 ## [0.103.0](https://github.com/william0wang/zcode-acp/compare/v0.102.0...v0.103.0) (2026-12-03)
 
 
