@@ -146,6 +146,7 @@ import {
   type V2Usage,
 } from "../v2/state.js";
 import { submitV4Prompt, type V4PromptSend } from "../v2/commands.js";
+import { isAdoptableTurnStarted, runOrphanTurn } from "../v2/orphan.js";
 import { nudgeV4QueueDrain } from "../v2/queue.js";
 import { offerPromptSuggestions } from "../v2/tools.js";
 
@@ -3299,6 +3300,30 @@ export async function runOneTurn(
   } finally {
     backend.unregisterEventListener(zcodeSid, listener);
     server.pendingTurns.delete(requestId);
+    // V2: if upstream already auto-drained a queued turn while runEventTurn was
+    // finishing its completion diff (before `turn.primaryDone` flipped),
+    // BackgroundTaskListener skipped adoption because this loop still owned the
+    // session. Hand that buffered `turn.started` (and any trailing events) to
+    // runOrphanTurn synchronously so it registers in pendingTurns BEFORE the
+    // `stillBusy` check below — no false idle, no racing compaction, no dropped
+    // turn.
+    if (
+      turn.face === "v2" &&
+      !turn.cancelled &&
+      !backend.isDead &&
+      server.v2?.held(server, acpSid) &&
+      ![...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid)
+    ) {
+      const chained = listener.takeQueuedTurnStarted?.();
+      if (chained && isAdoptableTurnStarted(server, zcodeSid, chained.started)) {
+        void runOrphanTurn(server, acpSid, zcodeSid, chained.started, chained.rest).catch(
+          (e: unknown) =>
+            warn(
+              `  [v2] chained turn hand-off failed: ${e instanceof Error ? e.message : String(e)}`,
+            ),
+        );
+      }
+    }
     // Turn end = session activity — refresh the discovery summary and mark the
     // session discoverable regardless of outcome (end_turn, cancelled, retries
     // exhausted). EXCEPT when a remote close retired the conversation while
@@ -3360,7 +3385,7 @@ export async function runOneTurn(
     // already on its way — a compaction armed now would meet it at the send
     // gate and bounce it. Its own end arms the next one.
     let compaction: Promise<void> | undefined;
-    if (autoCompactDue && !(userCancelArmed && stillBusy)) {
+    if (autoCompactDue && !stillBusy) {
       try {
         const { runAutoCompactDetached } = await import("../config/auto-compact.js");
         compaction = runAutoCompactDetached(server, cx, acpSid, zcodeSid);
@@ -3370,15 +3395,16 @@ export async function runOneTurn(
       }
     }
     // V2: upstream re-evaluates queue auto-drain only after a v4-started turn;
-    // this turn was not one when it came through the legacy send.
-    if (turn.face === "v2") {
-      void nudgeV4QueueDrain(server, zcodeSid);
-      // The suggestions are an idle-only offer, and the armed compaction's
-      // in-flight flag reads as `running` until its check settles (a
-      // below-threshold one included): offered straight after the arming, the
-      // offer was dropped after every end_turn.
+    // this turn was not one when it came through the legacy send. Wait for any
+    // armed detached compaction (including a below-threshold check) before
+    // nudging the queue or offering idle suggestions: otherwise the nudge races
+    // `autoCompactInFlight` and promotes the queued prompt during compaction.
+    if (turn.face === "v2" && !stillBusy) {
       void (compaction ?? Promise.resolve())
-        .then(() => offerPromptSuggestions(server, acpSid))
+        .then(async () => {
+          await nudgeV4QueueDrain(server, zcodeSid);
+          await offerPromptSuggestions(server, acpSid);
+        })
         .catch(() => undefined);
     }
   }

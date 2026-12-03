@@ -55,7 +55,7 @@ import { armWorkflowRunPoller, stopWorkflowRunPoller } from "../workflow/poller.
 import { pushSettled, pushSourceLabel } from "../push/push.js";
 import { echoSteeredInputs, emitSessionTurnState } from "./io.js";
 import { dispatchEvent } from "./dispatch.js";
-import { isAdoptableTurnStarted, runOrphanTurn } from "../v2/orphan.js";
+import { isAdoptableTurnStarted, isCompactionTurnStarted, runOrphanTurn } from "../v2/orphan.js";
 import {
   flushV2OutputFile,
   noteV2OutputFile,
@@ -652,10 +652,7 @@ export class BackgroundTaskListener implements EventListener {
         // internal turn: compaction already owns busy state via
         // `autoCompactInFlight`, and recording it in `foreignActiveTurns` would
         // bypass the cancel guard and let ESC kill compaction.
-        if (
-          inputSource !== "background_task" &&
-          this.server.autoCompactInFlight?.has(this.zcodeSid)
-        ) {
+        if (isCompactionTurnStarted(this.server, this.zcodeSid, event)) {
           return;
         }
         this.trackForeignTurn(turnId, true);

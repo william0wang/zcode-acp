@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerRequest, ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent, ZcodeMessage } from "../src/backend/types.js";
 import { dispatchEvent } from "../src/handlers/dispatch.js";
+import { compact } from "../src/handlers/extensions.js";
 import {
   handleAskUserQuestion,
   resendPendingInteractions,
@@ -1039,6 +1040,265 @@ describe("v2 backend-owned turns", () => {
       state: "idle",
       stopReason: "error",
     });
+  });
+
+  it("defers the v4 queue drain nudge until detached auto-compact settles (no race with autoCompactInFlight)", async () => {
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", "100000");
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    const fake = fakeBackend({
+      v4: (type) => ({ result: { status: "accepted", type } }),
+    });
+    const server = setup(fake.backend);
+    const origReq = fake.backend.request.bind(fake.backend);
+    fake.backend.request = (async (id, method, params, timeoutMs) => {
+      if (method === "session/read" && server.autoCompactInFlight.has(ZSID)) {
+        // Hold auto-compact's own threshold check so autoCompactInFlight stays
+        // raised across the turn's finally block (reproduces the below-threshold
+        // race where nudgeV4QueueDrain fired before session/read returned).
+        await readGate;
+        return {
+          result: {
+            projection: { status: "idle", contextUsed: 50_000, contextWindow: 1_000_000 },
+            settings: {},
+          },
+        };
+      }
+      return origReq(id, method, params, timeoutMs);
+    }) as typeof fake.backend.request;
+
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+
+    // Turn 1 starts idle (legacy session/send); while it runs, the user queues
+    // a follow-up item in upstream's v4 queue, then Turn 1 completes.
+    const promptDone = client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    await vi.waitFor(() => expect(fake.calls).toContain("session/send"));
+    fake.push([fake.ev("turn.started", "T1", { messageId: "m_u1", input: "first" })]);
+    await promptDone;
+    ingestV4Frame({
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: {
+          kind: "snapshot",
+          revision: 12,
+          snapshot: {
+            logEpoch: "ep1",
+            queue: { items: [{ queueItemId: "q1", text: "queued follow-up" }], autoDrain: true },
+          },
+        },
+      },
+    });
+    fake.push([
+      fake.ev("model.streaming", "T1", {
+        kind: "text_delta",
+        delta: "done",
+        assistantMessageId: "m_a1",
+      }),
+      fake.ev("turn.completed", "T1", { resultType: "success" }),
+    ]);
+    await vi.waitFor(() => expect(server.autoCompactInFlight.has(ZSID)).toBe(true));
+
+    // While autoCompactInFlight is active, the drain nudge MUST NOT fire.
+    await new Promise((r) => setTimeout(r, 40));
+    expect(fake.v4Commands.some((c) => c.type === "setAutoDrain")).toBe(false);
+
+    // Once the below-threshold check settles, autoCompactInFlight clears and
+    // the drain nudge fires cleanly.
+    releaseRead();
+    await vi.waitFor(() => expect(server.autoCompactInFlight.has(ZSID)).toBe(false));
+    await vi.waitFor(() =>
+      expect(fake.v4Commands.some((c) => c.type === "setAutoDrain")).toBe(true),
+    );
+  });
+
+  it("adopts a real queued user turn (with messageId) even while autoCompactInFlight is set, but still skips compact's internal turn", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+    server.autoCompactInFlight.add(ZSID);
+
+    // Compaction's own internal turn (model-only, no messageId) is ignored.
+    fake.push([
+      fake.ev("turn.started", "C1", {
+        input: "/compact",
+        inputVisibility: "model-only",
+      }),
+    ]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false);
+    expect(server.foreignActiveTurns.has(ZSID)).toBe(false);
+
+    // Background-task notification turns also carry inputVisibility="model-only"
+    // upstream and MUST still be adopted even while autoCompactInFlight is set.
+    fake.push([
+      fake.ev("turn.started", "BG1", {
+        inputSource: "background_task",
+        inputVisibility: "model-only",
+      }),
+      fake.ev("model.streaming", "BG1", {
+        kind: "text_delta",
+        delta: "bg done",
+        assistantMessageId: "m_bg_a1",
+      }),
+      fake.ev("turn.completed", "BG1", { resultType: "success" }),
+    ]);
+    await vi.waitFor(() =>
+      expect(
+        client
+          .sessionUpdates(SESSION)
+          .some(
+            (p) =>
+              p.update.sessionUpdate === "agent_message_chunk" &&
+              (p.update.content as { text?: string } | undefined)?.text === "bg done",
+          ),
+      ).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+
+    // A real user turn promoted upstream while autoCompactInFlight is still
+    // raised carries `messageId` and MUST be adopted and streamed to V2 clients.
+    fake.push([
+      fake.ev("turn.started", "Q1", {
+        messageId: "m_queued_1",
+        input: "queued prompt",
+      }),
+      fake.ev("model.streaming", "Q1", {
+        kind: "text_delta",
+        delta: "queued reply",
+        assistantMessageId: "m_queued_a1",
+      }),
+      fake.ev("turn.completed", "Q1", { resultType: "success" }),
+    ]);
+
+    await vi.waitFor(() =>
+      expect(
+        client
+          .sessionUpdates(SESSION)
+          .some(
+            (p) => p.update.sessionUpdate === "user_message" && p.update.messageId === "m_queued_1",
+          ),
+      ).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect(
+        client
+          .sessionUpdates(SESSION)
+          .some(
+            (p) =>
+              p.update.sessionUpdate === "agent_message_chunk" &&
+              (p.update.content as { text?: string } | undefined)?.text === "queued reply",
+          ),
+      ).toBe(true),
+    );
+    server.autoCompactInFlight.delete(ZSID);
+  });
+
+  it("nudges the v4 queue after a manual /compact settles", async () => {
+    const fake = fakeBackend({
+      v4: (type) => ({ result: { status: "accepted", type } }),
+    });
+    const server = setup(fake.backend);
+    await attachedClient(server);
+    ingestV4Frame({
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: {
+          kind: "snapshot",
+          revision: 15,
+          snapshot: {
+            logEpoch: "ep1",
+            queue: { items: [{ queueItemId: "q_after_compact", text: "next" }], autoDrain: true },
+          },
+        },
+      },
+    });
+
+    await compact(server, { sessionId: SESSION }, server.clients.broadcast());
+
+    await vi.waitFor(() =>
+      expect(fake.v4Commands.some((c) => c.type === "setAutoDrain")).toBe(true),
+    );
+  });
+
+  it("hands off a chained turn.started that arrived during runOneTurn's completion diff instead of dropping it", async () => {
+    let releaseDiffRead!: () => void;
+    const diffGate = new Promise<void>((resolve) => {
+      releaseDiffRead = resolve;
+    });
+    let diffBlocked = false;
+    const fake = fakeBackend();
+    const origReq = fake.backend.request.bind(fake.backend);
+    fake.backend.request = (async (id, method, params, timeoutMs) => {
+      if (method === "session/messages" && diffBlocked) {
+        diffBlocked = false;
+        await diffGate;
+      }
+      return origReq(id, method, params, timeoutMs);
+    }) as typeof fake.backend.request;
+
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+
+    const promptDone = client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    await vi.waitFor(() => expect(fake.calls).toContain("session/send"));
+    diffBlocked = true;
+    fake.push([
+      fake.ev("turn.started", "T1", { messageId: "m_u1", input: "first" }),
+      fake.ev("model.streaming", "T1", {
+        kind: "text_delta",
+        delta: "first reply",
+        assistantMessageId: "m_a1",
+      }),
+      fake.ev("turn.completed", "T1", { resultType: "success" }),
+    ]);
+    await promptDone;
+    // Wait until runEventTurn is paused inside the completion-diff session/messages
+    // read (turn.primaryDone is still false, so BackgroundTaskListener's adoptForV2
+    // sees the turn as owned and skips it).
+    await vi.waitFor(() => expect(diffBlocked).toBe(false));
+
+    fake.push([
+      fake.ev("turn.started", "T2", { messageId: "m_u2", input: "second queued" }),
+      fake.ev("model.streaming", "T2", {
+        kind: "text_delta",
+        delta: "second reply",
+        assistantMessageId: "m_a2",
+      }),
+      fake.ev("turn.completed", "T2", { resultType: "success" }),
+    ]);
+    releaseDiffRead();
+
+    await vi.waitFor(() =>
+      expect(
+        client
+          .sessionUpdates(SESSION)
+          .some((p) => p.update.sessionUpdate === "user_message" && p.update.messageId === "m_u2"),
+      ).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect(
+        client
+          .sessionUpdates(SESSION)
+          .some(
+            (p) =>
+              p.update.sessionUpdate === "agent_message_chunk" &&
+              (p.update.content as { text?: string } | undefined)?.text === "second reply",
+          ),
+      ).toBe(true),
+    );
   });
 });
 
