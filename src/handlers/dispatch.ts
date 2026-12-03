@@ -27,6 +27,7 @@ import {
   extractExitCode,
   parseSubagentMetadata,
   TOOL_KIND_MAP,
+  validToolName,
 } from "../translators/tool-helpers.js";
 import { messages } from "../i18n.js";
 import type { InternalEvent } from "../translators/types.js";
@@ -112,6 +113,13 @@ export async function dispatchEvent(
         break;
       case "ToolCallUpdate":
         await dispatchToolCallUpdate(server, cx, sid, ev);
+        break;
+      case "ToolCallName":
+        await sendSessionUpdate(cx, sid, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: ev.callId,
+          name: ev.name,
+        });
         break;
       case "UsageDelta":
         await dispatchUsageDelta(server, cx, sid, ev);
@@ -220,12 +228,14 @@ function dispatchToolCallNew(
   acpSid: string,
   ev: Extract<InternalEvent, { kind: "ToolCallNew" }>,
 ): Promise<void> {
+  const toolName = validToolName(ev.tool);
   const termSupported =
-    server.supportsTerminalOutput() && (ev.tool === "Bash" || ev.tool === "bash");
-  const meta: Record<string, unknown> = { claudeCode: { toolName: ev.tool } };
+    server.supportsTerminalOutput() && (toolName === "Bash" || toolName === "bash");
+  const meta: Record<string, unknown> = {};
+  if (toolName) meta["claudeCode"] = { toolName };
   if (termSupported) meta["terminal_info"] = { terminal_id: ev.callId };
   // Mark sub-agent dispatch cards so editors can badge them from creation.
-  if (ev.tool === "Agent" || ev.tool === "Task") meta["subagent"] = true;
+  if (toolName === "Agent" || toolName === "Task") meta["subagent"] = true;
   // Workflow-run visibility feed: the background-task listener suppresses a
   // workflow run's [background] card only when the CreateWorkflow card for
   // this callId actually reached clients.
@@ -234,11 +244,12 @@ function dispatchToolCallNew(
   const update: acp.SessionUpdate = {
     sessionUpdate: "tool_call",
     toolCallId: ev.callId,
+    ...(toolName ? { name: toolName } : {}),
     title: ev.title,
-    kind: (TOOL_KIND_MAP[ev.tool] ?? "other") as acp.ToolKind,
+    kind: ((toolName ? TOOL_KIND_MAP[toolName] : undefined) ?? "other") as acp.ToolKind,
     status: ev.status,
     rawInput: ev.input,
-    _meta: meta,
+    ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
   };
   if (termSupported) {
     update.content = [{ type: "terminal", terminalId: ev.callId }];
@@ -257,7 +268,7 @@ function dispatchToolCallUpdate(
   acpSid: string,
   ev: Extract<InternalEvent, { kind: "ToolCallUpdate" }>,
 ): Promise<void> {
-  const toolName = ev.tool ?? "";
+  const toolName = validToolName(ev.tool) ?? "";
   const termSupported =
     server.supportsTerminalOutput() && (toolName === "Bash" || toolName === "bash");
 

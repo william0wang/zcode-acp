@@ -31,6 +31,7 @@ import {
   summarizeToolInput,
   TOOL_KIND_MAP,
   TOOL_STATUS_MAP,
+  validToolName,
 } from "./tool-helpers.js";
 import type { InternalEvent } from "./types.js";
 import { makePlanEntry } from "./types.js";
@@ -237,7 +238,8 @@ export class ProjectionDiffer {
     const events: InternalEvent[] = [];
     const callId = String(p["callID"] ?? p["callId"] ?? "");
     if (!callId) return events;
-    const toolName = String(p["tool"] ?? "other");
+    const toolName = validToolName(p["tool"]);
+    const displayTool = toolName ?? "other";
     const state = (p["state"] as Record<string, unknown>) ?? {};
     const status = String(state["status"] ?? "pending");
 
@@ -245,14 +247,14 @@ export class ProjectionDiffer {
       this.seenToolIds.add(callId);
       this.lastToolStatus.set(callId, status);
       const input = state["input"];
-      const summary = summarizeToolInput(toolName, input);
+      const summary = summarizeToolInput(displayTool, input);
       const newEv: InternalEvent = {
         kind: "ToolCallNew",
         callId,
-        tool: toolName,
-        acpKind: (TOOL_KIND_MAP[toolName] ?? "other") as ToolKind,
+        ...(toolName ? { tool: toolName } : {}),
+        acpKind: ((toolName ? TOOL_KIND_MAP[toolName] : undefined) ?? "other") as ToolKind,
         status: (TOOL_STATUS_MAP[status] ?? "other") as ToolCallStatus,
-        title: summary ? `${toolName}: ${summary}` : toolName,
+        title: summary ? `${displayTool}: ${summary}` : displayTool,
       };
       if (input !== undefined) (newEv as { input?: unknown }).input = input;
       const display = (state["metadata"] as Record<string, unknown> | undefined)?.["display"];
@@ -263,11 +265,11 @@ export class ProjectionDiffer {
         if (diff.length > 0) {
           (newEv as { diffContent?: typeof diff }).diffContent = diff;
         } else {
-          const rc = buildResultContent(toolName, outPayload, status === "error");
+          const rc = buildResultContent(displayTool, outPayload, status === "error");
           if (rc.length > 0) (newEv as { content?: typeof rc }).content = rc;
         }
       }
-      const locs = extractLocations(toolName, input, display);
+      const locs = extractLocations(displayTool, input, display);
       if (locs.length > 0) (newEv as { locations?: typeof locs }).locations = locs;
       events.push(newEv);
     } else if (status !== this.lastToolStatus.get(callId)) {
@@ -280,7 +282,7 @@ export class ProjectionDiffer {
       const update: InternalEvent = {
         kind: "ToolCallUpdate",
         callId,
-        tool: toolName,
+        ...(toolName ? { tool: toolName } : {}),
         status: (TOOL_STATUS_MAP[status] ?? "other") as ToolCallStatus,
       };
       if (status === "completed" || status === "error") {
@@ -290,10 +292,10 @@ export class ProjectionDiffer {
         if (diff.length > 0) {
           (update as { diffContent?: typeof diff }).diffContent = diff;
         } else {
-          const rc = buildResultContent(toolName, outPayload, status === "error");
+          const rc = buildResultContent(displayTool, outPayload, status === "error");
           if (rc.length > 0) (update as { content?: typeof rc }).content = rc;
         }
-        const locs = extractLocations(toolName, state["input"], display);
+        const locs = extractLocations(displayTool, state["input"], display);
         if (locs.length > 0) (update as { locations?: typeof locs }).locations = locs;
       }
       events.push(update);

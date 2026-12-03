@@ -4,8 +4,15 @@
  * AskUserQuestion split (single + multi-select), response parsing.
  */
 
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { ServerRequest, ZcodeBackend } from "../src/backend/client.js";
+import {
+  askSessionPick,
+  handleAskUserQuestion,
+  handleServerRequests,
+} from "../src/handlers/server-requests.js";
 import {
   acpPermissionResponseToExitPlanMode,
   acpPermissionResponseToZcode,
@@ -17,6 +24,8 @@ import {
   splitAskUserQuestions,
   zcodePermissionToAcp,
 } from "../src/interaction/adapter.js";
+import { ZcodeAcpServer } from "../src/server.js";
+import { connect, connectV2, faces } from "./v2-helpers.js";
 
 // Asserts English popup option names; pin the language regardless of host env.
 beforeEach(() => {
@@ -293,3 +302,328 @@ describe("elicitation form: AskUserQuestion", () => {
 // ExitPlanMode has two client paths, both covered above: form-capable clients
 // get the elicitation form (plan markdown in the field description); everyone
 // else gets session/request_permission with the plan in toolCall.content.
+
+describe("ToolCall.name across interaction builders and server-requests", () => {
+  function makeHarness(opts: { elicitationForm: boolean; reply: unknown; signal?: AbortSignal }) {
+    const server = new ZcodeAcpServer();
+    const updates: Array<Record<string, unknown>> = [];
+    const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const cx = {
+      connectionContext: {},
+      signal: opts.signal,
+      notify: async (method: string, params: { update: Record<string, unknown> }) => {
+        if (method === "session/update") updates.push(params.update);
+      },
+      request: async (method: string, params: Record<string, unknown>) => {
+        requests.push({ method, params });
+        return opts.reply;
+      },
+    } as unknown as acp.AgentContext;
+    server.clients.add(cx);
+    server.clients.attach(cx, "acp_1");
+    server.clients.recordFormCapability(cx, opts.elicitationForm);
+    return { server, cx, updates, requests };
+  }
+
+  function singleRequestBackend(req: ServerRequest): ZcodeBackend {
+    let served = false;
+    return {
+      pollServerRequests: () => {
+        if (served) return [];
+        served = true;
+        return [req];
+      },
+      requeueServerRequests: () => {},
+      sendReply: () => {},
+    } as unknown as ZcodeBackend;
+  }
+
+  it.each([
+    { toolName: "Bash", named: true },
+    { toolName: " \t ", named: false },
+  ])(
+    "names the permission card and request_permission.toolCall ($toolName)",
+    async ({ toolName, named }) => {
+      const { server, cx, updates, requests } = makeHarness({
+        elicitationForm: false,
+        reply: { outcome: { outcome: "selected", optionId: "allow_once" } },
+      });
+      const backend = singleRequestBackend({
+        id: 10,
+        method: "interaction/requestPermission",
+        params: {
+          requestId: "req_p1",
+          toolCallId: "tc_p1",
+          toolName,
+          input: { command: "ls" },
+          options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }],
+        },
+      });
+      // The canonical name must be recorded before the card goes out, or a
+      // queued `scheduled` alias could still rename it.
+      const noteCanonical = vi.fn(() => expect(updates).toEqual([]));
+      await handleServerRequests(server, backend, cx, "acp_1", undefined, noteCanonical);
+      const card = updates[0]!;
+      const toolCall = requests[0]?.params.toolCall as Record<string, unknown>;
+      expect(card).toMatchObject({ sessionUpdate: "tool_call", toolCallId: "tc_p1" });
+      expect(requests[0]?.method).toBe("session/request_permission");
+      if (named) {
+        expect(noteCanonical.mock.calls).toEqual([["tc_p1", "Bash"]]);
+        expect(card).toMatchObject({ name: "Bash", _meta: { claudeCode: { toolName: "Bash" } } });
+        expect(toolCall.name).toBe("Bash");
+      } else {
+        expect(noteCanonical).not.toHaveBeenCalled();
+        expect("name" in card).toBe(false);
+        expect("_meta" in card).toBe(false);
+        expect("name" in toolCall).toBe(false);
+      }
+    },
+  );
+
+  it("auto-allowed permissions emit no card and leave naming to started", async () => {
+    const { server, cx, updates, requests } = makeHarness({
+      elicitationForm: false,
+      reply: { outcome: { outcome: "selected", optionId: "allow_once" } },
+    });
+    const noteCanonical = vi.fn();
+    server.sessionMap.set("acp_1", "zs_1");
+    server.sessionAutoAllows.set("zs_1", new Set(["ToolSearch"]));
+    const autoBackend = singleRequestBackend({
+      id: 23,
+      method: "interaction/requestPermission",
+      params: {
+        requestId: "req_auto",
+        toolCallId: "tc_auto",
+        toolName: "ToolSearch",
+        input: { query: "grep" },
+        options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }],
+      },
+    });
+    const sendReply = vi.spyOn(autoBackend, "sendReply");
+    await handleServerRequests(server, autoBackend, cx, "acp_1", undefined, noteCanonical);
+    expect(sendReply).toHaveBeenCalledWith(23, expect.objectContaining({ decision: "allow" }));
+    expect(updates).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(noteCanonical).not.toHaveBeenCalled();
+  });
+
+  it("emits ExitPlanMode on prerequisite tool_call and request_permission.toolCall", async () => {
+    const { server, cx, updates, requests } = makeHarness({
+      elicitationForm: false,
+      reply: { outcome: { outcome: "selected", optionId: "approve" } },
+    });
+    const backend = singleRequestBackend({
+      id: 12,
+      method: "interaction/requestUserInput",
+      params: {
+        requestId: "req_epm",
+        toolCallId: "tc_epm",
+        schema: { interaction: "plan_approval" },
+        input: { plan: "# Steps" },
+      },
+    });
+    const noteCanonical = vi.fn();
+    await handleServerRequests(server, backend, cx, "acp_1", undefined, noteCanonical);
+    expect(noteCanonical).not.toHaveBeenCalled();
+    expect(updates[0]).toMatchObject({
+      sessionUpdate: "tool_call",
+      toolCallId: "tc_epm",
+      name: "ExitPlanMode",
+    });
+    expect(requests[0]?.method).toBe("session/request_permission");
+    expect((requests[0]?.params.toolCall as Record<string, unknown>).name).toBe("ExitPlanMode");
+  });
+
+  it("emits AskUserQuestion on prerequisite tool_call for both form and popup paths", async () => {
+    const askParams = {
+      requestId: "req_ask",
+      sessionId: "zs_1",
+      toolCallId: "tc_ask",
+      questions: [{ question: "Pick?", options: [{ label: "Yes" }, { label: "No" }] }],
+    };
+
+    const form = makeHarness({
+      elicitationForm: true,
+      reply: { action: "accept", content: { q_0: "Yes" } },
+    });
+    await handleAskUserQuestion(form.server, form.cx, "acp_1", askParams);
+    expect(form.updates[0]).toMatchObject({
+      sessionUpdate: "tool_call",
+      toolCallId: "tc_ask",
+      name: "AskUserQuestion",
+    });
+
+    const popup = makeHarness({
+      elicitationForm: false,
+      reply: { outcome: { outcome: "selected", optionId: "Yes" } },
+    });
+    await handleAskUserQuestion(popup.server, popup.cx, "acp_1", askParams);
+    expect(popup.updates[0]).toMatchObject({
+      sessionUpdate: "tool_call",
+      toolCallId: "tc_ask_0",
+      name: "AskUserQuestion",
+    });
+    expect(popup.requests[0]?.method).toBe("session/request_permission");
+    expect((popup.requests[0]?.params.toolCall as Record<string, unknown>).name).toBe(
+      "AskUserQuestion",
+    );
+  });
+
+  it("gives each multi-select popup card the id and name its permission request carries", async () => {
+    const { server, cx, updates, requests } = makeHarness({
+      elicitationForm: false,
+      reply: { outcome: { outcome: "selected", optionId: "auth:yes" } },
+    });
+    await handleAskUserQuestion(server, cx, "acp_1", {
+      requestId: "req_multi",
+      sessionId: "zs_1",
+      toolCallId: "tc_multi",
+      questions: [
+        { question: "Which?", multiSelect: true, options: [{ label: "auth" }, { label: "log" }] },
+      ],
+    });
+    const cards = updates.filter((u) => u.sessionUpdate === "tool_call");
+    expect(cards.map((u) => [u.toolCallId, u.name])).toEqual([
+      ["tc_multi_0_0", "AskUserQuestion"],
+      ["tc_multi_0_1", "AskUserQuestion"],
+    ]);
+    expect(
+      requests.map((r) => {
+        const toolCall = r.params.toolCall as Record<string, unknown>;
+        return [toolCall.toolCallId, toolCall.name];
+      }),
+    ).toEqual(cards.map((u) => [u.toolCallId, u.name]));
+  });
+
+  const mcpInput = {
+    requestId: "mcp-elicit-1",
+    sessionId: "zs_1",
+    toolCallId: "tc_mcp",
+    toolName: "McpElicitation",
+    schema: { interaction: "mcp_elicitation" },
+    questions: [{ question: "Confirm?", options: [{ label: "Yes" }, { label: "No" }] }],
+  };
+
+  it.each([false, true])(
+    "routes MCP input without referencing an unannounced card (elicitation form: %s)",
+    async (elicitationForm) => {
+      const { server, cx, updates, requests } = makeHarness({
+        elicitationForm,
+        reply: elicitationForm
+          ? { action: "accept", content: { q_0: "Yes" } }
+          : { outcome: { outcome: "selected", optionId: "Yes" } },
+      });
+      const backend = singleRequestBackend({
+        id: 13,
+        method: "interaction/requestUserInput",
+        params: mcpInput,
+      });
+      await handleServerRequests(server, backend, cx, "acp_1");
+      if (elicitationForm) {
+        expect(updates).toEqual([]);
+        expect(requests[0]).toMatchObject({
+          method: "elicitation/create",
+          params: { sessionId: "acp_1" },
+        });
+        expect(requests[0]?.params).not.toHaveProperty("toolCallId");
+      } else {
+        expect(updates[0]).toMatchObject({
+          toolCallId: "tc_mcp_0",
+          name: "McpElicitation",
+          _meta: { claudeCode: { toolName: "AskUserQuestion" } },
+        });
+        expect(requests[0]).toMatchObject({
+          method: "session/request_permission",
+          params: { toolCall: { toolCallId: "tc_mcp_0", name: "McpElicitation" } },
+        });
+      }
+    },
+  );
+
+  it("names an untraced MCP form card upstream-style but keeps the legacy question meta", async () => {
+    const { server, cx, updates } = makeHarness({
+      elicitationForm: true,
+      reply: { action: "accept", content: { q_0: "Yes" } },
+    });
+    const untraced = { ...mcpInput, toolCallId: mcpInput.requestId };
+    await handleAskUserQuestion(server, cx, "acp_1", untraced);
+    expect(updates[0]).toMatchObject({
+      sessionUpdate: "tool_call",
+      toolCallId: "mcp-elicit-1",
+      name: "McpElicitation",
+      _meta: { claudeCode: { toolName: "AskUserQuestion" } },
+    });
+  });
+
+  it.each([false, true])(
+    "marks the interrupted MCP card failed only if dispatched (dispatched: %s)",
+    async (dispatched) => {
+      const controller = new AbortController();
+      const { server, cx, updates } = makeHarness({
+        elicitationForm: true,
+        reply: new Promise(() => {}),
+        signal: controller.signal,
+      });
+      if (dispatched) server.noteDispatchedToolCall("tc_mcp", "tc_mcp");
+      const response = handleAskUserQuestion(server, cx, "acp_1", mcpInput);
+      controller.abort();
+      await expect(response).resolves.toMatchObject({ action: "decline" });
+      if (dispatched) {
+        expect(updates).toMatchObject([
+          { sessionUpdate: "tool_call_update", toolCallId: "tc_mcp", status: "failed" },
+        ]);
+      } else {
+        expect(updates).toEqual([]);
+      }
+    },
+  );
+});
+
+describe("form routing over ACP", () => {
+  it.each(["v1", "v2", "none"] as const)(
+    "sends the resume picker form only to a capable session holder (capable: %s)",
+    async (capable) => {
+      const server = new ZcodeAcpServer();
+      const v1 = connect(faces(server));
+      await v1.request("initialize", {
+        protocolVersion: 1,
+        clientCapabilities: capable === "v1" ? { elicitation: { form: {} } } : {},
+      });
+      const v2 = await connectV2(server, capable === "v2" ? { elicitation: { form: {} } } : {});
+      // A form-capable connection holding a different session must never be asked.
+      const other = await connectV2(server, { elicitation: { form: {} } });
+      server.registerSession("acp_1", "zs1");
+      server.registerSession("acp_alias", "zs1");
+      const [v1Handle, v2Handle, otherHandle] = server.clients.snapshot();
+      server.clients.attach(v1Handle!, "acp_1");
+      server.clients.attach(v2Handle!, "acp_alias");
+      server.clients.attach(otherHandle!, "acp_other");
+      const pick = (method: string) =>
+        method === "elicitation/create"
+          ? { action: "accept", content: { session: "past" } }
+          : { outcome: { outcome: "selected", optionId: "past" } };
+      v1.autoAnswer = pick;
+      v2.autoAnswer = pick;
+      other.autoAnswer = pick;
+
+      expect(
+        await askSessionPick(server, server.clients.broadcast(), "acp_1", [
+          { sessionId: "past", label: "Past session" },
+        ]),
+      ).toBe("past");
+      expect(other.asked.filter((a) => a.method === "elicitation/create")).toEqual([]);
+      if (capable === "none") {
+        expect([...v1.asked, ...v2.asked].map((a) => a.method)).toContain(
+          "session/request_permission",
+        );
+        expect([...v1.asked, ...v2.asked].map((a) => a.method)).not.toContain("elicitation/create");
+        return;
+      }
+      const [holder, bystander, sid] = capable === "v1" ? [v1, v2, "acp_1"] : [v2, v1, "acp_alias"];
+      expect(holder.asked).toMatchObject([
+        { method: "elicitation/create", params: { sessionId: sid } },
+      ]);
+      expect(bystander.asked).toEqual([]);
+    },
+  );
+});

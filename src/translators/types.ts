@@ -19,7 +19,7 @@ import type {
 export interface ToolCallNewEvent {
   kind: "ToolCallNew";
   callId: string;
-  tool: string;
+  tool?: string;
   acpKind: ToolKind;
   status: ToolCallStatus;
   title: string;
@@ -163,6 +163,7 @@ export type InternalEvent =
   | ToolInputDeltaEvent
   | ToolCallNewEvent
   | ToolCallUpdateEvent
+  | { kind: "ToolCallName"; callId: string; name: string }
   | UsageDeltaEvent
   | TurnInfoEvent
   | TextDeltaEvent

@@ -28,10 +28,7 @@ import {
   sandboxActive,
 } from "./backend/sandbox.js";
 import { clearClosedSessionIds } from "./closed-sessions.js";
-import {
-  desktopBundleAtLeast,
-  rewindBundleSupported,
-} from "./config/deferred-probe-capability.js";
+import { desktopBundleAtLeast, rewindBundleSupported } from "./config/deferred-probe-capability.js";
 import { resolveOfficialZCodeBaseUrl } from "./config/official-mcp-auth.js";
 import { loadUserConfig, projectMemoryEnabled } from "./config/user-config.js";
 import {
@@ -1810,7 +1807,10 @@ export class ZcodeAcpServer {
       this.turnStartedWaiters.set(zcodeSid, waiters);
     }
     const set = waiters;
-    type Entry = { resolve: (info: TurnStartedInfo | null) => void; timer: ReturnType<typeof setTimeout> };
+    type Entry = {
+      resolve: (info: TurnStartedInfo | null) => void;
+      timer: ReturnType<typeof setTimeout>;
+    };
     let entry!: Entry;
     const promise = new Promise<TurnStartedInfo | null>((resolve) => {
       entry = {
@@ -1839,9 +1839,11 @@ export class ZcodeAcpServer {
    * registry itself is owned by server-requests.ts (requestWithTimeout).
    */
   hasOpenAsk(acpSid: string): boolean {
-    const active = (this as unknown as {
-      _activeInteractions?: Set<{ settled: boolean; params: unknown }>;
-    })._activeInteractions;
+    const active = (
+      this as unknown as {
+        _activeInteractions?: Set<{ settled: boolean; params: unknown }>;
+      }
+    )._activeInteractions;
     if (!active || active.size === 0) return false;
     const aliases = new Set(this.sessionAliases(acpSid));
     for (const entry of active) {
@@ -1911,16 +1913,6 @@ export class ZcodeAcpServer {
   }
 
   /**
-   * Whether the client supports form-based elicitation (`clientCapabilities.
-   * elicitation.form`). When true, AskUserQuestion / ExitPlanMode can use the
-   * richer `elicitation/create` form UI; otherwise they fall back to
-   * `session/request_permission`.
-   */
-  supportsElicitationForm(): boolean {
-    return this.clientCapabilities.elicitation?.form != null;
-  }
-
-  /**
    * Whether a martty TUI is (or was) attached to this bridge process. Same
    * semantics as session.ts's isMarttyClient: the sticky flag wins because
    * clientName is last-write-wins across multi-client attaches. Used to gate
@@ -1971,6 +1963,10 @@ export class ZcodeAcpServer {
     this.clientName = clientInfo?.name ?? null;
     if (client) {
       this.clients.nameConnection(client, this.clientName ?? "");
+      this.clients.recordFormCapability(
+        client,
+        params.clientCapabilities?.elicitation?.form != null,
+      );
       this.clients.recordSessionCapabilities(
         client,
         params.clientCapabilities?.session ?? undefined,

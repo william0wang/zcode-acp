@@ -24,6 +24,7 @@ import type {
   ZcodeInteractionUserInputParams,
 } from "../backend/types.js";
 import { messages } from "../i18n.js";
+import { validToolName } from "../translators/tool-helpers.js";
 
 // ---------- classification ----------
 
@@ -184,6 +185,7 @@ function inputLocations(input: unknown): Array<{ path: string }> | undefined {
 /** Permission-request details shared by every toolCall builder below. */
 interface PermissionToolCall {
   toolCallId: string;
+  name?: string;
   title?: string;
   content?: Array<{ type: "content"; content: { type: "text"; text: string } }>;
   locations?: Array<{ path: string }>;
@@ -207,7 +209,7 @@ export function zcodePermissionToAcp(
     });
   }
   if (options.length === 0) return null;
-  const toolName = params.toolName ?? "";
+  const toolName = validToolName(params.toolName) ?? "";
   const detail = describeToolInput(params.input);
   const title = [toolName, detail].filter(Boolean).join(": ") || undefined;
   const content = inputPopupContent(params.input);
@@ -217,6 +219,7 @@ export function zcodePermissionToAcp(
     sessionId: acpSid,
     toolCall: {
       toolCallId: params.toolCallId ?? "",
+      ...(toolName ? { name: toolName } : {}),
       rawInput: params.input,
       ...(title ? { title } : {}),
       ...(content ? { content } : {}),
@@ -371,6 +374,7 @@ export function exitPlanModeToAcpPermission(
     sessionId: acpSid,
     toolCall: {
       toolCallId: params.toolCallId ?? "",
+      name: "ExitPlanMode",
       title: m.planPopupTitle,
       rawInput: params.input,
       ...(planText
@@ -564,6 +568,7 @@ export function buildAskUserAcpParams(
     sessionId: acpSid,
     toolCall: {
       toolCallId: params.toolCallId ?? "",
+      name: validToolName(params.toolName) ?? "AskUserQuestion",
       rawInput: params.input,
       // The question IS the popup title: martty's overlay renders nothing but
       // the title, so without it the ask reads as a bare "tool" prompt.

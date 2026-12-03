@@ -88,6 +88,7 @@ export class ClientRegistry {
   private readonly names = new WeakMap<object, string>();
   /** V1 `clientCapabilities.session` per connection root (see `recordSessionCapabilities`). */
   private readonly sessionCaps = new WeakMap<object, acp.ClientSessionCapabilities>();
+  private readonly formCaps = new WeakSet<object>();
   /** V2 handles by connection root. */
   private readonly v2 = new Map<object, ClientHandle>();
   /** Each V2 handle's current sender — the connect handle's context once seen. */
@@ -177,7 +178,8 @@ export class ClientRegistry {
         continue;
       }
       const root = clientConnectionRoot(cx);
-      const set = typeof root === "object" && root !== null ? this.attachments.get(root) : undefined;
+      const set =
+        typeof root === "object" && root !== null ? this.attachments.get(root) : undefined;
       if (set) {
         for (const sid of set) {
           if (wanted.has(sid)) {
@@ -228,6 +230,22 @@ export class ClientRegistry {
   recordSessionCapabilities(cx: ClientLike, caps: acp.ClientSessionCapabilities | undefined): void {
     const root = clientConnectionRoot(cx);
     if (typeof root === "object" && root !== null) this.sessionCaps.set(root, caps ?? {});
+  }
+
+  recordFormCapability(cx: ClientLike, supported: boolean): void {
+    const root = clientConnectionRoot(cx);
+    if (typeof root !== "object" || root === null) return;
+    if (supported) this.formCaps.add(root);
+    else this.formCaps.delete(root);
+  }
+
+  advertisesForm(cx: ClientLike): boolean {
+    if (faceOf(cx) === "v2") {
+      const caps = (cx as ClientHandle).capabilities as { elicitation?: { form?: unknown } };
+      return caps.elicitation?.form != null;
+    }
+    const root = clientConnectionRoot(cx);
+    return typeof root === "object" && root !== null && this.formCaps.has(root);
   }
 
   /**
@@ -342,10 +360,7 @@ export class ClientRegistry {
  * handlers call them with V1-shaped messages, and the projection turns those
  * into V2 wire messages through the connection's current sender.
  */
-function createV2Handle(
-  root: object,
-  sender: { current: v2.AgentContext },
-): ClientHandle {
+function createV2Handle(root: object, sender: { current: v2.AgentContext }): ClientHandle {
   const handle: ClientHandle = {
     face: "v2",
     connectionContext: root,
@@ -354,8 +369,7 @@ function createV2Handle(
     attached: new Set(),
     closed: new Set(),
     notify: (method, params) => projectNotify(handle, sender.current, method, params),
-    request: (method, params, options) =>
-      projectRequest(sender.current, method, params, options),
+    request: (method, params, options) => projectRequest(sender.current, method, params, options),
   };
   return handle;
 }
@@ -393,7 +407,9 @@ async function projectNotify(
       rowMeta.zcode.mid &&
       rowMeta.zcode.earlierPage !== true
     ) {
-      return sent.then(() => notify(target, { ...p, update: userMessageCursor(rowMeta.zcode!.mid as string) }));
+      return sent.then(() =>
+        notify(target, { ...p, update: userMessageCursor(rowMeta.zcode!.mid as string) }),
+      );
     }
     return sent;
   }

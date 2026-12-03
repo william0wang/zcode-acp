@@ -14,9 +14,13 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ZcodeBackend } from "../src/backend/client.js";
-import type { ZcodeEvent } from "../src/backend/types.js";
+import type { ServerRequest, ZcodeBackend } from "../src/backend/client.js";
+import type { ZcodeEvent, ZcodeMessage } from "../src/backend/types.js";
 import { dispatchEvent } from "../src/handlers/dispatch.js";
+import {
+  handleAskUserQuestion,
+  resendPendingInteractions,
+} from "../src/handlers/server-requests.js";
 import { messages } from "../src/i18n.js";
 import { faceOf } from "../src/remote/client-handle.js";
 import { ZcodeAcpServer } from "../src/server.js";
@@ -48,6 +52,9 @@ interface V4Reply {
 interface FakeOptions {
   /** Events pushed synchronously when the prompt's session/send is accepted. */
   onSend?: () => ZcodeEvent[];
+  messages?: () => ZcodeMessage[];
+  /** Backend → bridge requests served once, after the prompt's send is accepted. */
+  serverRequests?: ServerRequest[];
   /** Make the legacy session/send answer this error. */
   sendError?: { code: number; message: string };
   /** Answers a v4 command; may push events through the returned `push`. */
@@ -65,6 +72,8 @@ function fakeBackend(opts: FakeOptions = {}) {
     [];
   const log: ZcodeEvent[] = [];
   const listeners: Array<{ handleEvent: (e: ZcodeEvent) => void }> = [];
+  const pendingRequests: ServerRequest[] = [];
+  const replies: Array<{ id: number; result: unknown }> = [];
   const push = (events: ZcodeEvent[]): void => {
     for (const e of events) {
       log.push(e);
@@ -104,7 +113,7 @@ function fakeBackend(opts: FakeOptions = {}) {
         case "session/read":
           return { result: { projection: { status: "idle", contextUsed: 0 }, settings: {} } };
         case "session/messages":
-          return { result: { messages: [] } };
+          return { result: { messages: opts.messages?.() ?? [] } };
         case "session/subagents":
           return { error: { code: -32601, message: "Method not found" } };
         case "session/compact":
@@ -113,6 +122,7 @@ function fakeBackend(opts: FakeOptions = {}) {
           return { error: { message: "backend reader exited" } };
         case "session/send": {
           if (opts.sendError) return { error: opts.sendError };
+          pendingRequests.push(...(opts.serverRequests ?? []));
           if (opts.onSend) push(opts.onSend());
           return { result: { accepted: true } };
         }
@@ -142,7 +152,9 @@ function fakeBackend(opts: FakeOptions = {}) {
       }
     },
     send: () => undefined,
-    pollServerRequests: () => [],
+    pollServerRequests: () => pendingRequests.splice(0),
+    requeueServerRequests: (reqs: ServerRequest[]) => pendingRequests.unshift(...reqs),
+    sendReply: (id: number, result: unknown) => replies.push({ id, result }),
     registerEventListener: (_sid: string, l: { handleEvent: (e: ZcodeEvent) => void }) => {
       listeners.push(l);
     },
@@ -151,7 +163,15 @@ function fakeBackend(opts: FakeOptions = {}) {
       if (idx >= 0) listeners.splice(idx, 1);
     },
   } as unknown as ZcodeBackend;
-  return { backend, calls, v4Commands, push, ev, listenerCount: () => listeners.length };
+  return {
+    backend,
+    calls,
+    v4Commands,
+    replies,
+    push,
+    ev,
+    listenerCount: () => listeners.length,
+  };
 }
 
 function setup(backend: ZcodeAcpServer["backend"]): ZcodeAcpServer {
@@ -191,6 +211,167 @@ afterEach(() => {
 });
 
 describe("v2 session/prompt on an idle session", () => {
+  it.each([
+    { live: "LocalToolSearch", stored: "ToolSearch", terminal: "success" },
+    { live: "DeferredToolCall", stored: "DeferredMutation", terminal: "success" },
+    { live: "DeferredToolCall", stored: "DeferredMutation", terminal: "failed" },
+    { live: "DeferredToolCall", stored: "DeferredMutation", terminal: "cancelled" },
+    { live: "DeferredToolCall", stored: "DeferredToolCall", terminal: "success" },
+  ])("reconciles $live to $stored on $terminal", async ({ live, stored, terminal }) => {
+    const callId = "c1";
+    let accepted = false;
+    const fake = fakeBackend({
+      messages: () =>
+        accepted
+          ? [
+              {
+                info: { id: "m_a", role: "assistant" },
+                parts: [
+                  {
+                    type: "tool",
+                    callId: "unseen",
+                    tool: "OtherTool",
+                    state: { status: "error" },
+                  },
+                  {
+                    type: "tool",
+                    callId,
+                    tool: stored,
+                    state: { status: "error", error: "stored failure" },
+                  },
+                ],
+              },
+            ]
+          : [],
+      onSend: () => {
+        accepted = true;
+        return [
+          fake.ev("turn.started", "T1", { messageId: "msg_1", input: "hello" }),
+          fake.ev("model.streaming", "T1", {
+            kind: "text_delta",
+            delta: "working",
+            assistantMessageId: "m_a",
+          }),
+          live === "DeferredToolCall"
+            ? fake.ev("model.streaming", "T1", {
+                kind: "tool_call",
+                toolCallId: callId,
+                toolName: live,
+                input: { name: "DeferredMutation", input: {} },
+              })
+            : fake.ev("tool.updated", "T1", {
+                kind: "scheduled",
+                toolCallId: callId,
+                toolName: live,
+              }),
+          fake.ev("tool.updated", "T1", {
+            kind: "error",
+            toolCallId: callId,
+            error: { message: "tool failed" },
+          }),
+          terminal === "failed"
+            ? fake.ev("turn.failed", "T1", { error: { type: "Fatal", message: "turn failed" } })
+            : fake.ev("turn.completed", "T1", {
+                resultType: terminal === "cancelled" ? "cancelled" : "success",
+              }),
+        ];
+      },
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+    await vi.waitFor(() => {
+      const states = client
+        .sessionUpdates(SESSION)
+        .filter((p) => p.update.sessionUpdate === "state_update");
+      expect(states.some((p) => p.update.state === "running")).toBe(true);
+      expect(states.at(-1)?.update.state).toBe("idle");
+    });
+    const updates = client.sessionUpdates(SESSION).map((p) => p.update);
+    const card = updates.filter((update) => update.toolCallId === callId);
+    expect(card.flatMap((update) => update.name ?? [])).toEqual(
+      live === stored ? [live] : [live, stored],
+    );
+    expect(card.filter((update) => update.status).at(-1)?.status).toBe("failed");
+    if (terminal !== "success") {
+      expect(updates.some((update) => update.toolCallId === "unseen")).toBe(false);
+    }
+  });
+
+  it("keeps the permission's canonical name when a queued scheduled alias and denial follow", async () => {
+    const callId = "c_write";
+    const fake = fakeBackend({
+      serverRequests: [
+        {
+          id: 7,
+          method: "interaction/requestPermission",
+          params: {
+            requestId: "req_w",
+            sessionId: ZSID,
+            toolCallId: callId,
+            toolName: "Write",
+            input: { file_path: "/tmp/x" },
+            options: [
+              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
+            ],
+          },
+        } as ServerRequest,
+      ],
+      onSend: () => [
+        fake.ev("turn.started", "T1", { messageId: "msg_1", input: "hello" }),
+        fake.ev("model.streaming", "T1", {
+          kind: "text_delta",
+          delta: "writing",
+          assistantMessageId: "m_a",
+        }),
+        fake.ev("tool.updated", "T1", {
+          kind: "scheduled",
+          toolCallId: callId,
+          toolName: "AliasWrite",
+        }),
+        fake.ev("tool.updated", "T1", {
+          kind: "error",
+          toolCallId: callId,
+          error: { message: "permission denied" },
+        }),
+        fake.ev("turn.completed", "T1", { resultType: "success" }),
+      ],
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    client.autoAnswer = () => ({ outcome: { outcome: "selected", optionId: "reject_once" } });
+    await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+    await vi.waitFor(() => {
+      const states = client
+        .sessionUpdates(SESSION)
+        .filter((p) => p.update.sessionUpdate === "state_update");
+      expect(states.some((p) => p.update.state === "running")).toBe(true);
+      expect(states.at(-1)?.update.state).toBe("idle");
+    });
+
+    expect(fake.replies).toHaveLength(1);
+    expect(client.asked).toMatchObject([
+      {
+        method: "session/request_permission",
+        params: { subject: { toolCall: { name: "Write" } } },
+      },
+    ]);
+    const card = client
+      .sessionUpdates(SESSION)
+      .map((p) => p.update)
+      .filter((update) => update.toolCallId === callId);
+    // The queued `scheduled` may still re-emit the card (a known duplicate), but never the alias.
+    expect(new Set(card.flatMap((update) => update.name ?? []))).toEqual(new Set(["Write"]));
+    expect(card.filter((update) => update.status).at(-1)?.status).toBe("failed");
+  });
+
   it("answers at insertion with the backend's message id and ends idle with end_turn", async () => {
     const fake = fakeBackend({ onSend: () => plainTurn(fake.ev) });
     const server = setup(fake.backend);
@@ -316,7 +497,9 @@ describe("v2 session/prompt on an idle session", () => {
     let ev!: ReturnType<typeof fakeBackend>["ev"];
     // The turn starts and never completes on its own.
     const fake = fakeBackend({
-      onSend: () => [ev("turn.started", "T1", { messageId: "msg_1", foregroundExecutionId: "fx_1" })],
+      onSend: () => [
+        ev("turn.started", "T1", { messageId: "msg_1", foregroundExecutionId: "fx_1" }),
+      ],
     });
     ev = fake.ev;
     const server = setup(fake.backend);
@@ -885,6 +1068,7 @@ describe("projection", () => {
       projectUpdate({
         sessionUpdate: "tool_call",
         toolCallId: "c1",
+        name: "edit",
         title: "Edit",
         kind: "edit",
         status: "pending",
@@ -893,7 +1077,7 @@ describe("projection", () => {
       }),
     ).toMatchObject({
       sessionUpdate: "tool_call_update",
-      name: "Edit",
+      name: "edit",
       content: [
         {
           type: "diff",
@@ -949,7 +1133,7 @@ describe("projection", () => {
   it("completes a permission request with title, subject and option kinds", () => {
     const mapped = projectRequest("session/request_permission", {
       sessionId: "s",
-      toolCall: { toolCallId: "c1", title: "Run rm" },
+      toolCall: { toolCallId: "c1", name: "Bash", title: "Run rm" },
       options: [
         { optionId: "allow_once", name: "Allow" },
         { optionId: "reject", name: "No" },
@@ -958,13 +1142,31 @@ describe("projection", () => {
     expect(mapped.title).toBe("Run rm");
     expect(mapped.subject).toEqual({
       type: "tool_call",
-      toolCall: { toolCallId: "c1", title: "Run rm" },
+      toolCall: { toolCallId: "c1", name: "Bash", title: "Run rm" },
     });
     expect(mapped.options).toEqual([
       { optionId: "allow_once", name: "Allow", kind: "allow_once" },
       { optionId: "reject", name: "No", kind: "reject_once" },
     ]);
     expect(projectRequest("elicitation/create", { mode: "form" })).toEqual({ mode: "form" });
+  });
+
+  it.each([
+    { label: "omitted", name: undefined },
+    { label: "explicit", name: "bash" },
+    { label: "null", name: null },
+  ])("never derives name from _meta.claudeCode.toolName ($label)", ({ name }) => {
+    // Background-task updates hardcode "Bash"; promoting it would rename a "bash" card.
+    const update = projectUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "c_lower",
+      status: "completed",
+      ...(name === undefined ? {} : { name }),
+      _meta: { claudeCode: { toolName: "Bash" } },
+    });
+    expect(update).not.toBeNull();
+    if (name === undefined) expect("name" in update!).toBe(false);
+    else expect(update!.name).toBe(name);
   });
 });
 
@@ -1054,6 +1256,64 @@ describe("state store", () => {
     expect(state.config).toMatchObject({ followupMode: "queue" });
     expect(hasQueuedInput(ZSID)).toBe(true);
     expect(revisionSource(ZSID)()).toEqual({ revision: 9, logEpoch: "e1" });
+  });
+});
+
+describe("v2 form routing", () => {
+  it.each([true, false])(
+    "uses the V2 connection's advertised form capability (%s)",
+    async (form) => {
+      const server = new ZcodeAcpServer();
+      const client = await connectV2(server, form ? { elicitation: { form: {} } } : {});
+      const [handle] = server.clients.snapshot();
+      server.clients.attach(handle!, "acp_1");
+      client.autoAnswer = (method) =>
+        method === "elicitation/create"
+          ? { action: "accept", content: { q_0: "TS" } }
+          : { outcome: { outcome: "selected", optionId: "TS" } };
+
+      const result = await handleAskUserQuestion(server, server.clients.broadcast(), "acp_1", {
+        requestId: "ask",
+        sessionId: "zs1",
+        toolCallId: "call_1",
+        questions: [{ question: "Language?", options: [{ label: "TS" }, { label: "JS" }] }],
+      });
+      expect(result).toMatchObject({
+        action: "accept",
+        content: { answers: { "Language?": "TS" } },
+      });
+      expect(client.asked.map((entry) => entry.method)).toEqual([
+        form ? "elicitation/create" : "session/request_permission",
+      ]);
+    },
+  );
+
+  it("re-sends a live form after its V2 transport closes", async () => {
+    const server = new ZcodeAcpServer();
+    const original = await connectV2(server);
+    const [first] = server.clients.snapshot();
+    server.clients.attach(first!, "acp_1");
+    const result = handleAskUserQuestion(server, server.clients.broadcast(), "acp_1", {
+      requestId: "ask",
+      sessionId: "zs1",
+      toolCallId: "call_1",
+      questions: [{ question: "Language?", options: [{ label: "TS" }] }],
+    });
+    await vi.waitFor(() => expect(original.asked).toHaveLength(1));
+    original.close();
+    await vi.waitFor(() => expect(server.clients.size).toBe(0));
+
+    const next = await connectV2(server);
+    const [handle] = server.clients.snapshot();
+    server.clients.attach(handle!, "acp_1");
+    next.autoAnswer = () => ({ action: "accept", content: { q_0: "TS" } });
+    resendPendingInteractions(server, handle!, "acp_1");
+
+    expect(await result).toMatchObject({
+      action: "accept",
+      content: { answers: { "Language?": "TS" } },
+    });
+    expect(next.asked).toMatchObject([{ method: "elicitation/create" }]);
   });
 });
 

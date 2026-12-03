@@ -13,6 +13,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { dispatchEvent, resetSandboxEpermHintForTest } from "../src/handlers/dispatch.js";
 import { warn } from "../src/utils.js";
 import { ZcodeAcpServer } from "../src/server.js";
+import { EventTranslator } from "../src/translators/event-translator.js";
+import { ProjectionDiffer } from "../src/translators/projection-differ.js";
 import type { InternalEvent } from "../src/translators/types.js";
 
 vi.mock("../src/utils.js", async (importOriginal) => {
@@ -383,5 +385,164 @@ describe("sandbox EPERM observability hint (#127)", () => {
     // One-shot: a second EPERM output must not re-warn.
     await dispatchEvent(server, cx, SID, { ...ev, callId: "c2" }, CHUNK);
     expect(vi.mocked(warn)).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ToolCall.name on tool_call updates", () => {
+  it("omits a whitespace-only name preserved by the backend until tool failure", async () => {
+    const { cx, sent } = mockContext();
+    const server = makeServer(false);
+    const translator = new EventTranslator();
+    translator.translate({
+      type: "model.streaming",
+      payload: { kind: "tool_call", toolCallId: "blank", toolName: " \t ", input: {} },
+    });
+    const events = translator.translate({
+      type: "tool.updated",
+      payload: {
+        kind: "error",
+        toolCallId: "blank",
+        error: { message: "Model returned an invalid tool call: tool name is empty." },
+      },
+    });
+    for (const event of events) await dispatchEvent(server, cx, SID, event, CHUNK);
+
+    expect(sent[0]).toMatchObject({ sessionUpdate: "tool_call", toolCallId: "blank" });
+    expect(sent[0]).not.toHaveProperty("name");
+    expect(sent[0]).not.toHaveProperty("_meta");
+    expect(sent.at(-1)).toMatchObject({ status: "failed" });
+    expect(sent.at(-1)).not.toHaveProperty("_meta");
+  });
+
+  it("keeps the cached Bash card on the terminal path when follow-up toolName is whitespace", async () => {
+    const { cx, sent } = mockContext();
+    const server = makeServer(true);
+    const translator = new EventTranslator();
+    for (const payload of [
+      { kind: "scheduled", toolName: "Bash", input: { command: "echo hi" } },
+      { kind: "progress", toolName: " \t ", stdoutTail: "hi\n" },
+      { kind: "result", toolName: "  ", result: { content: "hi\n", exitCode: 0 }, duration: 5 },
+    ]) {
+      const events = translator.translate({
+        type: "tool.updated",
+        payload: { ...payload, toolCallId: "c_ws_bash" },
+      });
+      for (const event of events) await dispatchEvent(server, cx, SID, event, CHUNK);
+    }
+
+    expect(sent[0]).toMatchObject({
+      sessionUpdate: "tool_call",
+      toolCallId: "c_ws_bash",
+      name: "Bash",
+      _meta: { claudeCode: { toolName: "Bash" } },
+    });
+    for (const u of sent) {
+      const claudeCode = (u._meta as { claudeCode?: { toolName?: string } } | undefined)
+        ?.claudeCode;
+      if (claudeCode) expect(claudeCode.toolName).toBe("Bash");
+    }
+    expect(
+      sent.some((u) => Boolean((u._meta as Record<string, unknown> | undefined)?.terminal_exit)),
+    ).toBe(true);
+    expect(sent.at(-1)).toMatchObject({ toolCallId: "c_ws_bash", status: "completed" });
+
+    // dispatch itself must not echo a blank tool into the legacy meta.
+    sent.length = 0;
+    await dispatchEvent(
+      server,
+      cx,
+      SID,
+      { kind: "ToolCallUpdate", callId: "c_ws_direct", tool: " \t ", status: "completed" },
+      CHUNK,
+    );
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).not.toHaveProperty("_meta");
+    expect(sent[0]).not.toHaveProperty("name");
+  });
+
+  it.each([false, true])(
+    "sets a late Bash name once (terminal output: %s)",
+    async (terminalOutput) => {
+      const { cx, sent } = mockContext();
+      const server = makeServer(terminalOutput);
+      const translator = new EventTranslator();
+      for (const payload of [
+        { kind: "started", startedAt: 1 },
+        { kind: "progress", toolName: "bash", stdoutTail: "output" },
+        { kind: "progress", toolName: "Bash", stdoutTail: "output\nmore" },
+        { kind: "result", result: { content: "output\nmore" }, duration: 10 },
+      ]) {
+        const events = translator.translate({
+          type: "tool.updated",
+          payload: { ...payload, toolCallId: "c_late" },
+        });
+        for (const event of events) await dispatchEvent(server, cx, SID, event, CHUNK);
+      }
+
+      expect(sent[0]).toMatchObject({ sessionUpdate: "tool_call", toolCallId: "c_late" });
+      const named = sent.filter((update) => "name" in update);
+      expect(named).toEqual([
+        { sessionUpdate: "tool_call_update", toolCallId: "c_late", name: "bash" },
+      ]);
+      expect(sent.at(-1)).toMatchObject({ toolCallId: "c_late", status: "completed" });
+    },
+  );
+
+  it("sets standard name for genuine upstream tool names and preserves _meta.claudeCode.toolName", async () => {
+    const { cx, sent } = mockContext();
+    const server = makeServer(false);
+    await dispatchEvent(
+      server,
+      cx,
+      SID,
+      {
+        kind: "ToolCallNew",
+        callId: "c_read",
+        tool: "Read",
+        acpKind: "read",
+        status: "pending",
+        title: "Read: /tmp/a.ts",
+        input: { file_path: "/tmp/a.ts" },
+      },
+      CHUNK,
+    );
+    expect(sent[0]).toMatchObject({
+      sessionUpdate: "tool_call",
+      toolCallId: "c_read",
+      name: "Read",
+      _meta: { claudeCode: { toolName: "Read" } },
+    });
+  });
+
+  it("omits name when ProjectionDiffer sees a snapshot tool part without a string tool name", async () => {
+    const { cx, sent } = mockContext();
+    const server = makeServer(false);
+    const differ = new ProjectionDiffer();
+    const events = differ.diff({
+      messages: [
+        {
+          info: { id: "m_snap", role: "assistant" },
+          parts: [
+            {
+              type: "tool",
+              callId: "c_snap_noname",
+              state: { status: "completed" },
+            } as unknown as Record<string, unknown>,
+          ],
+        },
+      ],
+    });
+    for (const event of events) await dispatchEvent(server, cx, SID, event, CHUNK);
+
+    const cards = sent.filter((u) => u.sessionUpdate === "tool_call");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({
+      sessionUpdate: "tool_call",
+      toolCallId: "c_snap_noname",
+      title: "other",
+      kind: "other",
+    });
+    expect("name" in cards[0]!).toBe(false);
+    expect("_meta" in cards[0]!).toBe(false);
   });
 });

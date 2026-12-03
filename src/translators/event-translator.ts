@@ -13,6 +13,7 @@
  * it when `scheduled` arrives without input.
  */
 
+import type { ZcodeMessage } from "../backend/types.js";
 import { log, warn } from "../utils.js";
 import {
   buildResultContent,
@@ -20,6 +21,7 @@ import {
   renderToolOutput,
   summarizeToolInput,
   TOOL_KIND_MAP,
+  validToolName,
 } from "./tool-helpers.js";
 import type { InternalEvent, TurnCacheStats } from "./types.js";
 
@@ -251,6 +253,8 @@ export class EventTranslator {
   readonly seenToolIds = new Set<string>();
   /** call_id → tool_name (result/error events omit toolName). */
   readonly toolNames = new Map<string, string>();
+  /** Tool call ids whose canonical execution name is confirmed (`started` or permission). */
+  private readonly canonicalToolIds = new Set<string>();
   /** call_id → arguments text streamed so far (model.streaming tool_input_*). */
   private readonly toolInputText = new Map<string, string>();
 
@@ -422,6 +426,12 @@ export class EventTranslator {
       results.push(
         ...this.translateTool(payload, event.turnId ?? (payload["turnId"] as string) ?? null),
       );
+    } else if (etype === "permission.requested" || etype === "permission.resolved") {
+      const callId = payload["toolCallId"];
+      if (typeof callId === "string") {
+        const update = this.rememberToolName(callId, payload["toolName"], true);
+        if (update) results.push(update);
+      }
     } else if (etype === "session.updated") {
       const usage = (payload["usage"] as Record<string, unknown>) ?? {};
       const used = usage["inputTokens"];
@@ -522,13 +532,18 @@ export class EventTranslator {
           ...(ownerId ? { messageId: ownerId } : {}),
         });
     } else if (kind === "tool_call") {
-      // Cache input + toolName for the later scheduled event.
+      // Cache input and name for the scheduled event, or name an existing card.
       const callId = (payload["toolCallId"] as string) ?? "";
       if (callId) {
-        if (payload["toolName"]) this.toolNames.set(callId, payload["toolName"] as string);
+        const nameUpdate = this.rememberToolName(callId, payload["toolName"]);
+        if (nameUpdate) results.push(nameUpdate);
         if (payload["input"] !== undefined) this.toolInputs.set(callId, payload["input"]);
       }
-    } else if (kind === "tool_input_start" || kind === "tool_input_delta" || kind === "tool_input_end") {
+    } else if (
+      kind === "tool_input_start" ||
+      kind === "tool_input_delta" ||
+      kind === "tool_input_end"
+    ) {
       // Arguments streaming as raw text (before the parsed `tool_call` lands).
       const callId = (payload["toolCallId"] as string) ?? "";
       if (callId) {
@@ -553,6 +568,8 @@ export class EventTranslator {
     const tkind = (payload["kind"] as string) ?? "";
     const callId = (payload["toolCallId"] as string) ?? "";
     const toolName = (payload["toolName"] as string) ?? "";
+    const nameUpdate = this.rememberToolName(callId, toolName, tkind === "started");
+    if (nameUpdate) results.push(nameUpdate);
 
     // First sight of this call in OUR turn: its execution window opens here.
     // Tool events whose envelope names ANOTHER turn are not this turn's work:
@@ -585,7 +602,7 @@ export class EventTranslator {
         const newEv = this.createToolCall(callId, toolName, payload["input"], "in_progress");
         if (newEv) results.push(newEv);
         const output = payload["stdoutTail"] ?? payload["stderrTail"] ?? "";
-        const tn = (toolName || this.toolNames.get(callId)) ?? "";
+        const tn = this.toolNames.get(callId) ?? "";
         results.push({
           kind: "ToolCallUpdate",
           callId,
@@ -600,7 +617,7 @@ export class EventTranslator {
         const newEv = this.createToolCall(callId, toolName, payload["input"], "in_progress");
         if (newEv) results.push(newEv);
         const resultPayload = payload["result"];
-        const tn = (toolName || this.toolNames.get(callId)) ?? "";
+        const tn = this.toolNames.get(callId) ?? "";
         const ev: InternalEvent = {
           kind: "ToolCallUpdate",
           callId,
@@ -623,7 +640,7 @@ export class EventTranslator {
       if (callId) {
         const newEv = this.createToolCall(callId, toolName, payload["input"], "in_progress");
         if (newEv) results.push(newEv);
-        const tn = (toolName || this.toolNames.get(callId)) ?? "";
+        const tn = this.toolNames.get(callId) ?? "";
         const errPayload = payload["error"];
         const ev: InternalEvent = {
           kind: "ToolCallUpdate",
@@ -656,6 +673,66 @@ export class EventTranslator {
     return results;
   }
 
+  /**
+   * Record the backend's resolved canonical tool name from an authoritative
+   * non-stream source (e.g. `interaction/requestPermission`). Updates the
+   * cache and marks the id confirmed without emitting `ToolCallName` — the
+   * permission path already emits a `tool_call` carrying the canonical name.
+   */
+  confirmToolName(callId: string, raw: unknown): void {
+    this.rememberToolName(callId, raw, true);
+  }
+
+  hasUnconfirmedToolNames(): boolean {
+    for (const callId of this.seenToolIds) {
+      if (!this.canonicalToolIds.has(callId)) return true;
+    }
+    return false;
+  }
+
+  reconcileToolNames(messages: readonly ZcodeMessage[]): InternalEvent[] {
+    const updates: InternalEvent[] = [];
+    if (!this.hasUnconfirmedToolNames()) return updates;
+    for (const message of messages) {
+      for (const part of message.parts ?? []) {
+        if (part?.type !== "tool") continue;
+        const callId = part.callID ?? part.callId;
+        const status = (part.state as { status?: unknown } | undefined)?.status;
+        if (
+          typeof callId !== "string" ||
+          !this.seenToolIds.has(callId) ||
+          this.canonicalToolIds.has(callId) ||
+          (status !== "completed" && status !== "error")
+        ) {
+          continue;
+        }
+        const update = this.rememberToolName(callId, part.tool, true);
+        if (update) updates.push(update);
+      }
+    }
+    return updates;
+  }
+
+  private rememberToolName(
+    callId: string,
+    raw: unknown,
+    canonical = false,
+  ): InternalEvent | undefined {
+    const name = validToolName(raw);
+    if (!callId || !name) return;
+    const announced = this.seenToolIds.has(callId);
+    if (canonical) {
+      const prev = this.toolNames.get(callId);
+      this.toolNames.set(callId, name);
+      this.canonicalToolIds.add(callId);
+      return announced && prev !== name ? { kind: "ToolCallName", callId, name } : undefined;
+    }
+    if (this.canonicalToolIds.has(callId)) return;
+    if (announced && this.toolNames.has(callId)) return;
+    this.toolNames.set(callId, name);
+    return announced ? { kind: "ToolCallName", callId, name } : undefined;
+  }
+
   /** Create the first ACP tool event, even if the backend omitted `scheduled`. */
   private createToolCall(
     callId: string,
@@ -666,23 +743,23 @@ export class EventTranslator {
     if (!callId || this.seenToolIds.has(callId)) return null;
     this.seenToolIds.add(callId);
 
-    const toolName = eventToolName || this.toolNames.get(callId) || "unknown";
-    this.toolNames.set(callId, toolName);
+    const toolName = this.toolNames.get(callId) ?? validToolName(eventToolName);
+    const displayTool = toolName ?? "unknown";
     const input = eventInput === undefined ? this.toolInputs.get(callId) : eventInput;
-    const summary = summarizeToolInput(toolName, input);
+    const summary = summarizeToolInput(displayTool, input);
     const isBackground = isBackgroundInput(input);
     if (isBackground) this.backgroundCallIds.add(callId);
     const newEv: Extract<InternalEvent, { kind: "ToolCallNew" }> = {
       kind: "ToolCallNew",
       callId,
-      tool: toolName,
-      acpKind: TOOL_KIND_MAP[toolName] ?? "execute",
+      ...(toolName ? { tool: toolName } : {}),
+      acpKind: (toolName ? TOOL_KIND_MAP[toolName] : undefined) ?? "execute",
       status,
-      title: summary ? `${toolName}: ${summary}` : toolName,
+      title: summary ? `${displayTool}: ${summary}` : displayTool,
       ...(isBackground ? { background: true } : {}),
     };
     if (input !== undefined) newEv.input = input;
-    const locations = extractLocations(toolName, input);
+    const locations = extractLocations(displayTool, input);
     if (locations.length > 0) newEv.locations = locations;
     return newEv;
   }

@@ -75,6 +75,7 @@ import {
   pushSourceLabel,
 } from "../push/push.js";
 import { type ClientLike } from "../remote/broadcast.js";
+import { validToolName } from "../translators/tool-helpers.js";
 import { clientConnectionRoot, log, warn } from "../utils.js";
 import type { PendingTurn, ZcodeAcpServer } from "../server.js";
 import { emitV2StateSafe } from "../v2/state.js";
@@ -154,6 +155,7 @@ interface ActiveInteraction {
   readonly method: string;
   readonly params: unknown;
   readonly label: string;
+  readonly formSessionId?: string;
   /** Abort controller per in-flight client attempt; aborting dismisses that client's dialog. */
   readonly controllers: Set<AbortController>;
   /** Set once any attempt answered or the wait was interrupted — no further attempts join. */
@@ -180,6 +182,7 @@ function createActiveInteraction(
   method: string,
   params: unknown,
   label: string,
+  formSessionId?: string,
 ): ActiveInteraction {
   let resolve!: (value: unknown) => void;
   let reject!: (err: unknown) => void;
@@ -191,6 +194,7 @@ function createActiveInteraction(
     method,
     params,
     label,
+    formSessionId,
     controllers: new Set(),
     settled: false,
     inFlight: 0,
@@ -201,11 +205,23 @@ function createActiveInteraction(
   };
 }
 
+/** Choose one addressable session ID per form-capable connection. */
+function formTargets(server: ZcodeAcpServer, sessionId: string): Map<ClientLike, string> {
+  const targets = new Map<ClientLike, string>();
+  for (const alias of new Set([sessionId, ...server.sessionAliases(sessionId)])) {
+    for (const client of server.clients.holdersOf([alias])) {
+      if (!targets.has(client) && server.clients.advertisesForm(client)) {
+        targets.set(client, alias);
+      }
+    }
+  }
+  return targets;
+}
+
 /**
- * Fire one attempt of an interaction race. The first attempt goes through the
- * broadcast proxy (itself a first-response-wins race across the currently
- * connected clients); later attempts are targeted re-sends at clients that
- * attached mid-wait. The first attempt to answer resolves the race and aborts
+ * Fire one attempt of an interaction race. Initial attempts use either the
+ * broadcast proxy or individual form-capable session holders. Re-sends add
+ * clients that attached mid-wait. The first answer resolves the race and aborts
  * every other attempt's controller; when all in-flight attempts fail instead,
  * the race rejects with the first error (surfaces like a single-client failure)
  * — UNLESS nobody is left to answer, in which case it HOLDS.
@@ -252,8 +268,12 @@ function fireInteractionAttempt(
         // lifetime; the escapes stay the answer, the turn cancel, and an
         // explicit timeoutMs (requestWithTimeout's cleanup still deregisters
         // the entry if one of those wins).
-        if (server.clients.size === 0) {
-          log(`  ⏸ ${entry.label} unanswered with no clients — holding for reconnect`);
+        if (
+          entry.formSessionId
+            ? formTargets(server, entry.formSessionId).size === 0
+            : server.clients.size === 0
+        ) {
+          log(`  ⏸ ${entry.label} unanswered with no eligible clients — holding for reconnect`);
           return;
         }
         entry.settled = true;
@@ -289,12 +309,25 @@ export function resendPendingInteractions(
   for (const entry of [...active]) {
     if (entry.settled) continue;
     const sid = (entry.params as { sessionId?: string }).sessionId;
-    if (sid !== acpSid) continue;
+    if (entry.formSessionId) {
+      if (!server.sessionAliases(entry.formSessionId).includes(acpSid)) continue;
+      if (!server.clients.advertisesForm(client)) continue;
+    } else if (sid !== acpSid) continue;
     log(`  ⟳ ${entry.label} still unanswered, re-sending to reconnected client (sid=${acpSid})`);
     const timer = setTimeout(() => {
       if (entry.settled) return;
+      if (
+        entry.formSessionId &&
+        !server.clients
+          .holdersOf([acpSid])
+          .some((holder) => clientConnectionRoot(holder) === clientConnectionRoot(client))
+      )
+        return;
+      const params = entry.formSessionId
+        ? { ...(entry.params as object), sessionId: acpSid }
+        : entry.params;
       fireInteractionAttempt(entry, server, (options) =>
-        client.request(entry.method, entry.params, options),
+        client.request(entry.method, params, options),
       );
     }, RESEND_DELAY_MS);
     timer.unref?.();
@@ -320,6 +353,7 @@ export async function handleServerRequests(
   cx: acp.AgentContext,
   acpSid: string,
   turn?: PendingTurn,
+  noteCanonicalToolName?: (callId: string, name: string) => void,
 ): Promise<boolean> {
   const pending = getPendingInteractions(server);
   let handled = false;
@@ -364,7 +398,7 @@ export async function handleServerRequests(
     if (mySid === undefined) {
       for (const req of all) {
         handled = true;
-        await handleOne(server, backend, cx, acpSid, req, pending, turn);
+        await handleOne(server, backend, cx, acpSid, req, pending, turn, noteCanonicalToolName);
       }
       continue;
     }
@@ -385,7 +419,7 @@ export async function handleServerRequests(
     if (others.length > 0) backend.requeueServerRequests(others);
     if (!mine) return handled;
     handled = true;
-    await handleOne(server, backend, cx, acpSid, mine, pending, turn);
+    await handleOne(server, backend, cx, acpSid, mine, pending, turn, noteCanonicalToolName);
   }
 }
 
@@ -397,6 +431,7 @@ async function handleOne(
   req: ServerRequest,
   pending: Map<string, DedupEntry>,
   turn?: PendingTurn,
+  noteCanonicalToolName?: (callId: string, name: string) => void,
 ): Promise<void> {
   const method = req.method;
   const zcodeReqId = req.id;
@@ -494,7 +529,16 @@ async function handleOne(
         turn,
       );
     } else {
-      zcodeResp = await handleSinglePermission(server, cx, acpSid, params, epm, perm, turn);
+      zcodeResp = await handleSinglePermission(
+        server,
+        cx,
+        acpSid,
+        params,
+        epm,
+        perm,
+        turn,
+        noteCanonicalToolName,
+      );
     }
   } catch (e) {
     warn(`  ⚠ interaction forward threw, declining: ${e instanceof Error ? e.message : String(e)}`);
@@ -668,14 +712,16 @@ async function handleSinglePermission(
   epm: boolean,
   perm: boolean,
   turn?: PendingTurn,
+  noteCanonicalToolName?: (callId: string, name: string) => void,
 ): Promise<ZcodeInteractionResponse> {
   const p = params as ZcodeInteractionPermissionParams & ZcodeInteractionUserInputParams;
+  const requestedToolName = validToolName(p.toolName);
   // Session-scoped auto-allow for the workflow approval tools (the bridge
   // mirror of upstream's grantSessionPermission — the v3 wire cannot carry
   // the backend's own session tier): an ask for a tool this session already
   // granted answers here, before any card or client popup.
   if (perm && !epm) {
-    const grantedTool = p.toolName ?? "";
+    const grantedTool = requestedToolName ?? "";
     const grantSid = server.resolveSid(acpSid);
     if (grantedTool && grantSid && server.sessionAutoAllows.get(grantSid)?.has(grantedTool)) {
       log(`  ⟳ ${grantedTool} auto-allowed (session grant)`);
@@ -696,18 +742,22 @@ async function handleSinglePermission(
   const tcTitle = epm
     ? m.popupTitleExitPlan
     : perm
-      ? m.popupTitleToolPermission(p.toolName ?? "?")
+      ? m.popupTitleToolPermission(requestedToolName ?? "?")
       : m.popupTitleInteraction;
   const tcKind = epm ? "switch_mode" : "other";
-  const toolName = epm ? "ExitPlanMode" : (p.toolName ?? "");
+  const toolName = epm ? "ExitPlanMode" : requestedToolName;
+  if (perm && !epm && toolCallId && toolName) {
+    noteCanonicalToolName?.(toolCallId, toolName);
+  }
   const tcUpdate: acp.SessionUpdate = {
     sessionUpdate: "tool_call",
     toolCallId,
+    ...(toolName ? { name: toolName } : {}),
     title: tcTitle,
     kind: tcKind,
     status: "pending",
     rawInput,
-    _meta: { claudeCode: { toolName } },
+    ...(toolName ? { _meta: { claudeCode: { toolName } } } : {}),
   };
   if (epm && rawInput && typeof rawInput === "object") {
     const planText = (rawInput as { plan?: string }).plan;
@@ -771,7 +821,7 @@ async function handleSinglePermission(
   // The injected session-always pick (bridge-side tier, adapter.ts): record
   // the grant so the NEXT ask for this tool in this session auto-allows.
   if (perm && isSessionAllowPick(acpResp)) {
-    const grantedTool = p.toolName ?? "";
+    const grantedTool = requestedToolName ?? "";
     const grantSid = server.resolveSid(acpSid);
     if (grantedTool && grantSid) {
       const set = server.sessionAutoAllows.get(grantSid) ?? new Set<string>();
@@ -807,7 +857,7 @@ export async function handleAskUserQuestion(
   const rawInput = params.input;
 
   // Preferred path: form-based elicitation renders all questions in one form.
-  if (server.supportsElicitationForm()) {
+  if (formTargets(server, acpSid).size > 0) {
     return handleAskUserViaElicitation(server, cx, acpSid, params, toolCallId, rawInput, turn);
   }
 
@@ -818,9 +868,9 @@ export async function handleAskUserQuestion(
     const q = qs[idx]!;
     if (!q.multiSelect) {
       // Single-select: one popup.
-      await emitAskToolCall(cx, acpSid, toolCallId, idx, q.question, rawInput);
       const acpParams = buildAskUserAcpParams(params, acpSid, q.options, q.question);
       acpParams.toolCall.toolCallId = `${toolCallId}_${idx}`;
+      await emitAskToolCall(cx, acpSid, acpParams.toolCall, q.question);
       const resp = await askOnce(server, cx, acpParams, idx + 1, qs.length, q.question, turn);
       if (turn?.cancelled) {
         warn(`  ⚠ AskUserQuestion [${idx + 1}] aborted (turn cancelled), declining`);
@@ -846,9 +896,9 @@ export async function handleAskUserQuestion(
       for (let sub = 0; sub < pairs.length; sub++) {
         const { label, pair } = pairs[sub]!;
         const promptText = `${q.question}\n— include "${label}"?`;
-        await emitAskToolCall(cx, acpSid, toolCallId, `${idx}_${sub}`, promptText, rawInput);
         const acpParams = buildAskUserAcpParams(params, acpSid, pair, promptText);
         acpParams.toolCall.toolCallId = `${toolCallId}_${idx}_${sub}`;
+        await emitAskToolCall(cx, acpSid, acpParams.toolCall, promptText);
         const resp = await askOnce(server, cx, acpParams, idx + 1, qs.length, label, turn);
         // Abort the whole multi-select if the turn was cancelled (user sent a
         // new prompt) or the popup returned nothing — otherwise the remaining
@@ -889,17 +939,28 @@ async function handleAskUserViaElicitation(
   rawInput: unknown,
   turn?: PendingTurn,
 ): Promise<ZcodeInteractionResponse> {
-  const toolName = "AskUserQuestion";
-  await sendSessionUpdate(cx, acpSid, {
-    sessionUpdate: "tool_call",
-    toolCallId,
-    title: messages().askQuestionsTitle,
-    kind: "other",
-    status: "pending",
-    rawInput,
-    _meta: { claudeCode: { toolName } },
-  });
-  const formParams = buildAskUserElicitationForm(params, acpSid, toolCallId || undefined);
+  const tracedMcpCall = Boolean(
+    params.schema?.interaction === "mcp_elicitation" &&
+    toolCallId &&
+    toolCallId !== params.requestId,
+  );
+  // The live tool's card may still be queued or absent from a reconnecting client's replay.
+  const formToolCallId = tracedMcpCall ? undefined : toolCallId || undefined;
+  if (!tracedMcpCall) {
+    const card: acp.SessionUpdate = {
+      sessionUpdate: "tool_call",
+      toolCallId,
+      name: validToolName(params.toolName) ?? "AskUserQuestion",
+      title: messages().askQuestionsTitle,
+      kind: "other",
+      status: "pending",
+      rawInput,
+      // Legacy clients key the question card on this exact value, MCP questions included.
+      _meta: { claudeCode: { toolName: "AskUserQuestion" } },
+    };
+    await Promise.all(server.sessionAliases(acpSid).map((sid) => sendSessionUpdate(cx, sid, card)));
+  }
+  const formParams = buildAskUserElicitationForm(params, acpSid, formToolCallId);
   log(
     `  ⟳ AskUserQuestion forwarding elicitation/create (form, ${Object.keys(formParams.requestedSchema.properties).length} fields)`,
   );
@@ -911,9 +972,13 @@ async function handleAskUserViaElicitation(
     "elicitation/create",
     undefined,
     turn,
+    acpSid,
   );
   if (acpResp === INTERRUPTED) {
-    return onInteractionInterrupted(cx, acpSid, toolCallId, turn);
+    const announcedCardId = tracedMcpCall
+      ? server.dispatchedToolCalls.get(toolCallId)
+      : formToolCallId;
+    return onInteractionInterrupted(cx, acpSid, announcedCardId ?? "", turn);
   }
   if (acpResp === null) {
     return { action: "decline", reason: "elicitation failed" };
@@ -971,18 +1036,16 @@ async function handlePlanApprovalViaElicitation(
 async function emitAskToolCall(
   cx: acp.AgentContext,
   acpSid: string,
-  toolCallId: string,
-  idxSuffix: number | string,
+  toolCall: ReturnType<typeof buildAskUserAcpParams>["toolCall"],
   qText: string,
-  rawInput: unknown,
 ): Promise<void> {
   await sendSessionUpdate(cx, acpSid, {
     sessionUpdate: "tool_call",
-    toolCallId: `${toolCallId}_${idxSuffix}`,
+    ...toolCall,
     title: qText,
     kind: "other",
     status: "pending",
-    rawInput,
+    // Legacy clients key the question card on this exact value, MCP questions included.
     _meta: { claudeCode: { toolName: "AskUserQuestion" } },
     content: [{ type: "content", content: { type: "text", text: qText } }],
   });
@@ -1012,7 +1075,7 @@ export async function askSessionPick(
   items: SessionPickItem[],
 ): Promise<string | null> {
   if (items.length === 0) return null;
-  if (server.supportsElicitationForm()) {
+  if (formTargets(server, acpSid).size > 0) {
     const resp = await requestWithTimeout(
       server,
       cx,
@@ -1039,6 +1102,9 @@ export async function askSessionPick(
         },
       },
       "session pick (elicitation)",
+      undefined,
+      undefined,
+      acpSid,
     );
     if (resp === null || resp === INTERRUPTED) return null;
     const picked = (resp as { content?: { session?: unknown } }).content?.session;
@@ -1173,6 +1239,7 @@ export async function requestWithTimeout(
   label: string,
   timeoutMs = INTERACTION_TIMEOUT_MS,
   turn?: PendingTurn,
+  formSessionId?: string,
 ): Promise<InteractionResult> {
   // Each racer may register timers / listeners that outlive the race. Collect
   // disposers so we can tear them all down once ANY racer wins — otherwise the
@@ -1186,7 +1253,7 @@ export async function requestWithTimeout(
   // reconnect re-sends). Failures surface as null, matching a single client
   // request that errors.
   const active = getActiveInteractions(server);
-  const entry = createActiveInteraction(method, params, label);
+  const entry = createActiveInteraction(method, params, label, formSessionId);
   active.add(entry);
   // V2: an open ask makes the session `requires_action` until it settles.
   const askSid = (params as { sessionId?: string } | undefined)?.sessionId;
@@ -1197,7 +1264,17 @@ export async function requestWithTimeout(
       return null;
     }),
   ];
-  fireInteractionAttempt(entry, server, (options) => cx.request(method, params as never, options));
+  if (formSessionId) {
+    for (const [client, sessionId] of formTargets(server, formSessionId)) {
+      fireInteractionAttempt(entry, server, (options) =>
+        client.request(method, { ...(params as object), sessionId }, options),
+      );
+    }
+  } else {
+    fireInteractionAttempt(entry, server, (options) =>
+      cx.request(method, params as never, options),
+    );
+  }
 
   // Connection-close detection: replaces the old finite timeout as the crash
   // guard. `cx.signal` is an AbortSignal that fires when the stream closes;
