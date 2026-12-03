@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.103.0](https://github.com/william0wang/zcode-acp/compare/v0.102.0...v0.103.0) (2026-12-03)
+
+
+### Features
+
+* fix V2 terminal subagent capabilities and wire V1 subagents and plan updates ([#474](https://github.com/william0wang/zcode-acp/issues/474)) ([0595c7e](https://github.com/william0wang/zcode-acp/commit/0595c7ea97b2911b349e6f8850967648e717a055))
+
 ## [0.102.0](https://github.com/william0wang/zcode-acp/compare/v0.101.0...v0.102.0) (2026-12-03)
 
 
