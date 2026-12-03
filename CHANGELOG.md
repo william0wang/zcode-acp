@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.102.0](https://github.com/william0wang/zcode-acp/compare/v0.101.0...v0.102.0) (2026-12-03)
+
+
+### Features
+
+* send standard tool call names in ACP V1 and V2 ([#471](https://github.com/william0wang/zcode-acp/issues/471)) ([fc28078](https://github.com/william0wang/zcode-acp/commit/fc280787eab7e0dddb5ac4214b4f65b26534b3b3))
+
+
+### Bug Fixes
+
+* add ZCode 4.1.2 desktop bundle digest to deferred catalog probe pin ([#472](https://github.com/william0wang/zcode-acp/issues/472)) ([3fd51be](https://github.com/william0wang/zcode-acp/commit/3fd51bed2e607bf5c2877c7f948bacfee2a20381))
+
 ## [0.101.0](https://github.com/william0wang/zcode-acp/compare/v0.100.3...v0.101.0) (2026-12-02)
 
 
