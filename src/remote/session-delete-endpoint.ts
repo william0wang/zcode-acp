@@ -30,6 +30,7 @@ import { hardDeleteArmed } from "../config/user-config.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { deleteTaskRows, retireTasks, softDeleteTask, taskWorkspacePath } from "../tasks-index.js";
 import { log, warn } from "../utils.js";
+import type { BridgeDeleteOutcome, RemoteBridgeTarget } from "./bridge-target.js";
 import { liveZcodeSids } from "./session-list-endpoint.js";
 
 /** Same charset gate as the hub's beforeId/sessionId validation. */
@@ -179,8 +180,62 @@ async function purgeSessionBytes(server: ZcodeAcpServer, sessionId: string): Pro
   }
 }
 
-async function handleDelete(
+/**
+ * ZCode's delete hook (see the module comment for the soft-delete / purge
+ * split). Answers the HTTP status and body the route sends.
+ */
+export async function deleteZcodeSession(
   server: ZcodeAcpServer,
+  sessionId: string,
+  purge: boolean,
+): Promise<BridgeDeleteOutcome> {
+  if (purge && !hardDeleteArmed()) {
+    // Refuse the WHOLE request, tombstone included: the client asked for a
+    // purge, and silently soft-deleting would read as success.
+    return {
+      code: 403,
+      body: "purge disabled — arm it via delete.purge in the user config or ZCODE_ACP_DELETE_PURGE=1",
+    };
+  }
+  if (liveZcodeSids(server).has(sessionId)) {
+    return { code: 409, body: "session is live — stop or close it first" };
+  }
+  // The serve bridge is pinned to one project (ADR-0014), so projectCwd() is
+  // the tombstone row's workspace — also the fallback attribution for a
+  // session that never had a tasks row.
+  const ok = await softDeleteTask({
+    taskId: sessionId,
+    workspacePath: server.projectCwd(),
+  });
+  if (!ok) return { code: 503, body: "tasks index unavailable" };
+  // A deleted conversation takes its archive flag along (ADR-0039 B9).
+  clearArchivedSessions([sessionId, server.resolveSid(sessionId)]);
+  if (!purge) {
+    log(`remote: session ${sessionId.slice(0, 8)} soft-deleted (tombstone)`);
+    return { code: 200, body: { ok: true, deleted: true } };
+  }
+  const outcome = await purgeSessionBytes(server, sessionId);
+  if (outcome.kind === "purged") {
+    log(`remote: session ${sessionId.slice(0, 8)} purged (v4 deletion face)`);
+    return { code: 200, body: { ok: true, deleted: true, purged: true } };
+  }
+  if (outcome.kind === "blocked") {
+    // The tombstone stands; the purge itself was refused by the upstream
+    // guards (running / in-use / changed) — the client may retry later.
+    return {
+      code: 409,
+      body: { ok: false, deleted: true, purged: false, reason: outcome.reason },
+    };
+  }
+  log(`remote: session ${sessionId.slice(0, 8)} soft-deleted (purge degraded: ${outcome.reason})`);
+  return {
+    code: 200,
+    body: { ok: true, deleted: true, purged: false, reason: outcome.reason },
+  };
+}
+
+async function handleDelete(
+  target: RemoteBridgeTarget,
   req: IncomingMessage,
   res: ServerResponse,
   sessionId: string,
@@ -192,52 +247,15 @@ async function handleDelete(
     sendText(res, 400, "invalid sessionId");
     return;
   }
-  if (purge && !hardDeleteArmed()) {
-    // Refuse the WHOLE request, tombstone included: the client asked for a
-    // purge, and silently soft-deleting would read as success.
-    sendText(
-      res,
-      403,
-      "purge disabled — arm it via delete.purge in the user config or ZCODE_ACP_DELETE_PURGE=1",
-    );
+  // The route is mounted only when the hook exists; the guard keeps a
+  // hand-built handler honest.
+  if (!target.deleteSession) {
+    sendText(res, 404, "delete not supported by this engine");
     return;
   }
-  if (liveZcodeSids(server).has(sessionId)) {
-    sendText(res, 409, "session is live — stop or close it first");
-    return;
-  }
-  // The serve bridge is pinned to one project (ADR-0014), so projectCwd() is
-  // the tombstone row's workspace — also the fallback attribution for a
-  // session that never had a tasks row.
-  const ok = await softDeleteTask({
-    taskId: sessionId,
-    workspacePath: server.projectCwd(),
-  });
-  if (!ok) {
-    sendText(res, 503, "tasks index unavailable");
-    return;
-  }
-  // A deleted conversation takes its archive flag along (ADR-0039 B9).
-  clearArchivedSessions([sessionId, server.resolveSid(sessionId)]);
-  if (!purge) {
-    log(`remote: session ${sessionId.slice(0, 8)} soft-deleted (tombstone)`);
-    sendJson(res, 200, { ok: true, deleted: true });
-    return;
-  }
-  const outcome = await purgeSessionBytes(server, sessionId);
-  if (outcome.kind === "purged") {
-    log(`remote: session ${sessionId.slice(0, 8)} purged (v4 deletion face)`);
-    sendJson(res, 200, { ok: true, deleted: true, purged: true });
-    return;
-  }
-  if (outcome.kind === "blocked") {
-    // The tombstone stands; the purge itself was refused by the upstream
-    // guards (running / in-use / changed) — the client may retry later.
-    sendJson(res, 409, { ok: false, deleted: true, purged: false, reason: outcome.reason });
-    return;
-  }
-  log(`remote: session ${sessionId.slice(0, 8)} soft-deleted (purge degraded: ${outcome.reason})`);
-  sendJson(res, 200, { ok: true, deleted: true, purged: false, reason: outcome.reason });
+  const outcome = await target.deleteSession(sessionId, { purge });
+  if (typeof outcome.body === "string") sendText(res, outcome.code, outcome.body);
+  else sendJson(res, outcome.code, outcome.body);
 }
 
 /**
@@ -245,14 +263,14 @@ async function handleDelete(
  * Async failures degrade to a status code, never into the event loop.
  */
 export function createSessionDeleteHandler(
-  server: ZcodeAcpServer,
+  target: RemoteBridgeTarget,
 ): (req: IncomingMessage, res: ServerResponse, sessionId: string) => void {
   return (req, res, sessionId) => {
     if (req.method !== "POST") {
       sendText(res, 405, "method not allowed");
       return;
     }
-    void handleDelete(server, req, res, sessionId).catch(() => {
+    void handleDelete(target, req, res, sessionId).catch(() => {
       if (res.headersSent) res.destroy();
       else sendText(res, 500, "internal error");
     });

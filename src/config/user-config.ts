@@ -300,6 +300,30 @@ export interface MemoryUserConfig {
   enabled?: boolean;
 }
 
+/** One launchable ACP v1 stdio agent (`backends` section, ADR-0040). */
+export interface BackendSpawnUserConfig {
+  /** Executable, resolved through the bridge's PATH — never a shell command. */
+  command: string;
+  /** Argv handed to the executable verbatim (no shell expansion). */
+  args?: string[];
+  /** Extra environment for the agent process, on top of the bridge's own. */
+  env?: Record<string, string>;
+}
+
+/** A user-declared engine, addressable as `custom:<id>`. */
+export interface CustomBackendUserConfig extends BackendSpawnUserConfig {
+  id: string;
+  /** Display name; defaults to the id. */
+  label?: string;
+}
+
+/** The `backends` section: engine profiles for the generic ACP relay. */
+export interface BackendsUserConfig {
+  /** Overrides the built-in `antigravity` launcher (default `agy acp`). */
+  antigravity?: BackendSpawnUserConfig;
+  custom?: CustomBackendUserConfig[];
+}
+
 export interface UserConfig {
   remote?: RemoteUserConfig;
   quota?: QuotaUserConfig;
@@ -318,6 +342,7 @@ export interface UserConfig {
   subagents?: SubagentsUserConfig;
   delete?: DeleteUserConfig;
   memory?: MemoryUserConfig;
+  backends?: BackendsUserConfig;
 }
 
 /** Resolve the config file path: $XDG_CONFIG_HOME/zcode-acp or ~/.config/zcode-acp. */
@@ -653,6 +678,41 @@ export function loadUserConfig(env: NodeJS.ProcessEnv = process.env): UserConfig
     return p;
   });
 
+  // Engine profiles are read live (every registry lookup re-reads the file):
+  // the hub is a detached daemon, so a config edit must not need a restart.
+  result.backends = parseSection(parsed, "backends", file, (body, label) => {
+    const b: BackendsUserConfig = {};
+    if (body["antigravity"] !== undefined) {
+      const spawn = parseSpawnConfig(body["antigravity"], `${label}.antigravity`, file);
+      if (spawn) b.antigravity = spawn;
+    }
+    const custom = body["custom"];
+    if (custom === undefined) return b;
+    if (!Array.isArray(custom)) {
+      warn(`config: ${label}.custom in ${file} is not an array — ignoring`);
+      return b;
+    }
+    const list: CustomBackendUserConfig[] = [];
+    custom.forEach((entry, index) => {
+      const entryLabel = `${label}.custom[${index}]`;
+      if (!isPlainObject(entry) || typeof entry["id"] !== "string" || !entry["id"].trim()) {
+        warn(`config: ${entryLabel} in ${file} has no id — ignoring the entry`);
+        return;
+      }
+      const spawn = parseSpawnConfig(entry, entryLabel, file);
+      if (!spawn) return;
+      const itemLabel = entry["label"];
+      const customEntry: CustomBackendUserConfig = {
+        id: entry["id"].trim(),
+        ...spawn,
+        ...(typeof itemLabel === "string" && itemLabel.trim() ? { label: itemLabel.trim() } : {}),
+      };
+      list.push(customEntry);
+    });
+    if (list.length > 0) b.custom = list;
+    return b;
+  });
+
   // Drop the empty section shells so consumers' `??` fallbacks stay honest.
   for (const key of Object.keys(result) as Array<keyof UserConfig>) {
     if (isPlainObject(result[key]) && Object.keys(result[key] as object).length === 0) {
@@ -707,6 +767,60 @@ function parseSection<T>(
     return undefined;
   }
   return parse(body, name);
+}
+
+/** Env var names the `env` maps accept (rejects `=`, NUL and empty names). */
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Parse one `{command, args?, env?}` launch line. Absent when `command` is
+ * missing or not a string; a malformed `args` / `env` is warned about and
+ * dropped field by field so one typo does not disable the engine.
+ */
+function parseSpawnConfig(
+  value: unknown,
+  label: string,
+  file: string,
+): BackendSpawnUserConfig | undefined {
+  if (!isPlainObject(value)) {
+    warn(`config: ${label} in ${file} is not an object — ignoring`);
+    return undefined;
+  }
+  const command = value["command"];
+  if (typeof command !== "string" || !command.trim()) {
+    warn(`config: ${label}.command in ${file} is missing or not a string — ignoring`);
+    return undefined;
+  }
+  const out: BackendSpawnUserConfig = { command: command.trim() };
+  const args = value["args"];
+  if (args !== undefined) {
+    // Kept even when empty: `args: []` is an explicit "no arguments" and must
+    // not fall back to a built-in default (`??` reads an absent key only).
+    if (Array.isArray(args) && args.every((a) => typeof a === "string")) {
+      out.args = args as string[];
+    } else {
+      warn(`config: ${label}.args in ${file} is not an array of strings — ignoring the field`);
+    }
+  }
+  const env = value["env"];
+  if (env !== undefined) {
+    if (!isPlainObject(env)) {
+      warn(`config: ${label}.env in ${file} is not an object — ignoring the field`);
+    } else {
+      const parsed: Record<string, string> = {};
+      let count = 0;
+      for (const [key, raw] of Object.entries(env)) {
+        if (!ENV_NAME_RE.test(key) || typeof raw !== "string") {
+          warn(`config: ${label}.env.${key} in ${file} is not a string env entry — ignoring it`);
+          continue;
+        }
+        parsed[key] = raw;
+        count++;
+      }
+      if (count > 0) out.env = parsed;
+    }
+  }
+  return out;
 }
 
 /** Parse the validated `remote` section object into {@link RemoteUserConfig}. */

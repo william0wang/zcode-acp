@@ -130,7 +130,24 @@ export abstract class JsonRpcChild implements BackendAdapter {
   // is delivered to every registered listener for the session.
   private readonly listeners = new Map<string, Set<EventListener>>();
   private readerDead = false;
+  /** The first reason the reader died (spawn failure, closed pipe…). */
+  private deadReason: string | null = null;
+  /** Why the reader died, for a subclass that reports it to its own callers. */
+  protected get deathReason(): string | null {
+    return this.deadReason;
+  }
   onReaderDead?: () => void;
+  /**
+   * Whether a frame carrying BOTH `id` and `method` may be the response to
+   * our pending request `id`. The zcode dialect can echo the method, so it
+   * stays on there. A strict JSON-RPC peer never puts `method` on a response,
+   * and its own server→client request ids may collide with ours — reading
+   * such a frame as our answer would resolve our request with garbage and
+   * lose the peer's request. The relay upstream turns this off. (A frame
+   * carrying `result` or `error` is a response on every dialect: a request
+   * never carries either.)
+   */
+  protected readonly responseMayCarryMethod: boolean = true;
   /**
    * True from the moment close() starts killing a LIVE tree — the exit log's
    * "bridge-initiated teardown" attribution. A close() that finds the process
@@ -312,9 +329,17 @@ export abstract class JsonRpcChild implements BackendAdapter {
       return;
     }
     if (id !== undefined && method !== undefined) {
-      // id + method: our pending response wins the race; else a hook gets a
-      // chance (dialect-specific auto-reply), else it queues as server→client.
-      if (this.pending.has(id as number)) {
+      // id + method: a frame carrying `result` or `error` is a response
+      // whatever else it carries (a peer may echo the method on its answers;
+      // a request never carries either). Failing that, a dialect that echoes
+      // the method lets our pending response win the race
+      // (`responseMayCarryMethod`); every other such frame is a
+      // server→client request — hook first, then queue.
+      if (
+        "result" in msg ||
+        "error" in msg ||
+        (this.responseMayCarryMethod && typeof id === "number" && this.pending.has(id))
+      ) {
         this.resolvePending(id as number, msg as unknown as ZcodeResponse);
       } else {
         const req: ServerRequest = {
@@ -364,6 +389,7 @@ export abstract class JsonRpcChild implements BackendAdapter {
   protected markReaderDead(reason: string): void {
     if (this.readerDead) return;
     this.readerDead = true;
+    this.deadReason = reason;
     warn(`backend: reader exited (${reason})`);
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);

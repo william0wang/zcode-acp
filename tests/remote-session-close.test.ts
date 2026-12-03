@@ -9,16 +9,16 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 
-import { afterEach, describe, expect, it} from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import {
   createSessionCloseHandler,
   serveTerminateDecision,
-  setForceSettleMsForTests
+  setForceSettleMsForTests,
 } from "../src/remote/session-close-endpoint.js";
 import { isClosedSessionId } from "../src/closed-sessions.js";
 import { collectStatus } from "../src/remote/status-endpoint.js";
-import { collectSessions } from "../src/remote/endpoint.js";
+import { collectSessions, zcodeBridgeTarget } from "../src/remote/endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -37,7 +37,7 @@ afterEach(async () => {
 
 /** Boot the close handler on an ephemeral port; returns its base URL. */
 async function bootClose(server: ZcodeAcpServer): Promise<string> {
-  const handler = createSessionCloseHandler(server);
+  const handler = createSessionCloseHandler(zcodeBridgeTarget(server));
   const httpServer: Server = createServer((req, res) => {
     const sid = new URL(req.url ?? "/", "http://127.0.0.1").pathname.split("/")[2];
     if (sid) handler(req, res, decodeURIComponent(sid));

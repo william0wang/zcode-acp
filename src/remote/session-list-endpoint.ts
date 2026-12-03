@@ -39,21 +39,15 @@ import { isArchivedSession } from "../archive-store.js";
 import { listSessions } from "../handlers/session.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { workflowActivityBySession } from "../settings/workflow.js";
+import type { BridgeHistoryPage, RemoteBridgeTarget, SessionListQuery } from "./bridge-target.js";
 import { runningZcodeSids } from "./status-endpoint.js";
+
+export type { SessionListQuery };
 
 /** Rows per page when the client sends no limit. */
 export const DEFAULT_SESSION_LIMIT = 20;
 /** Hard cap — a bigger ask is clamped, not refused. */
 export const MAX_SESSION_LIMIT = 200;
-
-/** Parsed pagination query; null = a malformed value the caller must 400. */
-export interface SessionListQuery {
-  limit: number;
-  /** updatedAt (ms) of the cursor row: only older rows — or tied, see beforeId. */
-  before?: number;
-  /** sessionId of the cursor row: excludes it and already-shown tied rows. */
-  beforeId?: string;
-}
 
 /** Opaque backend session id — the charset `beforeId` may travel as. */
 const SESSION_ID_RE = /^[\w.:-]+$/;
@@ -108,17 +102,14 @@ export function liveZcodeSids(server: ZcodeAcpServer): Set<string> {
   return live;
 }
 
-async function handleList(server: ZcodeAcpServer, req: IncomingMessage, res: ServerResponse) {
-  // Consume any request body so the client's connection drains cleanly.
-  req.resume();
-
-  const url = new URL(req.url ?? "/", "http://127.0.0.1");
-  const query = parseSessionListQuery(url.searchParams);
-  if (!query) {
-    sendText(res, 400, "invalid limit/before — positive integers expected");
-    return;
-  }
-
+/**
+ * ZCode's history hook: the project's backend session store, windowed to one
+ * page (see the module comment for the membership and cursor rules).
+ */
+export async function listZcodeHistory(
+  server: ZcodeAcpServer,
+  query: SessionListQuery,
+): Promise<BridgeHistoryPage> {
   const { sessions } = await listSessions(server, { cwd: server.projectCwd() });
   // Executing conversations are not resumable history: this bridge's live
   // sessions (discovery membership, hasActivity-gated) and its in-flight
@@ -160,20 +151,38 @@ async function handleList(server: ZcodeAcpServer, req: IncomingMessage, res: Ser
 
   // The flags stay in the row shape but are constant false: a conversation
   // that was live or running was filtered out above and never reaches a page.
-  const body = JSON.stringify({
+  return {
     sessions: page.map((s) => {
       const act = activity.get(s.sessionId);
       return {
         ...s,
-        live: false,
-        running: false,
+        live: false as const,
+        running: false as const,
         // Archived conversations stay listed here, flagged (ADR-0039 B9).
         archived: isArchivedSession(s.sessionId),
         ...(act ? { workflowActivity: act } : {}),
       };
     }),
     nextCursor,
-  });
+  };
+}
+
+async function handleList(
+  target: Pick<RemoteBridgeTarget, "listHistorySessions">,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  // Consume any request body so the client's connection drains cleanly.
+  req.resume();
+
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  const query = parseSessionListQuery(url.searchParams);
+  if (!query) {
+    sendText(res, 400, "invalid limit/before — positive integers expected");
+    return;
+  }
+
+  const body = JSON.stringify(await target.listHistorySessions(query));
   res.writeHead(200, {
     "Content-Type": "application/json",
     "Content-Length": Buffer.byteLength(body),
@@ -189,14 +198,14 @@ async function handleList(server: ZcodeAcpServer, req: IncomingMessage, res: Ser
  * into the event loop.
  */
 export function createSessionListHandler(
-  server: ZcodeAcpServer,
+  target: Pick<RemoteBridgeTarget, "listHistorySessions">,
 ): (req: IncomingMessage, res: ServerResponse) => void {
   return (req, res) => {
     if (req.method !== "GET" && req.method !== "HEAD") {
       sendText(res, 405, "method not allowed");
       return;
     }
-    void handleList(server, req, res).catch((e) => {
+    void handleList(target, req, res).catch((e) => {
       if (res.headersSent) {
         res.destroy();
         return;

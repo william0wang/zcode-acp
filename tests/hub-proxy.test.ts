@@ -365,8 +365,12 @@ describe("hub remote session-create (ADR-0014)", () => {
     // Simulate a hub born inside a TUI tree: the foreign CLI pid rides
     // process.env and the incubation must strip it (see assertion below).
     process.env.ZCODE_ACP_TUI_CLI_PID = "999999";
+    // Same for an exported engine choice (ADR-0040): the hub decides which
+    // engine an incubated bridge serves, never the shell it was born from.
+    process.env.ZCODE_ACP_BACKEND = "antigravity";
     const hub = await startTestHub({ spawnServe: spawnServeSpy() });
     delete process.env.ZCODE_ACP_TUI_CLI_PID;
+    delete process.env.ZCODE_ACP_BACKEND;
     const pending = fetch(`http://127.0.0.1:${hub.port}/api/instances`, {
       method: "POST",
       headers: { ...auth, "Content-Type": "application/json" },
@@ -391,6 +395,7 @@ describe("hub remote session-create (ADR-0014)", () => {
     // must not pass a foreign pid to bridges it incubates (a headless serve
     // bridge would SIGTERM that unrelated tree on its last session close).
     expect(spawnCalls[0]!.env.ZCODE_ACP_TUI_CLI_PID).toBeUndefined();
+    expect(spawnCalls[0]!.env.ZCODE_ACP_BACKEND).toBeUndefined();
     await registerServeBridge(hub, PROJECT);
     const res = await pending;
     expect(res.status).toBe(200);

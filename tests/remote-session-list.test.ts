@@ -23,6 +23,7 @@ vi.mock("../src/tasks-index.js", async (importOriginal) => {
 });
 
 import type { ZcodeBackend } from "../src/backend/client.js";
+import { zcodeBridgeTarget } from "../src/remote/endpoint.js";
 import { createSessionListHandler } from "../src/remote/session-list-endpoint.js";
 import {} from "../src/settings/workflow-run-dismissals.js";
 import { ZcodeAcpServer } from "../src/server.js";
@@ -39,7 +40,7 @@ afterEach(async () => {
 
 /** Boot the list handler on an ephemeral port; returns its base URL. */
 async function bootList(server: ZcodeAcpServer): Promise<string> {
-  const handler = createSessionListHandler(server);
+  const handler = createSessionListHandler(zcodeBridgeTarget(server));
   const httpServer: Server = createServer((req, res) => {
     if (new URL(req.url ?? "/", "http://127.0.0.1").pathname === "/sessions") handler(req, res);
     else {

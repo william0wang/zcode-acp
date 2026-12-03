@@ -17,6 +17,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { renameSessionCore } from "../handlers/session-titles.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log } from "../utils.js";
+import type { BridgeRenameOutcome, RemoteBridgeTarget } from "./bridge-target.js";
 
 const MAX_BODY_BYTES = 4096;
 
@@ -51,8 +52,25 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-async function handleRename(
+/**
+ * ZCode's rename hook: all surfaces (alias group, backend v4 renameSession,
+ * tasks-index pin, session_info_update broadcast) are applied by the shared
+ * core — see renameSessionCore for why the backend MUST be told too.
+ */
+export async function renameZcodeSession(
   server: ZcodeAcpServer,
+  sessionId: string,
+  rawTitle: string,
+): Promise<BridgeRenameOutcome> {
+  if (!server.sessionSummaries.has(sessionId)) {
+    return { ok: false, code: 404, message: "unknown session" };
+  }
+  const { title } = await renameSessionCore(server, sessionId, rawTitle);
+  return { ok: true, title };
+}
+
+async function handleRename(
+  target: RemoteBridgeTarget,
   req: IncomingMessage,
   res: ServerResponse,
   sessionId: string,
@@ -69,16 +87,19 @@ async function handleRename(
     sendText(res, 400, "title required");
     return;
   }
-  if (!server.sessionSummaries.has(sessionId)) {
-    sendText(res, 404, "unknown session");
+  // The route is mounted only when the hook exists; the guard keeps a
+  // hand-built handler honest.
+  if (!target.renameSession) {
+    sendText(res, 404, "rename not supported by this engine");
     return;
   }
-  // All surfaces (alias group, backend v4 renameSession, tasks-index pin,
-  // session_info_update broadcast) are applied by the shared core — see
-  // renameSessionCore for why the backend MUST be told too.
-  const { title } = await renameSessionCore(server, sessionId, rawTitle);
-  log(`remote: session ${sessionId.slice(0, 8)} renamed to "${title}"`);
-  sendJson(res, 200, { ok: true, title });
+  const outcome = await target.renameSession(sessionId, rawTitle);
+  if (!outcome.ok) {
+    sendText(res, outcome.code, outcome.message);
+    return;
+  }
+  log(`remote: session ${sessionId.slice(0, 8)} renamed to "${outcome.title}"`);
+  sendJson(res, 200, { ok: true, title: outcome.title });
 }
 
 /**
@@ -86,14 +107,14 @@ async function handleRename(
  * Async failures degrade to a status code, never into the event loop.
  */
 export function createSessionRenameHandler(
-  server: ZcodeAcpServer,
+  target: RemoteBridgeTarget,
 ): (req: IncomingMessage, res: ServerResponse, sessionId: string) => void {
   return (req, res, sessionId) => {
     if (req.method !== "POST") {
       sendText(res, 405, "method not allowed");
       return;
     }
-    void handleRename(server, req, res, sessionId).catch(() => {
+    void handleRename(target, req, res, sessionId).catch(() => {
       if (res.headersSent) res.destroy();
       else sendText(res, 500, "internal error");
     });

@@ -18,6 +18,7 @@ import { setSessionArchived } from "../archive-store.js";
 import { clearClosedSessionIds } from "../closed-sessions.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log } from "../utils.js";
+import type { RemoteBridgeTarget } from "./bridge-target.js";
 import { announceSessionClosed, retireSession } from "./session-close-endpoint.js";
 
 function sendText(res: ServerResponse, code: number, message: string): void {
@@ -35,12 +36,15 @@ function sendJson(res: ServerResponse, body: Record<string, unknown>): void {
   res.end(payload);
 }
 
-async function handleArchive(
+/**
+ * ZCode's archive hook: the flag is keyed by the backend session id, and
+ * archiving also retires the conversation on THIS bridge when it holds it.
+ */
+export async function archiveZcodeSession(
   server: ZcodeAcpServer,
-  res: ServerResponse,
   sessionId: string,
   archive: boolean,
-): Promise<void> {
+): Promise<{ sessionIds: string[] }> {
   const zcodeSid = server.resolveSid(sessionId) ?? sessionId;
   setSessionArchived(zcodeSid, archive);
   let spellings = [sessionId];
@@ -56,13 +60,23 @@ async function handleArchive(
     // would otherwise refuse its next automatic load.
     clearClosedSessionIds([...server.sessionAliases(sessionId), zcodeSid]);
   }
+  return { sessionIds: spellings };
+}
+
+async function handleArchive(
+  target: Pick<RemoteBridgeTarget, "archiveSession">,
+  res: ServerResponse,
+  sessionId: string,
+  archive: boolean,
+): Promise<void> {
+  const { sessionIds } = await target.archiveSession(sessionId, archive);
   log(`remote: session ${sessionId.slice(0, 8)} ${archive ? "archived" : "unarchived"}`);
-  sendJson(res, { ok: true, archived: archive, sessionIds: spellings });
+  sendJson(res, { ok: true, archived: archive, sessionIds });
 }
 
 /** The `/sessions/{id}/archive` (or `/unarchive`) request handler. */
 export function createSessionArchiveHandler(
-  server: ZcodeAcpServer,
+  target: Pick<RemoteBridgeTarget, "archiveSession">,
   archive: boolean,
 ): (req: IncomingMessage, res: ServerResponse, sessionId: string) => void {
   return (req, res, sessionId) => {
@@ -71,7 +85,7 @@ export function createSessionArchiveHandler(
       return;
     }
     req.resume();
-    void handleArchive(server, res, sessionId, archive).catch(() => {
+    void handleArchive(target, res, sessionId, archive).catch(() => {
       if (res.headersSent) res.destroy();
       else sendText(res, 500, "internal error");
     });

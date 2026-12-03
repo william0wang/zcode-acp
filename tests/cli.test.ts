@@ -9,7 +9,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { resolveInvocation } from "../src/cli.js";
+import { parseBackendArg, resolveInvocation } from "../src/cli.js";
 import { serveIdleDecision } from "../src/index.js";
 
 describe("resolveInvocation", () => {
@@ -66,6 +66,61 @@ describe("resolveInvocation", () => {
     expect(resolveInvocation("cli.js", ["hello world"])).toEqual({
       kind: "unknown",
       sub: "hello world",
+    });
+  });
+});
+
+describe("--backend (ADR-0040)", () => {
+  it("names the engine of server and serve, in either spelling", () => {
+    expect(resolveInvocation("cli.js", ["serve", "--backend", "antigravity"])).toEqual({
+      kind: "serve",
+      backend: "antigravity",
+    });
+    expect(resolveInvocation("cli.js", ["server", "--backend=custom:claude"])).toEqual({
+      kind: "server",
+      backend: "custom:claude",
+    });
+    // The bin alias takes no flags: for it the env spelling is the only one.
+    expect(resolveInvocation("zcode-acp-server", ["--backend", "antigravity"])).toEqual({
+      kind: "server",
+    });
+  });
+
+  it("reads the first occurrence anywhere in the subcommand's tokens", () => {
+    expect(parseBackendArg(["--verbose", "--backend", "antigravity", "--flag"])).toEqual({
+      args: ["--verbose", "--flag"],
+      backend: "antigravity",
+    });
+    expect(parseBackendArg(["a", "--backend=x", "--backend=y"])).toEqual({
+      args: ["a", "--backend=y"],
+      backend: "x",
+    });
+    expect(parseBackendArg(["serve"])).toEqual({ args: ["serve"] });
+  });
+
+  it("a --backend with no value is a usage error, not a silently ignored flag", () => {
+    const message = "--backend needs a value: --backend <kind>";
+    expect(resolveInvocation("cli.js", ["serve", "--backend"])).toEqual({ kind: "error", message });
+    expect(resolveInvocation("cli.js", ["server", "--backend="])).toEqual({
+      kind: "error",
+      message,
+    });
+    expect(resolveInvocation("cli.js", ["server", "--backend", "  "])).toEqual({
+      kind: "error",
+      message,
+    });
+  });
+
+  it("the TUI runs the ZCode engine only", () => {
+    // Martty speaks ACP v1; a relay bridge's face is V2-only.
+    expect(resolveInvocation("cli.js", ["tui", "--backend", "antigravity"])).toMatchObject({
+      kind: "error",
+      message: expect.stringContaining("TUI runs the ZCode engine only"),
+    });
+    expect(resolveInvocation("cli.js", ["tui", "--check"])).toEqual({
+      kind: "tui",
+      explicit: true,
+      check: true,
     });
   });
 });

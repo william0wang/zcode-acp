@@ -20,7 +20,9 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
 import path from "node:path";
 
-import type { ZcodeAcpServer } from "../server.js";
+import type { RemoteBridgeTarget } from "./bridge-target.js";
+
+type FileEndpointTarget = Pick<RemoteBridgeTarget, "sessionCwds">;
 
 /** Max directory entries per /fs/list before truncation. */
 const LIST_ENTRY_LIMIT = 2000;
@@ -123,7 +125,7 @@ function parseCount(raw: string | null): number | null {
  * Answers (and returns null) when the session is unknown or its root is gone.
  */
 async function sessionRoot(
-  server: ZcodeAcpServer,
+  server: FileEndpointTarget,
   sessionId: string | null,
   res: ServerResponse,
 ): Promise<string | null> {
@@ -192,7 +194,7 @@ interface ListEntry {
 }
 
 async function handleList(
-  server: ZcodeAcpServer,
+  server: FileEndpointTarget,
   url: URL,
   res: ServerResponse,
   head: boolean,
@@ -293,7 +295,7 @@ async function streamLines(
 }
 
 async function handleFile(
-  server: ZcodeAcpServer,
+  server: FileEndpointTarget,
   req: IncomingMessage,
   url: URL,
   res: ServerResponse,
@@ -396,7 +398,7 @@ async function handleFile(
  * every failure path answers with a status code.
  */
 export function createFileHandler(
-  server: ZcodeAcpServer,
+  server: FileEndpointTarget,
 ): (req: IncomingMessage, res: ServerResponse) => void {
   return (req, res) => {
     if (req.method !== "GET" && req.method !== "HEAD") {

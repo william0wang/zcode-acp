@@ -54,9 +54,11 @@ import { v1SessionParams } from "./config/client-mcp-servers.js";
 import { loadPluginCommands } from "./config/plugin-commands.js";
 import { loadSkillCommands } from "./config/skill-discovery.js";
 import { filterWorkflowCommands } from "./config/workflow-gate.js";
+import { isRelayKind, resolveBackendKind } from "./engines/registry.js";
 import { trackConnections, trackV2Connections } from "./remote/broadcast.js";
 import { parseRemoteConfig } from "./remote/config.js";
 import { startRemoteEndpoint, type RemoteEndpointHandle } from "./remote/endpoint.js";
+import { runRelay } from "./relay/run.js";
 import { reexecToBunIfEligible } from "./runtime.js";
 import { messages } from "./i18n.js";
 import { ZcodeAcpServer } from "./server.js";
@@ -538,9 +540,17 @@ if (invokedDirectly) {
   // the Unified CLI entry (see src/runtime.ts) — no re-exec under Bun itself.
   reexecToBunIfEligible(process.argv[1] ?? "", process.argv.slice(2)).then((handed) => {
     if (handed) return;
-    main().catch((err) => {
+    const fatal = (err: unknown): void => {
       warn(`fatal: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
       process.exit(1);
-    });
+    };
+    // A relay engine named in the environment (ADR-0040) is served by the
+    // relay entry — never silently by the ZCode engine.
+    const backendKind = resolveBackendKind(undefined);
+    if (isRelayKind(backendKind)) {
+      runRelay(backendKind, "server").catch(fatal);
+      return;
+    }
+    main().catch(fatal);
   });
 }

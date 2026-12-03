@@ -1,0 +1,1148 @@
+/**
+ * AcpRelayServer — the Relay Bridge (ADR-0040): one external ACP v1 stdio
+ * agent behind an ACP V2-only face.
+ *
+ * The ZCode engine stays on `ZcodeAcpServer`; every other engine
+ * (`antigravity`, `custom:<id>`) runs on this class. It owns the upstream
+ * link, the per-session Bridge Queue, the synthesized `state_update`
+ * lifecycle and a light transcript cache, and reuses the shared remote layer
+ * (ClientRegistry broadcast and first-answer-wins race, hub registration,
+ * archive store, offline push) through the `RemoteBridgeTarget` contract.
+ *
+ * What it deliberately does NOT do: host tools or a sandbox (the upstream
+ * runs its own), orchestrate sign-in (credentials are the user's to arrange
+ * locally), or serve the ZCode-only surfaces (workflows, rewind, settings).
+ */
+
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
+import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
+import { z } from "zod";
+
+import { isArchivedSession, setSessionArchived } from "../archive-store.js";
+import { interactionTimeoutMs } from "../config/settings.js";
+import { upstreamCapabilitiesOf, type UpstreamCapabilities } from "../engines/capabilities.js";
+import { ENGINE_HANDSHAKE_TIMEOUT_MS } from "../engines/probe.js";
+import type { EngineProfile } from "../engines/registry.js";
+import {
+  noteUserActivity,
+  pushInteractionIfOffline,
+  pushSettled,
+  pushSourceLabel,
+} from "../push/push.js";
+import type {
+  AdvertisedSession,
+  BridgeDeleteOutcome,
+  BridgeHistoryPage,
+  BridgeHistorySession,
+  BridgeRenameOutcome,
+  HandoffTranscript,
+  RemoteBridgeTarget,
+  RetireOutcome,
+  SessionListQuery,
+  SessionStatusEntry,
+} from "../remote/bridge-target.js";
+import { ClientRegistry } from "../remote/broadcast.js";
+import type { ClientHandle } from "../remote/client-handle.js";
+import { serveTerminateDecision } from "../remote/session-close-endpoint.js";
+import { AGENT_INFO, log, warn } from "../utils.js";
+import { projectConfigOption } from "../v2/project.js";
+import { RelayInteractions } from "./interactions.js";
+import { BridgeQueue, type PromptJob } from "./queue.js";
+import { RelayState } from "./state.js";
+import { RelayTranscript } from "./transcript.js";
+import {
+  describeUpstreamError,
+  launchUpstream,
+  type LaunchFn,
+  type UpstreamError,
+  type UpstreamHandle,
+  type UpstreamRequest,
+  type UpstreamResult,
+} from "./upstream.js";
+
+type Wire = Record<string, unknown>;
+
+/** One page of `session/list` (parity with the ZCode V2 face). */
+const LIST_PAGE_SIZE = 50;
+/** A turn may run for hours; the bound only guards a wedged upstream. */
+const PROMPT_TIMEOUT_MS = 24 * 60 * 60_000;
+/** A history replay of a long session can take a while to push through. */
+const RESUME_TIMEOUT_MS = 60_000;
+/** How often something waiting for a replay window polls it. */
+const REPLAY_POLL_MS = 20;
+/** Grace for a cancelled turn to settle before the upstream close. */
+const CLOSE_SETTLE_MS = 3_000;
+/** Idempotency keys remembered per bridge (retried prompts only). */
+const MAX_PROMPT_KEYS = 200;
+
+function wire(value: unknown): Wire {
+  return value && typeof value === "object" ? (value as Wire) : {};
+}
+
+function readString(record: Wire, key: string): string | undefined {
+  const value = record[key];
+  return typeof value === "string" && value ? value : undefined;
+}
+
+function toRequestError(error: UpstreamError): RequestError {
+  return new RequestError(error.code, error.message, error.data);
+}
+
+/** `session/list` cursor: `offset_<n>` into the newest-first listing. */
+function listOffset(cursor: string | null | undefined): number {
+  if (cursor == null || cursor === "") return 0;
+  const match = /^offset_(\d+)$/.exec(cursor);
+  // A cursor this bridge did not mint is refused, never read as the first
+  // page: a paging client would loop on it.
+  if (!match) throw new RequestError(-32602, `invalid session/list cursor: ${cursor}`);
+  return Number(match[1]);
+}
+
+/** V2 spells a stdio MCP server `{ type: "stdio", … }`; ACP v1 has no `type` there. */
+function toUpstreamMcpServers(servers: unknown): unknown[] {
+  if (!Array.isArray(servers)) return [];
+  return servers.map((entry) => {
+    if (!entry || typeof entry !== "object") return entry;
+    const server = entry as Wire;
+    if (server["type"] !== "stdio") return server;
+    const { type: _type, ...rest } = server;
+    return rest;
+  });
+}
+
+/** ISO string → ms epoch; absent/unparsable sorts oldest (0). */
+function updatedAtMs(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const t = Date.parse(iso);
+  return Number.isNaN(t) ? 0 : t;
+}
+
+interface UpstreamSession {
+  sessionId: string;
+  cwd: string;
+  title?: string;
+  updatedAt?: string;
+}
+
+export class AcpRelayServer implements RemoteBridgeTarget {
+  readonly backendKind: string;
+  readonly clients = new ClientRegistry();
+  readonly sessionCwds = new Map<string, string>();
+  readonly sessionTitles = new Map<string, string>();
+  lastUserActivityAt = 0;
+
+  upstream: UpstreamHandle | null = null;
+  /** The Capability Contract, once the handshake answered. */
+  capabilities: UpstreamCapabilities | null = null;
+  /** Fired when the upstream agent's process goes away (the entry point shuts down). */
+  onUpstreamDead?: () => void;
+
+  /** Mounted only for an engine that advertises the operation. */
+  renameSession?: (sessionId: string, title: string) => Promise<BridgeRenameOutcome>;
+  deleteSession?: (sessionId: string, opts: { purge: boolean }) => Promise<BridgeDeleteOutcome>;
+
+  private readonly queue: BridgeQueue;
+  private readonly state: RelayState;
+  private readonly transcript = new RelayTranscript();
+  private readonly interactions: RelayInteractions;
+  private readonly interactionTimeout: number;
+  /** Sessions opened or listed on this bridge. */
+  private readonly known = new Set<string>();
+  /** Sessions with activity — what the hub heartbeat advertises. */
+  private readonly live = new Set<string>();
+  /** Sessions closed on this bridge: hidden from every listing while it lives. */
+  private readonly retired = new Set<string>();
+  private readonly updatedAt = new Map<string, number>();
+  /**
+   * While an upstream load replays, its frames go to the requesting client
+   * only — until the upstream marks the end of its own history
+   * (`replayLive`) or the load answers.
+   */
+  private readonly replayTarget = new Map<string, ClientHandle>();
+  private readonly replayLive = new Set<string>();
+  private readonly replayCompleteSeen = new Set<string>();
+  /** `session/prompt` idempotency keys: a retried prompt is not run twice. */
+  private readonly promptKeys = new Map<string, v2.PromptResponse>();
+
+  constructor(
+    readonly profile: EngineProfile,
+    /** Project directory the upstream agent works in (the serve bridge's cwd). */
+    readonly workspace: string,
+    /** Test seam: spawn the upstream from here instead of the real launcher. */
+    private readonly launch?: LaunchFn,
+  ) {
+    this.backendKind = profile.kind;
+    this.interactionTimeout = interactionTimeoutMs();
+    this.state = new RelayState((sessionId, update) => this.emitUpdate(sessionId, update));
+    this.interactions = new RelayInteractions(this.clients, {
+      onOpen: (sessionId) => {
+        if (sessionId) this.state.askOpened(sessionId);
+      },
+      onSettle: (sessionId) => {
+        if (sessionId) this.state.askSettled(sessionId);
+      },
+      sourceLabel: (sessionId) => pushSourceLabel(this, sessionId),
+    });
+    this.clients.noClientsObserver = (method, params) =>
+      pushInteractionIfOffline(this, method, params);
+    this.queue = new BridgeQueue({
+      run: (sessionId, job) => this.runPrompt(sessionId, job),
+      onRunError: (sessionId, job, error) =>
+        warn(
+          `relay: prompt runner threw (sid=${sessionId.slice(0, 8)}, mid=${job.messageId.slice(0, 8)}): ` +
+            `${error instanceof Error ? error.message : String(error)}`,
+        ),
+    });
+  }
+
+  // ---------- lifecycle ----------
+
+  /**
+   * Spawn the upstream agent and run the ACP v1 handshake. Throws when the
+   * agent cannot be started or does not answer — the caller decides whether
+   * that ends the bridge.
+   */
+  async start(options: { env?: NodeJS.ProcessEnv } = {}): Promise<void> {
+    const upstream: UpstreamHandle = await (this.launch ?? launchUpstream)(this.profile, {
+      env: options.env,
+    });
+    this.upstream = upstream;
+    upstream.onNotification = (method, params) => this.handleUpstreamNotification(method, params);
+    upstream.onRequest = (request) => void this.handleUpstreamRequest(request);
+    upstream.onReaderDead = () => {
+      this.interactions.cancelAll();
+      this.onUpstreamDead?.();
+    };
+
+    let handshake: UpstreamResult;
+    try {
+      handshake = await upstream.initialize(ENGINE_HANDSHAKE_TIMEOUT_MS);
+    } catch (e) {
+      handshake = {
+        ok: false,
+        error: { code: -32603, message: e instanceof Error ? e.message : String(e) },
+      };
+    }
+    if (!handshake.ok) {
+      const detail = describeUpstreamError(handshake);
+      await upstream.close().catch(() => undefined);
+      this.upstream = null;
+      throw new Error(`engine "${this.profile.kind}" handshake failed: ${detail}`);
+    }
+    this.capabilities = upstreamCapabilitiesOf(handshake.result);
+    const caps = this.capabilities;
+    if (caps.session.title)
+      this.renameSession = (sessionId, title) => this.renameUpstreamSession(sessionId, title);
+    if (caps.session.delete) {
+      this.deleteSession = (sessionId, opts) => this.deleteUpstreamSession(sessionId, opts);
+    }
+    log(
+      `relay: engine "${this.profile.kind}" (${this.profile.label}) ready — upstream ` +
+        `${caps.agentInfo ? `${caps.agentInfo.name} ${caps.agentInfo.version}` : "unknown"}, ` +
+        `protocol v${caps.protocolVersion}`,
+    );
+  }
+
+  /** Answer nothing more and reap the upstream process group. */
+  async shutdown(): Promise<void> {
+    this.interactions.cancelAll();
+    const upstream = this.upstream;
+    this.upstream = null;
+    if (upstream) await upstream.close().catch(() => undefined);
+  }
+
+  /** True while a prompt or a history replay runs on the upstream (the serve bridge's busy signal). */
+  busy(): boolean {
+    return (
+      this.queue.runningCount() > 0 || this.queue.queuedCount() > 0 || this.replayTarget.size > 0
+    );
+  }
+
+  // ---------- upstream inbound ----------
+
+  /** A history replay is in flight and the upstream has not ended it: frames are the replayer's alone. */
+  private replaying(sessionId: string): boolean {
+    return this.replayTarget.has(sessionId) && !this.replayLive.has(sessionId);
+  }
+
+  private handleUpstreamNotification(method: string, params: Wire): void {
+    if (method !== "session/update") return;
+    const sessionId = readString(params, "sessionId");
+    const update = params["update"];
+    if (!sessionId || !update || typeof update !== "object") return;
+    const record = update as Wire;
+    if (typeof record["sessionUpdate"] !== "string") return;
+
+    // A session this bridge closed stays closed: a frame the upstream still
+    // sends for it neither reaches a client nor resurrects it in the listings.
+    // The one exception is the load that re-opens it — its replay arrives
+    // before the resume answers.
+    if (this.retired.has(sessionId) && !this.replayTarget.has(sessionId)) return;
+    const replaying = this.replaying(sessionId);
+
+    // A live turn's user row is the upstream echoing a prompt the relay
+    // already reported at insertion; replayed rows carry history and stay.
+    if (record["sessionUpdate"] === "user_message_chunk" && !replaying) {
+      return;
+    }
+    this.markActive(sessionId);
+    this.transcript.observe(sessionId, record);
+    this.state.observe(sessionId, record);
+    const title = readString(record, "title");
+    if (record["sessionUpdate"] === "session_info_update" && title) {
+      this.sessionTitles.set(sessionId, title);
+    }
+    if (record["sessionUpdate"] === "replay_complete" && this.replayTarget.has(sessionId)) {
+      // The frame itself is still the replayer's; what follows it is live.
+      this.replayCompleteSeen.add(sessionId);
+      this.replayLive.add(sessionId);
+    }
+    this.emitUpstream(sessionId, record, replaying);
+  }
+
+  private async handleUpstreamRequest(request: UpstreamRequest): Promise<void> {
+    const upstream = this.upstream;
+    if (!upstream) return;
+    try {
+      const outcome = await this.interactions.forward(request, this.interactionTimeout);
+      if (outcome.ok) upstream.reply(request.id, outcome.result);
+      else upstream.replyError(request.id, outcome.error);
+    } catch (e) {
+      upstream.replyError(request.id, {
+        code: -32603,
+        message: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
+
+  // ---------- outbound to clients ----------
+
+  /**
+   * A relay-made update (the user's row, a state snapshot, a notice) to every
+   * client. A replay window never captures it: it describes the live
+   * conversation, and every holder is watching that — only the upstream's
+   * history is one client's alone.
+   */
+  private emitUpdate(sessionId: string, update: Wire): void {
+    void this.clients
+      .broadcast()
+      .notify("session/update", { sessionId, update })
+      .catch(() => undefined);
+  }
+
+  /** An upstream frame: the replayer's alone while its history is in flight, everyone's otherwise. */
+  private emitUpstream(sessionId: string, update: Wire, replaying: boolean): void {
+    const replayer = replaying ? this.replayTarget.get(sessionId) : undefined;
+    if (replayer) {
+      void replayer.notify("session/update", { sessionId, update }).catch(() => undefined);
+      return;
+    }
+    this.emitUpdate(sessionId, update);
+  }
+
+  private emitNotice(
+    sessionId: string,
+    severity: "info" | "warning" | "error",
+    title: string,
+    description?: string,
+    /** One connection instead of everyone. */
+    target?: ClientHandle,
+  ): void {
+    const update: Wire = {
+      sessionUpdate: "notice",
+      severity,
+      title,
+      ...(description ? { description } : {}),
+    };
+    if (!target) {
+      this.emitUpdate(sessionId, update);
+      return;
+    }
+    void target.notify("session/update", { sessionId, update }).catch(() => undefined);
+  }
+
+  /**
+   * Resolves once no history replay is in flight for the session. Bounded: a
+   * load that never answers must not wedge what waits behind it.
+   */
+  private async waitForReplay(sessionId: string): Promise<void> {
+    const deadline = Date.now() + RESUME_TIMEOUT_MS + CLOSE_SETTLE_MS;
+    while (this.replayTarget.has(sessionId)) {
+      if (Date.now() >= deadline) return;
+      await new Promise((resolve) => setTimeout(resolve, REPLAY_POLL_MS));
+    }
+  }
+
+  private markActive(sessionId: string): void {
+    this.live.add(sessionId);
+    this.retired.delete(sessionId);
+    this.updatedAt.set(sessionId, Date.now());
+  }
+
+  private track(sessionId: string, cwd: string | undefined): void {
+    this.known.add(sessionId);
+    if (cwd) this.sessionCwds.set(sessionId, cwd);
+    this.markActive(sessionId);
+  }
+
+  // ---------- the Bridge Queue runner ----------
+
+  private async runPrompt(sessionId: string, job: PromptJob): Promise<void> {
+    // The turn's first frame is the user's message, under the id the prompt
+    // was answered with and to every holder (the ZCode face's order) — one
+    // tick later, so that answer is already on the wire. For a prompt that
+    // waited in the queue this is also when its row first appears.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    // A history replay in flight owns the session's stream: a turn starting
+    // inside it could not be told from the replayed history.
+    await this.waitForReplay(sessionId);
+    // Closed while it waited: nothing runs and nothing is shown.
+    if (this.retired.has(sessionId)) return;
+    this.emitUpdate(sessionId, {
+      sessionUpdate: "user_message",
+      messageId: job.messageId,
+      content: job.prompt,
+    });
+
+    const upstream = this.upstream;
+    const turn = this.state.turnStarted(sessionId);
+    // Stopped while it waited — before anything left for the upstream. The
+    // client was told the turn started, so it is told how it ended.
+    if (job.cancelled) {
+      this.state.turnEnded(turn, "cancelled");
+      return;
+    }
+    if (!upstream) {
+      this.state.turnFailed(turn, { message: "upstream agent is gone" });
+      return;
+    }
+    // From here on the prompt is the agent's to stop: a cancel that lands
+    // later reaches it after the prompt, never before.
+    job.sent = true;
+    const result = await upstream.call(
+      "session/prompt",
+      { sessionId, prompt: job.prompt },
+      PROMPT_TIMEOUT_MS,
+    );
+    if (!result.ok) {
+      const detail = describeUpstreamError(result);
+      // A failure the client can see in the transcript, not only in a state field.
+      this.emitNotice(sessionId, "error", "Prompt failed", detail);
+      this.state.turnFailed(turn, result.error);
+      this.pushTurnSettled(sessionId, "turn failed", detail);
+      return;
+    }
+    const response = wire(result.result);
+    const stopReason = readString(response, "stopReason") ?? "end_turn";
+    this.state.turnEnded(turn, stopReason, response["usage"]);
+    this.pushTurnSettled(
+      sessionId,
+      stopReason === "end_turn" ? "turn completed" : `turn ended (${stopReason})`,
+    );
+  }
+
+  private pushTurnSettled(sessionId: string, title: string, body?: string): void {
+    pushSettled(this, {
+      kind: "turn",
+      label: pushSourceLabel(this, sessionId),
+      title,
+      ...(body ? { body } : {}),
+    });
+  }
+
+  // ---------- session bookkeeping ----------
+
+  private requireUpstream(): UpstreamHandle {
+    if (!this.upstream || this.upstream.isDead) {
+      throw new RequestError(-32603, `engine "${this.profile.kind}" is not running`);
+    }
+    return this.upstream;
+  }
+
+  private async upstreamSessions(): Promise<UpstreamSession[]> {
+    if (!this.capabilities?.session.list) return [];
+    const result = await this.requireUpstream().call("session/list", { cwd: this.workspace });
+    if (!result.ok) throw toRequestError(result.error);
+    const sessions = wire(result.result)["sessions"];
+    if (!Array.isArray(sessions)) return [];
+    const out: UpstreamSession[] = [];
+    for (const entry of sessions) {
+      const row = wire(entry);
+      const sessionId = readString(row, "sessionId");
+      if (!sessionId) continue;
+      this.known.add(sessionId);
+      const title = readString(row, "title");
+      if (title) this.sessionTitles.set(sessionId, title);
+      out.push({
+        sessionId,
+        cwd: readString(row, "cwd") ?? this.workspace,
+        ...(title ? { title } : {}),
+        ...(typeof row["updatedAt"] === "string" ? { updatedAt: row["updatedAt"] } : {}),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * The ADR-0006 close, shared by the HTTP route and the V2 `session/close`:
+   * stop a running turn (force only), tell the upstream, hide the session.
+   * The conversation stays in the upstream's store — close is not delete.
+   */
+  private async closeSessionInternal(
+    sessionId: string,
+    opts: { force: boolean },
+  ): Promise<RetireOutcome | { error: "unknown" | "running" }> {
+    if (!this.known.has(sessionId) && !this.live.has(sessionId)) return { error: "unknown" };
+    const running = this.queue.isRunning(sessionId);
+    if (running && !opts.force) return { error: "running" };
+    if (running) {
+      // Retired from here on: the unwinding turn's frames reach nobody, and a
+      // prompt caught before it left for the upstream is never sent.
+      this.retired.add(sessionId);
+      // Stop the turn before the upstream close: drop what never ran, answer
+      // open asks as cancelled, tell the upstream, and give it a moment.
+      const stopped = this.queue.cancel(sessionId);
+      this.interactions.cancelSession(sessionId);
+      if (stopped.running) this.upstream?.notify("session/cancel", { sessionId });
+      const deadline = Date.now() + CLOSE_SETTLE_MS;
+      while (Date.now() < deadline && this.queue.isRunning(sessionId)) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+    this.queue.forget(sessionId);
+    const supportsClose = this.capabilities?.session.close === true;
+    if (supportsClose && this.upstream && !this.upstream.isDead) {
+      const closed = await this.upstream.call("session/close", { sessionId }, 10_000);
+      if (!closed.ok) {
+        log(
+          `relay: upstream session/close for ${sessionId.slice(0, 8)}: ${describeUpstreamError(closed)}`,
+        );
+      }
+    }
+    // Hidden from this bridge's listings until something opens it again.
+    this.live.delete(sessionId);
+    this.retired.add(sessionId);
+    this.sessionCwds.delete(sessionId);
+    this.state.forget(sessionId);
+    log(
+      `relay: session ${sessionId.slice(0, 8)} closed ` +
+        `(upstream session/close${supportsClose ? " sent" : " unsupported — forgotten locally"})`,
+    );
+    return { aliases: [sessionId], terminate: serveTerminateDecision(this.live.size) };
+  }
+
+  // ---------- RemoteBridgeTarget ----------
+
+  workspaceLabel(): string {
+    return this.workspace;
+  }
+
+  projectCwd(): string {
+    return this.workspace;
+  }
+
+  private advertised(): SessionStatusEntry[] {
+    const rows: SessionStatusEntry[] = [];
+    for (const sessionId of this.live) {
+      if (this.retired.has(sessionId) || isArchivedSession(sessionId)) continue;
+      const title = this.sessionTitles.get(sessionId);
+      rows.push({
+        sessionId,
+        ...(title ? { title } : {}),
+        status: this.queue.isRunning(sessionId) ? "running" : "idle",
+        updatedAt: this.updatedAt.get(sessionId) ?? Date.now(),
+      });
+    }
+    return rows.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  async collectAdvertisedSessions(): Promise<AdvertisedSession[]> {
+    return this.advertised();
+  }
+
+  collectSessionStatuses(): SessionStatusEntry[] {
+    return this.advertised();
+  }
+
+  closeSession(
+    sessionId: string,
+    opts: { force: boolean },
+  ): Promise<RetireOutcome | { error: "unknown" | "running" }> {
+    return this.closeSessionInternal(sessionId, opts);
+  }
+
+  async archiveSession(sessionId: string, archive: boolean): Promise<{ sessionIds: string[] }> {
+    setSessionArchived(sessionId, archive);
+    let spellings = [sessionId];
+    if (archive) {
+      if (this.live.has(sessionId)) {
+        // Announced before the close: the close ends this connection's view
+        // of the session, and the client needs to learn why it ended.
+        this.emitUpdate(sessionId, {
+          sessionUpdate: "session_info_update",
+          _meta: { zcode: { archived: true } },
+        });
+      }
+      const outcome = await this.closeSessionInternal(sessionId, { force: true });
+      if (!("error" in outcome)) spellings = outcome.aliases;
+    } else {
+      this.retired.delete(sessionId);
+    }
+    return { sessionIds: spellings };
+  }
+
+  async listHistorySessions(query: SessionListQuery): Promise<BridgeHistoryPage> {
+    const sessions = (await this.upstreamSessions()).filter(
+      (s) => !this.live.has(s.sessionId) && !this.retired.has(s.sessionId),
+    );
+    const rows: BridgeHistorySession[] = sessions.map((s) => ({
+      sessionId: s.sessionId,
+      cwd: s.cwd,
+      ...(s.title !== undefined ? { title: s.title } : {}),
+      ...(s.updatedAt !== undefined ? { updatedAt: s.updatedAt } : {}),
+      archived: isArchivedSession(s.sessionId),
+      live: false,
+      running: false,
+    }));
+    // Newest first; the id tiebreak makes the order total and the composite
+    // cursor names the exact next row (the ZCode `/sessions` contract).
+    const sorted = [...rows].sort(
+      (a, b) =>
+        updatedAtMs(b.updatedAt) - updatedAtMs(a.updatedAt) ||
+        (a.sessionId > b.sessionId ? -1 : a.sessionId < b.sessionId ? 1 : 0),
+    );
+    const before = query.before;
+    const filtered =
+      before === undefined
+        ? sorted
+        : sorted.filter((s) => {
+            const t = updatedAtMs(s.updatedAt);
+            if (t !== before) return t < before;
+            return query.beforeId !== undefined && s.sessionId < query.beforeId;
+          });
+    const page = filtered.slice(0, query.limit);
+    const lastRow = page[page.length - 1];
+    const nextCursor =
+      filtered.length > query.limit && lastRow
+        ? { before: updatedAtMs(lastRow.updatedAt), beforeId: lastRow.sessionId }
+        : null;
+    return { sessions: page, nextCursor };
+  }
+
+  async exportTranscript(sessionId: string): Promise<HandoffTranscript | null> {
+    return this.transcript.export(sessionId, {
+      backendKind: this.backendKind,
+      workspacePath: this.workspace,
+    });
+  }
+
+  private async renameUpstreamSession(
+    sessionId: string,
+    title: string,
+  ): Promise<BridgeRenameOutcome> {
+    if (!this.known.has(sessionId)) return { ok: false, code: 404, message: "unknown session" };
+    try {
+      const result = await this.requireUpstream().call("session/set_title", { sessionId, title });
+      if (!result.ok) return { ok: false, code: 502, message: describeUpstreamError(result) };
+    } catch (e) {
+      return { ok: false, code: 502, message: e instanceof Error ? e.message : String(e) };
+    }
+    this.sessionTitles.set(sessionId, title);
+    this.transcript.noteTitle(sessionId, title);
+    return { ok: true, title };
+  }
+
+  private async deleteUpstreamSession(
+    sessionId: string,
+    _opts: { purge: boolean },
+  ): Promise<BridgeDeleteOutcome> {
+    if (this.live.has(sessionId)) {
+      return { code: 409, body: "session is live — stop or close it first" };
+    }
+    try {
+      const result = await this.requireUpstream().call("session/delete", { sessionId });
+      if (!result.ok)
+        return { code: 502, body: { ok: false, error: describeUpstreamError(result) } };
+    } catch (e) {
+      return { code: 502, body: { ok: false, error: e instanceof Error ? e.message : String(e) } };
+    }
+    this.retired.add(sessionId);
+    return { code: 200, body: { ok: true, deleted: true } };
+  }
+
+  // ---------- the V2 face ----------
+
+  /**
+   * ACP V2 only (ADR-0040 §2): both product clients already require
+   * `protocolVersion === 2`, and the relay needs nothing from V1. A method
+   * the engine lacks is simply not registered, so it answers -32601.
+   */
+  buildApp(): v2.AgentApp {
+    const handleFor = (ctx: { client: v2.AgentContext }): ClientHandle =>
+      this.clients.ensureV2(ctx.client);
+    const app = v2
+      .agent({ name: AGENT_INFO.name })
+      .onRequest("initialize", (ctx) => this.initialize(ctx.client, ctx.params))
+      .onRequest("session/new", (ctx) => this.newSession(ctx.params, handleFor(ctx)))
+      .onRequest("session/resume", (ctx) => this.resumeSession(ctx.params, handleFor(ctx)))
+      .onRequest("session/list", (ctx) => this.listSessions(ctx.params))
+      .onRequest("session/prompt", (ctx) => this.prompt(ctx.params))
+      .onNotification("session/cancel", (ctx) => this.cancel(ctx.params.sessionId))
+      .onRequest("session/close", (ctx) =>
+        this.closeFromClient(ctx.params.sessionId, handleFor(ctx)),
+      )
+      .onRequest("session/set_config_option", (ctx) => this.setConfigOption(ctx.params))
+      .onRequest("session/archive", (ctx) =>
+        this.archiveFromClient(ctx.params.sessionId, handleFor(ctx), true),
+      )
+      .onRequest("session/unarchive", (ctx) =>
+        this.archiveFromClient(ctx.params.sessionId, handleFor(ctx), false),
+      )
+      // Liveness, for the clients' wake probes: any answer proves the link.
+      .onRequest(
+        "_zcode/ping",
+        z.object({}).passthrough(),
+        async () => ({}),
+      ) as unknown as v2.AgentApp;
+    const caps = this.capabilities;
+    if (caps?.session.fork) {
+      app.onRequest("session/fork", (ctx) => this.fork(ctx.params, handleFor(ctx)));
+    }
+    if (caps?.session.title) {
+      app.onRequest("session/set_title", async (ctx) => {
+        const outcome = await this.renameUpstreamSession(ctx.params.sessionId, ctx.params.title);
+        if (!outcome.ok) throw new RequestError(-32603, outcome.message);
+        // ACP v1's answer carries no title: the stored one is what was sent.
+        return { title: ctx.params.title };
+      });
+    }
+    if (caps?.session.delete) {
+      app.onRequest("session/delete", async (ctx) => {
+        const outcome = await this.deleteUpstreamSession(ctx.params.sessionId, { purge: false });
+        if (outcome.code >= 400) {
+          throw new RequestError(
+            outcome.code,
+            typeof outcome.body === "string"
+              ? outcome.body
+              : String(outcome.body["error"] ?? "delete failed"),
+          );
+        }
+        return {};
+      });
+    }
+    return app;
+  }
+
+  private initialize(client: v2.AgentContext, params: v2.InitializeRequest): v2.InitializeResponse {
+    const handle = this.clients.ensureV2(client, true);
+    handle.name = params.info.name;
+    handle.capabilities = (params.capabilities ?? {}) as unknown as Record<string, unknown>;
+    this.clients.nameConnection(handle, params.info.name);
+    log(
+      `initialize: client protocolVersion=${params.protocolVersion}, client=${params.info.name}, ` +
+        `version=${params.info.version} [relay face: ${this.profile.kind}]`,
+    );
+    return {
+      protocolVersion: 2,
+      // The engine rides `info._meta.engine` (V2's spelling of agentInfo).
+      info: {
+        ...AGENT_INFO,
+        _meta: { engine: { kind: this.profile.kind, label: this.profile.label } },
+      },
+      capabilities: this.v2AgentCapabilities(),
+    };
+  }
+
+  /** What the V2 face serves, derived from the upstream's real capabilities. */
+  private v2AgentCapabilities(): v2.AgentCapabilities {
+    const caps = this.capabilities;
+    const session: Record<string, unknown> = {};
+    if (caps) {
+      const prompt: Record<string, unknown> = {};
+      if (caps.prompt.image) prompt.image = {};
+      if (caps.prompt.embeddedContext) prompt.embeddedContext = {};
+      if (Object.keys(prompt).length > 0) session.prompt = prompt;
+      const mcp: Record<string, unknown> = {};
+      if (caps.mcp.http) mcp.http = {};
+      if (caps.mcp.sse) mcp.sse = {};
+      if (caps.mcp.acp) mcp.acp = {};
+      if (Object.keys(mcp).length > 0) session.mcp = mcp;
+      if (caps.session.fork) session.fork = {};
+      if (caps.session.delete) session.delete = {};
+      if (caps.session.title) session.title = {};
+    }
+    // The archive bit is the bridge's own state (it closes the session and
+    // hides it from the listings); no upstream operation stands behind it.
+    session.archive = {};
+    return { session } as v2.AgentCapabilities;
+  }
+
+  private async newSession(
+    params: v2.NewSessionRequest,
+    handle: ClientHandle,
+  ): Promise<v2.NewSessionResponse> {
+    const result = await this.requireUpstream().call("session/new", {
+      cwd: params.cwd,
+      ...(params.additionalDirectories
+        ? { additionalDirectories: params.additionalDirectories }
+        : {}),
+      mcpServers: toUpstreamMcpServers(params.mcpServers),
+      ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
+      ...(params.configOptions ? { configOptions: params.configOptions } : {}),
+    });
+    if (!result.ok) throw toRequestError(result.error);
+    const response = wire(result.result);
+    const sessionId = readString(response, "sessionId");
+    if (!sessionId) throw new RequestError(-32603, "upstream session/new returned no sessionId");
+    this.track(sessionId, params.cwd);
+    handle.attached.add(sessionId);
+    handle.closed.delete(sessionId);
+    const configOptions = response["configOptions"];
+    return {
+      sessionId,
+      ...(Array.isArray(configOptions)
+        ? { configOptions: configOptions.map(projectConfigOption) as never }
+        : {}),
+      availableCommands: [],
+    };
+  }
+
+  /**
+   * `session/resume`: `session/load` upstream when the client asks a replay
+   * (or when the engine can only load), `session/resume` otherwise. The
+   * replay's frames go to the requesting client alone — history is never
+   * broadcast (the ZCode face's rule) — and end in a `replay_complete` the
+   * relay supplies when the upstream sent none.
+   */
+  private async resumeSession(
+    params: v2.ResumeSessionRequest,
+    handle: ClientHandle,
+  ): Promise<v2.ResumeSessionResponse> {
+    const sessionId = params.sessionId;
+    const caps = this.capabilities;
+    const wantsReplay = params.replayFrom != null;
+    const canLoad = caps?.loadSession === true;
+    const canResume = caps?.session.resume === true;
+    // The upstream call that opens the session: a replay needs the history
+    // (`session/load`); a plain attach resumes — or loads, on an engine that
+    // can only load.
+    const wanted: "session/load" | "session/resume" | null = wantsReplay
+      ? canLoad
+        ? "session/load"
+        : canResume
+          ? "session/resume"
+          : null
+      : canResume
+        ? "session/resume"
+        : canLoad
+          ? "session/load"
+          : null;
+    // One replay at a time: a second asks the upstream for its own once the
+    // first window closed (two loads of one session interleave on its
+    // stream). The wait sits BEFORE the claim, never between the check for
+    // an open window and setting our own: two requests decided across an
+    // await both found no window and both loaded.
+    if (wanted === "session/load" && this.replayTarget.has(sessionId)) {
+      await this.waitForReplay(sessionId);
+    }
+    const turnSent = this.queue.isSent(sessionId);
+    // A session this bridge already holds needs no second upstream resume —
+    // agents differ on whether resuming an active session is an error.
+    const alreadyOpen = this.live.has(sessionId) && !this.retired.has(sessionId);
+    const wasRetired = this.retired.has(sessionId);
+    const needsCall = !alreadyOpen || wantsReplay;
+    if (needsCall && !wanted) {
+      throw new RequestError(
+        -32601,
+        `engine "${this.profile.kind}" supports neither session/resume nor session/load`,
+      );
+    }
+
+    // A load makes the upstream stream the session's history again, and those
+    // frames cannot be told from a live turn's while one of this bridge's
+    // prompts is streaming on the same session (a v1 agent marks no
+    // boundary): the replay window would capture the turn and blind every
+    // other holder. So no load runs over a streaming prompt — the session is
+    // open here already; a client that asked for the history attaches to the
+    // live view instead.
+    const replaySkipped = wantsReplay && wanted === "session/load" && turnSent;
+    const method =
+      wanted === "session/load" && turnSent
+        ? alreadyOpen || !canResume
+          ? null
+          : "session/resume"
+        : wanted;
+    const replays = method === "session/load";
+
+    let response: Wire = {};
+    if (method && needsCall) {
+      if (replays) {
+        this.replayTarget.set(sessionId, handle);
+        this.replayLive.delete(sessionId);
+        this.replayCompleteSeen.delete(sessionId);
+        this.transcript.replayStarted(sessionId);
+      }
+      let result: UpstreamResult | undefined;
+      try {
+        result = await this.requireUpstream().call(
+          method,
+          {
+            sessionId,
+            cwd: params.cwd,
+            ...(params.additionalDirectories
+              ? { additionalDirectories: params.additionalDirectories }
+              : {}),
+            mcpServers: toUpstreamMcpServers(params.mcpServers),
+            ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
+            ...(params.configOptions ? { configOptions: params.configOptions } : {}),
+          },
+          RESUME_TIMEOUT_MS,
+        );
+      } finally {
+        // Unset when the call threw: the replayer must be released either way.
+        this.finishReplay(sessionId, handle, result?.ok ?? false);
+      }
+      if (result.ok) {
+        response = wire(result.result);
+      } else if (alreadyOpen && wantsReplay) {
+        // A replay asked of a session the agent will not reload: the client
+        // still gets a working view, without the history.
+        warn(
+          `relay: replay of open session ${sessionId.slice(0, 8)} refused upstream — attaching without it`,
+        );
+      } else {
+        // A frame of the refused replay may have marked the session live: a
+        // resume the engine refused changed nothing on this bridge.
+        if (!alreadyOpen) {
+          this.live.delete(sessionId);
+          if (wasRetired) this.retired.add(sessionId);
+        }
+        throw toRequestError(result.error);
+      }
+    }
+
+    this.track(sessionId, params.cwd);
+    handle.attached.add(sessionId);
+    handle.closed.delete(sessionId);
+    // An ask that fired while nobody was attached becomes answerable here.
+    this.interactions.resendPending(handle, sessionId);
+    if (replaySkipped) {
+      // The history is not lost: it loads on the next replay, once no turn runs.
+      this.emitNotice(
+        sessionId,
+        "info",
+        "History not replayed",
+        "A turn is running on this conversation. Its earlier history loads when it is reopened after the turn ends.",
+        handle,
+      );
+    }
+    const configOptions = response["configOptions"];
+    return {
+      ...(Array.isArray(configOptions)
+        ? { configOptions: configOptions.map(projectConfigOption) as never }
+        : {}),
+      availableCommands: [],
+    };
+  }
+
+  /** Release the replay window; supply the `replay_complete` the upstream may not send. */
+  private finishReplay(sessionId: string, handle: ClientHandle, loaded: boolean): void {
+    this.transcript.replayEnded(sessionId);
+    this.replayLive.delete(sessionId);
+    if (this.replayTarget.get(sessionId) !== handle) return;
+    this.replayTarget.delete(sessionId);
+    const upstreamSentComplete = this.replayCompleteSeen.delete(sessionId);
+    if (!loaded || upstreamSentComplete) return;
+    void handle
+      .notify("session/update", { sessionId, update: { sessionUpdate: "replay_complete" } })
+      .catch(() => undefined);
+  }
+
+  private async listSessions(params: v2.ListSessionsRequest): Promise<v2.ListSessionsResponse> {
+    // The bridge serves one workspace: a client-supplied cwd never widens the
+    // listing to other projects (the ZCode serve rule, ADR-0014).
+    void params.cwd;
+    const offset = listOffset(params.cursor);
+    const filter = params.archived ?? "exclude";
+    const sessions = (await this.upstreamSessions())
+      .filter((s) => !this.retired.has(s.sessionId))
+      .map((s) => ({
+        sessionId: s.sessionId,
+        cwd: s.cwd,
+        ...(s.title !== undefined ? { title: s.title } : {}),
+        ...(s.updatedAt !== undefined ? { updatedAt: s.updatedAt } : {}),
+        archived: isArchivedSession(s.sessionId),
+      }))
+      .filter((s) => (filter === "include" ? true : filter === "only" ? s.archived : !s.archived));
+    // Newest first; pages behind an offset cursor into that order.
+    sessions.sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
+    const page = sessions.slice(offset, offset + LIST_PAGE_SIZE);
+    return {
+      sessions: page as never,
+      ...(offset + LIST_PAGE_SIZE < sessions.length
+        ? { nextCursor: `offset_${offset + LIST_PAGE_SIZE}` }
+        : {}),
+    };
+  }
+
+  /**
+   * `session/prompt`: answered at insertion (the V2 contract) — the prompt
+   * runs when the Bridge Queue reaches it, and its progress arrives as
+   * `state_update` snapshots.
+   */
+  private prompt(params: v2.PromptRequest): v2.PromptResponse {
+    if (!Array.isArray(params.prompt) || params.prompt.length === 0) {
+      throw new RequestError(-32602, "prompt must not be empty");
+    }
+    const sessionId = params.sessionId;
+    if (!this.known.has(sessionId) || this.retired.has(sessionId)) {
+      throw new RequestError(-32002, `session not found: ${sessionId}`, { sessionId });
+    }
+    noteUserActivity(this);
+    const key =
+      typeof params.idempotencyKey === "string" && params.idempotencyKey
+        ? `${sessionId}\u0000${params.idempotencyKey}`
+        : undefined;
+    if (key) {
+      // The same answer as the first time, `_meta` included.
+      const remembered = this.promptKeys.get(key);
+      if (remembered) return remembered;
+    }
+
+    this.transcript.noteUserPrompt(sessionId, params.prompt);
+    this.markActive(sessionId);
+    const accepted = this.queue.submit(sessionId, params.prompt);
+    const response: v2.PromptResponse = {
+      messageId: accepted.messageId,
+      _meta: {
+        zcode: {
+          delivery: accepted.delivery,
+          ...(accepted.position ? { position: accepted.position } : {}),
+        },
+      },
+    };
+    if (key) {
+      if (this.promptKeys.size >= MAX_PROMPT_KEYS) {
+        const oldest = this.promptKeys.keys().next().value;
+        if (oldest !== undefined) this.promptKeys.delete(oldest);
+      }
+      this.promptKeys.set(key, response);
+    }
+    return response;
+  }
+
+  /** `session/cancel`: drop what never ran, stop what runs, unblock its asks. */
+  private cancel(sessionId: string): void {
+    noteUserActivity(this);
+    if (!this.known.has(sessionId)) return;
+    const outcome = this.queue.cancel(sessionId);
+    this.interactions.cancelSession(sessionId);
+    if (outcome.cleared > 0) {
+      // Never a silent loss: the client was told these were queued.
+      this.emitNotice(
+        sessionId,
+        "warning",
+        "Queued prompts discarded",
+        `${outcome.cleared} queued prompt(s) were dropped by the cancel.`,
+      );
+    }
+    // Only a prompt that left for the agent can be stopped there; one caught
+    // earlier is flagged and never sent.
+    if (outcome.running) this.upstream?.notify("session/cancel", { sessionId });
+  }
+
+  /**
+   * `session/close`: this connection's view of the session ends. The work
+   * stops only when no other connection still holds the conversation.
+   * Closing an unknown session succeeds.
+   */
+  private async closeFromClient(
+    sessionId: string,
+    handle: ClientHandle,
+  ): Promise<v2.CloseSessionResponse> {
+    handle.attached.delete(sessionId);
+    handle.closed.add(sessionId);
+    const others = this.clients.holdersOf([sessionId]).filter((cx) => cx !== handle);
+    if (others.length > 0) {
+      log(
+        `session/close [relay]: ${sessionId.slice(0, 8)} still held by ${others.length} connection(s)`,
+      );
+      return {};
+    }
+    const outcome = await this.closeSessionInternal(sessionId, { force: true });
+    return "error" in outcome ? {} : { _meta: { zcode: { retired: true } } };
+  }
+
+  private async archiveFromClient(
+    sessionId: string,
+    handle: ClientHandle,
+    archive: boolean,
+  ): Promise<v2.ArchiveSessionResponse> {
+    if (!this.known.has(sessionId)) {
+      throw new RequestError(-32002, `session not found: ${sessionId}`, { sessionId });
+    }
+    await this.archiveSession(sessionId, archive);
+    if (archive) {
+      handle.attached.delete(sessionId);
+      handle.closed.add(sessionId);
+    } else {
+      handle.closed.delete(sessionId);
+      this.emitUpdate(sessionId, {
+        sessionUpdate: "session_info_update",
+        _meta: { zcode: { archived: false } },
+      });
+    }
+    log(`session/${archive ? "archive" : "unarchive"} [relay]: ${sessionId.slice(0, 8)}`);
+    return {};
+  }
+
+  private async setConfigOption(
+    params: v2.SetSessionConfigOptionRequest,
+  ): Promise<v2.SetSessionConfigOptionResponse> {
+    // V2 marks an id value with `type: "id"`; ACP v1 takes the bare `{ value }`.
+    // The boolean form and an engine's custom variants already match.
+    const { sessionId: _sessionId, configId: _configId, _meta: _meta, ...option } = params;
+    const value = params.type === "id" ? { value: params.value } : option;
+    const result = await this.requireUpstream().call("session/set_config_option", {
+      sessionId: params.sessionId,
+      configId: params.configId,
+      value,
+    });
+    if (!result.ok) throw toRequestError(result.error);
+    const configOptions = wire(result.result)["configOptions"];
+    return {
+      configOptions: (Array.isArray(configOptions) ? configOptions : []).map(
+        projectConfigOption,
+      ) as never,
+    };
+  }
+
+  private async fork(
+    params: v2.ForkSessionRequest,
+    handle: ClientHandle,
+  ): Promise<v2.ForkSessionResponse> {
+    const source = params.sessionId;
+    // ACP v1's fork takes the target `cwd` and nothing of v2's cursor: the
+    // engine forges from where the conversation stands.
+    const result = await this.requireUpstream().call("session/fork", {
+      sessionId: source,
+      ...(params.cwd ? { cwd: params.cwd } : {}),
+      mcpServers: toUpstreamMcpServers(params.mcpServers),
+    });
+    if (!result.ok) throw toRequestError(result.error);
+    const response = wire(result.result);
+    const forkedId = readString(response, "sessionId");
+    if (!forkedId) throw new RequestError(-32603, "upstream session/fork returned no sessionId");
+    this.track(forkedId, params.cwd ?? this.sessionCwds.get(source) ?? this.workspace);
+    handle.attached.add(forkedId);
+    handle.closed.delete(forkedId);
+    const configOptions = response["configOptions"];
+    return {
+      sessionId: forkedId,
+      ...(Array.isArray(configOptions)
+        ? { configOptions: configOptions.map(projectConfigOption) as never }
+        : {}),
+      availableCommands: [],
+    };
+  }
+}

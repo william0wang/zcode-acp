@@ -63,6 +63,7 @@ import { AGENT_INFO, compareVersions, log, warn } from "../utils.js";
 import { recordClosedSessionIds } from "../closed-sessions.js";
 import { expandHomePath, hardDeleteArmed, type TerminalPrefs } from "../config/user-config.js";
 import { tuiStatsSegments } from "../config/settings.js";
+import { BACKEND_ENV } from "../engines/registry.js";
 import { readCodeFingerprint } from "./code-fingerprint.js";
 import {
   remoteEnabledLive,
@@ -1679,6 +1680,11 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     // would SIGTERM that UNRELATED tree's process group on its last close.
     // The terminal script re-exports its own live $$ for real TUI spawns.
     delete env.ZCODE_ACP_TUI_CLI_PID;
+    // ADR-0040: the engine of an incubated bridge is the hub's decision
+    // (`--backend`), never a ZCODE_ACP_BACKEND the login shell or this hub's
+    // birth env happens to carry — one exported in a rc file would otherwise
+    // turn every ZCode serve bridge into a relay.
+    delete env[BACKEND_ENV];
     // Martty dock filter (tui.stats in the user config, DSH_TUI_STATS as the
     // env fallback). Resolved HERE, per incubation, from a live file read:
     // this hub is a detached daemon whose birth env predates most shell
@@ -3130,10 +3136,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           delete headers["transfer-encoding"];
           delete headers.connection;
           res.writeHead(up.statusCode ?? 502, headers);
-          if (
-            (op !== "close" && op !== "archive" && op !== "unarchive") ||
-            up.statusCode !== 200
-          ) {
+          if ((op !== "close" && op !== "archive" && op !== "unarchive") || up.statusCode !== 200) {
             up.pipe(res);
             return;
           }

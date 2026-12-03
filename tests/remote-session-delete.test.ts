@@ -45,6 +45,7 @@ vi.mock("../src/tasks-index.js", async (importOriginal) => {
   };
 });
 
+import { zcodeBridgeTarget } from "../src/remote/endpoint.js";
 import { createSessionDeleteHandler } from "../src/remote/session-delete-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
 
@@ -65,7 +66,7 @@ afterEach(async () => {
 
 /** Boot the delete handler on an ephemeral port; returns its base URL. */
 async function bootDelete(server: ZcodeAcpServer): Promise<string> {
-  const handler = createSessionDeleteHandler(server);
+  const handler = createSessionDeleteHandler(zcodeBridgeTarget(server));
   const httpServer: Server = createServer((req, res) => {
     const match = new URL(req.url ?? "/", "http://127.0.0.1").pathname.match(
       /^\/sessions\/([^/]+)\/delete$/,

@@ -28,6 +28,9 @@ import { recordClosedSessionIds } from "../closed-sessions.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log } from "../utils.js";
 import { stopPollersForSession } from "../workflow/poller.js";
+import type { RemoteBridgeTarget, RetireOutcome, ServeTerminateDecision } from "./bridge-target.js";
+
+export type { RetireOutcome, ServeTerminateDecision };
 
 function sendText(res: ServerResponse, code: number, message: string): void {
   if (res.writableEnded) return;
@@ -78,13 +81,6 @@ async function readCloseBody(req: IncomingMessage): Promise<unknown> {
   }
   if (chunks.length === 0) return undefined;
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-}
-
-export interface ServeTerminateDecision {
-  /** Terminate this bridge once the close response has flushed. */
-  terminate: boolean;
-  /** Foreground process-group id of the incubated TUI tree; absent = headless. */
-  tuiPgid?: number;
 }
 
 /**
@@ -187,13 +183,6 @@ function terminateAfterFlush(decision: ServeTerminateDecision, res: ServerRespon
   // 'finish' fires asynchronously after end(), so attaching here never misses.
   if (res.writableEnded) res.once("finish", run);
   else run();
-}
-
-export interface RetireOutcome {
-  /** Every spelling this bridge knows for the conversation. */
-  aliases: string[];
-  /** Serve-origin only: the bridge should terminate once the response flushed. */
-  terminate: ServeTerminateDecision | null;
 }
 
 /**
@@ -306,7 +295,10 @@ export async function retireSession(
 }
 
 /** The `$/zcode/session_closed` fan-out that follows a serve-origin retirement. */
-export async function announceSessionClosed(server: ZcodeAcpServer, outcome: RetireOutcome): Promise<void> {
+export async function announceSessionClosed(
+  server: Pick<RemoteBridgeTarget, "clients">,
+  outcome: RetireOutcome,
+): Promise<void> {
   if (outcome.terminate === null) return;
   // Serve-origin only: the incubated window's conversation was retired.
   // $/zcode/session_closed lets its martty quit cleanly (last tab) or drop
@@ -326,7 +318,7 @@ export async function announceSessionClosed(server: ZcodeAcpServer, outcome: Ret
 }
 
 async function handleClose(
-  server: ZcodeAcpServer,
+  target: RemoteBridgeTarget,
   req: IncomingMessage,
   res: ServerResponse,
   sessionId: string,
@@ -342,13 +334,13 @@ async function handleClose(
     return;
   }
   const force = (body as { force?: unknown } | undefined)?.force === true;
-  const outcome = await retireSession(server, sessionId, { force });
+  const outcome = await target.closeSession(sessionId, { force });
   if ("error" in outcome) {
     if (outcome.error === "unknown") sendText(res, 404, "unknown session");
     else sendText(res, 409, 'session is running — cancel the turn first (or send {"force":true})');
     return;
   }
-  await announceSessionClosed(server, outcome);
+  await announceSessionClosed(target, outcome);
   sendJson(res, 200, { ok: true, sessionIds: outcome.aliases });
   if (outcome.terminate?.terminate) terminateAfterFlush(outcome.terminate, res);
 }
@@ -358,14 +350,14 @@ async function handleClose(
  * Async failures degrade to a status code, never into the event loop.
  */
 export function createSessionCloseHandler(
-  server: ZcodeAcpServer,
+  target: RemoteBridgeTarget,
 ): (req: IncomingMessage, res: ServerResponse, sessionId: string) => void {
   return (req, res, sessionId) => {
     if (req.method !== "POST") {
       sendText(res, 405, "method not allowed");
       return;
     }
-    void handleClose(server, req, res, sessionId).catch(() => {
+    void handleClose(target, req, res, sessionId).catch(() => {
       if (res.headersSent) res.destroy();
       else sendText(res, 500, "internal error");
     });
