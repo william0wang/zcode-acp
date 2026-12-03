@@ -20,6 +20,8 @@
  * the re-send joins the existing first-response-wins race.
  */
 
+import { isAbsolute } from "node:path";
+
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import type { ServerRequest, ZcodeBackend } from "../backend/client.js";
@@ -79,7 +81,7 @@ import { validToolName } from "../translators/tool-helpers.js";
 import { clientConnectionRoot, log, warn } from "../utils.js";
 import type { PendingTurn, ZcodeAcpServer } from "../server.js";
 import { emitV2StateSafe } from "../v2/state.js";
-import { sendSessionUpdate } from "./io.js";
+import { sendSessionUpdate, sendSessionUpdatePerClient } from "./io.js";
 
 /** A dedup entry tracking reannounced zcode ids + the cached result. */
 interface DedupEntry {
@@ -759,13 +761,36 @@ async function handleSinglePermission(
     rawInput,
     ...(toolName ? { _meta: { claudeCode: { toolName } } } : {}),
   };
+  let epmPlanMarkdown: { content: string; path?: string } | null = null;
   if (epm && rawInput && typeof rawInput === "object") {
-    const planText = (rawInput as { plan?: string }).plan;
+    const inputObj = rawInput as { plan?: unknown; planFilePath?: unknown };
+    const planText = typeof inputObj.plan === "string" ? inputObj.plan : "";
     if (planText) {
       tcUpdate.content = [{ type: "content", content: { type: "text", text: planText } }];
+      const planPath =
+        typeof inputObj.planFilePath === "string" && isAbsolute(inputObj.planFilePath)
+          ? inputObj.planFilePath
+          : undefined;
+      epmPlanMarkdown = { content: planText, ...(planPath ? { path: planPath } : {}) };
     }
   }
   await sendSessionUpdate(cx, acpSid, tcUpdate);
+  if (epmPlanMarkdown) {
+    const md = epmPlanMarkdown;
+    await sendSessionUpdatePerClient(server, cx, acpSid, (client) =>
+      server.clients.advertisesPlan(client)
+        ? ({
+            sessionUpdate: "plan_update",
+            plan: {
+              type: "markdown",
+              planId: "plan-mode",
+              content: md.content,
+              ...(md.path ? { path: md.path } : {}),
+            },
+          } as acp.SessionUpdate)
+        : null,
+    );
+  }
 
   // ExitPlanMode routing splits by client KIND, not by form capability:
   //   - martty gets an elicitation FORM: its request_permission overlay draws

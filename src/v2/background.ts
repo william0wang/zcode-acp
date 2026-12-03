@@ -18,13 +18,16 @@
 
 import { open, type FileHandle } from "node:fs/promises";
 
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
+
+import { enqueueSessionSend } from "../handlers/io.js";
+import type { ClientLike } from "../remote/broadcast.js";
+import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
-import type { ClientHandle } from "../remote/client-handle.js";
-import { startChildMirror, type ChildMirror } from "./child-mirror.js";
-import { RequestError } from "@agentclientprotocol/sdk/unstable";
+import { type ChildMirror, startChildMirror } from "./child-mirror.js";
 import type { WireUpdate } from "./project.js";
-import { emitV2, emitV2State, type BackgroundWorkItem } from "./state.js";
+import { type BackgroundWorkItem, emitV2, emitV2State } from "./state.js";
 
 /** One tracked background task, in V2 terms. */
 export interface BackgroundTask {
@@ -152,8 +155,40 @@ function acpSidOf(server: ZcodeAcpServer, zcodeSid: string): string | undefined 
   }
 }
 
+function v1SubagentsClients(server: ZcodeAcpServer): ClientLike[] {
+  return server.clients?.v1SubagentsClients?.() ?? [];
+}
+
 async function emit(server: ZcodeAcpServer, acpSid: string, update: WireUpdate): Promise<void> {
   await emitV2(server, acpSid, update);
+}
+
+/**
+ * Emit a `subagent_update` on the parent session to BOTH V2 holders and any V1
+ * client that advertised `clientCapabilities.subagents`.
+ */
+async function emitSubagentUpdate(
+  server: ZcodeAcpServer,
+  acpSid: string,
+  update: WireUpdate,
+): Promise<void> {
+  if (server.v2?.held(server, acpSid)) {
+    await emitV2(server, acpSid, update);
+  }
+  const v1Clients = v1SubagentsClients(server);
+  if (v1Clients.length === 0) return;
+  const aliases = server.sessionAliases?.(acpSid) ?? [acpSid];
+  await Promise.allSettled(
+    aliases.flatMap((alias) =>
+      v1Clients.map((client) =>
+        enqueueSessionSend(alias, () =>
+          client.notify("session/update", { sessionId: alias, update }).catch((e: unknown) => {
+            warn(`v1 subagent_update failed: ${e instanceof Error ? e.message : String(e)}`);
+          }),
+        ),
+      ),
+    ),
+  );
 }
 
 /**
@@ -168,7 +203,7 @@ function mirrorFor(
   const childSessionId = task.childSessionId!;
   if (!task.mirrorStart) {
     task.mirrorStart = startChildMirror(server, acpSid, childSessionId, (state) => {
-      void emit(server, acpSid, {
+      void emitSubagentUpdate(server, acpSid, {
         sessionUpdate: "subagent_update",
         sessionId: childSessionId,
         state: { state },
@@ -286,9 +321,11 @@ export async function noteV2TaskRegistered(
   if (kind === "bash" || kind === "other") task.terminalId = toolCallId;
   byTask.set(payload.taskId, task);
   const acpSid = acpSidOf(server, zcodeSid);
-  if (!acpSid || !server.v2?.held(server, acpSid)) return;
+  const v2Held = Boolean(acpSid && server.v2?.held(server, acpSid));
+  const v1Sub = v1SubagentsClients(server).length > 0;
+  if (!acpSid || (!v2Held && !v1Sub)) return;
 
-  if (task.terminalId) {
+  if (v2Held && task.terminalId) {
     await emit(server, acpSid, {
       sessionUpdate: "terminal_update",
       terminalId: task.terminalId,
@@ -298,7 +335,7 @@ export async function noteV2TaskRegistered(
     });
   }
   if (kind === "subagent" && task.childSessionId) {
-    await emit(server, acpSid, {
+    await emitSubagentUpdate(server, acpSid, {
       sessionUpdate: "subagent_update",
       sessionId: task.childSessionId,
       title: task.title || "Subagent",
@@ -310,7 +347,7 @@ export async function noteV2TaskRegistered(
     });
     await mirrorFor(server, acpSid, task);
   }
-  if (kind === "workflow" || (kind !== "bash" && kind !== "subagent")) {
+  if (v2Held && (kind === "workflow" || (kind !== "bash" && kind !== "subagent"))) {
     await emit(server, acpSid, {
       sessionUpdate: "tool_call_update",
       toolCallId: task.toolCallId,
@@ -319,7 +356,9 @@ export async function noteV2TaskRegistered(
       _meta: { zcode: { taskId: task.taskId, title: task.title } },
     });
   }
-  await publish(server, zcodeSid);
+  if (v2Held) {
+    await publish(server, zcodeSid);
+  }
   log(`  [v2] background task listed: ${payload.taskId.slice(-12)} (${kind})`);
 }
 
@@ -571,10 +610,12 @@ export async function noteV2TaskTerminal(
   await flushV2OutputFile(zcodeSid, taskId);
   task.tail = undefined;
   const acpSid = acpSidOf(server, zcodeSid);
-  if (!acpSid || !server.v2?.held(server, acpSid)) return;
+  const v2Held = Boolean(acpSid && server.v2?.held(server, acpSid));
+  const v1Sub = v1SubagentsClients(server).length > 0;
+  if (!acpSid || (!v2Held && !v1Sub)) return;
   const stopReason =
     status === "completed" ? "end_turn" : status === "cancelled" ? "cancelled" : "error";
-  if (task.terminalId) {
+  if (v2Held && task.terminalId) {
     await emit(server, acpSid, {
       sessionUpdate: "terminal_update",
       terminalId: task.terminalId,
@@ -584,9 +625,10 @@ export async function noteV2TaskTerminal(
     });
   }
   if (task.kind === "subagent" && task.childSessionId) {
-    await emit(server, acpSid, {
+    await emitSubagentUpdate(server, acpSid, {
       sessionUpdate: "subagent_update",
       sessionId: task.childSessionId,
+      capabilities: null,
       state: {
         state: "idle",
         stopReason,
@@ -594,7 +636,7 @@ export async function noteV2TaskTerminal(
       },
     });
   }
-  if (task.kind === "workflow" || (!task.terminalId && task.kind !== "subagent")) {
+  if (v2Held && (task.kind === "workflow" || (!task.terminalId && task.kind !== "subagent"))) {
     await emit(server, acpSid, {
       sessionUpdate: "tool_call_update",
       toolCallId: task.toolCallId,
@@ -603,7 +645,9 @@ export async function noteV2TaskTerminal(
       capabilities: null,
     });
   }
-  await publish(server, zcodeSid);
+  if (v2Held) {
+    await publish(server, zcodeSid);
+  }
   // Late rows of a finished child still arrive for a moment.
   const mirror = task.mirror;
   if (mirror) {
@@ -746,4 +790,51 @@ export async function replayBackground(
   const state = server.v2.get(server, acpSid);
   state.background = backgroundItemsOf(zcodeSid);
   state.backgroundReported = true;
+}
+
+/**
+ * Replay live subagents for a V1 client that advertised
+ * `clientCapabilities.subagents` (Zed PR #67291+). Must run AFTER the
+ * `session/load` response resolves — during pre-response replay, Zed strips
+ * `state` and `capabilities` from `subagent_update`.
+ */
+export async function replayV1Subagents(
+  server: ZcodeAcpServer,
+  acpSid: string,
+  client: ClientLike,
+): Promise<void> {
+  if (!server.clients?.advertisesSubagents?.(client)) return;
+  const zcodeSid = server.resolveSid(acpSid) ?? acpSid;
+  const live = backgroundTasksOf(zcodeSid).filter((t) => t.kind === "subagent" && t.childSessionId);
+  if (live.length === 0) return;
+  for (const task of live) {
+    await mirrorFor(server, acpSid, task);
+  }
+  const sends: Promise<void>[] = [];
+  const send = (sessionId: string, update: unknown) => {
+    sends.push(
+      enqueueSessionSend(sessionId, () =>
+        client.notify("session/update", { sessionId, update }).catch((e: unknown) => {
+          warn(`v1 subagent replay failed: ${e instanceof Error ? e.message : String(e)}`);
+        }),
+      ),
+    );
+  };
+  for (const task of live) {
+    // Re-check liveness after awaiting mirrorFor: the task may have ended mid-await.
+    if (task.done) continue;
+    const childId = task.childSessionId!;
+    send(acpSid, {
+      sessionUpdate: "subagent_update",
+      sessionId: childId,
+      title: task.title || "Subagent",
+      capabilities: { cancel: {} },
+      state: { state: task.mirror?.state ?? "running" },
+      _meta: { zcode: { taskId: task.taskId, replayed: true } },
+    });
+    for (const update of task.mirror?.replayRowsV1() ?? []) {
+      send(childId, update);
+    }
+  }
+  await Promise.allSettled(sends);
 }

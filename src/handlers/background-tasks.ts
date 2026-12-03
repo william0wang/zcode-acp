@@ -44,6 +44,8 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 
+import type * as acp from "@agentclientprotocol/sdk/unstable";
+
 import type { EventListener } from "../backend/client.js";
 import type { ZcodeEvent } from "../backend/types.js";
 import { messages } from "../i18n.js";
@@ -1014,7 +1016,7 @@ export class BackgroundTaskListener implements EventListener {
         sourceToolCallId: p.toolCallId ?? undefined,
         ...(mintResult ? { resultText: clampResultText(mintResult) } : {}),
       });
-      const ok = await this.server.notifyByZcodeSid(this.zcodeSid, {
+      const ok = await this.notifyBgCard(task, {
         sessionUpdate: "tool_call",
         toolCallId: task.acpCallId,
         title: cardTitle(task.description),
@@ -1193,7 +1195,7 @@ export class BackgroundTaskListener implements EventListener {
     // Subsequent sighting (bg_* card) or non-terminal → status update only.
     if (task.lastStatus === acpStatus) return;
     if (isTerminal) this.pushTaskTerminal(task, p, acpStatus);
-    const ok = await this.server.notifyByZcodeSid(this.zcodeSid, {
+    const ok = await this.notifyBgCard(task, {
       sessionUpdate: "tool_call_update",
       toolCallId: task.acpCallId,
       status: acpStatus,
@@ -1203,6 +1205,27 @@ export class BackgroundTaskListener implements EventListener {
     if (ok) {
       log(`  [bg] task status update: ${p.taskId.slice(-12)} → ${acpStatus}`);
     }
+  }
+
+  /**
+   * Emit a synthetic `bg_*` card update. For subagent tasks, V1 clients that
+   * advertised `clientCapabilities.subagents` already receive native
+   * `subagent_update` + mirrored child transcripts and suppress the duplicate
+   * `[background]` tool card; non-advertising V1 clients (Martty, older
+   * editors) and V2 clients keep the card unchanged.
+   */
+  private notifyBgCard(task: TrackedTask, update: acp.SessionUpdate): Promise<boolean> {
+    if (
+      isSubagentTask(task) &&
+      Boolean(task.childSessionId) &&
+      !task.reusesLaunchCard &&
+      this.server.notifyByZcodeSidPerClient
+    ) {
+      return this.server.notifyByZcodeSidPerClient(this.zcodeSid, (client) =>
+        this.server.clients.advertisesSubagents(client) ? null : update,
+      );
+    }
+    return this.server.notifyByZcodeSid(this.zcodeSid, update);
   }
 
   /**
@@ -1262,7 +1285,7 @@ export class BackgroundTaskListener implements EventListener {
       });
       this.server.terminalSentData.delete(task.sourceToolCallId);
     } else {
-      await this.server.notifyByZcodeSid(this.zcodeSid, {
+      await this.notifyBgCard(task, {
         sessionUpdate: "tool_call_update",
         toolCallId: task.acpCallId,
         status: "failed",
@@ -1303,7 +1326,7 @@ export class BackgroundTaskListener implements EventListener {
         });
         this.server.terminalSentData.delete(task.sourceToolCallId);
       } else {
-        await this.server.notifyByZcodeSid(this.zcodeSid, {
+        await this.notifyBgCard(task, {
           sessionUpdate: "tool_call_update",
           toolCallId: task.acpCallId,
           status: "failed",
