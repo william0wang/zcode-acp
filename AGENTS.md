@@ -21,11 +21,11 @@ methods and streams events back as ACP `session/update` notifications.
 ZCode went open source (Apache-2.0): a local checkout lives at
 `~/Develop/NoBackup/ZCode` (remote `github.com/zai-org/ZCode`; checkout synced
 to source root **4.0.0** — commit `a4b44451`, CLI 0.18.0, audited 2026-11-24 —
-see docs/BACKLOG.md). The bridge runs desktop **4.0.0** (auto-updated
-2026-11-24, observed same day; the CLI self-reports 0.18.0; `zcode.cjs`
-sha256 `0de95ddd…`, matching the catalog-probe pin in
-`src/config/deferred-probe-capability.ts`; the 3.18.2 pin `08726b5e…` stays
-for rollbacks). The 3.18.x audit found the protocol surface purely additive EXCEPT
+see docs/BACKLOG.md; public source has not synced 4.1.x yet). The bridge runs
+desktop **4.1.2** (build `4.1.2.11125`, observed and bundle-audited 2026-12-03;
+the CLI self-reports 0.18.3; `zcode.cjs` sha256 `4d21a0e0…`, matching the
+catalog-probe pin in `src/config/deferred-probe-capability.ts`; the 4.0.0 pin
+`0de95ddd…` and 3.18.2 pin `08726b5e…` stay for rollbacks). The 3.18.x audit found the protocol surface purely additive EXCEPT
 that ADR-0031's "no physical delete path" premise is gone: upstream added a
 v4-only permanent-deletion face
 (`storage/sessionData/*`, `bootstrap/src/zcode-protocol/session-data/
