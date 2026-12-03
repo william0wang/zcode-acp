@@ -282,6 +282,33 @@ ladder is unaffected; at most a model-list divergence on
 CN-unlinked-Start machines (host lists Start models the bridge's snapshot
 does not). The CLI still self-reports `0.17.1` (apps/zcode-cli/package.json).
 
+**4.1.2 bundle audit (2026-12-03 — desktop `4.1.2.11125`, CLI `0.18.3`;
+public source checkout still at `4.0.0` `a4b44451`; bundle-audited + live
+probed, no protocol drift, pin added)**: the machine's desktop updated
+`4.0.0` → `4.1.2` (`zcode.cjs` sha256 `4d21a0e0…`). Audited directly against
+the installed bundle and compared to the `4.0.0` source baseline: zero diff on
+the V3 method table (`zcodeProtocolMethods`), V3 event union, V4 command union,
+and all server→client `requestClient` targets. All bridge-depended strict zod
+schemas (`session/create`, `session/resume`, `session/send`, `session/setModel`,
+`session/requestRuntimePreferences` including `agentAlwaysBackgroundEnabled`,
+`session/readReplyLanguage`, `zcodeProtocolMcpServerSchema`) and runtime
+invariants (`persistence: "deferred"` non-mutating create/close,
+`requiresClientRequestSigning`, `activeAbortController` stop, `session_compacted`
+/ `session_compact_failed` / `session_compact_cancelled` compact outcomes,
+foreground-only bash `watchProgress`, `toolDenylist` + `CronPauseSelf`,
+`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` / `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`,
+and `app.asar` `enc:v2:os` / `enc:v2:env` / `oauth:linked_bigmodel` / `zai_cn`
+credential handling) are unchanged. Bundled `zcode-builtin.json` moved revision
+`44` → `47` (adds `GLM-5.4` and `supportsPdf` model-rule capabilities). Verified
+live (zero-cost probe): `pushAccountProviderConfig` pushed 10 providers
+(`received`), `session/create` with `persistence: "deferred"` returned the full
+model catalog including `GLM-5.4` (`low`/`high`/`max`), `session/lifecycle/getState`
+reported `ready`, and `session/close` (`expectedPersistence: "deferred"`) closed
+cleanly; `4.1.2` added to `AUDITED` in `src/config/deferred-probe-capability.ts`
+and verified live via `probeInitialModelCatalog` in an isolated temp `HOME`
+(`pin=match`, `session`/`session_entry`/`session_input`/`session_runtime_presence`
+all 0 rows in `db.sqlite`).
+
 **4.0.0 audit (2026-11-24, commit `a4b44451` — source root 4.0.0, CLI 0.18.0;
 checkout synced, protocol purely additive, ONE default behavior change; three
 small bridge items shipped; the desktop on this machine is still 3.18.2)**:
