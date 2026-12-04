@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.104.0](https://github.com/william0wang/zcode-acp/compare/v0.103.1...v0.104.0) (2026-12-04)
+
+
+### Features
+
+* add a generic ACP relay and route the hub by backend kind ([#480](https://github.com/william0wang/zcode-acp/issues/480)) ([0924fb1](https://github.com/william0wang/zcode-acp/commit/0924fb15ae058b85a3e4d5e4b6337d96772074f8))
+
 ## [0.103.1](https://github.com/william0wang/zcode-acp/compare/v0.103.0...v0.103.1) (2026-12-03)
 
 
