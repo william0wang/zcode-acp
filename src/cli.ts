@@ -17,11 +17,13 @@ import { basename } from "node:path";
 import process from "node:process";
 
 import { catalogProbeDiagnostic } from "./config/deferred-probe-capability.js";
+import { isRelayKind, resolveBackendKind } from "./engines/registry.js";
 import { runAccountSetup } from "./account-setup.js";
 import { main as runHub } from "./bin/hub.js";
 import { main as runQuota } from "./bin/quota.js";
 import { main as runServer, runHeadless } from "./index.js";
 import { reexecToBunIfEligible } from "./runtime.js";
+import { runRelay, type RelayMode } from "./relay/run.js";
 import { checkTuiRuntime, runTui } from "./tui.js";
 import { AGENT_INFO } from "./utils.js";
 
@@ -30,12 +32,39 @@ export type Invocation =
   | { kind: "doctor" }
   | { kind: "help" }
   | { kind: "tui"; explicit: boolean; check: boolean }
-  | { kind: "server" }
-  | { kind: "serve" }
+  | { kind: "server"; backend?: string }
+  | { kind: "serve"; backend?: string }
   | { kind: "hub" }
   | { kind: "quota"; args: string[] }
   | { kind: "setup"; args: string[] }
+  /** A malformed invocation: print the message, then the help. */
+  | { kind: "error"; message: string }
   | { kind: "unknown"; sub: string };
+
+export interface ParsedBackend {
+  /** The tokens left once the `--backend` pair is removed. */
+  args: string[];
+  backend?: string;
+  /** A `--backend` with no value. */
+  error?: string;
+}
+
+/**
+ * Take `--backend <kind>` (or `--backend=<kind>`) out of a subcommand's
+ * tokens (ADR-0040). Pure; only the first occurrence is read.
+ */
+export function parseBackendArg(argv: readonly string[]): ParsedBackend {
+  const args = [...argv];
+  const index = args.findIndex((token) => token === "--backend" || token.startsWith("--backend="));
+  if (index < 0) return { args };
+  const [token] = args.splice(index, 1);
+  const backend =
+    token === "--backend" ? args.splice(index, 1)[0] : token.slice("--backend=".length);
+  if (backend === undefined || backend.trim() === "") {
+    return { args, error: "--backend needs a value: --backend <kind>" };
+  }
+  return { args, backend };
+}
 
 /**
  * Map (invoked name, argv) to a subcommand. Pure — exported for unit tests.
@@ -50,6 +79,14 @@ export function resolveInvocation(invokedAs: string, argv: readonly string[]): I
   const sub = argv[0];
   if (sub === undefined) return { kind: "tui", explicit: false, check: false };
   if (sub === "repl" || sub === "tui") {
+    // The TUI runs the ZCode engine only: Martty speaks ACP v1, and a relay
+    // bridge's face is V2-only (ADR-0040).
+    if (parseBackendArg(argv.slice(1)).backend !== undefined) {
+      return {
+        kind: "error",
+        message: "the TUI runs the ZCode engine only — --backend applies to server and serve",
+      };
+    }
     return { kind: "tui", explicit: true, check: argv.slice(1).includes("--check") };
   }
   if (sub === "-h" || sub === "--help" || sub === "help") {
@@ -59,9 +96,11 @@ export function resolveInvocation(invokedAs: string, argv: readonly string[]): I
     case "doctor":
       return { kind: "doctor" };
     case "server":
-      return { kind: "server" };
-    case "serve":
-      return { kind: "serve" };
+    case "serve": {
+      const parsed = parseBackendArg(argv.slice(1));
+      if (parsed.error) return { kind: "error", message: parsed.error };
+      return parsed.backend === undefined ? { kind: sub } : { kind: sub, backend: parsed.backend };
+    }
     case "hub":
       return { kind: "hub" };
     case "setup":
@@ -82,11 +121,13 @@ Commands:
   (none) | tui       Interactive agent chat (Martty TUI): stream output,
                       tool rows, model picker, session resume. /exit quits.
                       'tui --check' runs a headless wiring check and exits.
+                      Deprecated: kept as is, no new features (ZCode engine
+                      only).
   doctor            Show read-only model catalog pin diagnostics.
   setup --provider zai|bigmodel
                     Save an individual Coding Plan API key (hidden terminal input).
   quota [args...]   Plan usage cards (was the zcode-quota bin): -w watch,
-                    -i <sec>, -d detail, -p plain, provider glm|go.
+                    -i <sec>, -d detail, provider glm|go.
   hub               Run the remote-access hub daemon (was zcode-acp-hub;
                     usually auto-spawned by bridges, rarely run by hand).
   serve             Headless bridge for remote session-create (ADR-0014):
@@ -99,10 +140,34 @@ Commands:
   -h, --help        Show this help.
   --version         Show the package version.
 
+Options for server | serve:
+  --backend <kind>  Serve another ACP agent instead of ZCode (ADR-0040):
+                    'antigravity' runs \`agy acp\`; 'custom:<id>' is one you
+                    declare under backends.custom in
+                    ~/.config/zcode-acp/config.json. V2 clients only. Env
+                    spelling: ZCODE_ACP_BACKEND. Sign in to the agent first —
+                    the bridge orchestrates no auth.
+
 Examples:
   zcode-acp                                # chat interactively in this repo
   zcode-acp quota -w                       # live usage monitor
-  zcode-acp server                         # stdio bridge (for testing)`;
+  zcode-acp server                         # stdio bridge (for testing)
+  zcode-acp serve --backend antigravity    # headless relay for agy acp`;
+
+/**
+ * Run a bridge subcommand on the engine it names (ADR-0040): the ZCode
+ * engine's own entry, or a relay for any other kind. `flagged` is the
+ * `--backend` value; without one `ZCODE_ACP_BACKEND` decides, else ZCode.
+ */
+async function runBridge(mode: RelayMode, flagged?: string): Promise<void> {
+  const backendKind = resolveBackendKind(flagged);
+  if (isRelayKind(backendKind)) {
+    await runRelay(backendKind, mode);
+    return;
+  }
+  if (mode === "serve") await runHeadless();
+  else await runServer();
+}
 
 async function main(): Promise<void> {
   if (process.argv[2] === "--version") {
@@ -115,6 +180,7 @@ async function main(): Promise<void> {
   // the re-exec hop entirely.
   if (
     invocation.kind !== "help" &&
+    invocation.kind !== "error" &&
     invocation.kind !== "unknown" &&
     invocation.kind !== "setup" &&
     invocation.kind !== "doctor"
@@ -145,13 +211,11 @@ async function main(): Promise<void> {
       // Windows npm shims spawn `node ...\dist\cli.js`, so argv[0] loses the
       // bin name and editors configured with either bin land here. Unix
       // pipes get the same fallback (JSON-RPC on stdin, exit on EOF).
-      await runServer();
+      await runBridge("server");
       return;
     case "server":
-      await runServer();
-      return;
     case "serve":
-      await runHeadless();
+      await runBridge(invocation.kind, invocation.backend);
       return;
     case "hub":
       await runHub();
@@ -162,10 +226,14 @@ async function main(): Promise<void> {
     case "quota":
       await runQuota(invocation.args);
       return;
-    case "unknown":
-      process.stderr.write(`zcode-acp: unknown command '${invocation.sub}'\n\n`);
+    case "error":
+    case "unknown": {
+      const what =
+        invocation.kind === "error" ? invocation.message : `unknown command '${invocation.sub}'`;
+      process.stderr.write(`zcode-acp: ${what}\n\n`);
       process.stdout.write(HELP_TEXT + "\n");
       process.exit(1);
+    }
   }
 }
 

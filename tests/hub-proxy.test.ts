@@ -365,8 +365,12 @@ describe("hub remote session-create (ADR-0014)", () => {
     // Simulate a hub born inside a TUI tree: the foreign CLI pid rides
     // process.env and the incubation must strip it (see assertion below).
     process.env.ZCODE_ACP_TUI_CLI_PID = "999999";
+    // Same for an exported engine choice (ADR-0040): the hub decides which
+    // engine an incubated bridge serves, never the shell it was born from.
+    process.env.ZCODE_ACP_BACKEND = "antigravity";
     const hub = await startTestHub({ spawnServe: spawnServeSpy() });
     delete process.env.ZCODE_ACP_TUI_CLI_PID;
+    delete process.env.ZCODE_ACP_BACKEND;
     const pending = fetch(`http://127.0.0.1:${hub.port}/api/instances`, {
       method: "POST",
       headers: { ...auth, "Content-Type": "application/json" },
@@ -391,6 +395,7 @@ describe("hub remote session-create (ADR-0014)", () => {
     // must not pass a foreign pid to bridges it incubates (a headless serve
     // bridge would SIGTERM that unrelated tree on its last session close).
     expect(spawnCalls[0]!.env.ZCODE_ACP_TUI_CLI_PID).toBeUndefined();
+    expect(spawnCalls[0]!.env.ZCODE_ACP_BACKEND).toBeUndefined();
     await registerServeBridge(hub, PROJECT);
     const res = await pending;
     expect(res.status).toBe(200);
@@ -1505,6 +1510,84 @@ describe("remote projectRoots widening + GET /api/fs/list (browse-and-create)", 
         headers: { ...auth, "Content-Type": "application/json" },
         body: JSON.stringify({ workspacePath }),
       });
+      expect(res.status).toBe(403);
+      expect(await res.text()).toBe("unknown project");
+    }
+    expect(spawnCount).toBe(0);
+  });
+
+  it("GET /api/projects/sessions accepts a NEW subdirectory under a configured root", async () => {
+    const target = path.join(roots, "fresh-project");
+    await mkdir(target);
+    const fakeChild = new EventEmitter() as EventEmitter & {
+      pid: number;
+      exitCode: number | null;
+      signalCode: string | null;
+    };
+    fakeChild.pid = 4242;
+    fakeChild.exitCode = null;
+    fakeChild.signalCode = null;
+    const bridge = track(
+      createServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ sessions: [], nextCursor: null }));
+      }),
+      (s: Server) => new Promise<void>((r) => s.close(() => r())),
+    );
+    await new Promise<void>((r) => bridge.listen(0, "127.0.0.1", () => r()));
+    const bridgePort = (bridge.address() as { port: number }).port;
+    const spawns: Array<{ cwd: string; kind: string }> = [];
+    const hub = await startTestHub({
+      spawnServe: (opts) => {
+        spawns.push(opts as { cwd: string; kind: string });
+        // The spawned bridge registers itself moments after boot.
+        void fetch(`http://127.0.0.1:${hub.port}/api/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            registerBody({
+              id: `serve-${target}`,
+              workspace: target,
+              origin: "serve",
+              port: bridgePort,
+              pid: 4242,
+            }),
+          ),
+        });
+        return fakeChild as unknown as import("node:child_process").ChildProcess;
+      },
+    });
+    const res = await fetch(
+      `http://127.0.0.1:${hub.port}/api/projects/sessions?workspacePath=${encodeURIComponent(target)}`,
+      { headers: auth },
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      workspacePath: target,
+      instance: { id: `serve-${target}`, origin: "serve" },
+      sessions: [],
+      nextCursor: null,
+    });
+    // The create's gate: a directory no ZCode session ever entered is still
+    // listable, and a background listing stays headless.
+    expect(spawns).toHaveLength(1);
+    expect(spawns[0]!.cwd).toBe(target);
+    expect(spawns[0]!.kind).toBe("serve");
+  });
+
+  it("GET /api/projects/sessions still refuses dirs outside every root and vanished paths", async () => {
+    let spawnCount = 0;
+    const hub = await startTestHub({
+      spawnServe: () => {
+        spawnCount++;
+        return null;
+      },
+    });
+    for (const workspacePath of [outside, path.join(roots, "never-created")]) {
+      const res = await fetch(
+        `http://127.0.0.1:${hub.port}/api/projects/sessions?workspacePath=${encodeURIComponent(workspacePath)}`,
+        { headers: auth },
+      );
       expect(res.status).toBe(403);
       expect(await res.text()).toBe("unknown project");
     }

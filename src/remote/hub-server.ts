@@ -63,6 +63,14 @@ import { AGENT_INFO, compareVersions, log, warn } from "../utils.js";
 import { recordClosedSessionIds } from "../closed-sessions.js";
 import { expandHomePath, hardDeleteArmed, type TerminalPrefs } from "../config/user-config.js";
 import { tuiStatsSegments } from "../config/settings.js";
+import {
+  BACKEND_ENV,
+  isKnownEngineKind,
+  isRelayKind,
+  sessionKey,
+  ZCODE_KIND,
+} from "../engines/registry.js";
+import { ENGINE_HANDSHAKE_TIMEOUT_MS } from "../engines/probe.js";
 import { readCodeFingerprint } from "./code-fingerprint.js";
 import {
   remoteEnabledLive,
@@ -70,6 +78,7 @@ import {
   remoteProjectRoots,
   remoteTerminalPrefs,
 } from "./config.js";
+import { takeHubHandoff, writeHubHandoff } from "./hub-handoff.js";
 import {
   createTerminalRelay,
   PING_INTERVAL_MS as TERMINAL_PING_INTERVAL_MS,
@@ -78,7 +87,11 @@ import {
 import { envWithLoginShell } from "./login-shell-env.js";
 import { accountUsageStats, type UsageStatsResult } from "../handlers/account.js";
 import { BOOT_RESUME_TRIGGER } from "../handlers/session.js";
-import { createSettingsHandler } from "./settings-endpoint.js";
+import {
+  createSettingsHandler,
+  isWorkflowSettingsPath,
+  type EngineProbeFn,
+} from "./settings-endpoint.js";
 import {
   composeQuotaDock,
   formatGoDockSegment,
@@ -127,6 +140,11 @@ export interface HubOptions {
    * shrink it).
    */
   tuiRegisterTimeoutMs?: number;
+  /**
+   * How long a relay incubation (a non-ZCode engine) waits for its bridge's
+   * registration (default RELAY_REGISTER_TIMEOUT_MS; tests shrink it).
+   */
+  relayRegisterTimeoutMs?: number;
   /**
    * How long after its last stamped HTTP call the desktop client still counts
    * as present (default DESKTOP_PRESENCE_TTL_MS; tests shrink it).
@@ -194,6 +212,13 @@ export interface HubOptions {
     kind: "tui" | "serve";
     /** The resolved launch for a "tui" attempt (one list entry). */
     launch?: TerminalLaunch;
+    /**
+     * The engine the bridge serves (ADR-0040). Absent for the ZCode engine —
+     * its spawn line is unchanged — and present on every "serve" spawn of
+     * another engine, which is launched as `serve --backend <kind>`. A "tui"
+     * spawn never carries one: the terminal surface is the ZCode engine's.
+     */
+    backendKind?: string;
   }) => ChildProcess | null | Promise<ChildProcess | null>;
   /**
    * Override the ordered terminal preference list the create/resume
@@ -208,6 +233,12 @@ export interface HubOptions {
    * same-age respawn can never be voted into a restart churn.
    */
   staleVoteCooldownMs?: number;
+  /**
+   * The engine probe behind `GET /api/settings/backends` (ADR-0040). Default:
+   * a throwaway `initialize` against each engine's launch line, which spawns
+   * real agents — tests inject a fake.
+   */
+  probeEngine?: EngineProbeFn;
 }
 
 export interface HubHandle {
@@ -233,6 +264,12 @@ interface InstanceEntry {
   lastSeen: number;
   /** "editor" (stdio bridge) or "serve" (headless, hub-spawned, ADR-0014). */
   origin: "editor" | "serve";
+  /**
+   * The engine this bridge serves (ADR-0040). ZCode for a bridge that reports
+   * none — every bridge older than the field is a ZCode one — and the key
+   * that keeps two engines' sessions apart in one hub (see `sessionKey`).
+   */
+  backendKind: string;
   /**
    * Hub-incubation correlation (ADR-0016/0017): the nonce this bridge's
    * incubation spawned it with, echoed from ZCODE_ACP_SPAWN_NONCE. Absent on
@@ -496,6 +533,16 @@ function validSessions(raw: unknown): SessionSummary[] | null {
 /** How long POST /api/instances waits for the spawned bridge to register. */
 const SERVE_REGISTER_TIMEOUT_MS = 10_000;
 const SERVE_REGISTER_POLL_MS = 300;
+/**
+ * A relay bridge (ADR-0040) registers only once its upstream agent answered
+ * `initialize` — that handshake IS its readiness, a registered relay serves
+ * at once — and a cold agent can take most of ENGINE_HANDSHAKE_TIMEOUT_MS to
+ * answer (first-run setup, a language-server-based agent). Under the budgets
+ * below the deadline fell first and the headless rescue spawned a SECOND
+ * relay for the same workspace: a failed request, and a duplicate agent
+ * process until its idle exit.
+ */
+const RELAY_REGISTER_TIMEOUT_MS = ENGINE_HANDSHAKE_TIMEOUT_MS + 10_000;
 /**
  * A freshly started hub ignores newer-bridge stale votes for this long —
  * the loop breaker for a restart that re-spawned a hub of the same age
@@ -889,14 +936,18 @@ async function defaultSpawnServe(opts: {
   env: NodeJS.ProcessEnv;
   kind: "tui" | "serve";
   launch?: TerminalLaunch;
+  backendKind?: string;
 }): Promise<ChildProcess | null> {
   if (opts.kind === "tui") {
     if (!opts.launch) return null;
     return spawnTerminalTui(opts as typeof opts & { launch: TerminalLaunch });
   }
-  // dist/remote/hub-server.js → dist/cli.js (one level up).
+  // dist/remote/hub-server.js → dist/cli.js (one level up). A non-ZCode engine
+  // rides the argv (ADR-0040); the default engine's spawn line is unchanged.
   const cliJs = fileURLToPath(new URL("../cli.js", import.meta.url));
-  const child = spawn(...runtimeSpawnParts(cliJs, "serve"), {
+  const engineArgs =
+    opts.backendKind && opts.backendKind !== ZCODE_KIND ? ["--backend", opts.backendKind] : [];
+  const child = spawn(...runtimeSpawnParts(cliJs, "serve", ...engineArgs), {
     cwd: opts.cwd,
     detached: true,
     stdio: ["ignore", "ignore", "pipe"],
@@ -1383,8 +1434,60 @@ function requestIsDesktopClient(req: IncomingMessage): boolean {
  * Why the hub considers the desktop app present for one incubation decision
  * (the diary line names it): a live proxied connection, the request's own
  * identity header, or a stamped call within the presence TTL. `null` = absent.
+ *
+ * `"engine"` is not a presence at all: a request for a non-ZCode engine
+ * (ADR-0040) takes the same headless-with-reuse path unconditionally, because
+ * no terminal surface hosts a relay — whatever the desktop app is doing.
  */
-type DesktopPresence = "connection" | "request" | "recent";
+type DesktopPresence = "connection" | "request" | "recent" | "engine";
+
+/**
+ * Answer a workflow route for a non-ZCode engine's instance right here
+ * (ADR-0040): that engine has no workflows and its bridge mounts none of the
+ * family, and an old client polling the routes must read "nothing here",
+ * never the bridge's 404. The list READS (GET) get their engine-scoped empty
+ * shape; anything else in the family — one workflow, one run, a write in any
+ * method — is honestly not found. False when the path is no workflow route or
+ * the engine is the ZCode one: the proxy handles those.
+ */
+function answerWithoutWorkflows(
+  res: ServerResponse,
+  req: IncomingMessage,
+  entry: { backendKind: string; workspace: string },
+  settingsPath: string,
+  query: string,
+): boolean {
+  const normalized = settingsPath.replace(/\/+$/u, "");
+  if (!isRelayKind(entry.backendKind) || !isWorkflowSettingsPath(normalized)) return false;
+  const lists: Record<string, Record<string, unknown>> = {
+    // `dir` is a REQUIRED field of the real listing (upstream returns it even
+    // when the directory does not exist — the GUI's file watcher relies on
+    // it), so the empty answer names the directory that WOULD be scanned, by
+    // the same scope rule the ZCode bridge's watcher uses.
+    "/settings/workflows": {
+      workflows: [],
+      invalid: [],
+      dir:
+        new URLSearchParams(query).get("scope") === "global"
+          ? path.join(homedir(), ".zcode", "workflows")
+          : path.join(entry.workspace || homedir(), ".zcode", "workflows"),
+    },
+    "/settings/workflows/runs": { runs: [] },
+    "/settings/workflow-runs": { runs: [] },
+  };
+  // Only a read may be a list: a write to a list's path is no list.
+  const empty = req.method === "GET" ? lists[normalized] : undefined;
+  res.writeHead(empty ? 200 : 404, {
+    "Content-Type": "application/json",
+    "Cache-Control": "no-store",
+  });
+  res.end(
+    JSON.stringify(
+      empty ? { ok: true, ...empty } : { ok: false, error: "this engine has no workflows" },
+    ),
+  );
+  return true;
+}
 
 /**
  * Start the hub. Resolves once listening; rejects on bind failure (including
@@ -1401,6 +1504,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     idleExitMs = IDLE_EXIT_MS,
     pingIntervalMs = PING_INTERVAL_MS,
     tuiRegisterTimeoutMs = TUI_REGISTER_TIMEOUT_MS,
+    relayRegisterTimeoutMs = RELAY_REGISTER_TIMEOUT_MS,
     desktopPresenceTtlMs = DESKTOP_PRESENCE_TTL_MS,
     onIdleExit,
     onRestart,
@@ -1412,6 +1516,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     spawnServe = defaultSpawnServe,
     terminalLaunches,
     staleVoteCooldownMs = STALE_VOTE_COOLDOWN_MS,
+    probeEngine: probeEngineOption,
   } = options;
 
   /**
@@ -1457,6 +1562,9 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
    * surface. A user-intent resume always passes and clears the stone —
    * close retires, it never deletes, so manual re-launch stays open (the
    * same self-heal contract as the bridge's markSessionActive).
+   *
+   * Keys are engine-scoped (`sessionKey`, ADR-0040): a relay engine's session
+   * and a ZCode session never share a stone, whatever their ids.
    */
   /**
    * One tombstoned conversation: closed-at plus EVERY id spelling the closing
@@ -1473,22 +1581,23 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
   }
   const closedSessions = new Map<string, ClosedSessionEntry>();
   const CLOSED_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
-  const clearClosedSession = (sid: string): void => {
-    const entry = closedSessions.get(sid);
+  const clearClosedSession = (backendKind: string, sid: string): void => {
+    const entry = closedSessions.get(sessionKey(backendKind, sid));
     if (!entry) return;
-    for (const s of entry.spellings) closedSessions.delete(s);
+    for (const s of entry.spellings) closedSessions.delete(sessionKey(backendKind, s));
   };
-  const stampClosedSession = (spellings: string[]): void => {
+  const stampClosedSession = (backendKind: string, spellings: string[]): void => {
     // A fresh stamp replaces any stale group that shares a spelling.
-    for (const s of spellings) clearClosedSession(s);
+    for (const s of spellings) clearClosedSession(backendKind, s);
     const entry: ClosedSessionEntry = { closedAt: Date.now(), spellings };
-    for (const s of spellings) closedSessions.set(s, entry);
+    for (const s of spellings) closedSessions.set(sessionKey(backendKind, s), entry);
   };
-  const isSessionClosed = (sid: string): boolean => {
-    const entry = closedSessions.get(sid);
+  const isSessionClosed = (backendKind: string, sid: string): boolean => {
+    const key = sessionKey(backendKind, sid);
+    const entry = closedSessions.get(key);
     if (!entry) return false;
     if (Date.now() - entry.closedAt > CLOSED_TOMBSTONE_TTL_MS) {
-      clearClosedSession(sid);
+      clearClosedSession(backendKind, sid);
       return false;
     }
     return true;
@@ -1521,6 +1630,24 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     if (desktopSeenAt > 0 && Date.now() - desktopSeenAt < desktopPresenceTtlMs) return "recent";
     return null;
   };
+  /**
+   * The engine a routing request names (ADR-0040): `?backendKind=` or a body
+   * field, ZCode when absent — what every client written before engines
+   * existed asks for. A blank reads as absent. An unknown engine is refused
+   * before anything is incubated: spawning the default bridge instead would
+   * hand the client an engine it never asked for. null = refused (the 400 is
+   * written).
+   */
+  const requestBackendKind = (raw: unknown, res: ServerResponse): string | null => {
+    const kind = typeof raw === "string" ? raw.trim() : "";
+    if (!kind) return ZCODE_KIND;
+    if (!isKnownEngineKind(kind)) {
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      res.end(`unknown backend "${kind}"`);
+      return null;
+    }
+    return kind;
+  };
   const timers: Array<ReturnType<typeof setInterval>> = [];
 
   /**
@@ -1538,8 +1665,15 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     { kind: "tui" | "serve" | "resume"; promise: Promise<{ id: string; reused: boolean }> }
   >();
 
-  /** Live serve instances for a workspace, oldest registration first. */
-  const findServeInstances = (workspacePath: string): InstanceEntry[] => {
+  /**
+   * Live serve instances for a workspace, oldest registration first. Scoped
+   * to one engine (ADR-0040): a workspace's Antigravity relay is not its ZCode
+   * bridge, and a request for one must never be handed the other.
+   */
+  const findServeInstances = (
+    workspacePath: string,
+    backendKind: string = ZCODE_KIND,
+  ): InstanceEntry[] => {
     // The dedupe key must be canonical: a whitelist row (or registration) can
     // carry a symlinked or otherwise non-canonical spelling while the serve
     // child registers with its RESOLVED process cwd — raw string equality
@@ -1547,13 +1681,18 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     // retry. realpath both sides; a vanished path falls back to raw equality.
     const wanted = canonicalPath(workspacePath);
     return Array.from(instances.values()).filter(
-      (e) => e.origin === "serve" && canonicalPath(e.workspace) === wanted,
+      (e) =>
+        e.origin === "serve" &&
+        e.backendKind === backendKind &&
+        canonicalPath(e.workspace) === wanted,
     );
   };
 
-  /** The live serve instance for a workspace, if any (per-workspace dedupe). */
-  const findServeInstance = (workspacePath: string): InstanceEntry | undefined =>
-    findServeInstances(workspacePath)[0];
+  /** The live serve instance of a workspace and engine, if any. */
+  const findServeInstance = (
+    workspacePath: string,
+    backendKind: string = ZCODE_KIND,
+  ): InstanceEntry | undefined => findServeInstances(workspacePath, backendKind)[0];
 
   /**
    * The code a fresh spawn would load RIGHT NOW. Read per decision instead of
@@ -1593,7 +1732,8 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
 
   /**
    * The serve instance NEW WORK should land on (a new session, a resume of a
-   * conversation nobody holds live, a listing that needs a bridge), if any.
+   * conversation nobody holds live, a listing that needs a bridge), if any —
+   * among the bridges of THIS engine.
    *
    * Reuse exists to avoid a second process per workspace, not to preserve a
    * process on purpose: a stale bridge is skipped so the caller incubates a
@@ -1601,8 +1741,11 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
    * whatever its own clients are running and idles out on its own schedule
    * (SERVE_IDLE_MS once its last client/turn ends).
    */
-  const pickServeForNewWork = async (workspacePath: string): Promise<InstanceEntry | undefined> => {
-    const candidates = findServeInstances(workspacePath).filter(
+  const pickServeForNewWork = async (
+    workspacePath: string,
+    backendKind: string = ZCODE_KIND,
+  ): Promise<InstanceEntry | undefined> => {
+    const candidates = findServeInstances(workspacePath, backendKind).filter(
       (e) => e.unhealthySince === undefined,
     );
     if (candidates.length === 0) return undefined;
@@ -1614,7 +1757,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // duplicate process per workspace.
       warn(
         `hub: serve bridge ${candidates.map((e) => e.id).join(", ")} for ${workspacePath} ` +
-          `runs code older than the dist on disk — incubating a fresh bridge instead of ` +
+          `(${backendKind}) runs code older than the dist on disk — incubating a fresh bridge instead of ` +
           `reusing (the old one keeps its sessions and idles out)`,
       );
     }
@@ -1628,7 +1771,9 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
    * payload: "tui" opens a visible terminal (remote session-create,
    * ADR-0016), "resume" a visible terminal that boots straight into the
    * requested session (ADR-0017), "serve" the detached headless bridge
-   * (background listing, ADR-0015).
+   * (background listing, ADR-0015). A non-ZCode engine (ADR-0040) always
+   * takes the headless form: no terminal surface hosts a relay, and the
+   * spawn carries its `--backend <kind>`.
    */
   const incubateServe = async (
     workspacePath: string,
@@ -1636,6 +1781,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     sessionId?: string,
     tabTitle?: string,
     desktop: DesktopPresence | null = null,
+    backendKind: string = ZCODE_KIND,
   ): Promise<{ id: string; reused: boolean }> => {
     // Async spawn failures (ENOENT — the dir vanished between the whitelist
     // check and the spawn) arrive as an 'error' event with exitCode still
@@ -1679,6 +1825,11 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     // would SIGTERM that UNRELATED tree's process group on its last close.
     // The terminal script re-exports its own live $$ for real TUI spawns.
     delete env.ZCODE_ACP_TUI_CLI_PID;
+    // ADR-0040: the engine of an incubated bridge is the hub's decision
+    // (`--backend`), never a ZCODE_ACP_BACKEND the login shell or this hub's
+    // birth env happens to carry — one exported in a rc file would otherwise
+    // turn every ZCode serve bridge into a relay.
+    delete env[BACKEND_ENV];
     // Martty dock filter (tui.stats in the user config, DSH_TUI_STATS as the
     // env fallback). Resolved HERE, per incubation, from a live file read:
     // this hub is a detached daemon whose birth env predates most shell
@@ -1703,7 +1854,13 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     // below exist for the visible TUI surface, and arming them on a headless
     // spawn breaks the bridge for every LATER connection (see the guards).
     const desktopPresent = (kind === "tui" || kind === "resume") && desktop !== null;
-    if (kind === "resume" && !desktopPresent) {
+    // ADR-0040: a non-ZCode engine never gets a terminal window — the TUI is
+    // the ZCode engine's — so its create and resume take the headless form
+    // whatever the presence says, and its spawn carries the engine.
+    const relay = isRelayKind(backendKind);
+    const headless = desktopPresent || relay;
+    const engine = relay ? { backendKind } : {};
+    if (kind === "resume" && !headless) {
       // ADR-0017: the requested session rides the env — terminalTuiScript
       // exports every ZCODE_ACP_* var into the terminal's fresh shell, so the
       // TUI boots into it. The detached serve fallback ignores it; the
@@ -1715,7 +1872,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // Must ride the env verbatim — martty reads it once at process start.
       env.DSH_TUI_AUTOPROMPT = BOOT_RESUME_TRIGGER;
     }
-    if (kind === "tui" && !desktopPresent) {
+    if (kind === "tui" && !headless) {
       // Remote session-create binding: pre-generate the ACP session id BOTH
       // the TUI window and the attaching phone adopt on their first
       // session/new (ZCODE_ACP_BOOT_CREATE_SESSION tells the bridge to MINT it
@@ -1741,7 +1898,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // martty's welcome banner so the window reveals the shared conversation.
       env.DSH_TUI_AUTOPROMPT = BOOT_RESUME_TRIGGER;
     }
-    if (kind !== "serve") {
+    if (kind !== "serve" && !headless) {
       // Tab title (both visible-terminal kinds): "project · conversation"
       // when the hub resolved the resume's title; session-create and a failed
       // lookup fall back to the project name. Built with the same helper the
@@ -1752,7 +1909,13 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     // Desktop Presence already decided above (before the boot env, which it
     // gates); warn here because the daemon's stderr is null in production, so
     // the diary is the only place this state change is observable.
-    if (desktopPresent) {
+    if (relay) {
+      // Same reason as below: on the detached daemon the diary is the only
+      // place this decision is observable.
+      warn(
+        `hub: incubating ${workspacePath} headless (engine ${backendKind} — no terminal surface)`,
+      );
+    } else if (desktopPresent) {
       warn(
         `hub: desktop app present (${desktop}) — incubating ${workspacePath} headless (Desktop Presence)`,
       );
@@ -1762,7 +1925,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     // registers moves down at its timeout — and only the exhausted list
     // falls back to the detached headless spawn. "serve" never pops a window.
     const launches =
-      kind === "serve" || desktopPresent
+      kind === "serve" || headless
         ? []
         : (terminalLaunches ?? resolveTerminalLaunches(remoteTerminalPrefs(env)));
     let li = 0;
@@ -1821,6 +1984,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           cwd: workspacePath,
           kind: "serve",
           env,
+          ...engine,
         });
         if (!spawned) throw new Error("headless spawn returned null");
         child = spawned;
@@ -1833,9 +1997,15 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       throw new Error("serve bridge spawn failed");
     }
     log(
-      `hub: incubating ${kind === "resume" ? "resume TUI" : kind === "tui" ? "terminal TUI" : "serve bridge"} for ${workspacePath} (pid ${child.pid})`,
+      `hub: incubating ${kind === "resume" ? "resume TUI" : kind === "tui" ? "terminal TUI" : "serve bridge"} for ${workspacePath} (pid ${child.pid})` +
+        (relay ? ` [engine ${backendKind}]` : ""),
     );
-    const budget = kind === "serve" ? SERVE_REGISTER_TIMEOUT_MS : tuiRegisterTimeoutMs;
+    // A relay's budget covers its upstream handshake (RELAY_REGISTER_TIMEOUT_MS).
+    const budget = relay
+      ? relayRegisterTimeoutMs
+      : kind === "serve"
+        ? SERVE_REGISTER_TIMEOUT_MS
+        : tuiRegisterTimeoutMs;
     let deadline = Date.now() + budget;
     // One headless rescue per incubation — a second timeout means the rescue
     // bridge also failed to register, and retrying again just burns time.
@@ -1850,7 +2020,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     // a bridge older than the nonce protocol — accept it, or a legacy spawn
     // could never satisfy its own incubation.
     const preexisting = new Set<string>(
-      kind === "serve" ? [] : findServeInstances(workspacePath).map((e) => e.id),
+      kind === "serve" ? [] : findServeInstances(workspacePath, backendKind).map((e) => e.id),
     );
     // A "serve" incubation exists to ensure a bridge that can serve NEW work,
     // so a registration running code older than the disk does NOT satisfy it:
@@ -1864,7 +2034,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       spawnDisk === null || !bridgeRunsStaleCode(e, spawnDisk);
     for (;;) {
       await new Promise<void>((resolve) => setTimeout(resolve, SERVE_REGISTER_POLL_MS).unref?.());
-      const candidates = findServeInstances(workspacePath).filter(
+      const candidates = findServeInstances(workspacePath, backendKind).filter(
         (e) => !preexisting.has(e.id) && acceptable(e),
       );
       const entry = candidates.find((e) => e.nonce === nonce) ?? candidates.find((e) => !e.nonce);
@@ -1890,8 +2060,10 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           // Prefer a bridge on the current code — this create is about to be
           // handed to it, and an old one would serve old handlers/model lists.
           const fallback =
-            (await pickServeForNewWork(workspacePath)) ??
-            findServeInstances(workspacePath).find((e) => e.unhealthySince === undefined);
+            (await pickServeForNewWork(workspacePath, backendKind)) ??
+            findServeInstances(workspacePath, backendKind).find(
+              (e) => e.unhealthySince === undefined,
+            );
           if (fallback) {
             warn(
               `hub: TUI for ${workspacePath} slow to register — ` +
@@ -1920,15 +2092,22 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         // spawn the SAME incubation headlessly — the session-bind env rides
         // along (create's pre-generated id, resume's target) and the nonce is
         // unchanged, so this very loop matches the rescue bridge's
-        // registration and answers with a working session either way.
-        if (kind !== "serve" && !rescued) {
+        // registration and answers with a working session either way. Never
+        // for a relay: it registers once its agent answered, and a second
+        // relay would only run the same handshake a second time.
+        if (!relay && kind !== "serve" && !rescued) {
           rescued = true;
           warn(
             `hub: ${kind === "resume" ? "resume TUI" : "terminal TUI"} for ${workspacePath} ` +
               `never registered — rescuing the request with a headless serve bridge`,
           );
           try {
-            const rescuedChild = await spawnServe({ cwd: workspacePath, kind: "serve", env });
+            const rescuedChild = await spawnServe({
+              cwd: workspacePath,
+              kind: "serve",
+              env,
+              ...engine,
+            });
             if (!rescuedChild) throw new Error("rescue spawn returned null");
             child = rescuedChild;
             child.once("error", (e: Error) => {
@@ -1960,6 +2139,10 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
    * A "resume" caller joins only the exact same session (ADR-0017) — its map
    * key carries the session id, so resumes of different sessions each get
    * their own window.
+   *
+   * The key also carries the engine (ADR-0040): a workspace's ZCode incubation
+   * and its Antigravity one are two bridges, and neither may answer for the
+   * other. The ZCode engine keeps the bare key it always had.
    */
   const joinIncubation = (
     workspacePath: string,
@@ -1967,15 +2150,16 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     sessionId?: string,
     tabTitle?: string,
     desktop: DesktopPresence | null = null,
+    backendKind: string = ZCODE_KIND,
   ): Promise<{ id: string; reused: boolean }> => {
-    const mapKey =
-      kind === "resume" ? `${workspacePath}\u0000resume\u0000${sessionId ?? ""}` : workspacePath;
+    const scoped = sessionKey(backendKind, workspacePath);
+    const mapKey = kind === "resume" ? `${scoped}\u0000resume\u0000${sessionId ?? ""}` : scoped;
     const inflight = serveIncubations.get(mapKey);
     if (inflight && (inflight.kind === kind || kind === "serve")) {
       log(`hub: joining the incubating serve bridge for ${workspacePath}`);
       return inflight.promise;
     }
-    const promise = incubateServe(workspacePath, kind, sessionId, tabTitle, desktop);
+    const promise = incubateServe(workspacePath, kind, sessionId, tabTitle, desktop, backendKind);
     serveIncubations.set(mapKey, { kind, promise });
     // Drop the entry once settled (identity-checked — a newer incubation may
     // already have replaced it). The catch keeps the DERIVED promise handled;
@@ -1994,9 +2178,15 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
    * over. `close` is declared below and hoisted — it only runs inside the
    * timer, long after this scope is fully initialised.
    */
+  let boundPort = port;
   const restartSoon = (message: string): void => {
     log(message);
     const restart = setTimeout(() => {
+      // The successor inherits the registry before this hub lets go of the
+      // port: the bridges outlive it, and their next heartbeat may be 10s out
+      // (see hub-handoff.ts).
+      const handed = writeHubHandoff(boundPort, [...instances.values()]);
+      if (handed > 0) log(`hub: handing ${handed} instance(s) to the successor`);
       void close().finally(() => (onRestart ?? onIdleExit)?.());
     }, 500);
     restart.unref();
@@ -2008,7 +2198,9 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
   // loopback server. No server is passed because settings are machine level —
   // no session or backend state is consulted, which is also why this works
   // with zero bridges registered.
-  const settingsHandler = createSettingsHandler();
+  const settingsHandler = createSettingsHandler(undefined, {
+    probeEngine: probeEngineOption,
+  });
 
   const wss = new WebSocketServer({ noServer: true });
 
@@ -2240,17 +2432,20 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // updatedAt (the bridge actually driving the conversation wins; a
       // leaked older bridge's stale copy loses), tie-broken by the
       // newest-started instance — so clients see each conversation once and
-      // attach where it is live.
+      // attach where it is live. The key is engine-scoped (ADR-0040): two
+      // engines' sessions are different conversations even when their ids
+      // collide, and each stays on its own bridge's row.
       const winners = new Map<string, { updatedAt: number; instance: InstanceEntry }>();
       for (const entry of instances.values()) {
         for (const s of entry.sessions) {
-          const prev = winners.get(s.sessionId);
+          const key = sessionKey(entry.backendKind, s.sessionId);
+          const prev = winners.get(key);
           if (
             !prev ||
             s.updatedAt > prev.updatedAt ||
             (s.updatedAt === prev.updatedAt && entry.startedAt > prev.instance.startedAt)
           ) {
-            winners.set(s.sessionId, { updatedAt: s.updatedAt, instance: entry });
+            winners.set(key, { updatedAt: s.updatedAt, instance: entry });
           }
         }
       }
@@ -2263,12 +2458,17 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           startedAt: e.startedAt,
           workspace: e.workspace,
           origin: e.origin,
+          // Which engine this bridge serves (ADR-0040); "zcode" for a bridge
+          // that never reported one.
+          backendKind: e.backendKind,
           // Code identity (absent on bridges older than the fingerprint
           // protocol): lets a client see which instances a fresh spawn would
           // NOT match, i.e. why a new conversation landed on a new id.
           ...(e.version !== undefined ? { version: e.version } : {}),
           ...(e.codeFingerprint !== undefined ? { codeFingerprint: e.codeFingerprint } : {}),
-          sessions: e.sessions.filter((s) => winners.get(s.sessionId)?.instance === e),
+          sessions: e.sessions.filter(
+            (s) => winners.get(sessionKey(e.backendKind, s.sessionId))?.instance === e,
+          ),
         }));
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(list));
@@ -2285,7 +2485,12 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         res.end("unauthorized");
         return;
       }
-      const overview = await buildWorkflowOverview(Array.from(instances.values()));
+      // Only the ZCode engine has workflows: a relay engine's rows are not
+      // candidates here, and must not be matched as owners of a ZCode run
+      // (ADR-0040).
+      const overview = await buildWorkflowOverview(
+        Array.from(instances.values()).filter((e) => e.backendKind === ZCODE_KIND),
+      );
       res.writeHead(200, {
         "Content-Type": "application/json",
         // Live data — the hub holds no cache; clients must not either.
@@ -2573,7 +2778,10 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     // bridge), then the ADR-0014 incubation ensures a serve bridge and the
     // query proxies to its loopback /sessions. The answer wraps the bridge
     // payload with the instance a list-then-load client attaches to
-    // (session/load reuses the same one).
+    // (session/load reuses the same one). `?backendKind=` (ADR-0040) names
+    // the engine whose history is listed — ZCode when absent — and the bridge
+    // incubated for it is that engine's relay; an engine whose agent has no
+    // `session/list` answers an empty page, never an error.
     if (url.pathname === "/api/projects/sessions" && req.method === "GET") {
       if (!authorized(req, url, token)) {
         res.writeHead(401, { "Content-Type": "text/plain" });
@@ -2586,6 +2794,8 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         res.end("workspacePath required");
         return;
       }
+      const backendKind = requestBackendKind(url.searchParams.get("backendKind"), res);
+      if (backendKind === null) return;
       // Pagination forwarding: validate here so a bad page request fails
       // fast with 400 instead of surfacing as the bridge's 502.
       const pagination = new URLSearchParams();
@@ -2609,7 +2819,14 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         pagination.set("beforeId", beforeId);
       }
       const known = await listKnownWorkspaces(projectsDbPath);
-      if (!known.some((p) => p.workspacePath === workspacePath)) {
+      // The create's gate (below), verbatim: the known list is fed by the ZCode
+      // session store, so a directory that only ever held another engine's
+      // sessions never enters it — the known list alone left such a project's
+      // history unreachable while its create answered 200 (ADR-0040).
+      const startable =
+        isStartableDir(workspacePath) &&
+        underAnyRoot(canonicalPath(workspacePath), projectRootsRealpaths());
+      if (!known.some((p) => p.workspacePath === workspacePath) && !startable) {
         res.writeHead(403, { "Content-Type": "text/plain" });
         res.end("unknown project");
         return;
@@ -2622,7 +2839,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         // of the reuse check) instead of pinning every later attach to the
         // old process. Order: fresh → incubate → any healthy (spawn failed:
         // showing history from an old bridge still beats 502ing).
-        let entry = await pickServeForNewWork(workspacePath);
+        let entry = await pickServeForNewWork(workspacePath, backendKind);
         if (!entry) {
           // "serve": a background listing must not pop a terminal window
           // (ADR-0015) — only session-create does (ADR-0016). joinIncubation
@@ -2631,13 +2848,24 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           // the target — re-looking-up with findServeInstance would name the
           // stale bridge again (it sorts oldest-first).
           try {
-            const incubated = await joinIncubation(workspacePath, "serve");
+            const incubated = await joinIncubation(
+              workspacePath,
+              "serve",
+              undefined,
+              undefined,
+              null,
+              backendKind,
+            );
             entry =
               instances.get(incubated.id) ??
-              findServeInstances(workspacePath).find((x) => x.unhealthySince === undefined);
+              findServeInstances(workspacePath, backendKind).find(
+                (x) => x.unhealthySince === undefined,
+              );
           } catch (e) {
             warn(`hub: listing incubation failed: ${e instanceof Error ? e.message : String(e)}`);
-            entry = findServeInstances(workspacePath).find((x) => x.unhealthySince === undefined);
+            entry = findServeInstances(workspacePath, backendKind).find(
+              (x) => x.unhealthySince === undefined,
+            );
           }
         }
         if (!entry) {
@@ -2645,6 +2873,8 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         }
         const qs = pagination.toString();
         const payload = await fetchBridgeSessions(entry.port, qs ? `?${qs}` : "");
+        // The response shape is the one every client before engines read: the
+        // engine is the request's own parameter, echoed nowhere.
         res.writeHead(200, {
           "Content-Type": "application/json",
           "Cache-Control": "no-store",
@@ -2686,6 +2916,11 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     // instance table, so a POST inside the bridges' ≤10s re-registration
     // window may incubate a duplicate — harmless (the extra window is
     // closable; background serve bridges dedupe by workspace elsewhere).
+    // `backendKind` (ADR-0040) selects the engine — ZCode when absent. A
+    // non-ZCode engine is served by a headless relay: the workspace's live one
+    // of that engine is reused, else one is spawned as `serve --backend
+    // <kind>`. No terminal window hosts a relay (the TUI is the ZCode
+    // engine's), so both create and resume take the headless path for it.
     if (url.pathname === "/api/instances" && req.method === "POST") {
       if (!authorized(req, url, token)) {
         res.writeHead(401, { "Content-Type": "text/plain" });
@@ -2708,6 +2943,15 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         res.end("invalid sessionId — session id expected");
         return;
       }
+      // The engine the session runs on (ADR-0040): ZCode when absent. A
+      // non-ZCode engine is served by a headless relay — the terminal surface
+      // is the ZCode engine's — so below it always takes the headless path.
+      const backendKind = requestBackendKind(
+        (body as { backendKind?: unknown } | undefined)?.backendKind,
+        res,
+      );
+      if (backendKind === null) return;
+      const relay = isRelayKind(backendKind);
       const known = await listKnownWorkspaces(projectsDbPath);
       // The known-project list is the default whitelist; the configured
       // remote.projectRoots widen it to any existing subdirectory under a
@@ -2743,7 +2987,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // cache still names.
       const intent =
         (body as { intent?: unknown } | undefined)?.intent === "auto" ? "auto" : "user";
-      if (resumeSid && intent === "auto" && isSessionClosed(resumeSid)) {
+      if (resumeSid && intent === "auto" && isSessionClosed(backendKind, resumeSid)) {
         res.writeHead(409, { "Content-Type": "text/plain" });
         res.end("session closed");
         return;
@@ -2751,7 +2995,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       if (resumeSid && intent === "user") {
         // Whole spelling group: the conversation is open again, so every
         // id spelling of it must stop being refused.
-        clearClosedSession(resumeSid);
+        clearClosedSession(backendKind, resumeSid);
       }
       // Desktop Presence (amendment to ADR-0016): the desktop app is the
       // presenting surface, so no window opens — and with no window to be the
@@ -2766,26 +3010,31 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // unhealthy-marked bridge is skipped (a dead one would fail the dial
       // and only be pruned afterwards); a stalled-but-alive one costs a
       // duplicate, the status quo before this reuse.
-      const desktop = desktopPresence(req);
+      const desktop = relay ? "engine" : desktopPresence(req);
       if (desktop) {
         // A resume must still land on the bridge that holds the conversation
         // LIVE, stale code or not: two bridges loading one session is a
         // double-write. Only NEW work (a create, or a resume of an idle
-        // conversation) takes the staleness check.
+        // conversation) takes the staleness check. The holder is looked for
+        // among THIS engine's bridges: a relay never hosts a ZCode session,
+        // nor the reverse.
         const holder = resumeSid
-          ? Array.from(instances.values()).find((e) =>
-              e.sessions.some((s) => s.sessionId === resumeSid),
+          ? Array.from(instances.values()).find(
+              (e) =>
+                e.backendKind === backendKind && e.sessions.some((s) => s.sessionId === resumeSid),
             )
           : undefined;
-        const live = holder ?? (await pickServeForNewWork(workspacePath));
+        const live = holder ?? (await pickServeForNewWork(workspacePath, backendKind));
         if (live) {
           // warn (not log): the diary is the only place this decision is
           // observable on the detached daemon (the phone's create that
           // deliberately did NOT open a window).
+          const what = resumeSid ? `resume ${resumeSid.slice(0, 8)}` : "create";
           warn(
-            `hub: desktop app present (${desktop}) — ${
-              resumeSid ? `resume ${resumeSid.slice(0, 8)}` : "create"
-            } for ${workspacePath} reuses ${live.origin} bridge ${live.id}`,
+            relay
+              ? `hub: ${what} for ${workspacePath} reuses ${live.origin} bridge ${live.id} (engine ${backendKind} — no terminal surface)`
+              : `hub: desktop app present (${desktop}) — ` +
+                  `${what} for ${workspacePath} reuses ${live.origin} bridge ${live.id}`,
           );
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ id: live.id, reused: true }));
@@ -2799,7 +3048,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         // the page, slow fetch) falls back to the project name inside
         // incubateServe — the window must never wait on this lookup.
         let tabTitle: string | undefined;
-        const titleSource = findServeInstance(workspacePath);
+        const titleSource = relay ? undefined : findServeInstance(workspacePath);
         if (titleSource) {
           const row = await withTimeout(
             fetchBridgeSessions(titleSource.port, "?limit=200")
@@ -2822,7 +3071,14 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         // still gets its honest spawn — the surface shows the load failure
         // and falls back to a fresh session, the same honesty as a window
         // that dies early (ADR-0016 §4).
-        const incubation = joinIncubation(workspacePath, "resume", resumeSid, tabTitle, desktop);
+        const incubation = joinIncubation(
+          workspacePath,
+          "resume",
+          resumeSid,
+          tabTitle,
+          desktop,
+          backendKind,
+        );
         try {
           const out = await incubation;
           res.writeHead(200, { "Content-Type": "application/json" });
@@ -2845,7 +3101,14 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // headless serve spawn remains the fallback (no GUI / gated off / open
       // failure). Clients that want a headless attach use the listing's
       // instance id instead of this POST.
-      const incubation = joinIncubation(workspacePath, "tui", undefined, undefined, desktop);
+      const incubation = joinIncubation(
+        workspacePath,
+        "tui",
+        undefined,
+        undefined,
+        desktop,
+        backendKind,
+      );
       try {
         const out = await incubation;
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -2916,6 +3179,9 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         res.end("unknown instance");
         return;
       }
+      // A relay engine mounts no settings routes of its own; its workflow
+      // family is answered here so old clients read an empty state (ADR-0040).
+      if (answerWithoutWorkflows(res, req, entry, settingsMatch[2]!, url.search)) return;
       relayToBridge(req, res, entry.port, settingsMatch[2]! + url.search);
       return;
     }
@@ -3028,8 +3294,8 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           advertisedSids.map(async (sid) => (await relayShutdownClose(entry.port, sid)) ?? [sid]),
         );
         const spellings = [...new Set(relays.flat())];
-        stampClosedSession(spellings);
-        recordClosedSessionIds(spellings);
+        stampClosedSession(entry.backendKind, spellings);
+        recordClosedSessionIds(spellings, entry.backendKind);
         log(
           `hub: instance ${entry.id} shutdown — retired ${advertisedSids.length} session(s), ` +
             `${spellings.length} id spelling(s) stamped`,
@@ -3130,10 +3396,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           delete headers["transfer-encoding"];
           delete headers.connection;
           res.writeHead(up.statusCode ?? 502, headers);
-          if (
-            (op !== "close" && op !== "archive" && op !== "unarchive") ||
-            up.statusCode !== 200
-          ) {
+          if ((op !== "close" && op !== "archive" && op !== "unarchive") || up.statusCode !== 200) {
             up.pipe(res);
             return;
           }
@@ -3165,11 +3428,11 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
             }
             if (op === "unarchive") {
               // The conversation is open again: no tombstone may outlive it.
-              for (const s of spellings) clearClosedSession(s);
+              for (const s of spellings) clearClosedSession(entry.backendKind, s);
               res.end(Buffer.concat(chunks));
               return;
             }
-            stampClosedSession(spellings);
+            stampClosedSession(entry.backendKind, spellings);
             const cached = instances.get(instId!);
             if (cached) {
               instances.set(instId!, {
@@ -3271,6 +3534,11 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           res.end("invalid register payload");
           return;
         }
+        // Which engine this bridge serves (ADR-0040). Taken as reported — the
+        // hub routes on it but never second-guesses a bridge — and ZCode for
+        // a bridge that sends none: every bridge older than the field is one.
+        const backendKind =
+          typeof body.backendKind === "string" && body.backendKind ? body.backendKind : ZCODE_KIND;
         const prev = instances.get(id);
         // A fresh entry drops any unhealthySince probe mark — a bridge alive
         // enough to heartbeat is alive, whatever its port did during a stall.
@@ -3295,6 +3563,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           sessions,
           lastSeen: Date.now(),
           origin: parseOrigin(body.origin),
+          backendKind,
           // Incubation correlation (ADR-0016/0017); absent for hand-started
           // bridges. A re-registration (heartbeat) refreshes it — a bridge's
           // nonce never changes, so this is inert in practice.
@@ -3321,9 +3590,9 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         // re-advertised spelling revives the whole conversation, so every
         // spelling of it stops being refused.
         for (const s of sessions) {
-          const entry = closedSessions.get(s.sessionId);
+          const entry = closedSessions.get(sessionKey(backendKind, s.sessionId));
           if (entry && Date.now() - entry.closedAt > HEARTBEAT_TIMEOUT_MS) {
-            clearClosedSession(s.sessionId);
+            clearClosedSession(backendKind, s.sessionId);
           }
         }
       } else {
@@ -3516,9 +3785,22 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // port 0 binds an ephemeral port — report the actual one (used by tests).
       const addr = server.address();
       const bound = typeof addr === "object" && addr !== null ? addr.port : port;
+      boundPort = bound;
+      // A restarting predecessor's registry (hub-handoff.ts): these bridges
+      // are alive, they merely have not heartbeated yet.
+      let restored = 0;
+      for (const handed of takeHubHandoff(bound)) {
+        const sessions = validSessions(handed.sessions);
+        if (!sessions) continue;
+        instances.set(handed.id, { ...handed, sessions, lastSeen: Date.now() });
+        restored++;
+      }
       // warn (not log): the daemon's stderr is null in production — the
       // diary line is the only record of when/where a hub came up.
-      warn(`hub: listening on ${host}:${bound} (instances: 0)`);
+      warn(
+        `hub: listening on ${host}:${bound} (instances: ${instances.size}` +
+          `${restored > 0 ? `, ${restored} restored from the restarting hub` : ""})`,
+      );
       resolve({ port: bound, close });
     });
   });

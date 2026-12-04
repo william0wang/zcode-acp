@@ -55,6 +55,11 @@ live at every remote incubation: edit the file, the next session-create uses
 it, no hub restart. Token/port changes apply when the hub is next (re)born —
 rotate while no hub is running, or kill it and let the next bridge re-spawn.
 
+A self-upgrade restart is the one rebirth that keeps discovery intact: the
+restarting hub (a `pnpm build`'s upgrade poke, a newer bridge's vote) hands
+its registry to its successor, so live bridges stay listed and attached
+sessions keep the bridge they are on instead of being re-incubated elsewhere.
+
 Alternatively, enable it per-agent in Zed's settings (Zed merges these into
 the agent's environment — no config file needed):
 

@@ -9,7 +9,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { sendTestPush } from "../push/push.js";
-import type { ZcodeAcpServer } from "../server.js";
 
 function sendText(res: ServerResponse, code: number, message: string): void {
   res.writeHead(code, { "Content-Type": "text/plain" });
@@ -34,7 +33,7 @@ async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> 
 
 /** Build the /push/test request handler for the loopback endpoint. */
 export function createPushTestHandler(
-  _server: ZcodeAcpServer,
+  _server?: unknown,
 ): (req: IncomingMessage, res: ServerResponse) => void {
   return (req, res) => {
     if (req.method !== "POST") {

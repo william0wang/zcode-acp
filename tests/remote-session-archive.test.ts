@@ -14,7 +14,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { isArchivedSession } from "../src/archive-store.js";
 import { isClosedSessionId } from "../src/closed-sessions.js";
-import { collectSessions } from "../src/remote/endpoint.js";
+import { collectSessions, zcodeBridgeTarget } from "../src/remote/endpoint.js";
 import { createSessionArchiveHandler } from "../src/remote/session-archive-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
 
@@ -26,8 +26,9 @@ afterEach(async () => {
 
 /** Boot both archive handlers on an ephemeral port; returns its base URL. */
 async function boot(server: ZcodeAcpServer): Promise<string> {
-  const archive = createSessionArchiveHandler(server, true);
-  const unarchive = createSessionArchiveHandler(server, false);
+  const target = zcodeBridgeTarget(server);
+  const archive = createSessionArchiveHandler(target, true);
+  const unarchive = createSessionArchiveHandler(target, false);
   const httpServer: Server = createServer((req, res) => {
     const parts = new URL(req.url ?? "/", "http://127.0.0.1").pathname.split("/");
     const sid = parts[2] ? decodeURIComponent(parts[2]) : "";
@@ -45,7 +46,11 @@ async function boot(server: ZcodeAcpServer): Promise<string> {
 }
 
 /** Seed one live session with a second alias; the backend id is what the archive stores. */
-function seedSession(server: ZcodeAcpServer): { acpSid: string; acpSid2: string; zcodeSid: string } {
+function seedSession(server: ZcodeAcpServer): {
+  acpSid: string;
+  acpSid2: string;
+  zcodeSid: string;
+} {
   const acpSid = randomUUID();
   const acpSid2 = randomUUID();
   const zcodeSid = `zc-${randomUUID().slice(0, 8)}`;

@@ -9,8 +9,15 @@
 import path from "node:path";
 
 import { appendDiary } from "../crash-guards.js";
-import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
+
+/** Minimal bridge shape needed by offline push dispatch (shared by ZCode and Relay bridges). */
+export interface PushServerLike {
+  readonly clients: { readonly size: number };
+  lastUserActivityAt: number;
+  projectCwd?(): string;
+  readonly sessionTitles?: ReadonlyMap<string, string>;
+}
 import {
   PUSH_ASK_WATCHDOG_MS,
   PUSH_PERMISSION_ASK_WATCHDOG_MS,
@@ -45,7 +52,7 @@ export type PushSettledKind = Extract<
  * TOTAL (never throws): the push path is fire-and-forget by contract, and the
  * server handle may be a partial object in tests.
  */
-export function pushSourceLabel(server: ZcodeAcpServer, acpSid?: string): string {
+export function pushSourceLabel(server: PushServerLike, acpSid?: string): string {
   const project = path.basename(server.projectCwd?.() ?? process.cwd());
   const title = acpSid !== undefined ? server.sessionTitles?.get(acpSid) : undefined;
   return title ? `${project} / ${title}` : project;
@@ -117,7 +124,7 @@ function dispatchPush(cfg: PushConfig, s: WeComSender, data: PushEventData): voi
 }
 
 /** §5: the single gated dispatch helper — offline + ACTIVE or nothing. */
-export function pushIfOffline(server: ZcodeAcpServer, data: PushEventData): void {
+export function pushIfOffline(server: PushServerLike, data: PushEventData): void {
   if (server.clients.size > 0) return;
   const cfg = pushConfig();
   if (!cfg) return;
@@ -133,7 +140,7 @@ export function pushIfOffline(server: ZcodeAcpServer, data: PushEventData): void
  * continuations, goal-loop rounds) must NOT refresh the stamp, or a settle
  * minutes after the user left would be misread as "user still at the desk".
  */
-export function noteUserActivity(server: ZcodeAcpServer): void {
+export function noteUserActivity(server: PushServerLike): void {
   server.lastUserActivityAt = Date.now();
 }
 
@@ -153,7 +160,7 @@ export function noteUserActivity(server: ZcodeAcpServer): void {
  * DIED, not that the user is watching.
  */
 export function pushSettled(
-  server: ZcodeAcpServer,
+  server: PushServerLike,
   data: PushEventData & { kind: PushSettledKind },
 ): void {
   const cfg = pushConfig();
@@ -334,7 +341,7 @@ export function resetAskWatchdogForTests(): void {
  * duplicate it.
  */
 export function pushInteractionIfOffline(
-  server: ZcodeAcpServer,
+  server: PushServerLike,
   method: string,
   params?: unknown,
 ): void {

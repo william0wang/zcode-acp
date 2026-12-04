@@ -16,15 +16,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import type { ZcodeAcpServer } from "../server.js";
+import type { RemoteBridgeTarget, SessionRunStatus, SessionStatusEntry } from "./bridge-target.js";
 
-export type SessionRunStatus = "running" | "idle";
-
-export interface SessionStatusEntry {
-  sessionId: string;
-  title?: string;
-  status: SessionRunStatus;
-  updatedAt: number;
-}
+export type { SessionRunStatus, SessionStatusEntry };
 
 function sendText(res: ServerResponse, code: number, message: string): void {
   if (res.writableEnded) return;
@@ -92,7 +86,7 @@ export function collectStatus(server: ZcodeAcpServer): { sessions: SessionStatus
  * with a status code, never thrown into the event loop.
  */
 export function createStatusHandler(
-  server: ZcodeAcpServer,
+  target: Pick<RemoteBridgeTarget, "collectSessionStatuses">,
 ): (req: IncomingMessage, res: ServerResponse) => void {
   return (req, res) => {
     if (req.method !== "GET" && req.method !== "HEAD") {
@@ -101,7 +95,7 @@ export function createStatusHandler(
     }
     let body: string;
     try {
-      body = JSON.stringify(collectStatus(server));
+      body = JSON.stringify({ sessions: target.collectSessionStatuses() });
     } catch {
       sendText(res, 500, "internal error");
       return;

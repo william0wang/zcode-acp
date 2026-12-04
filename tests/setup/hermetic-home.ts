@@ -61,6 +61,10 @@
  * envWithLoginShell's union carries them straight into every hub-incubation
  * env the tests assert on (a headless spawn must carry NONE of the
  * handshake).
+ *
+ * ZCODE_ACP_BACKEND is DELETED for the same reason (ADR-0040): a developer
+ * who exported it would flip every "which engine does this entry serve" test
+ * onto a relay instead of the default ZCode engine.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -87,6 +91,7 @@ delete process.env.ZCODE_ACP_HUB_PORT;
 delete process.env.ZCODE_ACP_SANDBOX_ACTIVE;
 delete process.env.ZCODE_ACP_BOOT_CREATE_SESSION;
 delete process.env.DSH_TUI_AUTOPROMPT;
+delete process.env.ZCODE_ACP_BACKEND;
 
 afterAll(() => {
   // The dir is only used synchronously by store/config reads; by afterAll the

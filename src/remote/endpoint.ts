@@ -15,7 +15,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
 
 import type { AgentConnector } from "@agentclientprotocol/sdk/experimental/v2";
@@ -30,26 +30,19 @@ import { isArchivedSession } from "../archive-store.js";
 import { runtimeSpawnParts } from "../runtime.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { AGENT_INFO, log, warn } from "../utils.js";
+import type { AdvertisedSession, RemoteBridgeTarget } from "./bridge-target.js";
 import { readCodeFingerprint } from "./code-fingerprint.js";
 import { createFileHandler } from "./file-endpoint.js";
 import { envWithLoginShell } from "./login-shell-env.js";
-import { createSessionArchiveHandler } from "./session-archive-endpoint.js";
-import { createSessionCloseHandler } from "./session-close-endpoint.js";
-import { createSessionDeleteHandler } from "./session-delete-endpoint.js";
+import { archiveZcodeSession, createSessionArchiveHandler } from "./session-archive-endpoint.js";
+import { createSessionCloseHandler, retireSession } from "./session-close-endpoint.js";
+import { createSessionDeleteHandler, deleteZcodeSession } from "./session-delete-endpoint.js";
 import { createPushTestHandler } from "./push-test-endpoint.js";
-import { createSessionListHandler } from "./session-list-endpoint.js";
-import { createSessionRenameHandler } from "./session-rename-endpoint.js";
+import { createSessionListHandler, listZcodeHistory } from "./session-list-endpoint.js";
+import { createSessionRenameHandler, renameZcodeSession } from "./session-rename-endpoint.js";
 import { createSettingsHandler } from "./settings-endpoint.js";
-import { createStatusHandler, runningZcodeSids, type SessionRunStatus } from "./status-endpoint.js";
+import { collectStatus, createStatusHandler, runningZcodeSids } from "./status-endpoint.js";
 import type { RemoteConfig } from "./config.js";
-
-/** One heartbeat/discovery session entry (ADR-0005 adds `status`). */
-interface AdvertisedSession {
-  sessionId: string;
-  title?: string;
-  updatedAt: number;
-  status: SessionRunStatus;
-}
 
 /** How often the bridge re-registers with the hub (also the heartbeat). */
 const HEARTBEAT_MS = 10_000;
@@ -217,11 +210,13 @@ export async function collectSessions(server: ZcodeAcpServer): Promise<Advertise
   // `status` rides along on every heartbeat so /api/instances carries a
   // coarse running indicator without a per-instance status round-trip
   // (heartbeat granularity: up to 10s stale; /status serves it live).
-  return Array.from(live.entries())
-    // Archived conversations stay out of discovery until unarchived (ADR-0039 B9).
-    .filter(([zcodeSid]) => !isArchivedSession(zcodeSid))
-    .sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
-    .map(([zcodeSid, s]) => ({ ...s, status: running.has(zcodeSid) ? "running" : "idle" }));
+  return (
+    Array.from(live.entries())
+      // Archived conversations stay out of discovery until unarchived (ADR-0039 B9).
+      .filter(([zcodeSid]) => !isArchivedSession(zcodeSid))
+      .sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
+      .map(([zcodeSid, s]) => ({ ...s, status: running.has(zcodeSid) ? "running" : "idle" }))
+  );
 }
 
 /** session/list timestamps: ms epoch (observed) or ISO string (defensive). */
@@ -244,29 +239,62 @@ async function postJson(url: string, body: unknown, timeoutMs = 3000): Promise<R
 }
 
 /**
- * Start the loopback endpoint and hub registration. Never throws — failures
- * warn and leave the bridge running stdio-only. `agent` is the protocol
- * router (both faces, ADR-0039) in production; tests pass a bare app.
+ * The ZCode Bridge's view of {@link RemoteBridgeTarget} (ADR-0040): every hook
+ * wraps an endpoint function this layer already owns, so `ZcodeAcpServer`
+ * itself carries no remote-layer surface.
  */
-export async function startRemoteEndpoint(
-  server: ZcodeAcpServer,
+export function zcodeBridgeTarget(server: ZcodeAcpServer): RemoteBridgeTarget {
+  return {
+    backendKind: server.backendKind,
+    clients: server.clients,
+    sessionCwds: server.sessionCwds,
+    workspaceLabel: () => server.workspaceLabel(),
+    collectAdvertisedSessions: () => collectSessions(server),
+    collectSessionStatuses: () => collectStatus(server).sessions,
+    closeSession: (sessionId, opts) => retireSession(server, sessionId, opts),
+    archiveSession: (sessionId, archive) => archiveZcodeSession(server, sessionId, archive),
+    listHistorySessions: (query) => listZcodeHistory(server, query),
+    renameSession: (sessionId, title) => renameZcodeSession(server, sessionId, title),
+    deleteSession: (sessionId, opts) => deleteZcodeSession(server, sessionId, opts.purge),
+  };
+}
+
+export interface BridgeEndpointOptions {
+  /**
+   * Loopback `/settings*` handler. The ZCode bridge passes its settings API
+   * (ADR-0025); a bridge that serves none leaves the routes unmounted (404).
+   */
+  settingsHandler?: (req: IncomingMessage, res: ServerResponse) => void;
+}
+
+/**
+ * Start the loopback endpoint and hub registration for any bridge kind. Never
+ * throws — failures warn and leave the bridge running stdio-only. `agent` is
+ * the protocol router (both faces, ADR-0039) in production; tests pass a bare
+ * app.
+ */
+export async function startBridgeEndpoint(
+  target: RemoteBridgeTarget,
   agent: AgentConnector,
   config: RemoteConfig,
+  options: BridgeEndpointOptions = {},
 ): Promise<RemoteEndpointHandle | null> {
   const acpServer = new AcpServer({ agent });
   const acpHttpHandler = createNodeHttpHandler(acpServer);
   const wss = new WebSocketServer({ noServer: true });
   const upgradeHandler = createNodeWebSocketUpgradeHandler(acpServer, wss);
-  const fileHandler = createFileHandler(server);
-  const statusHandler = createStatusHandler(server);
-  const settingsHandler = createSettingsHandler(server);
-  const sessionCloseHandler = createSessionCloseHandler(server);
-  const sessionArchiveHandler = createSessionArchiveHandler(server, true);
-  const sessionUnarchiveHandler = createSessionArchiveHandler(server, false);
-  const pushTestHandler = createPushTestHandler(server);
-  const sessionRenameHandler = createSessionRenameHandler(server);
-  const sessionDeleteHandler = createSessionDeleteHandler(server);
-  const sessionListHandler = createSessionListHandler(server);
+  const fileHandler = createFileHandler(target);
+  const statusHandler = createStatusHandler(target);
+  const settingsHandler = options.settingsHandler;
+  const sessionCloseHandler = createSessionCloseHandler(target);
+  const sessionArchiveHandler = createSessionArchiveHandler(target, true);
+  const sessionUnarchiveHandler = createSessionArchiveHandler(target, false);
+  const pushTestHandler = createPushTestHandler();
+  // Capability-gated routes (ADR-0040): mounted only for an engine that
+  // advertises the operation — otherwise the path falls through to 404.
+  const sessionRenameHandler = target.renameSession ? createSessionRenameHandler(target) : null;
+  const sessionDeleteHandler = target.deleteSession ? createSessionDeleteHandler(target) : null;
+  const sessionListHandler = createSessionListHandler(target);
 
   const httpServer = createServer((req, res) => {
     const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
@@ -277,7 +305,7 @@ export async function startRemoteEndpoint(
     // Settings lives under a prefix so the routes above stay unambiguous, and
     // so the hub can strip the same prefix when it re-serves them (ADR-0025).
     if (path === "/acp") acpHttpHandler(req, res);
-    else if (path.startsWith("/settings")) settingsHandler(req, res);
+    else if (settingsHandler && path.startsWith("/settings")) settingsHandler(req, res);
     else if (path === "/push/test") pushTestHandler(req, res);
     else if (path.startsWith("/fs/")) fileHandler(req, res);
     else if (path === "/status") statusHandler(req, res);
@@ -288,9 +316,11 @@ export async function startRemoteEndpoint(
         res,
         archiveMatch[1]!,
       );
-    else if (renameMatch) sessionRenameHandler(req, res, renameMatch[1]!);
-    else if (deleteMatch) sessionDeleteHandler(req, res, deleteMatch[1]!);
-    else if (path === "/sessions") sessionListHandler(req, res);
+    else if (renameMatch && sessionRenameHandler) {
+      sessionRenameHandler(req, res, renameMatch[1]!);
+    } else if (deleteMatch && sessionDeleteHandler) {
+      sessionDeleteHandler(req, res, deleteMatch[1]!);
+    } else if (path === "/sessions") sessionListHandler(req, res);
     else {
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("not found");
@@ -367,11 +397,14 @@ export async function startRemoteEndpoint(
     // driving. A heartbeat re-registration carries the same value, so the
     // ranking is stable across the bridge's whole life.
     startedAt: processStartTime,
-    workspace: server.workspaceLabel(),
+    workspace: target.workspaceLabel(),
     sessions,
     // "editor" (stdio bridge) or "serve" (headless, hub-spawned, ADR-0014):
     // lets the hub dedupe headless instances per workspace and label them.
     origin: config.origin,
+    // Engine kind, fixed for this bridge process at startup (ADR-0040). A hub
+    // that does not know the field ignores it.
+    backendKind: target.backendKind,
     ...(tuiPid !== undefined ? { tuiPid } : {}),
     // Hub-incubation correlation (ADR-0016/0017): the hub generates a nonce
     // per spawn and matches its registration poll against it — several
@@ -447,7 +480,7 @@ export async function startRemoteEndpoint(
     if (refreshing) return refreshing;
     refreshing = (async () => {
       try {
-        lastSessions = await collectSessions(server);
+        lastSessions = await target.collectAdvertisedSessions();
       } catch {
         /* keep lastSessions */
       } finally {
@@ -586,4 +619,18 @@ export async function startRemoteEndpoint(
       httpServer.close();
     },
   };
+}
+
+/**
+ * Start the loopback endpoint and hub registration for a ZCode bridge: the
+ * generic endpoint over {@link zcodeBridgeTarget}, plus the settings API.
+ */
+export function startRemoteEndpoint(
+  server: ZcodeAcpServer,
+  agent: AgentConnector,
+  config: RemoteConfig,
+): Promise<RemoteEndpointHandle | null> {
+  return startBridgeEndpoint(zcodeBridgeTarget(server), agent, config, {
+    settingsHandler: createSettingsHandler(server),
+  });
 }

@@ -23,6 +23,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { BACKEND_ENV } from "./engines/registry.js";
 import { resolveRuntime } from "./runtime.js";
 import { tuiStatsSegments } from "./config/settings.js";
 import { log, warn } from "./utils.js";
@@ -83,10 +84,11 @@ export async function runTui(): Promise<void> {
   // hub-incubated path injects the same value into its terminal script
   // (hub-server.ts incubateServe).
   const statsFilter = tuiStatsSegments(process.env);
+  const baseEnv = tuiAgentEnv();
   const env =
     statsFilter !== undefined && statsFilter !== process.env.DSH_TUI_STATS
-      ? { ...process.env, DSH_TUI_STATS: statsFilter }
-      : process.env;
+      ? { ...baseEnv, DSH_TUI_STATS: statsFilter }
+      : baseEnv;
   const child = spawn(process.execPath, [marttyJs, ...buildTuiArgs(agentEntryJs())], {
     stdio: "inherit",
     env,
@@ -108,9 +110,20 @@ export async function checkTuiRuntime(): Promise<boolean> {
   const child = spawn(
     process.execPath,
     [marttyJs, "--check-runtime", ...buildTuiArgs(agentEntryJs())],
-    { stdio: "inherit" },
+    { stdio: "inherit", env: tuiAgentEnv() },
   );
   return (await settle(child)) === 0;
+}
+
+/**
+ * The environment Martty's agent child runs under: this process's, minus
+ * `ZCODE_ACP_BACKEND`. The TUI runs the ZCode engine only — Martty speaks
+ * ACP v1 and a relay bridge's face is V2-only (ADR-0040) — so an inherited
+ * engine choice must not turn the agent it spawns into a relay.
+ */
+export function tuiAgentEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const { [BACKEND_ENV]: _backend, ...rest } = env;
+  return rest;
 }
 
 // ---------- quota dock plugin seeding (ADR-0021) ----------

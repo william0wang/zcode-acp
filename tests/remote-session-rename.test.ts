@@ -10,7 +10,7 @@ import { createServer, type Server } from "node:http";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { collectSessions } from "../src/remote/endpoint.js";
+import { collectSessions, zcodeBridgeTarget } from "../src/remote/endpoint.js";
 import { createSessionRenameHandler } from "../src/remote/session-rename-endpoint.js";
 import { collectStatus } from "../src/remote/status-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
@@ -40,7 +40,7 @@ afterEach(async () => {
 
 /** Boot the rename handler on an ephemeral port; returns its base URL. */
 async function bootRename(server: ZcodeAcpServer): Promise<string> {
-  const handler = createSessionRenameHandler(server);
+  const handler = createSessionRenameHandler(zcodeBridgeTarget(server));
   const httpServer: Server = createServer((req, res) => {
     const sid = new URL(req.url ?? "/", "http://127.0.0.1").pathname.split("/")[2];
     if (sid) handler(req, res, decodeURIComponent(sid));

@@ -1,17 +1,35 @@
 /**
  * Hub self-upgrade integration tests — version voting from registering
- * bridges, fingerprint votes (never restart-worthy by design), and the
- * /api/upgrade self-decided restart onto newer on-disk code.
+ * bridges, fingerprint votes (never restart-worthy by design), the
+ * /api/upgrade self-decided restart onto newer on-disk code, and the registry
+ * a restarting hub hands to its successor.
  */
 
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { startHub, type HubHandle } from "../src/remote/hub-server.js";
+import { DESKTOP_CLIENT_NAME, startHub, type HubHandle } from "../src/remote/hub-server.js";
 import { AGENT_INFO } from "../src/utils.js";
+
+// The create/resume route reads the known-project whitelist from tasks-index;
+// mock the module so no real sqlite/App store is touched (as hub-proxy.test.ts
+// does).
+const mocks = vi.hoisted(() => ({
+  listKnownWorkspacesMock: vi.fn(),
+  isTaskDeletedMock: vi.fn(async () => false),
+  softDeleteWorkspaceTasksMock: vi.fn(),
+  workspaceTaskIdsMock: vi.fn(),
+}));
+vi.mock("../src/tasks-index.js", () => ({
+  listKnownWorkspaces: mocks.listKnownWorkspacesMock,
+  isTaskDeleted: mocks.isTaskDeletedMock,
+  softDeleteWorkspaceTasks: mocks.softDeleteWorkspaceTasksMock,
+  workspaceTaskIds: mocks.workspaceTaskIdsMock,
+}));
 
 // These tests drive real HTTP hubs whose restart/exit paths wait on timers and
 // socket teardown. Under full-suite parallel load that can outrun vitest's 5s
@@ -245,5 +263,184 @@ describe("hub /api/upgrade (self-decided restart)", () => {
     const res = await fetch(upgradeUrl(hub), { method: "POST", headers: auth });
     expect(await res.json()).toMatchObject({ restarting: true, reason: "mtime" });
     await until(() => restarted, "hub restart onto rebuilt dist");
+  });
+});
+
+describe("hub restart hands its registry to the successor", () => {
+  const auth = { Authorization: `Bearer ${TOKEN}` };
+  const savedRoots = process.env.ZCODE_ACP_PROJECT_ROOTS;
+  const children: ChildProcess[] = [];
+  let roots: string;
+  let workspace: string;
+
+  beforeEach(async () => {
+    roots = await mkdtemp(path.join(tmpdir(), "hub-handoff-roots-"));
+    workspace = path.join(roots, "live-project");
+    await mkdir(workspace);
+    // The hermetic HOME has no config.json and no known projects: the env var
+    // widens the whitelist the way a user's remote.projectRoots does.
+    process.env.ZCODE_ACP_PROJECT_ROOTS = roots;
+    mocks.listKnownWorkspacesMock.mockReset();
+    mocks.listKnownWorkspacesMock.mockResolvedValue([]);
+  });
+
+  afterEach(async () => {
+    for (const child of children.splice(0)) child.kill("SIGKILL");
+    if (savedRoots === undefined) delete process.env.ZCODE_ACP_PROJECT_ROOTS;
+    else process.env.ZCODE_ACP_PROJECT_ROOTS = savedRoots;
+    await rm(roots, { recursive: true, force: true });
+  });
+
+  /** A real process standing in for a bridge: the handoff keeps only live pids. */
+  function startDummyBridge(): number {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    children.push(child);
+    return child.pid!;
+  }
+
+  const register = (hub: HubHandle, body: Record<string, unknown>): Promise<Response> =>
+    fetch(`http://127.0.0.1:${hub.port}/api/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(registerBody(body)),
+    });
+
+  /**
+   * A hub plus the successor its self-upgrade spawns: same port, same options
+   * (what bin/hub.ts's respawnSelf does). Every bridge the pair would
+   * incubate is counted, never spawned.
+   */
+  async function startHubPair(): Promise<{
+    first: HubHandle;
+    successor: Promise<HubHandle>;
+    spawns: () => number;
+  }> {
+    let spawns = 0;
+    const opts = {
+      host: "127.0.0.1",
+      token: TOKEN,
+      staleVoteCooldownMs: 0,
+      spawnServe: () => {
+        spawns++;
+        return null;
+      },
+    };
+    let first: HubHandle;
+    let resolveSuccessor!: (hub: HubHandle) => void;
+    const successor = new Promise<HubHandle>((resolve) => {
+      resolveSuccessor = resolve;
+    });
+    first = await startTestHub({
+      ...opts,
+      onRestart: () => {
+        void startHub({ ...opts, port: first.port }).then((next) => {
+          cleanups.push(() => next.close());
+          resolveSuccessor(next);
+        });
+      },
+    });
+    return { first, successor, spawns: () => spawns };
+  }
+
+  /** One live and one already-dead bridge on the first hub, plus the body of the live one. */
+  async function registerLiveAndDead(hub: HubHandle): Promise<Record<string, unknown>> {
+    const live = {
+      id: "bridge-live",
+      port: BASE_PORT,
+      pid: startDummyBridge(),
+      workspace,
+      origin: "serve",
+      sessions: [
+        { sessionId: "sess_live", title: "Running turn", updatedAt: Date.now(), status: "running" },
+      ],
+    };
+    const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    await new Promise<void>((resolve) => dead.once("exit", () => resolve()));
+    expect((await register(hub, live)).ok).toBe(true);
+    expect(
+      (
+        await register(hub, {
+          id: "bridge-dead",
+          port: BASE_PORT + 1,
+          pid: dead.pid,
+          workspace,
+          origin: "serve",
+          sessions: [],
+        })
+      ).ok,
+    ).toBe(true);
+    return live;
+  }
+
+  /** Restart the pair the self-upgrade way (a newer bridge registers) and resolve the successor. */
+  async function restartPair(
+    first: HubHandle,
+    successor: Promise<HubHandle>,
+    live: Record<string, unknown>,
+  ): Promise<HubHandle> {
+    const vote = await register(first, { ...live, version: "9999.0.0" });
+    expect(await vote.json()).toEqual({ ok: true, restarting: true });
+    return withTimeout(successor, STEP_MS, "successor to come up on the same port");
+  }
+
+  it("hands the registry over, so a client reconnecting before the first heartbeat still finds its bridge", async () => {
+    const { first, successor } = await startHubPair();
+    const live = await registerLiveAndDead(first);
+    const next = await restartPair(first, successor, live);
+
+    // No bridge has heartbeated yet (10s cadence) and none ever will here:
+    // this list is the handoff alone — live bridges in, dead ones out.
+    const listed = (await (
+      await fetch(`http://127.0.0.1:${next.port}/api/instances`, { headers: auth })
+    ).json()) as Array<{ id: string; sessions: Array<{ sessionId: string }> }>;
+    expect(listed.map((i) => i.id)).toEqual(["bridge-live"]);
+    expect(listed[0]!.sessions.map((s) => s.sessionId)).toEqual(["sess_live"]);
+  });
+
+  it("never re-incubates a live conversation: the desktop ladder's auto resume reuses the holder", async () => {
+    // Regression (live incident 2026-12-04): the successor started with an
+    // empty registry, the desktop app found its instance missing ~3s after the
+    // restart, and its reconnect ladder resumed the conversation on a SECOND
+    // bridge while the first kept running the turn.
+    const { first, successor, spawns } = await startHubPair();
+    const live = await registerLiveAndDead(first);
+    const next = await restartPair(first, successor, live);
+
+    const resumed = await fetch(`http://127.0.0.1:${next.port}/api/instances`, {
+      method: "POST",
+      headers: {
+        ...auth,
+        "Content-Type": "application/json",
+        "x-zcode-client": DESKTOP_CLIENT_NAME,
+      },
+      body: JSON.stringify({ workspacePath: workspace, sessionId: "sess_live", intent: "auto" }),
+    });
+    expect(resumed.status).toBe(200);
+    expect(await resumed.json()).toEqual({ id: "bridge-live", reused: true });
+    expect(spawns()).toBe(0);
+  });
+
+  it("a hub that closes without restarting hands off nothing", async () => {
+    const hub = await startTestHub();
+    expect(
+      (
+        await register(hub, {
+          id: "bridge-live",
+          port: BASE_PORT,
+          pid: startDummyBridge(),
+          workspace,
+          origin: "serve",
+          sessions: [],
+        })
+      ).ok,
+    ).toBe(true);
+    await hub.close();
+    const next = await startHub({ port: hub.port, host: "127.0.0.1", token: TOKEN });
+    cleanups.push(() => next.close());
+    expect(
+      await (await fetch(`http://127.0.0.1:${next.port}/api/instances`, { headers: auth })).json(),
+    ).toEqual([]);
   });
 });
