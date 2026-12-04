@@ -650,10 +650,24 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     return { sessionIds: spellings };
   }
 
+  /**
+   * Whether `session/list` may show a session this bridge retired. A close
+   * hides the conversation from the lists (ADR-0006), but an archived one is
+   * not gone: the archive filter reads this listing too, and unarchiving
+   * needs the row (observed live 2026-12-04 — the row vanished until the
+   * relay exited).
+   */
+  private listedThoughRetired(sessionId: string): boolean {
+    return !this.retired.has(sessionId) || isArchivedSession(sessionId, this.backendKind);
+  }
+
   async listHistorySessions(query: SessionListQuery): Promise<BridgeHistoryPage> {
-    const sessions = (await this.upstreamSessions()).filter(
-      (s) => !this.live.has(s.sessionId) && !this.retired.has(s.sessionId),
-    );
+    // The ZCode rule (listZcodeHistory): everything the store holds except
+    // what is live here. A conversation closed on this bridge stays in the
+    // history — that is where a person reopens it from; the close refuses an
+    // AUTOMATIC attach alone (resumeIntent), and dropping the row here took
+    // it away until the relay exited.
+    const sessions = (await this.upstreamSessions()).filter((s) => !this.live.has(s.sessionId));
     const rows: BridgeHistorySession[] = sessions.map((s) => ({
       sessionId: s.sessionId,
       cwd: s.cwd,
@@ -1079,7 +1093,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     const offset = listOffset(params.cursor);
     const filter = params.archived ?? "exclude";
     const sessions = (await this.upstreamSessions())
-      .filter((s) => !this.retired.has(s.sessionId))
+      .filter((s) => this.listedThoughRetired(s.sessionId))
       .map((s) => ({
         sessionId: s.sessionId,
         cwd: s.cwd,
@@ -1213,14 +1227,16 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   private async setConfigOption(
     params: v2.SetSessionConfigOptionRequest,
   ): Promise<v2.SetSessionConfigOptionResponse> {
-    // V2 marks an id value with `type: "id"`; ACP v1 takes the bare `{ value }`.
-    // The boolean form and an engine's custom variants already match.
+    // V2 and ACP v1 tag the value the same way; only the placement differs —
+    // v1 has no `value` wrapper. An id is the bare `value` string, a boolean
+    // keeps `type` beside it. Nested, `agy acp` refuses an id ("cannot
+    // unmarshal object into Go struct field .value of type string", live
+    // 2026-12-04).
     const { sessionId: _sessionId, configId: _configId, _meta: _meta, ...option } = params;
-    const value = params.type === "id" ? { value: params.value } : option;
     const result = await this.requireUpstream().call("session/set_config_option", {
       sessionId: params.sessionId,
       configId: params.configId,
-      value,
+      ...(params.type === "id" ? { value: params.value } : option),
     });
     if (!result.ok) throw toRequestError(result.error);
     const configOptions = wire(result.result)["configOptions"];

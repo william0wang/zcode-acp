@@ -147,7 +147,7 @@ describe("session/list (relay face)", () => {
     expect(upstream.methods()).toEqual(["initialize"]);
   });
 
-  it("hides sessions closed on this bridge", async () => {
+  it("hides sessions closed on this bridge — from the list, not from the history", async () => {
     const { relay, upstream } = await startRelay();
     const client = await connect(relay);
     answer(upstream, "session/list", { sessions: LIST });
@@ -160,6 +160,46 @@ describe("session/list (relay face)", () => {
     expect(await ids()).toEqual(["new", "mid", "old"]);
     await relay.closeSession("old", { force: true });
     expect(await ids()).toEqual(["new", "mid"]);
+    // The ZCode rule: the history keeps a closed conversation — it is where a
+    // person reopens it from. The close refuses an automatic attach alone.
+    expect(
+      (await relay.listHistorySessions({ limit: 50 })).sessions.map((s) => s.sessionId),
+    ).toEqual(["new", "mid", "old"]);
+  });
+
+  it("keeps an archived session in both listings — the archive's close retires it", async () => {
+    // Archiving closes the conversation, and that retires it here like any
+    // close. Hiding it anyway took the row from the history dialog's archived
+    // filter until the relay exited (observed live 2026-12-04).
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    answer(upstream, "session/list", { sessions: LIST });
+    const ids = async (archived: string): Promise<string[]> =>
+      (
+        (await client.request("session/list", { archived })).result.sessions as Array<{
+          sessionId: string;
+        }>
+      ).map((s) => s.sessionId);
+    expect(await ids("only")).toEqual([]);
+    await relay.archiveSession("old", true);
+    expect(await ids("only")).toEqual(["old"]);
+    expect(await ids("exclude")).toEqual(["new", "mid"]);
+    expect(
+      (await relay.listHistorySessions({ limit: 50 })).sessions.map((s) => [
+        s.sessionId,
+        s.archived,
+      ]),
+    ).toEqual([
+      ["new", false],
+      ["mid", false],
+      ["old", true],
+    ]);
+    // Unarchiving brings the conversation back and lifts the retirement.
+    await relay.archiveSession("old", false);
+    expect(await ids("exclude")).toEqual(["new", "mid", "old"]);
+    expect(
+      (await relay.listHistorySessions({ limit: 50 })).sessions.map((s) => s.archived),
+    ).toEqual([false, false, false]);
   });
 
   it("keeps only its own workspace when the agent ignores cwd and answers with everything", async () => {

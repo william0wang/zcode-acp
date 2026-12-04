@@ -646,12 +646,13 @@ describe("session/set_config_option (relay face)", () => {
     expect(upstream.paramsOf("session/set_config_option", 0)).toEqual({
       sessionId: sid,
       configId: "model",
-      value: { value: "glm-5" }, // ACP v1 has no `type: "id"`
+      value: "glm-5", // ACP v1 takes an id as the bare string — no `type: "id"`
     });
     expect(upstream.paramsOf("session/set_config_option", 1)).toEqual({
       sessionId: sid,
       configId: "autoApprove",
-      value: { type: "boolean", value: true }, // the boolean form is shared
+      type: "boolean", // the boolean form is shared
+      value: true,
     });
   });
 
