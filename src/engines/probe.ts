@@ -19,7 +19,11 @@ import {
   type UpstreamResult,
 } from "../relay/upstream.js";
 
-export type EngineProbeStatus = "ok" | "warning" | "error";
+/**
+ * `ready` answers the handshake; `warning` is the agent asking for something
+ * the user must arrange (credentials); `error` is everything else.
+ */
+export type EngineProbeStatus = "ready" | "warning" | "error";
 
 export interface EngineProbe {
   kind: string;
@@ -50,10 +54,22 @@ export interface ProbeOptions {
 }
 
 const cache = new Map<string, EngineProbe>();
+/** One running probe per launch line: two settings reads must not spawn the agent twice. */
+const inflight = new Map<string, Promise<EngineProbe>>();
+/**
+ * The probe whose verdict owns each launch line's cache slot — the newest
+ * started. A probe that began before a "look again" may finish, but it
+ * describes the launch line as it was, so it never lands its verdict over a
+ * newer one. Ownership is per launch line: refreshing one engine says nothing
+ * about another engine's probe still in flight.
+ */
+const owners = new Map<string, object>();
 
 /** Forget every cached verdict (the settings refresh endpoint). */
 export function clearEngineProbeCache(): void {
   cache.clear();
+  // Every probe still running began before this look: none of it writes.
+  owners.clear();
 }
 
 function cacheKey(profile: EngineProfile): string {
@@ -64,16 +80,34 @@ function cacheKey(profile: EngineProfile): string {
 /**
  * Probe one engine. Never throws: every failure is the probe's verdict.
  */
-export async function probeEngine(
+export function probeEngine(
   profile: EngineProfile,
   options: ProbeOptions = {},
 ): Promise<EngineProbe> {
   const key = cacheKey(profile);
+  // A forced probe is the user's "look again, now": it never joins a probe
+  // that started before the ask, and it takes over the launch line's cache slot.
   if (!options.force) {
     const cached = cache.get(key);
-    if (cached) return cached;
+    if (cached) return Promise.resolve(cached);
+    const running = inflight.get(key);
+    if (running) return running;
   }
+  const owner = {};
+  owners.set(key, owner);
+  const probe = runProbe(profile, key, options, owner).finally(() => {
+    if (inflight.get(key) === probe) inflight.delete(key);
+  });
+  inflight.set(key, probe);
+  return probe;
+}
 
+async function runProbe(
+  profile: EngineProfile,
+  key: string,
+  options: ProbeOptions,
+  owner: object,
+): Promise<EngineProbe> {
   const settle = (
     status: EngineProbeStatus,
     extra: { version?: string; message?: string; capabilities?: UpstreamCapabilities } = {},
@@ -85,12 +119,12 @@ export async function probeEngine(
       probe: { status, checkedAt: Date.now(), ...extra },
       capabilities: extra.capabilities ?? null,
     };
-    cache.set(key, probe);
+    if (owners.get(key) === owner) cache.set(key, probe);
     return probe;
   };
 
   if (!profile.spawn) {
-    return settle("ok", { message: "built-in ZCode engine — no upstream agent to probe" });
+    return settle("ready", { message: "built-in ZCode engine — no upstream agent to probe" });
   }
 
   let upstream: UpstreamHandle;
@@ -125,5 +159,5 @@ export async function probeEngine(
     });
   }
   const capabilities = upstreamCapabilitiesOf(result.result);
-  return settle("ok", { version: capabilities.agentInfo?.version, capabilities });
+  return settle("ready", { version: capabilities.agentInfo?.version, capabilities });
 }

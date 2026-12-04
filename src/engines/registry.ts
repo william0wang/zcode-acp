@@ -59,6 +59,22 @@ export function customIdOf(kind: string): string | undefined {
 }
 
 /**
+ * The key a session is stored and deduped under. The ZCode engine keeps the
+ * bare id — every record written before a second engine existed is one, and a
+ * bridge older than this function must still read what a newer one writes —
+ * and every other engine prefixes its kind, so two engines' id spaces never
+ * meet in one store.
+ */
+export function sessionKey(backendKind: string, sessionId: string): string {
+  return backendKind === ZCODE_KIND ? sessionId : `${backendKind}:${sessionId}`;
+}
+
+/** True when `kind` names an engine of the live config (a request's routing target). */
+export function isKnownEngineKind(kind: string): boolean {
+  return loadEngineRegistry().get(kind) !== undefined;
+}
+
+/**
  * The backend kind a bridge should run: the `--backend` flag, else
  * `ZCODE_ACP_BACKEND`, else `zcode`. Blank values read as unset.
  */

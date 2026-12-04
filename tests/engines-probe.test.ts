@@ -66,14 +66,14 @@ afterEach(() => {
 });
 
 describe("probeEngine", () => {
-  it("reports ok with the agent's version and Capability Contract, and reaps the agent", async () => {
+  it("reports ready with the agent's version and Capability Contract, and reaps the agent", async () => {
     const { launch, events } = fakeLaunch(async () => OK_HANDSHAKE);
     const probe = await probeEngine(ANTIGRAVITY, { launch });
     expect(probe).toMatchObject({
       kind: "antigravity",
       label: "Antigravity",
       builtin: true,
-      probe: { status: "ok", version: "9.9.9" },
+      probe: { status: "ready", version: "9.9.9" },
     });
     expect(probe.capabilities).toMatchObject({
       agentInfo: { name: "Antigravity", version: "9.9.9" },
@@ -164,9 +164,83 @@ describe("probeEngine", () => {
   it("answers for the ZCode engine without launching anything", async () => {
     const { launch } = fakeLaunch(async () => OK_HANDSHAKE);
     const probe = await probeEngine(ZCODE, { launch });
-    expect(probe.probe.status).toBe("ok");
+    expect(probe.probe.status).toBe("ready");
     expect(probe.probe.message).toMatch(/built-in ZCode engine/);
     expect(probe.capabilities).toBeNull();
     expect(launch).not.toHaveBeenCalled();
+  });
+
+  it("runs one probe per launch line at a time — a second reader joins the first", async () => {
+    let release!: (result: UpstreamResult) => void;
+    const gate = new Promise<UpstreamResult>((resolve) => {
+      release = resolve;
+    });
+    const { launch } = fakeLaunch(() => gate);
+    const first = probeEngine(ANTIGRAVITY, { launch });
+    const second = probeEngine(ANTIGRAVITY, { launch });
+    // Two settings reads racing before the handshake answered: one agent.
+    expect(launch).toHaveBeenCalledTimes(1);
+    release(OK_HANDSHAKE);
+    expect(await second).toBe(await first);
+    expect((await first).probe.status).toBe("ready");
+  });
+
+  it("a forced probe never joins one that started before the ask", async () => {
+    let release!: (result: UpstreamResult) => void;
+    const gate = new Promise<UpstreamResult>((resolve) => {
+      release = resolve;
+    });
+    const slow = fakeLaunch(() => gate);
+    const quick = fakeLaunch(async () => OK_HANDSHAKE);
+    const stale = probeEngine(ANTIGRAVITY, { launch: slow.launch });
+    const fresh = await probeEngine(ANTIGRAVITY, { launch: quick.launch, force: true });
+    expect(quick.launch).toHaveBeenCalledTimes(1);
+    expect(fresh.probe.version).toBe("9.9.9");
+    release(OK_HANDSHAKE);
+    await stale;
+  });
+
+  it("a probe started before a refresh never lands its verdict over the fresh one", async () => {
+    let release!: (result: UpstreamResult) => void;
+    const gate = new Promise<UpstreamResult>((resolve) => {
+      release = resolve;
+    });
+    const slow = fakeLaunch(() => gate);
+    const quick = fakeLaunch(async () => OK_HANDSHAKE);
+    const stale = probeEngine(ANTIGRAVITY, { launch: slow.launch });
+    clearEngineProbeCache();
+    await probeEngine(ANTIGRAVITY, { launch: quick.launch, force: true });
+
+    // The older probe finishes LAST, with the verdict the user refreshed
+    // away from (they signed in between the two): it answers its own caller
+    // and then stays out of the cache.
+    release({ ok: false, error: { code: -32000, message: "Authentication required" } });
+    expect((await stale).probe.status).toBe("warning");
+    expect((await probeEngine(ANTIGRAVITY, { launch: slow.launch })).probe.status).toBe("ready");
+    expect(slow.launch).toHaveBeenCalledTimes(1);
+  });
+
+  it("a forced refresh of several engines in parallel caches every one of them", async () => {
+    // The refresh endpoint fires one forced probe per engine in the same
+    // tick: one engine's "look again" must not invalidate another's verdict.
+    const agy = fakeLaunch(async () => OK_HANDSHAKE);
+    const claudeCode = fakeLaunch(async () => OK_HANDSHAKE);
+    const claude: EngineProfile = {
+      kind: "custom:claude",
+      label: "Claude Code",
+      builtin: false,
+      spawn: { command: "claude-code-acp", args: [], env: {} },
+    };
+    clearEngineProbeCache();
+    await Promise.all([
+      probeEngine(ANTIGRAVITY, { launch: agy.launch, force: true }),
+      probeEngine(claude, { launch: claudeCode.launch, force: true }),
+    ]);
+
+    // The next plain read answers from the cache: no agent is spawned again.
+    await probeEngine(ANTIGRAVITY, { launch: agy.launch });
+    await probeEngine(claude, { launch: claudeCode.launch });
+    expect(agy.launch).toHaveBeenCalledTimes(1);
+    expect(claudeCode.launch).toHaveBeenCalledTimes(1);
   });
 });

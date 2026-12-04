@@ -19,6 +19,11 @@ import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import { z } from "zod";
 
 import { isArchivedSession, setSessionArchived } from "../archive-store.js";
+import {
+  clearClosedSessionIds,
+  isClosedSessionId,
+  recordClosedSessionIds,
+} from "../closed-sessions.js";
 import { interactionTimeoutMs } from "../config/settings.js";
 import { upstreamCapabilitiesOf, type UpstreamCapabilities } from "../engines/capabilities.js";
 import { ENGINE_HANDSHAKE_TIMEOUT_MS } from "../engines/probe.js";
@@ -96,6 +101,18 @@ function listOffset(cursor: string | null | undefined): number {
   // page: a paging client would loop on it.
   if (!match) throw new RequestError(-32602, `invalid session/list cursor: ${cursor}`);
   return Number(match[1]);
+}
+
+/**
+ * A resume's load intent, read off `_meta.zcode.intent` — the field every
+ * face of this bridge already honors. "auto" marks a CLIENT-AUTOMATIC replay
+ * (a reconnect ladder re-attaching its own tab); anything else, absent
+ * included, is a human picking the session.
+ */
+function resumeIntent(params: v2.ResumeSessionRequest): "auto" | "user" {
+  const meta = (params as { _meta?: unknown })._meta as
+    { zcode?: { intent?: unknown } } | undefined;
+  return meta?.zcode?.intent === "auto" ? "auto" : "user";
 }
 
 /** V2 spells a stdio MCP server `{ type: "stdio", … }`; ACP v1 has no `type` there. */
@@ -285,7 +302,12 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     if (record["sessionUpdate"] === "user_message_chunk" && !replaying) {
       return;
     }
-    this.markActive(sessionId);
+    // Replayed history is not activity: the resume that asked for it marks
+    // the session active itself when a human did. Nor is anything that
+    // arrives while a load runs over a CLOSED conversation — not even past
+    // the upstream's own replay_complete — or an automatic attach would
+    // re-open it from inside its own window.
+    if (!replaying && !this.retired.has(sessionId)) this.markActive(sessionId);
     this.transcript.observe(sessionId, record);
     this.state.observe(sessionId, record);
     const title = readString(record, "title");
@@ -383,6 +405,10 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     this.known.add(sessionId);
     if (cwd) this.sessionCwds.set(sessionId, cwd);
     this.markActive(sessionId);
+    // A session opened by a human's request is genuine use: it reopens a
+    // remotely closed conversation (ADR-0006's self-heal), so the next
+    // automatic attach must not read it as closed.
+    clearClosedSessionIds([sessionId], this.backendKind);
   }
 
   // ---------- the Bridge Queue runner ----------
@@ -522,6 +548,11 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     // Hidden from this bridge's listings until something opens it again.
     this.live.delete(sessionId);
     this.retired.add(sessionId);
+    // Durable half of the retirement (ADR-0006): the in-memory set dies with
+    // this bridge — a serve relay exits once idle — and its successor must
+    // still refuse to resurrect the conversation on a reconnect ladder's
+    // automatic attach. A human's resume or a prompt clears it again.
+    recordClosedSessionIds([sessionId], this.backendKind);
     this.sessionCwds.delete(sessionId);
     this.state.forget(sessionId);
     log(
@@ -544,7 +575,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   private advertised(): SessionStatusEntry[] {
     const rows: SessionStatusEntry[] = [];
     for (const sessionId of this.live) {
-      if (this.retired.has(sessionId) || isArchivedSession(sessionId)) continue;
+      if (this.retired.has(sessionId) || isArchivedSession(sessionId, this.backendKind)) continue;
       const title = this.sessionTitles.get(sessionId);
       rows.push({
         sessionId,
@@ -572,7 +603,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   }
 
   async archiveSession(sessionId: string, archive: boolean): Promise<{ sessionIds: string[] }> {
-    setSessionArchived(sessionId, archive);
+    setSessionArchived(sessionId, archive, this.backendKind);
     let spellings = [sessionId];
     if (archive) {
       if (this.live.has(sessionId)) {
@@ -587,6 +618,9 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       if (!("error" in outcome)) spellings = outcome.aliases;
     } else {
       this.retired.delete(sessionId);
+      // Unarchiving re-opens the conversation: the archive's close record
+      // would otherwise make its next automatic attach read as closed.
+      clearClosedSessionIds([sessionId], this.backendKind);
     }
     return { sessionIds: spellings };
   }
@@ -600,7 +634,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       cwd: s.cwd,
       ...(s.title !== undefined ? { title: s.title } : {}),
       ...(s.updatedAt !== undefined ? { updatedAt: s.updatedAt } : {}),
-      archived: isArchivedSession(s.sessionId),
+      archived: isArchivedSession(s.sessionId, this.backendKind),
       live: false,
       running: false,
     }));
@@ -850,6 +884,17 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     // agents differ on whether resuming an active session is an error.
     const alreadyOpen = this.live.has(sessionId) && !this.retired.has(sessionId);
     const wasRetired = this.retired.has(sessionId);
+    // Load intent (ADR-0006, the rule the ZCode face keeps): "auto" is a
+    // CLIENT-AUTOMATIC replay — a reconnect ladder re-attaching its own tab
+    // after it missed the close. A closed conversation replays its history as
+    // asked but must not come back to life: nothing is re-armed, and the
+    // answer says so (`_meta.zcode.sessionClosed`) so the client retires the
+    // tab. Read in memory AND in the durable record — a serve relay exits
+    // once idle, so a successor process holds the record alone.
+    const closedForAuto =
+      resumeIntent(params) === "auto" &&
+      !alreadyOpen &&
+      (wasRetired || isClosedSessionId(sessionId, this.backendKind));
     const needsCall = !alreadyOpen || wantsReplay;
     if (needsCall && !wanted) {
       throw new RequestError(
@@ -874,8 +919,25 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         : wanted;
     const replays = method === "session/load";
 
+    // The connection's view follows its request: the replay's frames go out
+    // DURING the upstream load, and a connection that closed the conversation
+    // itself hears nothing more for it (V2 `session/close`) — so its view
+    // reopens before the load, never after, or the history replays into that
+    // filter. A resume refused or failed puts the view back as it was.
+    const viewWasAttached = handle.attached.has(sessionId);
+    const viewWasClosed = handle.closed.has(sessionId);
+    handle.attached.add(sessionId);
+    handle.closed.delete(sessionId);
+    const restoreView = (): void => {
+      if (!viewWasAttached) handle.attached.delete(sessionId);
+      if (viewWasClosed) handle.closed.add(sessionId);
+    };
+
     let response: Wire = {};
     if (method && needsCall) {
+      // A durably-closed conversation on a fresh bridge joins the retired set
+      // now, so its own replay cannot mark it active (handleUpstreamNotification).
+      if (closedForAuto) this.retired.add(sessionId);
       if (replays) {
         this.replayTarget.set(sessionId, handle);
         this.replayLive.delete(sessionId);
@@ -898,6 +960,14 @@ export class AcpRelayServer implements RemoteBridgeTarget {
           },
           RESUME_TIMEOUT_MS,
         );
+      } catch (thrown) {
+        // A call that threw established nothing — for a session this bridge
+        // already holds too: the connection must not count as a holder of a
+        // conversation its request failed on (closeFromClient would read it
+        // as one and keep the session alive with nobody on it). A REFUSED
+        // replay below is the other case: the agent answered, the view works.
+        restoreView();
+        throw thrown;
       } finally {
         // Unset when the call threw: the replayer must be released either way.
         this.finishReplay(sessionId, handle, result?.ok ?? false);
@@ -915,17 +985,25 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         // resume the engine refused changed nothing on this bridge.
         if (!alreadyOpen) {
           this.live.delete(sessionId);
-          if (wasRetired) this.retired.add(sessionId);
+          if (wasRetired || closedForAuto) this.retired.add(sessionId);
+          restoreView();
         }
         throw toRequestError(result.error);
       }
     }
 
-    this.track(sessionId, params.cwd);
-    handle.attached.add(sessionId);
-    handle.closed.delete(sessionId);
-    // An ask that fired while nobody was attached becomes answerable here.
-    this.interactions.resendPending(handle, sessionId);
+    if (closedForAuto) {
+      // The conversation stays retired though — out of the listings and the
+      // heartbeat, silent to whatever the upstream still sends. Nothing
+      // marked it active (its own replay could not); the delete is the belt
+      // to that brace.
+      this.live.delete(sessionId);
+      this.retired.add(sessionId);
+    } else {
+      this.track(sessionId, params.cwd);
+      // An ask that fired while nobody was attached becomes answerable here.
+      this.interactions.resendPending(handle, sessionId);
+    }
     if (replaySkipped) {
       // The history is not lost: it loads on the next replay, once no turn runs.
       this.emitNotice(
@@ -942,6 +1020,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         ? { configOptions: configOptions.map(projectConfigOption) as never }
         : {}),
       availableCommands: [],
+      ...(closedForAuto ? { _meta: { zcode: { sessionClosed: true } } } : {}),
     };
   }
 
@@ -971,7 +1050,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         cwd: s.cwd,
         ...(s.title !== undefined ? { title: s.title } : {}),
         ...(s.updatedAt !== undefined ? { updatedAt: s.updatedAt } : {}),
-        archived: isArchivedSession(s.sessionId),
+        archived: isArchivedSession(s.sessionId, this.backendKind),
       }))
       .filter((s) => (filter === "include" ? true : filter === "only" ? s.archived : !s.archived));
     // Newest first; pages behind an offset cursor into that order.

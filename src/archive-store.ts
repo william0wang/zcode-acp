@@ -9,6 +9,11 @@
  * conversations, the bridge's `/sessions` rows carry the flag, and the V2
  * `session/list` filters on it.
  *
+ * Entries are keyed by engine (`sessionKey`, ADR-0040): a ZCode session is its
+ * bare id — the spelling of every record written before a second engine
+ * existed — and any other engine's is `<kind>:<id>`, so the shared file never
+ * confuses two engines' sessions.
+ *
  * Best-effort by design: a read failure reads as "nothing archived", a write
  * failure is logged and the flag does not stick.
  */
@@ -17,6 +22,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import path from "node:path";
 import process from "node:process";
 
+import { ZCODE_KIND, sessionKey } from "./engines/registry.js";
 import { warn, zcodeHomeDir } from "./utils.js";
 
 const STORE_FILENAME = "acp-archived-sessions.json";
@@ -54,26 +60,44 @@ function persist(ids: Set<string>): void {
   }
 }
 
-/** True when the backend session is archived. */
-export function isArchivedSession(zcodeSid: string | undefined): boolean {
-  return typeof zcodeSid === "string" && zcodeSid.length > 0 && readIds().has(zcodeSid);
+/**
+ * True when the session is archived. `backendKind` scopes the id to its
+ * engine; the default is ZCode, the engine every earlier record belongs to.
+ */
+export function isArchivedSession(
+  sessionId: string | undefined,
+  backendKind: string = ZCODE_KIND,
+): boolean {
+  return (
+    typeof sessionId === "string" &&
+    sessionId.length > 0 &&
+    readIds().has(sessionKey(backendKind, sessionId))
+  );
 }
 
 /** Set or clear the archive flag. */
-export function setSessionArchived(zcodeSid: string, archived: boolean): void {
+export function setSessionArchived(
+  sessionId: string,
+  archived: boolean,
+  backendKind: string = ZCODE_KIND,
+): void {
+  const key = sessionKey(backendKind, sessionId);
   const ids = readIds();
-  const had = ids.has(zcodeSid);
-  if (archived) ids.add(zcodeSid);
-  else ids.delete(zcodeSid);
+  const had = ids.has(key);
+  if (archived) ids.add(key);
+  else ids.delete(key);
   if (had !== archived) persist(ids);
 }
 
 /** Clear the flag for a conversation's spellings (the hub's delete path). */
-export function clearArchivedSessions(zcodeSids: Array<string | undefined>): void {
+export function clearArchivedSessions(
+  sessionIds: Array<string | undefined>,
+  backendKind: string = ZCODE_KIND,
+): void {
   const ids = readIds();
   let touched = false;
-  for (const sid of zcodeSids) {
-    if (typeof sid === "string" && ids.delete(sid)) touched = true;
+  for (const sid of sessionIds) {
+    if (typeof sid === "string" && ids.delete(sessionKey(backendKind, sid))) touched = true;
   }
   if (touched) persist(ids);
 }

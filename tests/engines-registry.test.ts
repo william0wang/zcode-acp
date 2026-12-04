@@ -12,9 +12,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { upstreamCapabilitiesOf } from "../src/engines/capabilities.js";
 import {
   ANTIGRAVITY_KIND,
+  isKnownEngineKind,
   isRelayKind,
   loadEngineRegistry,
   resolveBackendKind,
+  sessionKey,
   ZCODE_KIND,
 } from "../src/engines/registry.js";
 
@@ -50,6 +52,46 @@ describe("resolveBackendKind", () => {
     expect(isRelayKind(ZCODE_KIND)).toBe(false);
     expect(isRelayKind(ANTIGRAVITY_KIND)).toBe(true);
     expect(isRelayKind("custom:claude")).toBe(true);
+  });
+});
+
+describe("sessionKey", () => {
+  it("keeps the ZCode engine's key the bare id — the spelling of every earlier record", () => {
+    expect(sessionKey(ZCODE_KIND, "sess_abc")).toBe("sess_abc");
+  });
+
+  it("prefixes every other engine, so two id spaces never meet", () => {
+    expect(sessionKey(ANTIGRAVITY_KIND, "sess_abc")).toBe("antigravity:sess_abc");
+    expect(sessionKey("custom:claude", "s1")).toBe("custom:claude:s1");
+    expect(sessionKey(ANTIGRAVITY_KIND, "s1")).not.toBe(sessionKey(ZCODE_KIND, "s1"));
+  });
+});
+
+describe("isKnownEngineKind", () => {
+  let scratch: string;
+
+  beforeEach(() => {
+    scratch = mkdtempSync(path.join(tmpdir(), "zacp-engines-known-"));
+    vi.stubEnv("XDG_CONFIG_HOME", scratch);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  it("answers from the live config: built-ins, custom engines, nothing else", () => {
+    expect(isKnownEngineKind(ZCODE_KIND)).toBe(true);
+    expect(isKnownEngineKind(ANTIGRAVITY_KIND)).toBe(true);
+    expect(isKnownEngineKind("custom:claude")).toBe(false);
+    mkdirSync(path.join(scratch, "zcode-acp"), { recursive: true });
+    writeFileSync(
+      path.join(scratch, "zcode-acp", "config.json"),
+      JSON.stringify({ backends: { custom: [{ id: "claude", command: "claude" }] } }),
+    );
+    expect(isKnownEngineKind("custom:claude")).toBe(true);
+    expect(isKnownEngineKind("claude")).toBe(false);
+    expect(isKnownEngineKind("dsh")).toBe(false);
   });
 });
 

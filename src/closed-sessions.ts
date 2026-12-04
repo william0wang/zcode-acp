@@ -17,6 +17,11 @@
  * genuine use (`markSessionActive` — a prompt, a user-intent load) clears
  * it, preserving ADR-0006's self-heal: touching the session reopens it.
  *
+ * Entries are keyed by engine (`sessionKey`, ADR-0040): a ZCode session is its
+ * bare id — the spelling of every record written before a second engine
+ * existed — and any other engine's is `<kind>:<id>`. A Relay Bridge writes and
+ * reads its own engine's entries; the two never meet.
+ *
  * Same durability rules as the lazy-alias store: a tiny JSON file under
  * ~/.zcode/v2 shared by every bridge process, written only via temp+rename.
  * Best-effort by design — read failures read as "nothing closed", write
@@ -27,6 +32,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import path from "node:path";
 import process from "node:process";
 
+import { ZCODE_KIND, sessionKey } from "./engines/registry.js";
 import { warn, zcodeHomeDir } from "./utils.js";
 
 /** Store file lives next to the lazy-alias store under ~/.zcode/v2/. */
@@ -83,10 +89,14 @@ function persist(table: Record<string, number>): void {
  * True when this id spelling belongs to a remotely closed conversation the
  * user has not touched since (within the TTL). The auto-load retirement gate
  * consults this; a USER-intent load or real use clears the record instead.
+ * `backendKind` scopes the id to its engine (ZCode by default).
  */
-export function isClosedSessionId(sid: string | undefined): boolean {
+export function isClosedSessionId(
+  sid: string | undefined,
+  backendKind: string = ZCODE_KIND,
+): boolean {
   if (typeof sid !== "string" || sid.length === 0) return false;
-  const at = readTable()[sid];
+  const at = readTable()[sessionKey(backendKind, sid)];
   return at !== undefined && Date.now() - at <= TTL_MS;
 }
 
@@ -95,7 +105,10 @@ export function isClosedSessionId(sid: string | undefined): boolean {
  * endpoint's alias set plus the backend sess_ id). TTL-expired entries are
  * pruned at write.
  */
-export function recordClosedSessionIds(sids: Array<string | undefined>): void {
+export function recordClosedSessionIds(
+  sids: Array<string | undefined>,
+  backendKind: string = ZCODE_KIND,
+): void {
   const ids = sids.filter((sid): sid is string => typeof sid === "string" && sid.length > 0);
   if (ids.length === 0) return;
   const table = readTable();
@@ -103,7 +116,7 @@ export function recordClosedSessionIds(sids: Array<string | undefined>): void {
   for (const [sid, at] of Object.entries(table)) {
     if (now - at > TTL_MS) delete table[sid];
   }
-  for (const sid of new Set(ids)) table[sid] = now;
+  for (const sid of new Set(ids)) table[sessionKey(backendKind, sid)] = now;
   persist(table);
 }
 
@@ -113,14 +126,18 @@ export function recordClosedSessionIds(sids: Array<string | undefined>): void {
  * conversation and the next serve-bridge respawn must not re-retire it.
  * No-op (no write) when nothing is recorded.
  */
-export function clearClosedSessionIds(sids: Array<string | undefined>): void {
+export function clearClosedSessionIds(
+  sids: Array<string | undefined>,
+  backendKind: string = ZCODE_KIND,
+): void {
   const ids = sids.filter((sid): sid is string => typeof sid === "string" && sid.length > 0);
   if (ids.length === 0) return;
   const table = readTable();
   let touched = false;
   for (const sid of new Set(ids)) {
-    if (sid in table) {
-      delete table[sid];
+    const key = sessionKey(backendKind, sid);
+    if (key in table) {
+      delete table[key];
       touched = true;
     }
   }

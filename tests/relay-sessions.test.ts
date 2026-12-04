@@ -5,6 +5,7 @@
  */
 
 import { isArchivedSession, setSessionArchived } from "../src/archive-store.js";
+import { clearClosedSessionIds, isClosedSessionId } from "../src/closed-sessions.js";
 import type { UpstreamResult } from "../src/relay/upstream.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -14,12 +15,16 @@ import {
   connect,
   type FakeUpstream,
   newSession,
+  PROFILE,
   refuse,
   startRelay,
   until,
   WORKSPACE,
 } from "./relay-helpers.js";
 import type { TestClient } from "./v2-helpers.js";
+
+/** The relay under test serves this engine: its records live under this key. */
+const KIND = PROFILE.kind;
 
 const text = (value: string): Array<Record<string, unknown>> => [{ type: "text", text: value }];
 const chunk = (value: string): Record<string, unknown> => ({
@@ -53,8 +58,11 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const CLOSED_IDS = ["old", "new", "mid", "a1", "d1"];
+
 afterEach(() => {
-  for (const sid of ["old", "new", "mid", "a1"]) setSessionArchived(sid, false);
+  for (const sid of ["old", "new", "mid", "a1"]) setSessionArchived(sid, false, KIND);
+  clearClosedSessionIds(CLOSED_IDS, KIND);
   vi.restoreAllMocks();
 });
 
@@ -86,7 +94,7 @@ describe("session/list (relay face)", () => {
     const { relay, upstream } = await startRelay();
     const client = await connect(relay);
     answer(upstream, "session/list", { sessions: LIST });
-    setSessionArchived("old", true);
+    setSessionArchived("old", true, KIND);
     const ids = async (archived: string): Promise<string[]> =>
       (
         (await client.request("session/list", { archived })).result.sessions as Array<{
@@ -363,6 +371,32 @@ describe("session/resume (relay face)", () => {
     });
     expect(again.error).toMatchObject({ code: -32002 });
     expect(relay.collectSessionStatuses().map((s) => s.sessionId)).not.toContain(sid);
+  });
+
+  it("a load that throws leaves the asking connection no holder of an open session", async () => {
+    const { relay, upstream } = await startRelay();
+    const a = await connect(relay);
+    const b = await connect(relay);
+    const sid = await newSession(a, upstream, "t7");
+    upstream.responders.set("session/load", () => {
+      throw new Error("transport exploded");
+    });
+
+    // A second client asks for the history of a session the bridge holds,
+    // and the agent's transport dies under the request.
+    const response = await b.request("session/resume", {
+      sessionId: sid,
+      cwd: WORKSPACE,
+      replayFrom: { type: "start" },
+    });
+    // A plain error's text stays off the wire: the client reads "Internal error".
+    expect(response.error).toMatchObject({ code: -32603 });
+
+    // Its request established nothing: when the real holder closes the
+    // conversation, nobody else holds it — the session retires.
+    const closed = await a.request("session/close", { sessionId: sid });
+    expect(closed.result).toMatchObject({ _meta: { zcode: { retired: true } } });
+    expect(relay.collectSessionStatuses()).toEqual([]);
   });
 
   it("never opens over a running prompt: the client attaches to the live view and is told why", async () => {
@@ -652,7 +686,7 @@ describe("session/archive (relay face)", () => {
 
     const response = await client.request("session/archive", { sessionId: sid });
     expect(response.result).toEqual({});
-    expect(isArchivedSession(sid)).toBe(true);
+    expect(isArchivedSession(sid, KIND)).toBe(true);
     expect(upstream.methods()).toContain("session/close");
     expect(relay.collectSessionStatuses()).toEqual([]);
     expect(client.updateKinds(sid)).toEqual(["session_info_update"]);
@@ -669,7 +703,7 @@ describe("session/archive (relay face)", () => {
 
     const response = await client.request("session/unarchive", { sessionId: sid });
     expect(response.result).toEqual({});
-    expect(isArchivedSession(sid)).toBe(false);
+    expect(isArchivedSession(sid, KIND)).toBe(false);
     expect(client.sessionUpdates(sid).at(-1)?.update).toMatchObject({
       _meta: { zcode: { archived: false } },
     });
@@ -680,6 +714,133 @@ describe("session/archive (relay face)", () => {
     const client = await connect(relay);
     const response = await client.request("session/archive", { sessionId: "nope" });
     expect(response.error).toMatchObject({ code: -32002 });
+  });
+});
+
+describe("the durable close record (ADR-0006)", () => {
+  /** A reconnect ladder's attach: a replay the CLIENT chose, not a human. */
+  const autoResume = (client: TestClient, sessionId: string) =>
+    client.request("session/resume", {
+      sessionId,
+      cwd: WORKSPACE,
+      replayFrom: { type: "start" },
+      _meta: { zcode: { intent: "auto" } },
+    });
+
+  /** An upstream whose `session/load` streams one line of history. */
+  function replayHistory(upstream: FakeUpstream): void {
+    upstream.responders.set("session/load", (params) => {
+      const sessionId = String(params.sessionId);
+      upstream.push(sessionId, chunk("earlier answer"));
+      return { ok: true, result: {} }; // this agent sends no replay_complete
+    });
+  }
+
+  it("a close is remembered under the engine's own key", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "d1");
+    await client.request("session/close", { sessionId: sid });
+    expect(isClosedSessionId(sid, KIND)).toBe(true);
+    // Not a ZCode session: the default key space never hears of it.
+    expect(isClosedSessionId(sid)).toBe(false);
+  });
+
+  it("an automatic attach replays the history and leaves the conversation closed", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "d1");
+    await client.request("session/close", { sessionId: sid });
+    replayHistory(upstream);
+
+    const response = await autoResume(client, sid);
+    expect(response.error).toBeUndefined();
+    expect(response.result).toMatchObject({ _meta: { zcode: { sessionClosed: true } } });
+    // The client asked for the history and got it…
+    await until(() =>
+      expect(client.updateKinds(sid)).toEqual(["agent_message_chunk", "replay_complete"]),
+    );
+    // …and nothing came back to life: not the listing, not the record.
+    expect(relay.collectSessionStatuses()).toEqual([]);
+    expect(isClosedSessionId(sid, KIND)).toBe(true);
+  });
+
+  it("a second automatic attach is still refused — the first one cleared nothing", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "d1");
+    await client.request("session/close", { sessionId: sid });
+    replayHistory(upstream);
+    await autoResume(client, sid);
+
+    const again = await autoResume(client, sid);
+    expect(again.result).toMatchObject({ _meta: { zcode: { sessionClosed: true } } });
+    expect(relay.collectSessionStatuses()).toEqual([]);
+  });
+
+  it("a human's resume reopens the conversation and clears the record", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "d1");
+    await client.request("session/close", { sessionId: sid });
+    replayHistory(upstream);
+
+    const response = await client.request("session/resume", {
+      sessionId: sid,
+      cwd: WORKSPACE,
+      replayFrom: { type: "start" },
+    });
+    expect(response.error).toBeUndefined();
+    expect(response.result._meta).toBeUndefined();
+    // The connection closed this conversation itself: the view still reopens
+    // for the replay it asked for.
+    await until(() =>
+      expect(client.updateKinds(sid)).toEqual(["agent_message_chunk", "replay_complete"]),
+    );
+    expect(relay.collectSessionStatuses().map((s) => s.sessionId)).toEqual([sid]);
+    expect(isClosedSessionId(sid, KIND)).toBe(false);
+  });
+
+  it("a successor bridge reads the close from the record alone", async () => {
+    // The bridge that closed the conversation exits once idle; the next one
+    // holds nothing in memory about it.
+    const first = await startRelay();
+    const c1 = await connect(first.relay);
+    const sid = await newSession(c1, first.upstream, "d1");
+    await c1.request("session/close", { sessionId: sid });
+
+    const second = await startRelay();
+    const c2 = await connect(second.relay);
+    replayHistory(second.upstream);
+    const response = await autoResume(c2, sid);
+    expect(response.error).toBeUndefined();
+    expect(response.result).toMatchObject({ _meta: { zcode: { sessionClosed: true } } });
+    expect(second.upstream.methods()).toContain("session/load");
+    await until(() => expect(c2.updateKinds(sid)).toContain("replay_complete"));
+    expect(second.relay.collectSessionStatuses()).toEqual([]);
+    expect(isClosedSessionId(sid, KIND)).toBe(true);
+  });
+
+  it("an automatic attach of a live conversation is no close", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "d1");
+    replayHistory(upstream);
+
+    const response = await autoResume(client, sid);
+    expect(response.result._meta).toBeUndefined();
+    expect(relay.collectSessionStatuses().map((s) => s.sessionId)).toEqual([sid]);
+  });
+
+  it("unarchiving clears the record the archive's close wrote", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "d1");
+    await client.request("session/archive", { sessionId: sid });
+    expect(isClosedSessionId(sid, KIND)).toBe(true);
+
+    await client.request("session/unarchive", { sessionId: sid });
+    expect(isClosedSessionId(sid, KIND)).toBe(false);
   });
 });
 
@@ -789,11 +950,11 @@ describe("RemoteBridgeTarget hooks", () => {
     const client = await connect(relay);
     const sid = await newSession(client, upstream, "a1");
     expect(await relay.archiveSession(sid, true)).toEqual({ sessionIds: [sid] });
-    expect(isArchivedSession(sid)).toBe(true);
+    expect(isArchivedSession(sid, KIND)).toBe(true);
     expect(upstream.methods()).toContain("session/close");
     expect(relay.collectSessionStatuses()).toEqual([]);
     expect(await relay.archiveSession(sid, false)).toEqual({ sessionIds: [sid] });
-    expect(isArchivedSession(sid)).toBe(false);
+    expect(isArchivedSession(sid, KIND)).toBe(false);
   });
 
   it("renameSession and deleteSession mirror the engine's answer", async () => {

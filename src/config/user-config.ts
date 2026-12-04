@@ -770,7 +770,7 @@ function parseSection<T>(
 }
 
 /** Env var names the `env` maps accept (rejects `=`, NUL and empty names). */
-const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**
  * Parse one `{command, args?, env?}` launch line. Absent when `command` is

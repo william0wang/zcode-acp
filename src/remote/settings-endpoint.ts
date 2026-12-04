@@ -26,6 +26,13 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { backendCapabilities } from "../backend/adapter.js";
 import { loadAllModels, modelContextWindow } from "../config/options.js";
+import {
+  createCustomEngine,
+  deleteCustomEngine,
+  listCustomEngines,
+} from "../engines/custom-config.js";
+import { clearEngineProbeCache, probeEngine, type EngineProbe } from "../engines/probe.js";
+import { loadEngineRegistry, type EngineProfile } from "../engines/registry.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { warn } from "../utils.js";
 import {
@@ -273,6 +280,40 @@ function statusFor(error: unknown): number {
   return 400;
 }
 
+/** How `/settings/backends` probes one engine (ADR-0040). */
+export type EngineProbeFn = (
+  profile: EngineProfile,
+  options: { force: boolean },
+) => Promise<EngineProbe>;
+
+export interface SettingsHandlerOptions {
+  /**
+   * The probe behind `/settings/backends`. Default: one throwaway
+   * `initialize` against the engine's launch line, which spawns a real
+   * agent — tests inject a fake.
+   */
+  probeEngine?: EngineProbeFn;
+}
+
+const defaultProbe: EngineProbeFn = (profile, options) =>
+  probeEngine(profile, { force: options.force });
+
+/**
+ * The dynamic-workflow route family (ADR-0029), by normalized path. One
+ * predicate for this router and for the hub, which answers the family for a
+ * non-ZCode engine's instance itself (those bridges mount no workflow routes).
+ */
+export function isWorkflowSettingsPath(path: string): boolean {
+  return (
+    path === "/settings/workflows" ||
+    path === "/settings/workflow-gate" ||
+    path === "/settings/workflow-create-prompt" ||
+    path === "/settings/workflow-runs" ||
+    path.startsWith("/settings/workflows/") ||
+    path.startsWith("/settings/workflow-runs/")
+  );
+}
+
 /**
  * Build the settings router.
  *
@@ -289,11 +330,13 @@ function statusFor(error: unknown): number {
  */
 export function createSettingsHandler(
   server?: ZcodeAcpServer,
+  options: SettingsHandlerOptions = {},
 ): (req: IncomingMessage, res: ServerResponse) => void {
+  const probe = options.probeEngine ?? defaultProbe;
   return (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const path = url.pathname.replace(/^\/api/u, "").replace(/\/+$/u, "") || "/";
-    void route(req, res, url, path, server ?? null).catch((error) => {
+    void route(req, res, url, path, server ?? null, probe).catch((error) => {
       // A rejected path segment is the client's fault, not the server's — say
       // so with a 400 instead of logging a warn and answering 500.
       if (error instanceof BadRequest) {
@@ -314,6 +357,7 @@ async function route(
   url: URL,
   path: string,
   server: ZcodeAcpServer | null,
+  probe: EngineProbeFn,
 ): Promise<void> {
   const method = req.method ?? "GET";
 
@@ -321,13 +365,7 @@ async function route(
   // the route does not exist for it. The machine-level mount (no server)
   // proxies per-instance bridges, which enforce their own kind's table.
   const caps = backendCapabilities(server?.backendKind ?? "zcode");
-  const workflowRoute =
-    path === "/settings/workflows" ||
-    path === "/settings/workflow-gate" ||
-    path === "/settings/workflow-create-prompt" ||
-    path === "/settings/workflow-runs" ||
-    path.startsWith("/settings/workflows/") ||
-    path.startsWith("/settings/workflow-runs/");
+  const workflowRoute = isWorkflowSettingsPath(path);
   if (workflowRoute && !caps.workflowRoutes) return sendError(res, 404, "not found");
   if (path === "/settings/backend/restart" && !caps.backendRestart) {
     return sendError(res, 404, "not found");
@@ -401,6 +439,9 @@ async function route(
         return void (await handleRunNodeResult(res, server, url, parts[0]!, parts[2]!, parts[3]!));
       }
     }
+    // ---- engines (ADR-0040) ----
+    if (path === "/settings/backends") return void (await handleBackends(res, probe, false));
+    if (path === "/settings/backends/custom") return void (await handleCustomEngines(res));
     return sendError(res, 404, "not found");
   }
 
@@ -623,6 +664,17 @@ async function route(
       }
       return void (await handleRunSettingsAmend(res, server, runId, body, url));
     }
+    // ---- engines (ADR-0040) ----
+    if (method === "POST" && path === "/settings/backends/refresh") {
+      return void (await handleBackends(res, probe, true));
+    }
+    if (method === "POST" && path === "/settings/backends/custom") {
+      return void (await handleCustomEngineCreate(res, body));
+    }
+    if (method === "DELETE" && path.startsWith("/settings/backends/custom/")) {
+      const id = segment(path.slice("/settings/backends/custom/".length));
+      return void (await handleCustomEngineDelete(res, id));
+    }
     return sendError(res, 404, "not found");
   }
 
@@ -679,6 +731,56 @@ async function handlePendingRestart(
     pendingRestart: pendingRestartWrites > 0,
     writes: pendingRestartWrites,
   }));
+}
+
+// ---------- engines (ADR-0040) ----------
+
+/**
+ * Every engine of the live config with its probe verdict. `force` is the
+ * refresh: the cached verdicts are dropped first, so each engine is asked
+ * again. An engine that fails its probe never fails the list — its row
+ * carries the failure.
+ */
+async function handleBackends(
+  res: ServerResponse,
+  probe: EngineProbeFn,
+  force: boolean,
+): Promise<void> {
+  if (force) clearEngineProbeCache();
+  const registry = loadEngineRegistry();
+  const engines = await Promise.all(
+    [...registry.profiles.values()].map((profile) => probe(profile, { force })),
+  );
+  await guard(res, async () => ({
+    ok: true as const,
+    engines,
+    rejected: [...registry.rejected],
+  }));
+}
+
+/** The user-declared engines exactly as the config file holds them. */
+async function handleCustomEngines(res: ServerResponse): Promise<void> {
+  await guard(res, async () => ({ ok: true as const, custom: listCustomEngines() }));
+}
+
+async function handleCustomEngineCreate(
+  res: ServerResponse,
+  body: Record<string, unknown>,
+): Promise<void> {
+  await guard(res, async () => ({
+    ok: true as const,
+    // The registry reads the file live: the engine is routable at once.
+    effect: "immediate" as Effect,
+    custom: await createCustomEngine(body),
+  }));
+}
+
+async function handleCustomEngineDelete(res: ServerResponse, id: string): Promise<void> {
+  if (!(await deleteCustomEngine(id))) {
+    sendError(res, 404, `unknown custom engine "${id}"`);
+    return;
+  }
+  await guard(res, async () => ({ ok: true as const, effect: "immediate" as Effect }));
 }
 
 // ---------- reads ----------
