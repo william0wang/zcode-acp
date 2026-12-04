@@ -123,6 +123,15 @@ export class RelayState {
     return this.phases.get(sessionId) ?? "idle";
   }
 
+  /**
+   * The session's current state as a `state_update`. V2 clients read turn
+   * progress from snapshots alone, so a resuming one is told the phase before
+   * its request answers — the response alone implies none.
+   */
+  snapshot(sessionId: string): Record<string, unknown> {
+    return { sessionUpdate: "state_update", state: this.phaseOf(sessionId) };
+  }
+
   forget(sessionId: string): void {
     this.turns.delete(sessionId);
     this.openAsks.delete(sessionId);

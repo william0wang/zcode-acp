@@ -70,6 +70,7 @@ import {
   sessionKey,
   ZCODE_KIND,
 } from "../engines/registry.js";
+import { ENGINE_HANDSHAKE_TIMEOUT_MS } from "../engines/probe.js";
 import { readCodeFingerprint } from "./code-fingerprint.js";
 import {
   remoteEnabledLive,
@@ -77,6 +78,7 @@ import {
   remoteProjectRoots,
   remoteTerminalPrefs,
 } from "./config.js";
+import { takeHubHandoff, writeHubHandoff } from "./hub-handoff.js";
 import {
   createTerminalRelay,
   PING_INTERVAL_MS as TERMINAL_PING_INTERVAL_MS,
@@ -138,6 +140,11 @@ export interface HubOptions {
    * shrink it).
    */
   tuiRegisterTimeoutMs?: number;
+  /**
+   * How long a relay incubation (a non-ZCode engine) waits for its bridge's
+   * registration (default RELAY_REGISTER_TIMEOUT_MS; tests shrink it).
+   */
+  relayRegisterTimeoutMs?: number;
   /**
    * How long after its last stamped HTTP call the desktop client still counts
    * as present (default DESKTOP_PRESENCE_TTL_MS; tests shrink it).
@@ -526,6 +533,16 @@ function validSessions(raw: unknown): SessionSummary[] | null {
 /** How long POST /api/instances waits for the spawned bridge to register. */
 const SERVE_REGISTER_TIMEOUT_MS = 10_000;
 const SERVE_REGISTER_POLL_MS = 300;
+/**
+ * A relay bridge (ADR-0040) registers only once its upstream agent answered
+ * `initialize` — that handshake IS its readiness, a registered relay serves
+ * at once — and a cold agent can take most of ENGINE_HANDSHAKE_TIMEOUT_MS to
+ * answer (first-run setup, a language-server-based agent). Under the budgets
+ * below the deadline fell first and the headless rescue spawned a SECOND
+ * relay for the same workspace: a failed request, and a duplicate agent
+ * process until its idle exit.
+ */
+const RELAY_REGISTER_TIMEOUT_MS = ENGINE_HANDSHAKE_TIMEOUT_MS + 10_000;
 /**
  * A freshly started hub ignores newer-bridge stale votes for this long —
  * the loop breaker for a restart that re-spawned a hub of the same age
@@ -1487,6 +1504,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     idleExitMs = IDLE_EXIT_MS,
     pingIntervalMs = PING_INTERVAL_MS,
     tuiRegisterTimeoutMs = TUI_REGISTER_TIMEOUT_MS,
+    relayRegisterTimeoutMs = RELAY_REGISTER_TIMEOUT_MS,
     desktopPresenceTtlMs = DESKTOP_PRESENCE_TTL_MS,
     onIdleExit,
     onRestart,
@@ -1982,7 +2000,12 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       `hub: incubating ${kind === "resume" ? "resume TUI" : kind === "tui" ? "terminal TUI" : "serve bridge"} for ${workspacePath} (pid ${child.pid})` +
         (relay ? ` [engine ${backendKind}]` : ""),
     );
-    const budget = kind === "serve" ? SERVE_REGISTER_TIMEOUT_MS : tuiRegisterTimeoutMs;
+    // A relay's budget covers its upstream handshake (RELAY_REGISTER_TIMEOUT_MS).
+    const budget = relay
+      ? relayRegisterTimeoutMs
+      : kind === "serve"
+        ? SERVE_REGISTER_TIMEOUT_MS
+        : tuiRegisterTimeoutMs;
     let deadline = Date.now() + budget;
     // One headless rescue per incubation — a second timeout means the rescue
     // bridge also failed to register, and retrying again just burns time.
@@ -2069,8 +2092,10 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         // spawn the SAME incubation headlessly — the session-bind env rides
         // along (create's pre-generated id, resume's target) and the nonce is
         // unchanged, so this very loop matches the rescue bridge's
-        // registration and answers with a working session either way.
-        if (kind !== "serve" && !rescued) {
+        // registration and answers with a working session either way. Never
+        // for a relay: it registers once its agent answered, and a second
+        // relay would only run the same handshake a second time.
+        if (!relay && kind !== "serve" && !rescued) {
           rescued = true;
           warn(
             `hub: ${kind === "resume" ? "resume TUI" : "terminal TUI"} for ${workspacePath} ` +
@@ -2153,9 +2178,15 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
    * over. `close` is declared below and hoisted — it only runs inside the
    * timer, long after this scope is fully initialised.
    */
+  let boundPort = port;
   const restartSoon = (message: string): void => {
     log(message);
     const restart = setTimeout(() => {
+      // The successor inherits the registry before this hub lets go of the
+      // port: the bridges outlive it, and their next heartbeat may be 10s out
+      // (see hub-handoff.ts).
+      const handed = writeHubHandoff(boundPort, [...instances.values()]);
+      if (handed > 0) log(`hub: handing ${handed} instance(s) to the successor`);
       void close().finally(() => (onRestart ?? onIdleExit)?.());
     }, 500);
     restart.unref();
@@ -2788,7 +2819,14 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         pagination.set("beforeId", beforeId);
       }
       const known = await listKnownWorkspaces(projectsDbPath);
-      if (!known.some((p) => p.workspacePath === workspacePath)) {
+      // The create's gate (below), verbatim: the known list is fed by the ZCode
+      // session store, so a directory that only ever held another engine's
+      // sessions never enters it — the known list alone left such a project's
+      // history unreachable while its create answered 200 (ADR-0040).
+      const startable =
+        isStartableDir(workspacePath) &&
+        underAnyRoot(canonicalPath(workspacePath), projectRootsRealpaths());
+      if (!known.some((p) => p.workspacePath === workspacePath) && !startable) {
         res.writeHead(403, { "Content-Type": "text/plain" });
         res.end("unknown project");
         return;
@@ -3747,9 +3785,22 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // port 0 binds an ephemeral port — report the actual one (used by tests).
       const addr = server.address();
       const bound = typeof addr === "object" && addr !== null ? addr.port : port;
+      boundPort = bound;
+      // A restarting predecessor's registry (hub-handoff.ts): these bridges
+      // are alive, they merely have not heartbeated yet.
+      let restored = 0;
+      for (const handed of takeHubHandoff(bound)) {
+        const sessions = validSessions(handed.sessions);
+        if (!sessions) continue;
+        instances.set(handed.id, { ...handed, sessions, lastSeen: Date.now() });
+        restored++;
+      }
       // warn (not log): the daemon's stderr is null in production — the
       // diary line is the only record of when/where a hub came up.
-      warn(`hub: listening on ${host}:${bound} (instances: 0)`);
+      warn(
+        `hub: listening on ${host}:${bound} (instances: ${instances.size}` +
+          `${restored > 0 ? `, ${restored} restored from the restarting hub` : ""})`,
+      );
       resolve({ port: bound, close });
     });
   });

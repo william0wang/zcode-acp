@@ -301,6 +301,40 @@ describe("session-create by engine", () => {
   });
 });
 
+describe("a relay's incubation budget", () => {
+  it("covers the upstream handshake — a slow agent is not answered with a second relay", async () => {
+    // The ZCode budget is shrunk past what this test waits: a ZCode create
+    // would have hit its deadline (and its rescue spawn); the relay's own
+    // budget — the handshake bound plus a margin — is what holds the request.
+    const hub = await startTestHub({ spawnServe: spawnSpy(), tuiRegisterTimeoutMs: 300 });
+
+    const create = post(hub, { workspacePath: PROJECT, backendKind: AGY });
+    await oneTick();
+    await oneTick();
+    expect(spawnCalls).toHaveLength(1);
+
+    // The agent answered `initialize` late: one relay, registered once.
+    await register(hub, {
+      id: "agy-slow",
+      backendKind: AGY,
+      origin: "serve",
+      nonce: spawnCalls[0]!.env.ZCODE_ACP_SPAWN_NONCE,
+    });
+    expect(await (await create).json()).toEqual({ id: "agy-slow", reused: false });
+    expect(spawnCalls).toHaveLength(1);
+  });
+
+  it("a relay that never registers fails the request without a rescue spawn", async () => {
+    const hub = await startTestHub({ spawnServe: spawnSpy(), relayRegisterTimeoutMs: 300 });
+
+    const create = await post(hub, { workspacePath: PROJECT, backendKind: AGY });
+    expect(create.status).toBe(502);
+    expect(await create.text()).toBe("serve bridge did not register in time");
+    // A second relay would only run the same handshake again.
+    expect(spawnCalls).toHaveLength(1);
+  });
+});
+
 describe("project session history by engine", () => {
   it("lists through the engine's own bridge — never the other engine's", async () => {
     const hub = await startTestHub({ spawnServe: spawnSpy() });

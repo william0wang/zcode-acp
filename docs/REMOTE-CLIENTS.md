@@ -184,7 +184,10 @@ POST {hub}/api/instances  body {"workspacePath":"/Users/me/proj"}
   env fallback `ZCODE_ACP_PROJECT_ROOTS`, a `:`-separated path-list). The
   POST then also accepts any existing subdirectory under a configured
   root, not just known projects. Unconfigured, the known list alone stays
-  the whitelist. See [Starting a session in a new
+  the whitelist. The history listing (`GET /api/projects/sessions`) answers
+  for the same directories (bridge ≥0.104): the known-project list is fed by
+  the ZCode session store, so a directory that only ever ran another
+  engine's sessions never enters it. See [Starting a session in a new
   directory](#starting-a-session-in-a-new-directory).
 - On create the hub incubates a VISIBLE interactive TUI (Martty) in the machine's
   terminal (ADR-0016, macOS): the project's owner gets a real local CLI
@@ -250,6 +253,14 @@ zcode-acp-remote-desktop` (every desktop hub call is); or such a stamped
   demand); the headless fallback exists for remote interest only and exits
   ~10 minutes after the last client detaches AND the last running turn
   finishes. Treat any vanished instance like a dead bridge.
+- **A hub self-upgrade restart keeps discovery intact** (bridge ≥0.104): the
+  restarting hub (`/api/upgrade`, a newer bridge's vote) hands its registry
+  to its successor, which restores it — live bridges and their advertised
+  sessions — before it answers the first request. An instance that survived
+  the restart is listed again at once, so a reconnecting client finds it
+  instead of concluding the bridge died and re-incubating. A hub that died
+  WITHOUT a handoff (crash, kill) still starts empty until the bridges'
+  next heartbeat (≤10s).
 
 ## Starting a session in a new directory
 
@@ -283,9 +294,11 @@ POST {hub}/api/instances  body {"workspacePath":"/Users/me/Develop/newproj"}
   true only on known projects. A create that ignores it gets the normal
   403 "unknown project".
 - The create itself is the ordinary session-create flow above (visible
-  terminal TUI on the machine, ~20s budget). After the first session runs,
-  the directory enters the tasks index and appears in `GET /api/projects`
-  like any known project.
+  terminal TUI on the machine, ~20s budget). After the first ZCode session
+  runs, the directory enters the tasks index and appears in
+  `GET /api/projects` like any known project. A directory that only ran
+  another engine's sessions stays off that list but keeps answering the
+  history listing through the project-root widening.
 
 ## Resuming a closed session
 
@@ -303,7 +316,8 @@ GET {hub}/api/projects/sessions?workspacePath=/Users/me/proj
             "live":false,"running":false}, …],
          "nextCursor":{"before":1723800000000,"beforeId":"sess_9f2…"}}
   → 400 "workspacePath required" / "invalid limit/before …"
-  → 403 "unknown project"          (path not on the known-project list)
+  → 403 "unknown project"          (neither a known project nor an existing
+                                     directory under a configured project root)
   → 502 (spawn failed / bridge unreachable / broken list)
 
 POST {hub}/api/instances  body {"workspacePath":"/Users/me/proj",

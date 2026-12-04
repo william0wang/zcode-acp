@@ -14,6 +14,7 @@ import {
   BARE_CAPS,
   connect,
   type FakeUpstream,
+  hold,
   newSession,
   PROFILE,
   refuse,
@@ -160,6 +161,37 @@ describe("session/list (relay face)", () => {
     await relay.closeSession("old", { force: true });
     expect(await ids()).toEqual(["new", "mid"]);
   });
+
+  it("keeps only its own workspace when the agent ignores cwd and answers with everything", async () => {
+    // Measured live 2026-12-04: `agy acp` answers `session/list {cwd}` with
+    // EVERY stored conversation — each row still names its own cwd — so a
+    // project's history showed other projects' sessions.
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    answer(upstream, "session/list", {
+      sessions: [
+        { sessionId: "mine", cwd: WORKSPACE, updatedAt: T3 },
+        { sessionId: "foreign", cwd: "/Users/dev/Elsewhere", updatedAt: T3 },
+        { sessionId: "nested", cwd: `${WORKSPACE}/sub`, updatedAt: T3 },
+        // An agent that filtered by itself need not repeat the directory.
+        { sessionId: "bare", updatedAt: T1 },
+      ],
+    });
+    const ids = async (): Promise<string[]> =>
+      (
+        (await client.request("session/list", { archived: "include" })).result.sessions as Array<{
+          sessionId: string;
+        }>
+      ).map((s) => s.sessionId);
+    expect(await ids()).toEqual(["mine", "bare"]);
+    expect(
+      (await relay.listHistorySessions({ limit: 50 })).sessions.map((s) => s.sessionId),
+    ).toEqual(["mine", "bare"]);
+    // Another project's conversation is not this bridge's to resume.
+    const resumed = await client.request("session/resume", { sessionId: "foreign" });
+    expect(resumed.error).toMatchObject({ code: -32602 });
+    expect(upstream.methods()).not.toContain("session/load");
+  });
 });
 
 describe("listHistorySessions (the hub's /sessions rows)", () => {
@@ -246,13 +278,20 @@ describe("session/resume (relay face)", () => {
     });
     expect(response.error).toBeUndefined();
     expect(upstream.methods()).toContain("session/load");
+    // Replay, closed by the marker, then the current snapshot: the V2 contract
+    // sends one before the answer, and the answer alone implies no state.
     await until(() =>
       expect(a.updateKinds("s9")).toEqual([
         "user_message_chunk",
         "agent_message_chunk",
         "replay_complete",
+        "state_update",
       ]),
     );
+    expect(a.sessionUpdates("s9").at(-1)?.update).toEqual({
+      sessionUpdate: "state_update",
+      state: "idle",
+    });
     expect(b.updateKinds("s9")).toEqual([]); // history is never broadcast
 
     // The window is closed: live frames fan out again.
@@ -275,10 +314,14 @@ describe("session/resume (relay face)", () => {
       replayFrom: { type: "start" },
     });
     await until(() =>
-      expect(a.updateKinds("s9")).toEqual(["agent_message_chunk", "replay_complete"]),
+      expect(a.updateKinds("s9")).toEqual([
+        "agent_message_chunk",
+        "replay_complete",
+        "state_update",
+      ]),
     );
     await sleep(20);
-    expect(a.updateKinds("s9")).toEqual(["agent_message_chunk", "replay_complete"]);
+    expect(a.updateKinds("s9")).toEqual(["agent_message_chunk", "replay_complete", "state_update"]);
   });
 
   it("prefers session/resume when no replay is asked, and attaches without a second round trip", async () => {
@@ -290,13 +333,49 @@ describe("session/resume (relay face)", () => {
     expect(first.error).toBeUndefined();
     expect(upstream.methods()).toContain("session/resume");
     expect(upstream.methods()).not.toContain("session/load");
-    expect(a.updateKinds("s9")).toEqual([]);
+    // No history was asked; the snapshot still precedes the answer.
+    expect(a.sessionUpdates("s9").map((p) => p.update)).toEqual([
+      { sessionUpdate: "state_update", state: "idle" },
+    ]);
     expect(relay.collectSessionStatuses().map((s) => s.sessionId)).toEqual(["s9"]);
 
     const b = await connect(relay);
     const second = await b.request("session/resume", { sessionId: "s9", cwd: WORKSPACE });
     expect(second.error).toBeUndefined();
     expect(upstream.methods().filter((m) => m === "session/resume")).toHaveLength(1);
+    expect(b.updateKinds("s9")).toEqual(["state_update"]);
+  });
+
+  it("tells a client attaching mid-turn that the turn runs", async () => {
+    const { relay, upstream } = await startRelay();
+    const a = await connect(relay);
+    const sid = await newSession(a, upstream, "s8");
+    const release = hold(upstream, "session/prompt");
+    await a.request("session/prompt", { sessionId: sid, prompt: text("long") });
+    await until(() => expect(upstream.methods()).toContain("session/prompt"));
+
+    // A plain attach opens nothing upstream, and the answer alone would say
+    // nothing about the turn: V2 clients read progress from snapshots alone,
+    // so the late joiner learns the phase from the one before the answer.
+    const b = await connect(relay);
+    const resumed = await b.request("session/resume", { sessionId: sid, cwd: WORKSPACE });
+    expect(resumed.error).toBeUndefined();
+    expect(upstream.methods()).not.toContain("session/resume");
+    await until(() => expect(b.updateKinds(sid)).toEqual(["state_update"]));
+    expect(b.sessionUpdates(sid)[0]?.update).toEqual({
+      sessionUpdate: "state_update",
+      state: "running",
+    });
+
+    // The turn's end then reaches the late joiner like everyone else's.
+    release({ ok: true, result: { stopReason: "end_turn" } });
+    await until(() => expect(b.updateKinds(sid)).toEqual(["state_update", "state_update"]));
+    expect(b.sessionUpdates(sid)[1]?.update).toMatchObject({
+      sessionUpdate: "state_update",
+      state: "idle",
+      stopReason: "end_turn",
+    });
+    await until(() => expect(relay.busy()).toBe(false));
   });
 
   it("re-opens a session this bridge closed", async () => {
@@ -425,13 +504,18 @@ describe("session/resume (relay face)", () => {
     expect(response.error).toBeUndefined();
     // A load now would stream the history on the live turn's own stream.
     expect(upstream.methods()).not.toContain("session/load");
-    await until(() => expect(b.updateKinds(sid).at(-1)).toBe("notice"));
+    await until(() => expect(b.updateKinds(sid)).toContain("notice"));
     // The turn's frames reached the other connection too (live traffic fans
-    // out); the explanation is the asking connection's alone.
-    expect(b.updateKinds(sid)).toEqual(["user_message", "state_update", "notice"]);
+    // out); the explanation is the asking connection's alone. The snapshot
+    // that closes the resume says what the client missed: the turn runs.
+    expect(b.updateKinds(sid)).toEqual(["user_message", "state_update", "notice", "state_update"]);
     expect(b.sessionUpdates(sid)[2]?.update).toMatchObject({
       severity: "info",
       title: "History not replayed",
+    });
+    expect(b.sessionUpdates(sid)[3]?.update).toEqual({
+      sessionUpdate: "state_update",
+      state: "running",
     });
     expect(a.sessionUpdates(sid).filter((p) => p.update.sessionUpdate === "notice")).toEqual([]);
     upstream.push(sid, chunk("live"));
@@ -447,7 +531,11 @@ describe("session/resume (relay face)", () => {
     });
     expect((await resume()).error).toBeUndefined();
     await until(() =>
-      expect(b.updateKinds(sid).slice(-2)).toEqual(["agent_message_chunk", "replay_complete"]),
+      expect(b.updateKinds(sid).slice(-3)).toEqual([
+        "agent_message_chunk",
+        "replay_complete",
+        "state_update",
+      ]),
     );
   });
 
@@ -479,7 +567,9 @@ describe("session/resume (relay face)", () => {
 
     releases[0]({ ok: true, result: {} });
     await replaying;
-    await until(() => expect(a.updateKinds("new").at(-1)).toBe("replay_complete"));
+    await until(() =>
+      expect(a.updateKinds("new").slice(-2)).toEqual(["replay_complete", "state_update"]),
+    );
     await sleep(20);
     expect(b.updateKinds("new")).toEqual(["session_info_update"]);
     expect(relay.busy()).toBe(false);
@@ -512,11 +602,13 @@ describe("session/resume (relay face)", () => {
     releases[0]({ ok: true, result: {} });
     await replaying;
     await until(() => expect(upstream.methods()).toContain("session/prompt"));
-    // History first, closed by replay_complete; then the turn, from its first frame.
+    // History first, closed by replay_complete, then the resume's own
+    // snapshot; then the turn, from its first frame.
     await until(() =>
-      expect(a.updateKinds("new").slice(0, 4)).toEqual([
+      expect(a.updateKinds("new").slice(0, 5)).toEqual([
         "agent_message_chunk",
         "replay_complete",
+        "state_update",
         "user_message",
         "state_update",
       ]),
@@ -549,11 +641,19 @@ describe("session/resume (relay face)", () => {
     releases[1]({ ok: true, result: {} });
     await second;
 
-    // Each got its own whole replay, closed by the relay.
+    // Each got its own whole replay, closed by the relay, and its own snapshot.
     await until(() =>
-      expect(a.updateKinds("new")).toEqual(["agent_message_chunk", "replay_complete"]),
+      expect(a.updateKinds("new")).toEqual([
+        "agent_message_chunk",
+        "replay_complete",
+        "state_update",
+      ]),
     );
-    expect(c.updateKinds("new")).toEqual(["agent_message_chunk", "replay_complete"]);
+    expect(c.updateKinds("new")).toEqual([
+      "agent_message_chunk",
+      "replay_complete",
+      "state_update",
+    ]);
   });
 
   it("the upstream's own replay_complete ends the capture: what follows it is live", async () => {
@@ -588,6 +688,7 @@ describe("session/resume (relay face)", () => {
       "agent_message_chunk",
       "replay_complete",
       "agent_message_chunk",
+      "state_update",
     ]);
   });
 
@@ -603,7 +704,9 @@ describe("session/resume (relay face)", () => {
       cwd: WORKSPACE,
       replayFrom: { type: "start" },
     });
-    await until(() => expect(a.updateKinds("new")).toEqual(["replay_complete", "replay_complete"]));
+    await until(() =>
+      expect(a.updateKinds("new")).toEqual(["replay_complete", "replay_complete", "state_update"]),
+    );
   });
 });
 
@@ -795,7 +898,11 @@ describe("the durable close record (ADR-0006)", () => {
     // The connection closed this conversation itself: the view still reopens
     // for the replay it asked for.
     await until(() =>
-      expect(client.updateKinds(sid)).toEqual(["agent_message_chunk", "replay_complete"]),
+      expect(client.updateKinds(sid)).toEqual([
+        "agent_message_chunk",
+        "replay_complete",
+        "state_update",
+      ]),
     );
     expect(relay.collectSessionStatuses().map((s) => s.sessionId)).toEqual([sid]);
     expect(isClosedSessionId(sid, KIND)).toBe(false);

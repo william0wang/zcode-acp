@@ -14,6 +14,9 @@
  * locally), or serve the ZCode-only surfaces (workflows, rewind, settings).
  */
 
+import { realpathSync } from "node:fs";
+import path from "node:path";
+
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import { z } from "zod";
@@ -64,6 +67,26 @@ import {
   type UpstreamRequest,
   type UpstreamResult,
 } from "./upstream.js";
+
+/**
+ * Whether an upstream `session/list` row belongs to this bridge's workspace.
+ * An agent may ignore the `cwd` it was asked for and answer with every
+ * conversation it stores (`agy acp` does, measured live 2026-12-04) — its rows
+ * still name their own `cwd`, so only the bridge's own project is kept. A row
+ * without one is taken at face value: an agent that filtered by itself need
+ * not repeat the directory. Two spellings of one directory compare equal.
+ */
+function rowInWorkspace(rowCwd: string | undefined, workspace: string): boolean {
+  if (rowCwd === undefined) return true;
+  const row = path.resolve(rowCwd);
+  const own = path.resolve(workspace);
+  if (row === own) return true;
+  try {
+    return realpathSync(row) === realpathSync(own);
+  } catch {
+    return false; // one of them no longer exists: not the same directory then
+  }
+}
 
 type Wire = Record<string, unknown>;
 
@@ -496,12 +519,14 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       const row = wire(entry);
       const sessionId = readString(row, "sessionId");
       if (!sessionId) continue;
+      const rowCwd = readString(row, "cwd");
+      if (!rowInWorkspace(rowCwd, this.workspace)) continue;
       this.known.add(sessionId);
       const title = readString(row, "title");
       if (title) this.sessionTitles.set(sessionId, title);
       out.push({
         sessionId,
-        cwd: readString(row, "cwd") ?? this.workspace,
+        cwd: rowCwd ?? this.workspace,
         ...(title ? { title } : {}),
         ...(typeof row["updatedAt"] === "string" ? { updatedAt: row["updatedAt"] } : {}),
       });
@@ -1013,6 +1038,16 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         "A turn is running on this conversation. Its earlier history loads when it is reopened after the turn ends.",
         handle,
       );
+    }
+    if (!closedForAuto) {
+      // The V2 contract: a current snapshot after the replay and before the
+      // response, even without one. V2 clients read turn progress from
+      // snapshots alone — a client attaching mid-turn would otherwise see the
+      // chunks of a turn it never learned was running, and no Cancel for it.
+      // The requester's alone: every other holder saw the phase change live.
+      await handle
+        .notify("session/update", { sessionId, update: this.state.snapshot(sessionId) })
+        .catch(() => undefined);
     }
     const configOptions = response["configOptions"];
     return {

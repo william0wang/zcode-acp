@@ -575,7 +575,18 @@ required for`); any other error aborts. Display side, `buildConfigOptions`
     LIVE holder (any origin) always wins over the staleness check (two bridges
     must never load one conversation), and the stale bridge is NOT killed — it
     keeps serving attached clients/turns and idles out on its own
-    `SERVE_IDLE_MS`. `workspace/updateProviderRegistry` is
+    `SERVE_IDLE_MS`. **The restarting hub hands its registry to its successor
+    (2026-12-04)**: `restartSoon` writes the registry down
+    (`src/remote/hub-handoff.ts`, `~/.zcode/v2/acp-hub-handoff-<port>.json`)
+    and the successor restores it — live pids only — before it answers.
+    Without it the successor was blind until the bridges' next heartbeat
+    (≤10s, `HEARTBEAT_MS`); the desktop app's reconnect ladder (three failed
+    connects, about 3s) found its instance missing and re-incubated, and a
+    session with a turn in flight was resumed on a SECOND bridge while the
+    first kept running it (observed live 2026-12-04: two sessions moved, and
+    the orphaned copies had to be stopped with
+    `POST /api/instances/{id}/shutdown`). A hub born without a predecessor
+    (crash, kill) still starts empty. `workspace/updateProviderRegistry` is
     GONE in 3.12+ (method-not-found) — the bridge logs it as a no-op, not a
     failure. Also note `session.model_selection.persist_failed` ("FOREIGN KEY
     constraint failed") — ROOT CAUSE found in source (2026-09-21): the
