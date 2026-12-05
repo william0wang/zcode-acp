@@ -56,6 +56,27 @@ const STDERR_SECRET_PATTERN =
   /(api[_-]?key|token|secret|authorization|password|passwd|credential)s?\s*[:=]\s*\S+/gi;
 
 /**
+ * How long a failed spawn's `error` event gets to name the death before
+ * request()'s fast-fail records the bare pipe symptom (see request).
+ */
+const SPAWN_ERROR_GRACE_MS = 1_000;
+
+/**
+ * Resolve when `proc` emits `error`, or once `ms` passes — whichever comes
+ * first. The listener is one-shot; a runtime that never emits leaves it on
+ * the (dead) process object.
+ */
+function errorWithin(proc: ChildProcess, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    proc.once("error", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+/**
  * Bounded FIFO byte ring that keeps the LAST `capBytes` of a stream. Feeds the
  * backend's stderr observability: stderr used to be spawned with `"ignore"`,
  * so a backend crash left nothing on record beyond the exit code. The ring is
@@ -527,7 +548,16 @@ export abstract class JsonRpcChild implements BackendAdapter {
       // warns and drops (fire-and-forget semantics), which would leave this
       // request hanging until timeoutMs with readerDead unset.
       const stdin = this.proc.stdin;
-      if (!stdin || stdin.destroyed) throw new Error("stdin closed");
+      if (!stdin || stdin.destroyed) {
+        // A failed spawn tears stdin down BEFORE its `error` event lands (Bun
+        // destroys the pipe inside spawn(); Node fires `error` on the next
+        // tick), and only that event carries the install hint. No process was
+        // created then — `pid` stays undefined on a failed spawn — so let the
+        // event name the death first: recorded now, "stdin closed" would win
+        // and drop the hint (observed on a Bun-hosted relay).
+        if (this.proc.pid === undefined) await errorWithin(this.proc, SPAWN_ERROR_GRACE_MS);
+        throw new Error("stdin closed");
+      }
       this.writeFrame({ id, method, params: params ?? {} });
     } catch (e) {
       clearTimeout(this.pending.get(id)?.timer);
