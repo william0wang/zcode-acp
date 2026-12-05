@@ -13,14 +13,16 @@
  * Cloud section (session/weekly/monthly fractions as percents, with the
  * derived reset moments when available — the API itself returns none), and
  * one ZCode section (Start Plan promo grants on `zcode.z.ai`, absolute token
- * counters with the grant deadline — `one_time` grants do not refill).
- * Provider failures are reported per-section as
- * `kind` strings rather than throwing — the client renders the same status
- * line the CLI would (a `not_configured` section is simply omitted, matching
- * the CLI).
+ * counters with the grant deadline — `one_time` grants do not refill), and
+ * one Antigravity section (the engine's model groups and the limit windows
+ * they share, read from its own CLI). Provider failures are reported
+ * per-section as `kind` strings rather than throwing — the client renders the
+ * same status line the CLI would (a `not_configured` section is simply
+ * omitted, matching the CLI).
  */
 
 import { parseRemoteConfig } from "../remote/config.js";
+import { antigravityUsageStats, type AntigravityQueryResult } from "../quota/antigravity.js";
 import { queryCombined } from "../quota/combined.js";
 import type { OcQueryResult } from "../quota/ollama-cloud/types.js";
 import type { GoQueryResult, GoWindowKey } from "../quota/opencode-go/types.js";
@@ -112,6 +114,8 @@ export interface UsageStatsResult {
   opencode: GoUsageStats;
   ollama: OcUsageStats;
   zcode: ZcodeUsageStats;
+  /** Since 0.105; absent from an older hub's answer. */
+  antigravity: AntigravityQueryResult;
 }
 
 /** Window labels matching the CLI's card (`5h` / `Week` / `Month`). */
@@ -217,12 +221,19 @@ function toZcodeStats(result: StartPlanResult): ZcodeUsageStats {
 
 /** `account/usage_stats` handler — all providers, queried in parallel. */
 export async function accountUsageStats(): Promise<UsageStatsResult> {
-  const [{ glm, go, oc }, zcode] = await Promise.all([queryCombined("all"), queryStartPlan()]);
+  const [{ glm, go, oc }, zcode, antigravity] = await Promise.all([
+    queryCombined("all"),
+    queryStartPlan(),
+    // Already in the wire's vocabulary, and cached across sweeps: slow only
+    // for a process's very first sweep.
+    antigravityUsageStats(),
+  ]);
   return {
     glm: toGlmStats(glm),
     opencode: toGoStats(go),
     ollama: toOcStats(oc),
     zcode: toZcodeStats(zcode),
+    antigravity,
   };
 }
 
