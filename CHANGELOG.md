@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.106.0](https://github.com/william0wang/zcode-acp/compare/v0.105.0...v0.106.0) (2026-12-05)
+
+
+### Features
+
+* route every engine into ACP v1 editors and add the pi engine through an in-house adapter ([#484](https://github.com/william0wang/zcode-acp/issues/484)) ([2ab6f8d](https://github.com/william0wang/zcode-acp/commit/2ab6f8d3cbd3b12d8e4fb823f557393cf0e281f0))
+
+
+### Bug Fixes
+
+* bound the notification-turn settle wait so a session stays loadable ([#485](https://github.com/william0wang/zcode-acp/issues/485)) ([eab2374](https://github.com/william0wang/zcode-acp/commit/eab2374c3c71693ea619271664a073de82bf18ce))
+* report the install hint when an upstream agent fails to spawn on a Bun host ([#486](https://github.com/william0wang/zcode-acp/issues/486)) ([fb20f3c](https://github.com/william0wang/zcode-acp/commit/fb20f3ceaa90ce0c5dd4713c591bf04ee6760840))
+
 ## [0.105.0](https://github.com/william0wang/zcode-acp/compare/v0.104.0...v0.105.0) (2026-12-05)
 
 
