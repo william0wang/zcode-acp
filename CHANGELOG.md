@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.105.0](https://github.com/william0wang/zcode-acp/compare/v0.104.0...v0.105.0) (2026-12-05)
+
+
+### Features
+
+* add the Antigravity engine's limits to the combined quota behind their own cache ([#482](https://github.com/william0wang/zcode-acp/issues/482)) ([2dc31a3](https://github.com/william0wang/zcode-acp/commit/2dc31a334e161d195f3d0d2aae75ece841f387a1))
+
 ## [0.104.0](https://github.com/william0wang/zcode-acp/compare/v0.103.1...v0.104.0) (2026-12-04)
 
 
