@@ -1087,15 +1087,31 @@ generation, revision, lastError}` with states unloaded/starting/ready/
   differ's content suppression would eat the supplement. `waitForBackgroundTurnIdle`
   (session.ts) gates `loadSession` / `resumeSession` / `resumeIntoSession`
   BEFORE their resume flight and BEFORE `registerSession` (250ms poll on
-  `notifyTurnActiveSince`, cap 45s, marker staleness 10min mirroring the
-  prompt path's busy budget; timeout degrades to the old read, never blocks
+  `notifyTurnActiveSince`, marker staleness 10min mirroring the prompt
+  path's busy budget; timeout degrades to the old read, never blocks
   forever). Before-registerSession matters: waiting after the attach takes
   effect would interleave the turn's live `forwardText` deltas with the
-  replayed full history. Residual window: a notification turn STARTING between
-  the wait check and the fetch (sub-second); a shell cached by a pre-fix
-  attach stays invisible until the next prompt (App-side reconcile should
-  eventually also verify the last assistant message's `finish`, not just the
-  count — zcode-acp-app follow-up, not owed here).
+  replayed full history. **The wait is a tail guard, not a lock (2026-12-05)**:
+  notification turns are full working turns now (a finished background task
+  re-invokes the agent), and at the original 45s cap every mobile attach
+  spent its whole ~46s load budget on the wait, the reconnect's attach did
+  the same, and the session stayed unloadable for the whole turn (a
+  seven-minute one, seven reconnects); with the turn sitting on an approval
+  only Stop broke it, because an approval is answerable only from a loaded
+  session. Three rules, each pinned by `tests/bg-notify-settle.test.ts`: the
+  cap is 8s (well inside the budget), it is paid ONCE per notification turn
+  (`waitedOutTurns`, keyed by the marker value — the attach ladder and later
+  reconnects read at once), and an unanswered ask skips the wait entirely
+  (`hasOpenAsk`; the attach then re-sends the ask through
+  `resendPendingInteractions`). A load that did not wait attaches mid-turn
+  like any attach to an ordinary running turn. Residual window, wider than
+  before by design: a turn ending within about a second AFTER a non-waiting
+  attach's read ships the shell again (the old cap only moved that race to
+  its own 45s edge); a notification turn STARTING between the wait check
+  and the fetch (sub-second); a shell cached by a pre-fix attach stays
+  invisible until the next prompt (App-side reconcile should eventually also
+  verify the last assistant message's `finish`, not just the count —
+  zcode-acp-app follow-up, not owed here).
 - **Remote failures never touch stdio**: any remote-side failure (port, hub,
   token) must warn and disable remote only — the editor link stays up.
 - **A remote close's retirement must OUTLIVE the serve bridge (ADR-0006
