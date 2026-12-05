@@ -49,6 +49,21 @@ export function asClientContext(handle: ClientHandle): acp.AgentContext {
   return handle as unknown as acp.AgentContext;
 }
 
+async function advertiseSessionCommands(
+  handle: ClientHandle,
+  sessionId: string,
+  availableCommands: v2.NewSessionResponse["availableCommands"],
+): Promise<void> {
+  // Some V2 clients still populate their command menu from notifications.
+  // Send the same snapshot before the reply, without a deferred resend.
+  await handle
+    .notify("session/update", {
+      sessionId,
+      update: { sessionUpdate: "available_commands_update", availableCommands },
+    })
+    .catch(() => undefined);
+}
+
 /**
  * Build the V2 method surface. The V2-only pieces live under src/v2/; methods
  * the two faces share (new, prompt, cancel, …) call the same handlers the V1
@@ -62,12 +77,18 @@ export function buildV2App(server: ZcodeAcpServer, allCommands: CommandList): v2
   const base = v2
     .agent({ name: AGENT_INFO.name })
     .onRequest("initialize", (ctx) => initializeV2(server, ctx.params, handleFor(ctx)))
-    .onRequest("session/new", (ctx) =>
-      newSessionV2(server, ctx.params, handleFor(ctx), allCommands),
-    )
-    .onRequest("session/resume", (ctx) =>
-      resumeSessionV2(server, ctx.params, handleFor(ctx), allCommands),
-    )
+    .onRequest("session/new", async (ctx) => {
+      const handle = handleFor(ctx);
+      const result = await newSessionV2(server, ctx.params, handle, allCommands);
+      await advertiseSessionCommands(handle, result.sessionId, result.availableCommands);
+      return result;
+    })
+    .onRequest("session/resume", async (ctx) => {
+      const handle = handleFor(ctx);
+      const result = await resumeSessionV2(server, ctx.params, handle, allCommands);
+      await advertiseSessionCommands(handle, ctx.params.sessionId, result.availableCommands);
+      return result;
+    })
     .onRequest("session/set_config_option", (ctx) => setConfigOptionV2(server, ctx.params))
     .onRequest("session/prompt", (ctx) => promptV2(server, ctx.params, handleFor(ctx)))
     .onRequest("session/close", (ctx) => closeSessionV2(server, ctx.params, handleFor(ctx)))
@@ -78,7 +99,12 @@ export function buildV2App(server: ZcodeAcpServer, allCommands: CommandList): v2
     .onRequest("session/unarchive", (ctx) =>
       archiveSessionV2(server, ctx.params, handleFor(ctx), false),
     )
-    .onRequest("session/fork", (ctx) => forkV2(server, ctx.params, handleFor(ctx), allCommands))
+    .onRequest("session/fork", async (ctx) => {
+      const handle = handleFor(ctx);
+      const result = await forkV2(server, ctx.params, handle, allCommands);
+      await advertiseSessionCommands(handle, result.sessionId, result.availableCommands);
+      return result;
+    })
     .onNotification("session/cancel", (ctx) => cancelV2(server, ctx.params))
     .onRequest("terminal/cancel", (ctx) =>
       cancelV2Background(server, { terminalId: ctx.params.terminalId }, ctx.params.sessionId),

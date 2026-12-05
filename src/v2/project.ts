@@ -93,7 +93,12 @@ export function projectConfigOption(option: unknown): unknown {
 export function projectCommand(command: unknown): unknown {
   if (!command || typeof command !== "object") return command;
   const c = command as Record<string, unknown>;
-  return { ...c, type: c.type === "skill" ? "skill" : "command" };
+  const result = { ...c, type: c.type === "skill" ? "skill" : "command" };
+  const input = c.input;
+  if (input && typeof input === "object" && !("type" in input) && "hint" in input) {
+    return { ...result, input: { ...input, type: "text" } };
+  }
+  return result;
 }
 
 /**
