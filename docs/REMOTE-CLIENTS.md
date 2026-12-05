@@ -446,8 +446,9 @@ Fetch once after attach and on demand; quota changes are slow, there is no
 push.
 
 Both channels return the same payload, mirroring the `zcode-acp quota` CLI card's
-data model — one GLM section, one Opencode Go section, and one Ollama Cloud
-section — so clients can reproduce the CLI layout exactly:
+data model — one GLM section, one Opencode Go section, one Ollama Cloud
+section, and (bridge ≥0.105) one Antigravity section — so clients can
+reproduce the CLI layout exactly:
 
 ```json
 → { "id": 7, "method": "account/usage_stats", "params": {} }
@@ -484,6 +485,19 @@ section — so clients can reproduce the CLI layout exactly:
           "cachedInputTokens": 12922504, "outputTokens": 940919,
           "window": "30d"
         }
+      },
+      "antigravity": {
+        "kind": "success",
+        "groups": [
+          {
+            "name": "Gemini Models",
+            "description": "Models within this group: Gemini 4 Hydrogen",
+            "buckets": [
+              { "id": "gemini-weekly", "window": "weekly", "label": "Week",
+                "usagePercent": 13.8, "resetsAt": 1760534400000 }
+            ]
+          }
+        ]
       }
     } }
 ```
@@ -510,6 +524,21 @@ section — so clients can reproduce the CLI layout exactly:
   that want to render spend directly; older clients ignore it.
   `not_configured` means no
   Ollama API key is set — omit the section, like the CLI does.
+- `antigravity` (`kind`: `success` | `not_configured` | `unavailable`, bridge
+  ≥0.105): the Antigravity engine's limits. No ACP surface exists for them
+  (`agy acp` advertises no account method and no slash command), so the hub
+  runs the engine CLI's own `/usage` headless (`agy -p /usage` — a local
+  command under the machine's login, no model turn). On success, `groups`
+  carries one entry per model group (`name`, and the upstream's
+  `description` naming its models), each holding one `buckets` entry per
+  limit window: `id`, the upstream's `window` word, a short `label` (`Week`),
+  `usagePercent` (0–100, USED — the upstream reports what remains) and
+  `resetsAt` (epoch ms) when the upstream names the reset. `not_configured`
+  means the CLI is not installed — omit the section. This section keeps a
+  cache of its own (30 minutes for an answer; 30 s for `unavailable` and
+  `not_configured`), refreshed only on request: inside that window a read
+  answers from the cache at once, and the first read after it waits for the
+  CLI (about 5 s, at most 8 s) rather than showing the previous answer.
 - Provider failures are per-section `kind` strings, not JSON-RPC errors —
   render the same status line the CLI would (e.g. auth expired) and retry
   later. Only transport-level failures reject the request.

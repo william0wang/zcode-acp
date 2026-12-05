@@ -152,7 +152,8 @@ src/
 │   ├── file-endpoint.ts  Read-only /fs/list + /fs/file, session-root scoped (ADR-0004)
 │   ├── session-archive-endpoint.ts  POST archive|unarchive, any-bridge flag flip
 │   └── hub-server.ts     Hub daemon: auth, discovery, byte-level proxy (ACP WS + /fs files), ?probe=1 liveness
-├── quota/                GLM Coding Plan usage API client (/quota command)
+├── quota/                Combined quota's sections: GLM Coding Plan usage API client (/quota command),
+│                         Opencode Go, Ollama Cloud, Start Plan; antigravity.ts = the engine's limits
 ├── push/                 Offline WeCom push (spec: zcode-acp-app
 │                         .zcode/docs/push-backend-requirements.md; channel
 │                         decision ADR-0010 there): config.ts = the single
@@ -867,6 +868,43 @@ required for`); any other error aborts. Display side, `buildConfigOptions`
   the engine's own settle (run-settled event) OVERWRITES the interrupted
   verdict when the run truly finishes — a row that later reads completed does
   not mean the correction was unnecessary during the flight.
+- **An engine's quota comes from wherever that engine offers it, behind a
+  cache of its own — request-driven, so the sweep waits only on the request
+  that finds it aged** (2026-12-04): ACP has
+  no account surface (SDK 2.12.0's stable and unstable schemas define no
+  account method), and `agy acp` advertises none — `account/info` and
+  `account/usage_stats` both answer -32601, and `availableCommands` is empty
+  on `session/new`. The one way outside a session is the CLI's own `/usage`
+  slash command run headless: `agy -p /usage --output-format json` answers a
+  local command (`num_turns: 0` — no model turn) with
+  `command.data.groups[].buckets[]`; measured about 4.5 s on 1.5.21, and it
+  answers while a relay's `agy acp` runs. The BRIDGE reads no credential, but
+  the run is the CLI's whole start and it signs ITSELF in (print mode's
+  "silent auth": its own keyring login, an expired token refreshed), writing
+  one `cli-*.log` per run — so a CLI run happens only when a request finds
+  the cache aged, never on a timer (owner, 2026-12-04: request-driven, and
+  the cache may be long).
+  `src/quota/antigravity.ts` therefore keeps a cache of the section's own
+  inside `accountUsageStats()`: an answer stands 30 min, anything else 30 s
+  (`unavailable`; and `not_configured`, because the engine's profile exists
+  on EVERY registry and the CLI may just have been installed). Inside the
+  TTL a request reads the cache and starts no CLI. A request that finds it
+  aged, or nothing cached, WAITS for a new query (one at a time, ≤8 s —
+  under the clients' 10 s deadline; past it the previous answer, else
+  `unavailable`). NOT stale-while-revalidate: `/api/quota` is pull-only on
+  both clients (fetched when the quota card or page mounts, on the refresh
+  tap, after a reset card is spent, after a hub switch — nothing polls it),
+  so an aged answer served first stayed on screen until the next open. The
+  desktop's 60 s quota poll is the DOCK line, a different endpoint
+  (`getQuotaDock`), composed from GLM / Go / Ollama alone — it never reaches
+  this section. A reply that is not the usage command's answer (a CLI too
+  old for the headless command sends the prompt to the model) reads as
+  `unavailable`, never as quota. Not logged in, print mode only REPORTS
+  "cannot complete interactive login" when it has no controlling terminal;
+  the query spawns `detached` with stdin ignored for exactly that, so a
+  bridge running inside a TUI window never gets a login prompt or a browser
+  (1.5.21's binary strings, not a live logged-out run — the test pins the
+  no-terminal spawn).
 - **Quota exhaustion (1308 family) is WAITED OUT bridge-side — no component
   upstream ever schedules the "after the reset" continuation** (2026-10-02,
   source-verified): both the workflow policy (`workflow-model-failure-policy.ts`

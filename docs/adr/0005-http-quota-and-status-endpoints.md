@@ -37,3 +37,34 @@ holds pending permission/AskUserQuestion requests, but not per-session
 indexed) and background-task details (the bridge tracks them per session for
 card rendering). Either can be added as a field on `/status` without a breaking
 change — clients are told to ignore unknown fields.
+
+## 2026-12-04 — An engine's limits join the combined answer
+
+A second engine (ADR-0040, Antigravity) brought a second quota to show, and
+the combined answer is where it belongs: quota is account-level and the card
+is one card. ACP offers no surface for it — the schema has no account method,
+and `agy acp` answers -32601 on both — so the hub asks the engine the one way
+that exists outside a session: the CLI's own `/usage` slash command, run
+headless (`agy -p /usage --output-format json`; a local command, `num_turns`
+0 — the bridge reads no credential; the CLI signs itself in from its own
+keyring login). It costs about 4.5 s where the other sections cost one, and
+each run is the CLI's whole start (one `cli-*.log` of its own), so the
+`antigravity` section keeps a cache of its own instead of riding the sweep's
+30 s TTL, and nothing refreshes it on a timer: an answer stands for 30
+minutes, any other answer for 30 s, and a request inside that window reads
+the cache and starts no CLI. A request that finds it aged — or nothing
+cached — waits for a new query, one at a time and bounded (8 s, under the
+clients' 10 s deadline; past it the previous answer); the hub warms the
+cache at start, where nobody is waiting. Stale-while-revalidate was the
+first shape, and it is wrong for this endpoint: `/api/quota` is pull-only
+on both clients (the card or page mounting, the refresh tap, a spent reset
+card, a hub switch — nothing polls it), so an aged answer served first
+stayed on screen until the next open (owner, 2026-12-04: request-driven,
+and the cache may be long). The desktop's 60 s quota poll reads the dock
+line, a different endpoint composed from GLM / Go / Ollama alone. The
+section is additive: both clients ignore a key they do not know, and
+`not_configured` (no CLI installed) hides it like any unconfigured
+provider. The query is
+spawned detached with stdin ignored, which leaves the CLI no controlling
+terminal: not logged in, its print mode refuses an interactive login
+instead of starting one from a bridge that may run inside a TUI window.

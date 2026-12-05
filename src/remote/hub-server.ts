@@ -92,6 +92,7 @@ import {
   isWorkflowSettingsPath,
   type EngineProbeFn,
 } from "./settings-endpoint.js";
+import { antigravityUsageStats } from "../quota/antigravity.js";
 import {
   composeQuotaDock,
   formatGoDockSegment,
@@ -3801,6 +3802,10 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         `hub: listening on ${host}:${bound} (instances: ${instances.size}` +
           `${restored > 0 ? `, ${restored} restored from the restarting hub` : ""})`,
       );
+      // The Antigravity section's first answer costs a process start (about
+      // 4.5 s): pay for it here, where nobody is waiting, rather than on the
+      // hub's first quota request.
+      void antigravityUsageStats();
       resolve({ port: bound, close });
     });
   });

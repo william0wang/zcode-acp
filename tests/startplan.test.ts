@@ -10,13 +10,19 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { queryStartPlanMock, storeStartPlanJwtMock, queryCombinedMock, remoteConfigMock } =
-  vi.hoisted(() => ({
-    queryStartPlanMock: vi.fn(),
-    storeStartPlanJwtMock: vi.fn(),
-    queryCombinedMock: vi.fn(),
-    remoteConfigMock: vi.fn(),
-  }));
+const {
+  queryStartPlanMock,
+  storeStartPlanJwtMock,
+  queryCombinedMock,
+  remoteConfigMock,
+  antigravityUsageStatsMock,
+} = vi.hoisted(() => ({
+  queryStartPlanMock: vi.fn(),
+  storeStartPlanJwtMock: vi.fn(),
+  queryCombinedMock: vi.fn(),
+  remoteConfigMock: vi.fn(),
+  antigravityUsageStatsMock: vi.fn(),
+}));
 
 vi.mock("../src/config/account-provider.js", async () => {
   const actual = await vi.importActual<typeof import("../src/config/account-provider.js")>(
@@ -35,6 +41,11 @@ vi.mock("../src/quota/startplan.js", async () => {
 vi.mock("../src/remote/config.js", () => ({ parseRemoteConfig: remoteConfigMock }));
 
 vi.mock("../src/quota/combined.js", () => ({ queryCombined: queryCombinedMock }));
+
+// The engine section spawns a CLI of its own; these tests script its answer.
+vi.mock("../src/quota/antigravity.js", () => ({
+  antigravityUsageStats: antigravityUsageStatsMock,
+}));
 
 import { accountUsageStats, accountUsageStatsViaHub } from "../src/handlers/account.js";
 import {
@@ -57,6 +68,8 @@ beforeEach(() => {
   queryStartPlanMock.mockReset();
   queryCombinedMock.mockReset();
   remoteConfigMock.mockReset();
+  antigravityUsageStatsMock.mockReset();
+  antigravityUsageStatsMock.mockResolvedValue({ kind: "not_configured" });
   home = mkdtempSync(path.join(os.tmpdir(), "zcode-startplan-test-"));
   process.env.ZCODE_HOME = home;
   mkdirSync(path.join(home, "v2"), { recursive: true });
@@ -439,6 +452,28 @@ describe("accountUsageStats zcode section", () => {
     queryStartPlanMock.mockResolvedValue({ kind: "unavailable" });
     const stats = await accountUsageStats();
     expect(stats.zcode).toEqual({ kind: "unavailable" });
+    expect(stats.antigravity).toEqual({ kind: "not_configured" });
+  });
+
+  it("carries the Antigravity section beside the ZCode-account ones", async () => {
+    const section = {
+      kind: "success" as const,
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [{ id: "gemini-weekly", window: "weekly", label: "Week", usagePercent: 14 }],
+        },
+      ],
+    };
+    queryCombinedMock.mockResolvedValue({
+      glm: { kind: "unavailable" },
+      go: { kind: "not_configured" },
+      oc: { kind: "not_configured" },
+    });
+    queryStartPlanMock.mockResolvedValue({ kind: "unavailable" });
+    antigravityUsageStatsMock.mockResolvedValue(section);
+    const stats = await accountUsageStats();
+    expect(stats.antigravity).toEqual(section);
   });
 
   it("maps the internal `none` verdict kind to `unavailable` on the wire", async () => {
