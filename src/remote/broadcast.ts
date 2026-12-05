@@ -166,6 +166,17 @@ export class ClientRegistry {
     set.add(acpSid);
   }
 
+  /** The connection's own view of the session ended — the inverse of {@link attach}. */
+  detach(cx: ClientLike, acpSid: string): void {
+    if (faceOf(cx) === "v2") {
+      (cx as ClientHandle).attached.delete(acpSid);
+      return;
+    }
+    const root = clientConnectionRoot(cx);
+    if (typeof root !== "object" || root === null) return;
+    this.attachments.get(root)?.delete(acpSid);
+  }
+
   /** Connections (either face) that opened the conversation under any of `aliases`. */
   holdersOf(aliases: string[]): ClientLike[] {
     const wanted = new Set(aliases);
@@ -557,6 +568,20 @@ async function notifyAll(
   await Promise.all(
     registry.snapshot().map((cx) => racedNotify(cx, method, cx.notify(method, params))),
   );
+}
+
+/**
+ * One notification to one connection, with the fan-out's own guard: a send
+ * that stalls past NOTIFY_SEND_TIMEOUT_MS is abandoned (and warned about
+ * once) instead of holding the caller — a caller that awaits it to order
+ * its own next message must not wait out a half-open socket.
+ */
+export async function notifyClient(
+  cx: ClientLike,
+  method: string,
+  params?: unknown,
+): Promise<void> {
+  await racedNotify(cx, method, cx.notify(method, params));
 }
 
 async function requestAny(

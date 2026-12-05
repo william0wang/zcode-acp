@@ -79,6 +79,27 @@ Zed에 커스텀 에이전트 서버로 추가합니다. `~/.config/zed/settings
 
 Zed를 재시작한 뒤 에이전트 드롭다운에서 **ZCode**를 선택합니다.
 
+## 에디터에서 다른 엔진 사용
+
+같은 브리지가 ZCode 엔진 대신 다른 ACP 에이전트도 실행할 수 있습니다: **Antigravity**(`agy acp`), **Pi**(번들된 pi Engine Adapter 경유), 그리고 사용자 설정 파일의 `backends.custom`에 선언한 모든 에이전트. 각 엔진은 ACP v1과 v2를 모두 지원하며, 어느 쪽을 쓸지는 에디터가 `initialize`에서 협상합니다.
+
+두 가지 연결 방법:
+
+- **Universal Entry** — 위의 `ZCode` 설정을 그대로 사용합니다. 새 스레드는 기본적으로 ZCode에서 실행되고, **첫 메시지를 보내기 전에** `/engine:<약어>`(`/engine:agy`, `/engine:pi`, 커스텀 엔진은 해당 id)를 보내면 그 엔진으로 옮겨갑니다. `/engine:zcode`를 보내면 다시 ZCode로 돌아옵니다. 스레드가 아직 비어 있는 동안에는 이 명령들이 에디터의 슬래시 메뉴에 표시됩니다. 세션 목록에는 모든 엔진의 스레드가 엔진 이름과 함께 나타납니다.
+- **Engine Entry** — 엔진별로 설정 하나(`zcode-acp server --backend <kind>`), 하나의 항목에 에이전트 하나.
+
+`zcode-acp agents`는 엔진 표(각 엔진의 준비 상태 포함)와 모든 항목에 바로 붙여넣을 수 있는 설정을 출력합니다(에디터의 설정 파일은 직접 수정하지 않습니다):
+
+```bash
+zcode-acp agents
+```
+
+참고:
+
+- 사용하기 전에 해당 에이전트에 로그인하세요 — 브리지는 인증을 대신 처리하지 않습니다. Pi는 따로 설치해야 합니다(`npm i -g @earendil-works/pi-coding-agent`). 모델도 구성되어 있어야 합니다(`pi auth login` 또는 provider API 키).
+- 스레드에 메시지가 하나도 없을 때만 엔진을 바꿀 수 있습니다.
+- 터미널 TUI(`zcode-acp`)는 계속 ZCode 엔진만 실행합니다.
+
 ### 런타임: Bun (선택 사항, 메모리 절감)
 
 브리지와 허브는 기본적으로 Node에서 실행됩니다. Bun **>= 1.4**가 설치되어 있으면(`~/.bun/bin/bun`, Homebrew 또는 `PATH`) 자동으로 `bun --smol`로 재실행됩니다. 프로세스당 유휴 RSS가 약 81 MB에서 약 48 MB로 줄어들므로 여러 세션을 동시에 실행할 때 효과가 큽니다. 별도 설정은 필요 없습니다. Bun을 설치한 뒤 에디터/CLI를 재시작하면 됩니다. Bun < 1.4는 무시됩니다(Node 대비 이점이 없음).
@@ -188,7 +209,7 @@ T3 Code처럼 마지막 어시스턴트 메시지를 최종 응답으로 표시�
 
 ## 통합 CLI (`zcode-acp`)
 
-명령 하나로 모든 기능을 다룹니다: 대화형 터미널 채팅 TUI(`zcode-acp`, Martty 기반), 플랜 쿼터 카드(`zcode-acp quota`, GLM + Opencode Go + Ollama Cloud), 원격 hub 데몬(`zcode-acp hub`), 에디터가 실행하는 stdio 서버(`zcode-acp server`). TUI 단축키 및 쿼터 설정: [docs/CLI.md](docs/CLI.md).
+명령 하나로 모든 기능을 다룹니다: 대화형 터미널 채팅 TUI(`zcode-acp`, Martty 기반), 플랜 쿼터 카드(`zcode-acp quota`, GLM + Opencode Go + Ollama Cloud), 원격 hub 데몬(`zcode-acp hub`), 에디터가 실행하는 stdio 서버(`zcode-acp server`), 그리고 엔진 표와 에디터별 설정(`zcode-acp agents`). TUI 단축키 및 쿼터 설정: [docs/CLI.md](docs/CLI.md).
 
 ## 수동 Coding Plan 계정 설정
 

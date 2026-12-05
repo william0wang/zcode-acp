@@ -17,6 +17,7 @@ import type { UpstreamHandle, UpstreamResult } from "../src/relay/upstream.js";
 const ANTIGRAVITY: EngineProfile = {
   kind: "antigravity",
   label: "Antigravity",
+  shortName: "agy",
   builtin: true,
   spawn: { command: "agy", args: ["acp"], env: {} },
 };
@@ -24,6 +25,7 @@ const ANTIGRAVITY: EngineProfile = {
 const ZCODE: EngineProfile = {
   kind: "zcode",
   label: "ZCode",
+  shortName: "zcode",
   builtin: true,
   spawn: null,
 };
@@ -228,6 +230,7 @@ describe("probeEngine", () => {
     const claude: EngineProfile = {
       kind: "custom:claude",
       label: "Claude Code",
+      shortName: "claude",
       builtin: false,
       spawn: { command: "claude-code-acp", args: [], env: {} },
     };

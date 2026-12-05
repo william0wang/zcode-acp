@@ -17,6 +17,7 @@ import { basename } from "node:path";
 import process from "node:process";
 
 import { catalogProbeDiagnostic } from "./config/deferred-probe-capability.js";
+import { agentsCommandText } from "./engines/agents-command.js";
 import { isRelayKind, resolveBackendKind } from "./engines/registry.js";
 import { runAccountSetup } from "./account-setup.js";
 import { main as runHub } from "./bin/hub.js";
@@ -30,6 +31,7 @@ import { AGENT_INFO } from "./utils.js";
 /** What the dispatcher decided to run. `args` are the tokens after the subcommand. */
 export type Invocation =
   | { kind: "doctor" }
+  | { kind: "agents" }
   | { kind: "help" }
   | { kind: "tui"; explicit: boolean; check: boolean }
   | { kind: "server"; backend?: string }
@@ -79,8 +81,8 @@ export function resolveInvocation(invokedAs: string, argv: readonly string[]): I
   const sub = argv[0];
   if (sub === undefined) return { kind: "tui", explicit: false, check: false };
   if (sub === "repl" || sub === "tui") {
-    // The TUI runs the ZCode engine only: Martty speaks ACP v1, and a relay
-    // bridge's face is V2-only (ADR-0040).
+    // The TUI runs the ZCode engine only: Martty speaks for one engine, and
+    // the interactive surface is the ZCode Bridge's (ADR-0020).
     if (parseBackendArg(argv.slice(1)).backend !== undefined) {
       return {
         kind: "error",
@@ -95,6 +97,8 @@ export function resolveInvocation(invokedAs: string, argv: readonly string[]): I
   switch (sub) {
     case "doctor":
       return { kind: "doctor" };
+    case "agents":
+      return { kind: "agents" };
     case "server":
     case "serve": {
       const parsed = parseBackendArg(argv.slice(1));
@@ -124,6 +128,8 @@ Commands:
                       Deprecated: kept as is, no new features (ZCode engine
                       only).
   doctor            Show read-only model catalog pin diagnostics.
+  agents            Show every engine with its readiness, and the editor
+                    configuration that reaches each one (paste it yourself).
   setup --provider zai|bigmodel
                     Save an individual Coding Plan API key (hidden terminal input).
   quota [args...]   Plan usage cards (was the zcode-quota bin): -w watch,
@@ -142,15 +148,17 @@ Commands:
 
 Options for server | serve:
   --backend <kind>  Serve another ACP agent instead of ZCode (ADR-0040):
-                    'antigravity' runs \`agy acp\`; 'custom:<id>' is one you
+                    'antigravity' runs \`agy acp\`, 'pi' runs the in-house
+                    adapter over the pi coding agent, 'custom:<id>' is one you
                     declare under backends.custom in
-                    ~/.config/zcode-acp/config.json. V2 clients only. Env
-                    spelling: ZCODE_ACP_BACKEND. Sign in to the agent first —
-                    the bridge orchestrates no auth.
+                    ~/.config/zcode-acp/config.json. Speaks ACP v1 and v2.
+                    Env spelling: ZCODE_ACP_BACKEND. Sign in to the agent
+                    first — the bridge orchestrates no auth.
 
 Examples:
   zcode-acp                                # chat interactively in this repo
   zcode-acp quota -w                       # live usage monitor
+  zcode-acp agents                         # engine table + editor configs
   zcode-acp server                         # stdio bridge (for testing)
   zcode-acp serve --backend antigravity    # headless relay for agy acp`;
 
@@ -177,19 +185,25 @@ async function main(): Promise<void> {
   const invocation = resolveInvocation(basename(process.argv[1] ?? ""), process.argv.slice(2));
   // Long-running surfaces hand over to `bun --smol` when available (idle RSS
   // ~47 MB vs ~81 MB on Node); the instant paths (help/version/unknown) skip
-  // the re-exec hop entirely.
+  // the re-exec hop entirely — and so does `agents`: a one-shot print, and
+  // the interpreter it prints as the editor's `command` must be the one the
+  // user started, not a runtime picked on the way.
   if (
     invocation.kind !== "help" &&
     invocation.kind !== "error" &&
     invocation.kind !== "unknown" &&
     invocation.kind !== "setup" &&
-    invocation.kind !== "doctor"
+    invocation.kind !== "doctor" &&
+    invocation.kind !== "agents"
   ) {
     if (await reexecToBunIfEligible(process.argv[1] ?? "", process.argv.slice(2))) return;
   }
   switch (invocation.kind) {
     case "doctor":
       process.stdout.write(catalogProbeDiagnostic() + "\n");
+      return;
+    case "agents":
+      process.stdout.write(await agentsCommandText());
       return;
     case "help":
       process.stdout.write(HELP_TEXT + "\n");

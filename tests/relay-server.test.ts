@@ -22,6 +22,7 @@ import {
   refuse,
   startRelay,
   until,
+  V1_INITIALIZE,
   WORKSPACE,
 } from "./relay-helpers.js";
 import { V2_INITIALIZE } from "./v2-helpers.js";
@@ -186,17 +187,18 @@ describe("initialize (relay face)", () => {
     expect(response.result?.capabilities).toEqual({ session: { archive: {} } });
   });
 
-  it("refuses an ACP v1 client with the version the face does speak", async () => {
+  it("routes each connection by its handshake: ACP v1 to the V1 face, v2 to the V2 face", async () => {
     const { relay } = await startRelay();
-    const client = open(relay);
-    const response = await client.request("initialize", {
+    const editor = await open(relay).request("initialize", V1_INITIALIZE);
+    expect(editor.result).toMatchObject({
       protocolVersion: 1,
-      clientCapabilities: {},
-      clientInfo: { name: "zed", version: "1.0" },
+      agentCapabilities: { loadSession: true },
     });
-    expect(response.error?.code).toBe(-32022);
-    // The connection stays usable: a v2 handshake on it still succeeds.
-    expect((await client.request("initialize", V2_INITIALIZE)).error).toBeUndefined();
+    // The router never re-routes a connection: a v2 handshake on the same
+    // one still lands on the face its first initialize chose.
+    expect((await open(relay).request("initialize", V2_INITIALIZE)).result).toMatchObject({
+      protocolVersion: 2,
+    });
   });
 });
 

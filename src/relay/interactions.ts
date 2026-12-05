@@ -19,7 +19,7 @@ import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { armAskWatchdog, clearAskWatchdog } from "../push/push.js";
 import type { ClientRegistry } from "../remote/broadcast.js";
-import type { ClientHandle } from "../remote/client-handle.js";
+import type { AnyClientContext } from "../remote/client-handle.js";
 import { log, warn } from "../utils.js";
 import type { UpstreamError, UpstreamRequest } from "./upstream.js";
 
@@ -205,8 +205,11 @@ export class RelayInteractions {
     );
   }
 
-  /** Re-ask a client that just (re)attached to the session; joins any open race. */
-  resendPending(client: ClientHandle, sessionId: string): void {
+  /**
+   * Re-ask a client that just (re)attached to the session; joins any open
+   * race. A V2 handle or a V1 request context.
+   */
+  resendPending(client: AnyClientContext, sessionId: string): void {
     if (this.active.size === 0) return;
     for (const ask of [...this.active]) {
       if (ask.settled || ask.sessionId !== sessionId) continue;

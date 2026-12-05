@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { BridgeQueue, type BridgeQueueRunner } from "../src/relay/queue.js";
+import { BridgeQueue, type BridgeQueueRunner, type PromptJob } from "../src/relay/queue.js";
 
 /**
  * A runner whose prompts finish only when the test says so. Each one "leaves
@@ -215,5 +215,85 @@ describe("BridgeQueue", () => {
     queue.submit("s1", []);
     await flush();
     expect(started).toHaveLength(2);
+  });
+});
+
+describe("BridgeQueue prompt outcome", () => {
+  /** A runner that hands the test each job's `settle`. */
+  function settlingHarness() {
+    const settles = new Map<string, PromptJob["settle"]>();
+    const origins: unknown[] = [];
+    const queue = new BridgeQueue({
+      run: (_sid, job) => {
+        job.sent = true;
+        settles.set(job.messageId, job.settle);
+        origins.push(job.origin);
+        return new Promise<void>(() => undefined); // never returns: the settle is all there is
+      },
+    });
+    return { queue, settles, origins };
+  }
+
+  it("hands the runner's verdict to whoever awaits the prompt, and carries the origin", async () => {
+    const { queue, settles, origins } = settlingHarness();
+    const done = queue.submit("s1", [], "editor-1");
+    await flush();
+    expect(origins).toEqual(["editor-1"]);
+
+    settles.get(done.messageId)!({ ok: true, result: { stopReason: "end_turn" } });
+    await expect(done.completion).resolves.toEqual({
+      ok: true,
+      result: { stopReason: "end_turn" },
+    });
+  });
+
+  it("a queued prompt the cancel dropped answers cancelled, and never runs", async () => {
+    const { queue, settles } = settlingHarness();
+    const running = queue.submit("s1", []);
+    const dropped = queue.submit("s1", []);
+    expect(queue.cancel("s1")).toEqual({ running: true, cleared: 1 });
+    await expect(dropped.completion).resolves.toEqual({
+      ok: true,
+      result: { stopReason: "cancelled" },
+    });
+    expect(settles.has(dropped.messageId)).toBe(false);
+
+    settles.get(running.messageId)!({ ok: true, result: { stopReason: "cancelled" } });
+    await expect(running.completion).resolves.toMatchObject({ ok: true });
+  });
+
+  it("a forgotten session's queued prompts answer cancelled too", async () => {
+    const { queue, settles } = settlingHarness();
+    queue.submit("s1", []);
+    const dropped = queue.submit("s1", []);
+    queue.forget("s1");
+    await expect(dropped.completion).resolves.toMatchObject({ ok: true });
+    expect(settles.size).toBe(1);
+  });
+
+  it("a runner that returned without a verdict answers an error, never a hang", async () => {
+    const queue = new BridgeQueue({ run: async () => undefined });
+    const done = queue.submit("s1", []);
+    await expect(done.completion).resolves.toMatchObject({
+      ok: false,
+      error: new Error("prompt runner returned without an outcome"),
+    });
+  });
+
+  it("a runner that threw hands the throw over, and the first verdict is the only one", async () => {
+    let settle!: PromptJob["settle"];
+    const queue = new BridgeQueue({
+      run: (_sid, job) => {
+        settle = job.settle;
+        return Promise.reject(new Error("transport died"));
+      },
+    });
+    const done = queue.submit("s1", []);
+    await expect(done.completion).resolves.toMatchObject({
+      ok: false,
+      error: new Error("transport died"),
+    });
+    settle({ ok: true, result: { stopReason: "end_turn" } }); // a late verdict changes nothing
+    await expect(done.completion).resolves.toMatchObject({ ok: false });
   });
 });

@@ -97,6 +97,42 @@ Running from source instead? Use `"command": "node"` with
 
 Restart Zed and pick **ZCode** from the agent dropdown.
 
+## Other engines in your editor
+
+The same bridge can run other ACP agents in place of the ZCode engine:
+**Antigravity** (`agy acp`) and **Pi** (through the bundled pi Engine
+Adapter), plus any agent you declare under `backends.custom` in the user
+config file. Each engine speaks ACP v1 and v2 — the face is fixed by what
+your editor negotiates at `initialize`.
+
+Two ways to reach them:
+
+- **Universal Entry** — keep the `ZCode` configuration above. A new thread
+  runs on ZCode until, **before its first message**, you send
+  `/engine:<short>` (`/engine:agy`, `/engine:pi`, a custom engine by its id)
+  to move it to that engine; `/engine:zcode` moves it back. The commands are
+  listed in the editor's slash menu while the thread is still empty. The
+  session list shows every engine's threads, each titled with the engine's
+  name.
+- **Engine Entry** — one configuration per engine
+  (`zcode-acp server --backend <kind>`), for one agent per entry.
+
+`zcode-acp agents` prints the engine table with each engine's readiness and
+a paste-ready configuration for every entry (it never edits your editor's
+settings itself):
+
+```bash
+zcode-acp agents
+```
+
+Notes:
+
+- Sign in to an agent before using it — the bridge orchestrates no auth. Pi
+  must be installed separately (`npm i -g @earendil-works/pi-coding-agent`)
+  and have a model configured (`pi auth login` or a provider API key).
+- A thread changes engines only while it holds no message yet.
+- The terminal TUI (`zcode-acp`) keeps running the ZCode engine only.
+
 ### Runtime: Bun (optional, lower memory)
 
 The bridge and hub run on Node by default. If a Bun **>= 1.4** install is
@@ -253,8 +289,9 @@ the primary client. Discovery API, tunnels, auth, and semantics:
 
 One command for every surface: an interactive terminal chat TUI (`zcode-acp`,
 powered by Martty), plan quota cards (`zcode-acp quota`, GLM + Opencode Go + Ollama Cloud),
-the remote hub daemon (`zcode-acp hub`), and the stdio server editors invoke
-(`zcode-acp server`). TUI keys and quota setup: [docs/CLI.md](docs/CLI.md).
+the remote hub daemon (`zcode-acp hub`), the stdio server editors invoke
+(`zcode-acp server`), and the engine table with each editor configuration
+(`zcode-acp agents`). TUI keys and quota setup: [docs/CLI.md](docs/CLI.md).
 
 ## Manual Coding Plan account setup
 

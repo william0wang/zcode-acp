@@ -57,7 +57,12 @@ import { filterWorkflowCommands } from "./config/workflow-gate.js";
 import { isRelayKind, resolveBackendKind } from "./engines/registry.js";
 import { trackConnections, trackV2Connections } from "./remote/broadcast.js";
 import { parseRemoteConfig } from "./remote/config.js";
-import { startRemoteEndpoint, type RemoteEndpointHandle } from "./remote/endpoint.js";
+import {
+  startRemoteEndpoint,
+  zcodeBridgeTarget,
+  type RemoteEndpointHandle,
+} from "./remote/endpoint.js";
+import { EngineRouter } from "./relay/engine-router.js";
 import { runRelay } from "./relay/run.js";
 import { reexecToBunIfEligible } from "./runtime.js";
 import { messages } from "./i18n.js";
@@ -106,8 +111,20 @@ export async function main(): Promise<void> {
   const outbound = Writable.toWeb(process.stdout);
   const inbound = Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>;
 
-  const stream = acp.ndJsonStream(outbound, inbound);
   const server = new ZcodeAcpServer({ serveMode: remoteConfigEarly?.pinCwd === true });
+  // The Universal Entry (ADR-0040): a thread bound to another engine with
+  // `/engine:<short>` before its first message is routed to a hosted relay of
+  // that engine; every other thread reaches the ZCode engine untouched. The
+  // stdio connection alone — product clients (WS, V2) pick an engine when
+  // they create a thread and never see the command.
+  const engineRouter = new EngineRouter({
+    hooks: {
+      cwd: () => server.projectCwd(),
+      retireOnEngine: (sessionId) =>
+        zcodeBridgeTarget(server).closeSession(sessionId, { force: true }),
+    },
+  });
+  const stream = engineRouter.wrap(acp.ndJsonStream(outbound, inbound));
 
   // Load all commands once at startup (they don't change mid-session).
   const allCommands = buildAllCommands();
@@ -137,6 +154,8 @@ export async function main(): Promise<void> {
     // Stop the remote endpoint (bounded by its 1.5s unregister timeout);
     // the hub's heartbeat TTL also prunes us if this doesn't complete.
     if (remoteHandle) await remoteHandle.stop();
+    // Each hosted relay shuts itself down on the signal, reaping its agent.
+    engineRouter.stop();
     if (server.backend) await server.backend.close();
     process.exit(0);
   };

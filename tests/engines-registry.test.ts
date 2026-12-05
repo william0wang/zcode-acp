@@ -14,7 +14,9 @@ import {
   ANTIGRAVITY_KIND,
   isKnownEngineKind,
   isRelayKind,
+  isReservedCustomId,
   loadEngineRegistry,
+  PI_KIND,
   resolveBackendKind,
   sessionKey,
   ZCODE_KIND,
@@ -51,7 +53,19 @@ describe("resolveBackendKind", () => {
   it("serves every kind but zcode through a relay", () => {
     expect(isRelayKind(ZCODE_KIND)).toBe(false);
     expect(isRelayKind(ANTIGRAVITY_KIND)).toBe(true);
+    expect(isRelayKind(PI_KIND)).toBe(true);
     expect(isRelayKind("custom:claude")).toBe(true);
+  });
+});
+
+describe("isReservedCustomId", () => {
+  it("reserves every built-in's kind and short name — a /engine:<name> names one engine", () => {
+    for (const id of ["zcode", "antigravity", "agy", "pi"]) {
+      expect(isReservedCustomId(id), id).toBe(true);
+    }
+    for (const id of ["claude", "pi2", "agy-", "codex", "zed"]) {
+      expect(isReservedCustomId(id), id).toBe(false);
+    }
   });
 });
 
@@ -83,6 +97,7 @@ describe("isKnownEngineKind", () => {
   it("answers from the live config: built-ins, custom engines, nothing else", () => {
     expect(isKnownEngineKind(ZCODE_KIND)).toBe(true);
     expect(isKnownEngineKind(ANTIGRAVITY_KIND)).toBe(true);
+    expect(isKnownEngineKind(PI_KIND)).toBe(true);
     expect(isKnownEngineKind("custom:claude")).toBe(false);
     mkdirSync(path.join(scratch, "zcode-acp"), { recursive: true });
     writeFileSync(
@@ -119,23 +134,45 @@ describe("loadEngineRegistry", () => {
     writeFileSync(path.join(scratch, "zcode-acp", "config.json"), JSON.stringify(value));
   }
 
-  it("ships zcode and antigravity without any config", () => {
+  it("ships zcode, antigravity and pi without any config", () => {
     const registry = loadEngineRegistry(env());
-    expect(registry.kinds()).toEqual([ZCODE_KIND, ANTIGRAVITY_KIND]);
+    expect(registry.kinds()).toEqual([ZCODE_KIND, ANTIGRAVITY_KIND, PI_KIND]);
     // The ZCode engine has no launch line: its backend layer spawns itself.
     expect(registry.get(ZCODE_KIND)).toEqual({
       kind: "zcode",
       label: "ZCode",
+      shortName: "zcode",
       builtin: true,
       spawn: null,
     });
     expect(registry.get(ANTIGRAVITY_KIND)).toEqual({
       kind: "antigravity",
       label: "Antigravity",
+      shortName: "agy",
       builtin: true,
       spawn: { command: "agy", args: ["acp"], env: {} },
     });
+    // pi has no ACP of its own: its launch line is the in-house Engine
+    // Adapter, started under this process's interpreter by absolute path.
+    const pi = registry.get(PI_KIND)!;
+    expect(pi).toEqual({
+      kind: "pi",
+      label: "Pi",
+      shortName: "pi",
+      builtin: true,
+      spawn: {
+        command: process.execPath,
+        args: [expect.stringMatching(/engines[/\\]pi[/\\]adapter-main\.js$/)],
+        env: {},
+      },
+    });
+    expect(path.isAbsolute(pi.spawn!.args[0]!)).toBe(true);
     expect(registry.rejected).toEqual([]);
+  });
+
+  it("gives every engine a unique short name — the /engine:<name> commands", () => {
+    const names = [...loadEngineRegistry(env()).profiles.values()].map((p) => p.shortName);
+    expect(new Set(names).size).toBe(names.length);
   });
 
   it("lets the config override the antigravity launch line field by field", () => {
@@ -176,6 +213,8 @@ describe("loadEngineRegistry", () => {
           { id: "Bad Id", command: "x" }, // charset
           { id: "zcode", command: "x" }, // reserved
           { id: "antigravity", command: "x" }, // reserved
+          { id: "pi", command: "x" }, // reserved: a built-in's kind
+          { id: "agy", command: "x" }, // reserved: a built-in's short name
           { id: "claude", command: "y" }, // duplicate
           { id: "broken" }, // no command: dropped by the config loader
           { id: "BARE", command: "x" }, // upper case
@@ -183,10 +222,11 @@ describe("loadEngineRegistry", () => {
       },
     });
     const registry = loadEngineRegistry(env());
-    expect(registry.kinds()).toEqual([ZCODE_KIND, ANTIGRAVITY_KIND, "custom:claude"]);
+    expect(registry.kinds()).toEqual([ZCODE_KIND, ANTIGRAVITY_KIND, PI_KIND, "custom:claude"]);
     expect(registry.get("custom:claude")).toEqual({
       kind: "custom:claude",
       label: "Claude Code",
+      shortName: "claude",
       builtin: false,
       spawn: {
         command: "npx",
@@ -198,6 +238,8 @@ describe("loadEngineRegistry", () => {
       "Bad Id",
       "zcode",
       "antigravity",
+      "pi",
+      "agy",
       "claude",
       "BARE",
     ]);
@@ -209,6 +251,7 @@ describe("loadEngineRegistry", () => {
     expect(loadEngineRegistry(env()).get("custom:gemini")).toEqual({
       kind: "custom:gemini",
       label: "gemini",
+      shortName: "gemini",
       builtin: false,
       spawn: { command: "gemini", args: [], env: {} },
     });

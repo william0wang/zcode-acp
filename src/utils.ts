@@ -266,6 +266,22 @@ export function clientConnectionRoot(client?: unknown): unknown {
 }
 
 /**
+ * An environment for a THIRD-PARTARY agent: the bridge's own plumbing
+ * (`ZCODE_ACP_*`) removed. Those names carry a host's role state and, on a
+ * hub-incubated bridge, its remote token — an agent's shell tool and every
+ * MCP server it spawns would read them. `ZCODE_ACP_DEBUG` stays: it only
+ * opens the debug log.
+ */
+export function withoutBridgePlumbing(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (name.startsWith("ZCODE_ACP_") && name !== "ZCODE_ACP_DEBUG") continue;
+    out[name] = value;
+  }
+  return out;
+}
+
+/**
  * Compare two semver-like version strings numerically (e.g. "10.0.0" > "2.0.0").
  * Falls back to lexicographic comparison for non-numeric segments. Used by
  * plugin/skill/MCP discovery to find the latest cached version directory.

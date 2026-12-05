@@ -172,6 +172,16 @@ auto-spawned by bridges — see [Remote Access](REMOTE.md)). `zcode-acp
 server` speaks ACP on stdio — that is what editors invoke through the
 `zcode-acp-server` bin; you rarely need it by hand.
 
+`zcode-acp server --backend <kind>` runs another engine instead of ZCode
+(`antigravity`, `pi`, or a `custom:<id>` declared in the user config); the
+same flag applies to `serve`, and `ZCODE_ACP_BACKEND` is its env spelling.
+`zcode-acp agents` prints every engine with its readiness and the editor
+configuration that reaches each one — the Universal Entry (`zcode-acp server`,
+one configuration for every engine, switched in a thread with
+`/engine:<short>` before its first message) and one entry per engine. It
+prints and never edits an editor's settings; the terminal TUI runs the ZCode
+engine only.
+
 ## Upgrading from 0.11
 
 0.12.0 folds the old standalone bins into the unified CLI (see

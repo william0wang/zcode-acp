@@ -16,7 +16,7 @@ import { JsonRpcChild } from "../backend/jsonrpc-child.js";
 import type { ZcodeResponse } from "../backend/types.js";
 import type { EngineProfile, EngineSpawn } from "../engines/registry.js";
 import { envWithLoginShell } from "../remote/login-shell-env.js";
-import { AGENT_INFO } from "../utils.js";
+import { AGENT_INFO, withoutBridgePlumbing } from "../utils.js";
 
 /** A JSON-RPC error as the upstream reported it (or as the transport failed). */
 export interface UpstreamError {
@@ -219,7 +219,10 @@ export interface LaunchOptions {
 /**
  * Spawn an engine's upstream agent. The environment is the bridge's own,
  * completed the way the ZCode backend's is (login-shell PATH union), with the
- * profile's `env` on top. `options.env` bypasses the shell probe (tests).
+ * profile's `env` on top — and without the bridge's `ZCODE_ACP_*` plumbing:
+ * a third-party agent runs its own tools under this env, and a hub-incubated
+ * bridge's remote token must not be readable there. `options.env` bypasses
+ * the shell probe (tests); the strip applies to both.
  */
 export async function launchUpstream(
   profile: EngineProfile,
@@ -228,7 +231,7 @@ export async function launchUpstream(
   if (!profile.spawn) throw new Error(`engine "${profile.kind}" has no upstream agent to launch`);
   const spawn = profile.spawn;
   const base = { ...(options.env ?? process.env), ...spawn.env };
-  const env = options.env ? base : await envWithLoginShell(base);
+  const env = withoutBridgePlumbing(options.env ? base : await envWithLoginShell(base));
   return new AcpUpstream({ spawn, env, kind: profile.kind, label: profile.label });
 }
 

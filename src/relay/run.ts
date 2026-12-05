@@ -1,19 +1,22 @@
 /**
  * Entry points of a Relay Bridge (ADR-0040): the stdio form (`zcode-acp server
  * --backend <kind>`) and the headless serve form the hub incubates (`zcode-acp
- * serve --backend <kind>`). Both expose the V2-only face over the shared
+ * serve --backend <kind>`). Both expose the two protocol faces over the shared
  * remote layer; the ZCode engine's own entries (src/index.ts) are untouched.
  */
 
 import process from "node:process";
 import { Readable, Writable } from "node:stream";
 
-import { agentProtocolRouter } from "@agentclientprotocol/sdk/experimental/v2";
+import {
+  agentProtocolRouter,
+  type AgentProtocolRouter,
+} from "@agentclientprotocol/sdk/experimental/v2";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { installCrashGuards } from "../crash-guards.js";
 import { loadEngineRegistry, type EngineProfile } from "../engines/registry.js";
-import { trackV2Connections } from "../remote/broadcast.js";
+import { trackConnections, trackV2Connections } from "../remote/broadcast.js";
 import { parseRemoteConfig } from "../remote/config.js";
 import { startBridgeEndpoint, type RemoteEndpointHandle } from "../remote/endpoint.js";
 import { AGENT_INFO, log, warn } from "../utils.js";
@@ -24,6 +27,17 @@ export type RelayMode = "server" | "serve";
 /** How long a relay serve bridge stays up with no clients attached and no prompt running. */
 const SERVE_IDLE_MS = 10 * 60_000;
 const SERVE_IDLE_CHECK_MS = 30_000;
+/**
+ * A hosted relay (spawned by the Universal Entry's engine router with
+ * `ZCODE_ACP_RELAY_HOSTED=1`) exits this long after its last guest left and
+ * nothing ran: the host starts a fresh one the next time the engine is needed.
+ */
+export const HOSTED_IDLE_MS = 10 * 60_000;
+
+/** Set by the host on a relay it spawned for itself (see {@link HOSTED_IDLE_MS}). */
+export function isHostedRelay(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.ZCODE_ACP_RELAY_HOSTED === "1";
+}
 
 /**
  * The engine a `--backend <kind>` / `ZCODE_ACP_BACKEND` spelling names.
@@ -36,6 +50,51 @@ export function relayProfileFor(kind: string): EngineProfile {
     throw new Error(`unknown backend "${kind}" — known: ${registry.kinds().join(", ")}`);
   }
   return profile;
+}
+
+/**
+ * The relay's two faces under one router: a connection's face is fixed by
+ * its `initialize` — protocolVersion 1 routes to the V1 face, anything newer
+ * to V2 — and both land in the same client registry before their first
+ * message.
+ */
+export function relayRouter(relay: AcpRelayServer): AgentProtocolRouter {
+  const v1 = relay.buildV1App();
+  const v2 = relay.buildApp();
+  // Track connections before any transport connects, so every client lands in
+  // the registry from its first message.
+  trackConnections(v1, relay.clients);
+  trackV2Connections(v2, relay.clients);
+  // With both faces the router negotiates the way each client expects (-32022
+  // + the supported list for an unknown version) instead of a bare schema
+  // rejection.
+  return agentProtocolRouter().withV1(v1).withV2(v2);
+}
+
+/**
+ * The hosted relay's idle rule: calls `onIdle` once the relay has had no
+ * guest connection and nothing running for `idleMs` — once, then stops.
+ * Returns the stop.
+ */
+export function watchHostedIdle(
+  relay: AcpRelayServer,
+  onIdle: () => void,
+  idleMs = HOSTED_IDLE_MS,
+  checkMs = SERVE_IDLE_CHECK_MS,
+): () => void {
+  let lastBusy = Date.now();
+  const timer = setInterval(() => {
+    if (relay.busy() || relay.hasGuestClients()) {
+      lastBusy = Date.now();
+      return;
+    }
+    if (Date.now() - lastBusy >= idleMs) {
+      clearInterval(timer);
+      onIdle();
+    }
+  }, checkMs);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 /**
@@ -65,14 +124,7 @@ export async function runRelay(kind: string, mode: RelayMode): Promise<void> {
     process.exit(1);
   }
 
-  const app = relay.buildApp();
-  // The SDK router with a V2 face alone negotiates the protocol version the
-  // way V2 clients expect (-32022 + `supported: [2]` for a v1 `initialize`)
-  // instead of a bare schema rejection.
-  const router = agentProtocolRouter().withV2(app);
-  // Track connections before any transport connects, so every client lands in
-  // the registry from its first message.
-  trackV2Connections(app, relay.clients);
+  const router = relayRouter(relay);
   log(
     `starting ${AGENT_INFO.name} ${AGENT_INFO.version} ${mode} (relay, engine ${profile.kind}), ` +
       `project=${relay.workspace}`,
@@ -100,6 +152,15 @@ export async function runRelay(kind: string, mode: RelayMode): Promise<void> {
     router.connect(acp.ndJsonStream(outbound, inbound));
     // The client disconnects by closing the bridge's stdin.
     process.stdin.on("close", () => void shutdown("stdin closed"));
+    if (isHostedRelay()) {
+      // Up only for the host that spawned it (the Universal Entry's engine
+      // router): no guest left and nothing running, it exits — the host
+      // starts a fresh one the next time the engine is needed.
+      watchHostedIdle(
+        relay,
+        () => void shutdown("hosted — no guest connected and nothing running"),
+      );
+    }
     // Remote access stays opt-in; a failure there never touches stdio.
     const remoteConfig = parseRemoteConfig();
     if (remoteConfig) {

@@ -1,19 +1,47 @@
 /**
  * Engine registry (ADR-0040): the backend kinds a bridge can serve.
  *
- * Two built-ins — `zcode` (the ZCode Bridge, the default) and `antigravity`
- * (`agy acp`) — plus any number of user-declared `custom:<id>` engines in
+ * Three built-ins — `zcode` (the ZCode Bridge, the default), `antigravity`
+ * (`agy acp`) and `pi` (the in-house Engine Adapter over pi's RPC) — plus any
+ * number of user-declared `custom:<id>` engines in
  * `~/.config/zcode-acp/config.json`. Read live on every lookup: the hub is a
  * detached daemon, so adding an engine must not need a restart. Zed's
  * `external_agents` directory is deliberately NOT scanned (ADR-0040 §4).
  */
+
+import { fileURLToPath } from "node:url";
 
 import { loadUserConfig } from "../config/user-config.js";
 import { warn } from "../utils.js";
 
 export const ZCODE_KIND = "zcode";
 export const ANTIGRAVITY_KIND = "antigravity";
+export const PI_KIND = "pi";
 const CUSTOM_PREFIX = "custom:";
+
+/**
+ * The Engine Adapter's entry, by absolute path: ACP v1 over stdio on one
+ * side, pi's RPC on the other. It runs under this process's own interpreter —
+ * an editor's GUI PATH carries no `node`, and the adapter must start wherever
+ * the bridge does.
+ */
+const PI_ADAPTER_ENTRY = fileURLToPath(new URL("./pi/adapter-main.js", import.meta.url));
+
+/**
+ * Ids a custom engine may not take: every built-in's kind and short name, so
+ * a `/engine:<name>` command names exactly one engine.
+ */
+const RESERVED_CUSTOM_IDS: ReadonlySet<string> = new Set([
+  ZCODE_KIND,
+  ANTIGRAVITY_KIND,
+  PI_KIND,
+  "agy",
+]);
+
+/** True when `id` collides with a built-in engine's kind or short name. */
+export function isReservedCustomId(id: string): boolean {
+  return RESERVED_CUSTOM_IDS.has(id);
+}
 
 /** Custom engine id: a lower-case identifier, safe as a CLI token and a filename. */
 export const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -29,6 +57,11 @@ export interface EngineSpawn {
 export interface EngineProfile {
   readonly kind: string;
   readonly label: string;
+  /**
+   * The engine's name in a `/engine:<name>` command — the Universal Entry's
+   * in-thread switch. Unique across the registry.
+   */
+  readonly shortName: string;
   readonly builtin: boolean;
   /**
    * Launch line of the upstream agent. Null for the ZCode engine — its
@@ -91,6 +124,7 @@ export function resolveBackendKind(
 const ZCODE_PROFILE: EngineProfile = {
   kind: ZCODE_KIND,
   label: "ZCode",
+  shortName: "zcode",
   builtin: true,
   spawn: null,
 };
@@ -110,12 +144,20 @@ export function loadEngineRegistry(env: NodeJS.ProcessEnv = process.env): Engine
   profiles.set(ANTIGRAVITY_KIND, {
     kind: ANTIGRAVITY_KIND,
     label: "Antigravity",
+    shortName: "agy",
     builtin: true,
     spawn: {
       command: antigravity?.command ?? ANTIGRAVITY_DEFAULT.command,
       args: antigravity?.args ?? ANTIGRAVITY_DEFAULT.args,
       env: antigravity?.env ?? ANTIGRAVITY_DEFAULT.env,
     },
+  });
+  profiles.set(PI_KIND, {
+    kind: PI_KIND,
+    label: "Pi",
+    shortName: PI_KIND,
+    builtin: true,
+    spawn: { command: process.execPath, args: [PI_ADAPTER_ENTRY], env: {} },
   });
 
   for (const entry of backends?.custom ?? []) {
@@ -128,7 +170,7 @@ export function loadEngineRegistry(env: NodeJS.ProcessEnv = process.env): Engine
       refuse(`id must match ${CUSTOM_ID_RE.source}`);
       continue;
     }
-    if (id === ZCODE_KIND || id === ANTIGRAVITY_KIND) {
+    if (isReservedCustomId(id)) {
       refuse("the id is reserved for a built-in engine");
       continue;
     }
@@ -140,6 +182,7 @@ export function loadEngineRegistry(env: NodeJS.ProcessEnv = process.env): Engine
     profiles.set(kind, {
       kind,
       label: entry.label ?? id,
+      shortName: id,
       builtin: false,
       spawn: { command: entry.command, args: entry.args ?? [], env: entry.env ?? {} },
     });
