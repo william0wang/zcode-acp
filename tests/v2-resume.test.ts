@@ -107,7 +107,13 @@ describe("v2 session/resume", () => {
 
     // The load also publishes the (empty) current plan and the option lists.
     const kinds = client.updateKinds(SESSION).filter(
-      (k) => !["session_info_update", "config_option_update", "usage_update", "plan_removed"].includes(k),
+      (k) => ![
+        "session_info_update",
+        "config_option_update",
+        "usage_update",
+        "plan_removed",
+        "available_commands_update",
+      ].includes(k),
     );
     expect(kinds).toEqual(["state_update", "state_update"]);
     expect(client.sessionUpdates(SESSION)[0]?.update).toMatchObject({
@@ -115,7 +121,9 @@ describe("v2 session/resume", () => {
       state: "_zcode_loading",
       loading: { stage: "resume" },
     });
-    expect(client.sessionUpdates(SESSION).at(-1)?.update).toMatchObject({ state: "idle" });
+    expect(
+      client.sessionUpdates(SESSION).filter((p) => p.update.sessionUpdate === "state_update").at(-1)?.update,
+    ).toMatchObject({ state: "idle" });
     // The connection now holds the conversation.
     expect(server.clients.holdersOf([SESSION])).toHaveLength(1);
   });
