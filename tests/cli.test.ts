@@ -28,6 +28,7 @@ describe("resolveInvocation", () => {
     });
     expect(resolveInvocation("cli.js", ["server"])).toEqual({ kind: "server" });
     expect(resolveInvocation("cli.js", ["serve"])).toEqual({ kind: "serve" });
+    expect(resolveInvocation("cli.js", ["agents"])).toEqual({ kind: "agents" });
     expect(resolveInvocation("cli.js", ["hub"])).toEqual({ kind: "hub" });
     expect(resolveInvocation("cli.js", ["quota"])).toEqual({ kind: "quota", args: [] });
     expect(resolveInvocation("cli.js", ["quota", "-w", "glm"])).toEqual({

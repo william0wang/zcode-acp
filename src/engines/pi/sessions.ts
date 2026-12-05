@@ -1,0 +1,409 @@
+/**
+ * pi session index (ADR-0040): the `.jsonl` files pi writes under its
+ * sessions directory, read directly — pi's RPC has no list/delete command,
+ * so `session/list` / `session/delete` work on the files themselves.
+ *
+ * Layout (pi 1.8.0 docs/session-format.md, session-manager.js):
+ *   - DEFAULT root: `<agent dir>/sessions/--<encoded cwd>--/<timestamp>_<id>.jsonl`
+ *     — one directory per cwd.
+ *   - A CUSTOM session dir (`PI_CODING_AGENT_SESSION_DIR` or the `sessionDir`
+ *     setting) is FLAT: the files sit in it directly, whatever the cwd.
+ * The cwd encoding strips the leading separator and replaces `/`, `\`, `:`
+ * with `-`.
+ *
+ * The dir follows pi's precedence (main.js): `PI_CODING_AGENT_SESSION_DIR`,
+ * else the merged settings' `sessionDir` — project settings (`.pi/settings.json`
+ * in the cwd) override the agent dir's, a relative path resolves from the
+ * working directory — else the default root, with `<agent dir>` =
+ * `PI_CODING_AGENT_DIR` or `~/.pi/agent`. Rows are cached per file mtime, so
+ * a listing never rescans an unchanged file.
+ */
+
+import { spawn } from "node:child_process";
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  type Stats,
+} from "node:fs";
+import path from "node:path";
+import { env as processEnv } from "node:process";
+
+import { warn } from "../../utils.js";
+
+/** One listed pi session. */
+export interface PiSessionRow {
+  sessionId: string;
+  cwd: string;
+  /** Latest `session_info` entry name, when the file carries one. */
+  title?: string;
+  /** File mtime, ISO 8601. */
+  updatedAt: string;
+  /** Absolute path of the `.jsonl` file. */
+  file: string;
+  mtimeMs: number;
+}
+
+/** How many tail bytes are scanned for the latest `session_info` entry. */
+const TITLE_TAIL_BYTES = 64 * 1024;
+/** How many head bytes are read for the session header line. */
+const HEADER_READ_BYTES = 64 * 1024;
+
+/**
+ * Resolve an executable by name across PATH, POSIX-style: no PATHEXT, no
+ * shell. Returns undefined when nothing matches — never throws.
+ */
+export function findExecutable(
+  name: string,
+  env: NodeJS.ProcessEnv = processEnv,
+): string | undefined {
+  const dirs = (env["PATH"] ?? "").split(path.delimiter);
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const candidate = path.join(dir, name);
+    try {
+      const stat = statSync(candidate);
+      if (!stat.isFile()) continue;
+      if (!isExecutable(stat)) continue;
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+function isExecutable(stat: Stats): boolean {
+  // Any of the three exec bits set is pi's own notion of "runnable" for the
+  // current user in practice; a stricter owner/group/world check would
+  // misjudge the common 0755 case on another user's bin dir.
+  return (stat.mode & 0o111) !== 0;
+}
+
+/** The pi agent config directory: `PI_CODING_AGENT_DIR`, else `~/.pi/agent`. */
+export function piAgentDir(env: NodeJS.ProcessEnv = processEnv): string {
+  const override = env["PI_CODING_AGENT_DIR"];
+  if (override) return expandTilde(override, env);
+  const home = env["HOME"] || env["USERPROFILE"] || "~";
+  return path.join(home, ".pi", "agent");
+}
+
+/** Where pi files one cwd's sessions. */
+export interface PiSessionLocation {
+  dir: string;
+  /**
+   * True under the default root, which nests one `--<encoded cwd>--`
+   * directory per cwd; a custom session dir is flat.
+   */
+  nested: boolean;
+}
+
+/** The per-cwd directory name: `--<cwd with [/\\:] → - and leading / stripped>--`. */
+export function encodedCwdDir(cwd: string): string {
+  // pi encodes the cwd of its own process (`process.cwd()`): resolved, and
+  // with symlinks followed — a client's symlinked cwd names the same place.
+  let resolved: string;
+  try {
+    resolved = realpathSync(cwd);
+  } catch {
+    resolved = path.resolve(cwd);
+  }
+  return `--${resolved.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+}
+
+/**
+ * The directories pi may have filed a cwd's sessions in, most specific
+ * first. A PROJECT `sessionDir` is listed together with the rungs under it:
+ * pi reads project settings only for a project it trusts, and this adapter
+ * does not guess at the trust store. Without a cwd the project level is out
+ * of reach, and a relative setting resolves from this process's working
+ * directory — the one the probe child's sessions are filed under.
+ */
+export function sessionLocations(
+  cwd: string | undefined,
+  env: NodeJS.ProcessEnv = processEnv,
+): PiSessionLocation[] {
+  const base = cwd ?? process.cwd();
+  const override = env["PI_CODING_AGENT_SESSION_DIR"];
+  if (override) return [customLocation(expandTilde(override, env), base, cwd, env)];
+
+  const project = cwd ? settingsSessionDir(path.join(cwd, ".pi", "settings.json")) : undefined;
+  const global = settingsSessionDir(path.join(piAgentDir(env), "settings.json"));
+  const out: PiSessionLocation[] = [];
+  if (project) out.push(customLocation(project, base, cwd, env));
+  if (global) out.push(customLocation(global, base, cwd, env));
+  if (!global) out.push(defaultLocation(cwd, env));
+  return out;
+}
+
+function defaultLocation(cwd: string | undefined, env: NodeJS.ProcessEnv): PiSessionLocation {
+  const root = path.join(piAgentDir(env), "sessions");
+  return { dir: cwd ? path.join(root, encodedCwdDir(cwd)) : root, nested: true };
+}
+
+function customLocation(
+  value: string,
+  base: string,
+  cwd: string | undefined,
+  env: NodeJS.ProcessEnv,
+): PiSessionLocation {
+  const expanded = expandTilde(value, env);
+  const dir = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(base, expanded);
+  // pi treats a custom dir that names the cwd's own default dir as the default.
+  if (cwd && dir === defaultLocation(cwd, env).dir) return defaultLocation(cwd, env);
+  return { dir, nested: false };
+}
+
+interface CacheEntry {
+  mtimeMs: number;
+  row: PiSessionRow | null; // null = unparsable/empty; cached negative too
+}
+const rowCache = new Map<string, CacheEntry>();
+
+/**
+ * List pi sessions, newest file first. With `cwd`, the directories that
+ * cwd's sessions may live in; without, every cwd directory under the default
+ * root plus any absolute custom dir.
+ */
+export function listSessions(
+  options: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): PiSessionRow[] {
+  const env = options.env ?? processEnv;
+  const rows: PiSessionRow[] = [];
+  const scanned = new Set<string>();
+  for (const location of sessionLocations(options.cwd, env)) {
+    for (const dir of sessionDirs(location)) {
+      if (scanned.has(dir)) continue;
+      scanned.add(dir);
+      let files: string[];
+      try {
+        files = readdirSync(dir).filter((f) => f.endsWith(".jsonl"));
+      } catch {
+        continue;
+      }
+      for (const file of files) {
+        const row = rowFor(path.join(dir, file), env);
+        if (row) rows.push(row);
+      }
+    }
+  }
+  rows.sort((a, b) => b.mtimeMs - a.mtimeMs || b.file.localeCompare(a.file));
+  return rows;
+}
+
+/** The directories holding session files: a nested root's `--<cwd>--` entries, else the directory itself. */
+function sessionDirs(location: PiSessionLocation): string[] {
+  if (!location.nested || isCwdDirName(path.basename(location.dir))) return [location.dir];
+  try {
+    return readdirSync(location.dir)
+      .filter((entry) => isCwdDirName(entry))
+      .map((entry) => path.join(location.dir, entry));
+  } catch {
+    return [];
+  }
+}
+
+function isCwdDirName(name: string): boolean {
+  return name.startsWith("--") && name.endsWith("--");
+}
+
+/**
+ * Find a session file by pi session id. With a cwd, that cwd's directories
+ * are scanned first; the id may still belong to another cwd (a session first
+ * run elsewhere), so the cwd-less directories are scanned too.
+ */
+export function findSessionRow(
+  sessionId: string,
+  env: NodeJS.ProcessEnv = processEnv,
+  cwd?: string,
+): PiSessionRow | undefined {
+  const scoped = listSessions({ cwd, env });
+  const hit = scoped.find((row) => row.sessionId === sessionId);
+  if (hit || !cwd) return hit;
+  return listSessions({ env }).find((row) => row.sessionId === sessionId);
+}
+
+/**
+ * Delete a session file the way pi does: the `trash` CLI when it is on PATH,
+ * else `fs.rm`. Missing file = already deleted (idempotent).
+ */
+export async function deleteSessionFile(
+  file: string,
+  env: NodeJS.ProcessEnv = processEnv,
+): Promise<void> {
+  if (!existsSync(file)) return;
+  const trash = findExecutable("trash", env);
+  if (trash) {
+    const ok = await new Promise<boolean>((resolve) => {
+      const child = spawn(trash, [file], { stdio: "ignore" });
+      child.on("error", () => resolve(false));
+      child.on("exit", (code) => resolve(code === 0));
+    });
+    if (ok) return;
+    warn(`pi sessions: trash failed for ${file}, falling back to rm`);
+  }
+  try {
+    rmSync(file, { force: true });
+  } catch (e) {
+    warn(`pi sessions: failed to delete ${file}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+/** Drop the cached row for a file (after deletion tests). */
+export function forgetSessionForTest(file: string): void {
+  rowCache.delete(file);
+}
+
+// ---------- internals ----------
+
+function rowFor(file: string, env: NodeJS.ProcessEnv): PiSessionRow | null {
+  let mtimeMs: number;
+  try {
+    mtimeMs = statSync(file).mtimeMs;
+  } catch {
+    return null;
+  }
+  const cached = rowCache.get(file);
+  if (cached && cached.mtimeMs === mtimeMs) return cached.row;
+  const row = readRow(file, mtimeMs, env);
+  rowCache.set(file, { mtimeMs, row });
+  if (rowCache.size > 4096) {
+    // Bounded: drop the oldest half when a huge history is listed at once.
+    const keys = [...rowCache.keys()].slice(0, 2048);
+    for (const key of keys) rowCache.delete(key);
+  }
+  return row;
+}
+
+function readRow(file: string, mtimeMs: number, _env: NodeJS.ProcessEnv): PiSessionRow | null {
+  const header = readHeader(file);
+  if (!header || header["type"] !== "session" || typeof header["id"] !== "string") return null;
+  return {
+    sessionId: header["id"],
+    cwd: typeof header["cwd"] === "string" ? header["cwd"] : "",
+    title: readTitle(file) ?? undefined,
+    updatedAt: new Date(mtimeMs).toISOString(),
+    file,
+    mtimeMs,
+  };
+}
+
+/** First line of the file, parsed (bounded read). */
+function readHeader(file: string): Record<string, unknown> | null {
+  const line = readFirstLine(file);
+  if (!line) return null;
+  try {
+    return JSON.parse(line) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function readFirstLine(file: string): string | null {
+  let fd: number;
+  try {
+    fd = openSync(file, "r");
+  } catch {
+    return null;
+  }
+  try {
+    const buffer = Buffer.alloc(HEADER_READ_BYTES);
+    const bytes = readSync(fd, buffer, 0, buffer.length, null);
+    const text = buffer.subarray(0, bytes).toString("utf8");
+    const nl = text.indexOf("\n");
+    return (nl >= 0 ? text.slice(0, nl) : text).replace(/\r$/, "");
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * The latest `session_info` entry name, scanning the file tail backwards.
+ * Titles are appended by /name; a title older than the tail window is
+ * dropped rather than read the whole file per row.
+ */
+function readTitle(file: string): string | null {
+  let size: number;
+  try {
+    size = statSync(file).size;
+  } catch {
+    return null;
+  }
+  const start = Math.max(0, size - TITLE_TAIL_BYTES);
+  let fd: number;
+  try {
+    fd = openSync(file, "r");
+  } catch {
+    return null;
+  }
+  try {
+    const length = size - start;
+    const buffer = Buffer.alloc(length);
+    readSync(fd, buffer, 0, length, start);
+    const lines = buffer.toString("utf8").split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i]!.trim();
+      if (!line.includes('"session_info"')) continue;
+      try {
+        const entry = JSON.parse(line) as { type?: string; name?: unknown };
+        if (entry.type === "session_info" && typeof entry.name === "string") return entry.name;
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function expandTilde(value: string, env: NodeJS.ProcessEnv): string {
+  if (value === "~") return env["HOME"] ?? value;
+  if (value.startsWith("~/")) {
+    return path.join(env["HOME"] ?? "", value.slice(2));
+  }
+  return value;
+}
+
+/** The `sessionDir` setting of one settings.json, when it names one. */
+function settingsSessionDir(file: string): string | undefined {
+  try {
+    if (!existsSync(file)) return undefined;
+    const settings = JSON.parse(readTextFile(file)) as { sessionDir?: unknown };
+    return typeof settings["sessionDir"] === "string" && settings["sessionDir"]
+      ? settings["sessionDir"]
+      : undefined;
+  } catch {
+    return undefined; // an unreadable settings file names nothing
+  }
+}
+
+/** Small settings.json read for the `sessionDir` setting. */
+function readTextFile(file: string): string {
+  const fd = openSync(file, "r");
+  try {
+    const size = statSync(file).size;
+    const buffer = Buffer.alloc(size);
+    let offset = 0;
+    while (offset < size) {
+      const bytes = readSync(fd, buffer, offset, size - offset, offset);
+      if (bytes === 0) break;
+      offset += bytes;
+    }
+    return buffer.subarray(0, offset).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}

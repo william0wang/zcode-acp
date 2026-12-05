@@ -580,19 +580,21 @@ started.
 
 ### Read endpoints
 
-| Endpoint                     | Purpose                                                                  |
-| ---------------------------- | ------------------------------------------------------------------------ |
-| `GET /settings/all`          | One-shot snapshot of every section (first screen)                        |
-| `GET /settings/models`       | Selectable models, unioned across `config.json` + `provider_config.json` |
-| `GET /settings/skills`       | Discovered skills with their enabled state                               |
-| `GET /settings/mcp`          | Configured MCP servers (user config + enabled plugins)                   |
-| `GET /settings/hooks`        | The full hooks tree, 7 event names                                       |
-| `GET /settings/agents`       | Subagents with enabled state and model override                          |
-| `GET /settings/usage?range=` | `7d` \| `30d` \| `all` per-model token usage                             |
-| `GET /settings/quota`        | Same payload as `/api/quota` (account-level, hub only)                   |
-| `GET /settings/reset-cards`  | Coding-plan reset card status (`?providerId=` required)                  |
-| `GET /settings/backups`      | Config backups available for restore                                     |
-| `GET /settings/app-update`   | ZCode desktop app version check (`?channel=stable\|preview`)             |
+| Endpoint                        | Purpose                                                                          |
+| ------------------------------- | -------------------------------------------------------------------------------- |
+| `GET /settings/all`             | One-shot snapshot of every section (first screen)                                |
+| `GET /settings/models`          | Selectable models, unioned across `config.json` + `provider_config.json`         |
+| `GET /settings/skills`          | Discovered skills with their enabled state                                       |
+| `GET /settings/mcp`             | Configured MCP servers (user config + enabled plugins)                           |
+| `GET /settings/hooks`           | The full hooks tree, 7 event names                                               |
+| `GET /settings/agents`          | Subagents with enabled state and model override                                  |
+| `GET /settings/usage?range=`    | `7d` \| `30d` \| `all` per-model token usage                                     |
+| `GET /settings/quota`           | Same payload as `/api/quota` (account-level, hub only)                           |
+| `GET /settings/reset-cards`     | Coding-plan reset card status (`?providerId=` required)                          |
+| `GET /settings/backups`         | Config backups available for restore                                             |
+| `GET /settings/app-update`      | ZCode desktop app version check (`?channel=stable\|preview`)                     |
+| `GET /settings/backends`        | The engine catalog, each engine with its probe verdict — see [Engines](#engines) |
+| `GET /settings/backends/custom` | The custom engines as the config file holds them — see [Engines](#engines)       |
 
 `/settings/all` degrades per section: a failure to read the local config files
 is a whole-request `500` (the environment is broken), while `usage` and
@@ -604,28 +606,31 @@ a `providerId` and a network read, so fetch them from
 
 ### Write endpoints
 
-| Endpoint                                  | Effect          | Purpose                                                       |
-| ----------------------------------------- | --------------- | ------------------------------------------------------------- |
-| `PUT /settings/providers/{id}`            | `immediate`     | Enable/disable, rename, edit `baseUrl` / `apiType` / `apiKey` |
-| `POST /settings/models`                   | `immediate`     | Add a model to an existing provider                           |
-| `POST /settings/models/test`              | —               | `{providerId, modelId}` → one minimal probe request           |
-| `DELETE /settings/models/{pid}/{mid}`     | `immediate`     | Remove a model                                                |
-| `POST /settings/skills/enable`            | `immediate`     | `{path, enable}`                                              |
-| `DELETE /settings/skills/{path}`          | `immediate`     | Delete a skill directory                                      |
-| `POST /settings/skills/copy-to-user`      | `immediate`     | Copy a workspace skill to `~/.zcode/skills`                   |
-| `PUT /settings/mcp/{name}`                | `needs-restart` | Create or update an MCP server                                |
-| `DELETE /settings/mcp/{name}`             | `needs-restart` | Remove an MCP server                                          |
-| `POST /settings/mcp/enable`               | `needs-restart` | `{name, enable}`                                              |
-| `PUT /settings/hooks/{event}/{index}`     | `needs-restart` | Edit one existing hook entry                                  |
-| `POST /settings/hooks/enabled`            | `needs-restart` | `{enabled}` — the whole hooks tree                            |
-| `PUT /settings/agents/{id}`               | `needs-restart` | Create or update a subagent                                   |
-| `DELETE /settings/agents/{id}`            | `needs-restart` | Delete a subagent                                             |
-| `POST /settings/agents/{id}/enable`       | `needs-restart` | `{enable}`                                                    |
-| `POST /settings/reset-cards/use`          | —               | Consume a reset card (see below)                              |
-| `POST /settings/reset-cards/opportunity`  | —               | Request an opportunity (see below)                            |
-| `POST /settings/reset-cards/history-read` | —               | Mark the reset history read                                   |
-| `POST /settings/backups/restore`          | per file        | Restore a backup                                              |
-| `POST /settings/app-update/install`       | —               | Download and stage a new app build                            |
+| Endpoint                                  | Effect          | Purpose                                                                              |
+| ----------------------------------------- | --------------- | ------------------------------------------------------------------------------------ |
+| `PUT /settings/providers/{id}`            | `immediate`     | Enable/disable, rename, edit `baseUrl` / `apiType` / `apiKey`                        |
+| `POST /settings/models`                   | `immediate`     | Add a model to an existing provider                                                  |
+| `POST /settings/models/test`              | —               | `{providerId, modelId}` → one minimal probe request                                  |
+| `DELETE /settings/models/{pid}/{mid}`     | `immediate`     | Remove a model                                                                       |
+| `POST /settings/skills/enable`            | `immediate`     | `{path, enable}`                                                                     |
+| `DELETE /settings/skills/{path}`          | `immediate`     | Delete a skill directory                                                             |
+| `POST /settings/skills/copy-to-user`      | `immediate`     | Copy a workspace skill to `~/.zcode/skills`                                          |
+| `PUT /settings/mcp/{name}`                | `needs-restart` | Create or update an MCP server                                                       |
+| `DELETE /settings/mcp/{name}`             | `needs-restart` | Remove an MCP server                                                                 |
+| `POST /settings/mcp/enable`               | `needs-restart` | `{name, enable}`                                                                     |
+| `PUT /settings/hooks/{event}/{index}`     | `needs-restart` | Edit one existing hook entry                                                         |
+| `POST /settings/hooks/enabled`            | `needs-restart` | `{enabled}` — the whole hooks tree                                                   |
+| `PUT /settings/agents/{id}`               | `needs-restart` | Create or update a subagent                                                          |
+| `DELETE /settings/agents/{id}`            | `needs-restart` | Delete a subagent                                                                    |
+| `POST /settings/agents/{id}/enable`       | `needs-restart` | `{enable}`                                                                           |
+| `POST /settings/reset-cards/use`          | —               | Consume a reset card (see below)                                                     |
+| `POST /settings/reset-cards/opportunity`  | —               | Request an opportunity (see below)                                                   |
+| `POST /settings/reset-cards/history-read` | —               | Mark the reset history read                                                          |
+| `POST /settings/backups/restore`          | per file        | Restore a backup                                                                     |
+| `POST /settings/app-update/install`       | —               | Download and stage a new app build                                                   |
+| `POST /settings/backends/refresh`         | —               | Drop the cached probe verdicts and probe each engine again — see [Engines](#engines) |
+| `POST /settings/backends/custom`          | `immediate`     | Add a custom engine — `{id, label?, command, args?, env?}` — see [Engines](#engines) |
+| `DELETE /settings/backends/custom/{id}`   | `immediate`     | Remove a custom engine — see [Engines](#engines)                                     |
 
 Notes that clients must honor:
 
@@ -681,6 +686,70 @@ Notes that clients must honor:
   preserved, a backup is taken first, and a write that fails self-validation
   never lands. Concurrent writers are serialized by ZCode's own cross-process
   lock, so the last write wins and no change is silently dropped.
+
+### Engines
+
+A hub machine can serve more than the ZCode engine (0.104.0): the built-in
+`antigravity` (Google Antigravity over `agy acp`), the built-in `pi` (the pi
+coding agent, through the Engine Adapter bundled with this package), and any
+standard ACP v1 stdio agent registered as a `custom:<id>` engine.
+`GET /settings/backends` is the catalog — every engine the hub can route to,
+each with its probe verdict (`capabilities` abbreviated here):
+
+```json
+{
+  "ok": true,
+  "engines": [
+    {
+      "kind": "antigravity",
+      "label": "Antigravity",
+      "builtin": true,
+      "probe": { "status": "ready", "version": "1.5.21", "checkedAt": 1762300000000 },
+      "capabilities": { "protocolVersion": 1, "loadSession": true, "session": { "list": true } }
+    }
+  ],
+  "rejected": []
+}
+```
+
+- **The catalog is the list — a client carries no engine list of its own.**
+  Offer every engine whose `probe.status` is `ready` or `warning`, named by
+  its `label`. Which engines exist is the hub machine's configuration, and a
+  client that hard-codes the engines it knows turns each new engine into a
+  client release. An older hub answers `404`: read that as "the ZCode engine
+  only" and hide the engine UI.
+- `kind` names an engine on a routing request: `backendKind` on
+  `POST /api/instances` and on each row of `GET /api/instances` (absent on an
+  older hub — the ZCode engine), and `?backendKind=` on
+  `GET /api/projects/sessions`. Absent means `zcode`, which is what every
+  client written before engines existed asks for; a kind the catalog does not
+  hold is refused with `400`.
+- `probe.status`: `ready` — the agent answered a throwaway `initialize`;
+  `warning` — it asked for something the user must arrange first (a sign-in;
+  `message` says what); `error` — not installed or failed to start, with the
+  agent's own diagnostic in `message`. The first read starts each engine's
+  agent once, and the verdicts stand until `POST /settings/backends/refresh`.
+  The ZCode engine has no upstream agent and always reads `ready`.
+- `capabilities` is the upstream agent's own declaration, for its bridge to
+  translate — gate session actions on the bridge's `initialize` answer
+  instead. `rejected` lists the `backends.custom[]` entries the config loader
+  refused, each with its reason.
+- A custom engine is `{id, label?, command, args?, env?}`: `id` matches
+  `^[a-z0-9][a-z0-9_-]{0,31}$` and is neither built-in name, and `command` is
+  an executable handed straight to spawn — nothing in it is expanded. The
+  registry reads the config live, so a created engine is routable at once; a
+  duplicate id is refused, and deleting an unknown one answers `404`.
+- `pi` needs no registration, only the agent: its probe answers `error` with
+  an install hint when `pi` is not on `PATH`, and `warning` when it has no
+  model configured (sign in with `pi auth login` or set a provider API key).
+  The bridge signs in nowhere on the engine's behalf and reads no credential
+  of its own. What pi does not have is hidden by the Capability Contract:
+  no sandbox, subagents, background tasks or quota card, and no MCP server
+  added to or removed from a running session.
+- Every engine but the ZCode one is served by a relay bridge that speaks
+  both protocol faces: the face is fixed by the connection's `initialize`,
+  so the same conversation is reachable from a product client (V2) and from
+  an editor (V1).
 
 ### Restarting the backend
 

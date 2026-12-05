@@ -42,6 +42,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     case "fail":
       fail(msg.id, -32000, "auth required", { hint: "run the agent's login" });
       return;
+    case "bridge-env":
+      // The bridge's own variable names this agent can see.
+      reply(msg.id, Object.keys(process.env).filter((key) => key.startsWith("ZCODE_ACP_")).sort());
+      return;
     case "ask":
       out({ id: msg.params.id, method: "session/request_permission", params: { sessionId: "s1", toolCall: { title: "rm" } } });
       return;
@@ -72,6 +76,7 @@ function profile(command = process.execPath, args = ["-e", MOCK_AGENT]): EngineP
   return {
     kind: "custom:mock",
     label: "Mock",
+    shortName: "mock",
     builtin: false,
     spawn: { command, args, env: {} },
   };
@@ -342,8 +347,36 @@ describe("launchUpstream", () => {
     });
   });
 
+  it("strips the bridge's ZCODE_ACP_* plumbing out of the agent's env; the debug switch stays", async () => {
+    // A third-party agent runs its own tools under this env: a hub-incubated
+    // bridge's remote token must not be readable there.
+    const spawn = {
+      command: process.execPath,
+      args: ["-e", MOCK_AGENT],
+      env: { ZCODE_ACP_REMOTE_TOKEN: "hub-secret" },
+    };
+    const upstream = await launchUpstream(
+      { ...profile(), spawn },
+      {
+        env: { PATH: process.env.PATH, ZCODE_ACP_RELAY_HOSTED: "1", ZCODE_ACP_DEBUG: "1" },
+      },
+    );
+    closable.push(upstream);
+    await upstream.initialize(10_000);
+    expect(await upstream.call("bridge-env", {})).toEqual({
+      ok: true,
+      result: ["ZCODE_ACP_DEBUG"],
+    });
+  });
+
   it("refuses the zcode engine: it has no upstream agent to launch", async () => {
-    const zcode: EngineProfile = { kind: "zcode", label: "ZCode", builtin: true, spawn: null };
+    const zcode: EngineProfile = {
+      kind: "zcode",
+      label: "ZCode",
+      shortName: "zcode",
+      builtin: true,
+      spawn: null,
+    };
     await expect(launchUpstream(zcode, { env: {} })).rejects.toThrow(/has no upstream agent/);
   });
 });

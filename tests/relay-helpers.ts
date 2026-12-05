@@ -1,14 +1,14 @@
 /**
  * Test seam for the Relay Bridge (ADR-0040): a recording stand-in for an
- * engine's upstream ACP v1 agent, and a connection helper that drives the
- * relay's V2 face through the real SDK router.
+ * engine's upstream ACP v1 agent, and connection helpers that drive the
+ * relay's two faces through the real SDK router — one router per connection,
+ * exactly as `relayRouter` mounts them in production.
  */
 
-import { agentProtocolRouter } from "@agentclientprotocol/sdk/experimental/v2";
 import { expect, vi } from "vitest";
 
 import type { EngineProfile } from "../src/engines/registry.js";
-import { trackV2Connections } from "../src/remote/broadcast.js";
+import { relayRouter } from "../src/relay/run.js";
 import { AcpRelayServer } from "../src/relay/server.js";
 import type {
   UpstreamError,
@@ -21,6 +21,7 @@ import { duplex, TestClient, V2_INITIALIZE } from "./v2-helpers.js";
 export const PROFILE: EngineProfile = {
   kind: "antigravity",
   label: "Antigravity",
+  shortName: "agy",
   builtin: true,
   spawn: { command: "agy", args: ["acp"], env: {} },
 };
@@ -166,15 +167,16 @@ export async function startRelay(
   return { relay, upstream };
 }
 
+/** Open one connection on the relay's two-face router (no handshake). */
+function mount(relay: AcpRelayServer): TestClient {
+  const d = duplex();
+  relayRouter(relay).connect(d.agentSide as never);
+  return new TestClient(d.clientSide);
+}
+
 /** Open one V2 connection on the relay (no handshake). */
 export function open(relay: AcpRelayServer): TestClient {
-  const d = duplex();
-  const app = relay.buildApp();
-  trackV2Connections(app, relay.clients);
-  agentProtocolRouter()
-    .withV2(app)
-    .connect(d.agentSide as never);
-  return new TestClient(d.clientSide);
+  return mount(relay);
 }
 
 /** Open one V2 connection on the relay and run the handshake. */
@@ -183,6 +185,38 @@ export async function connect(relay: AcpRelayServer): Promise<TestClient> {
   const response = await client.request("initialize", V2_INITIALIZE);
   expect(response.error).toBeUndefined();
   return client;
+}
+
+/** What an ACP v1 editor sends as its handshake. */
+export const V1_INITIALIZE = {
+  protocolVersion: 1,
+  clientCapabilities: { fs: {}, terminal: false },
+  clientInfo: { name: "test-editor", version: "0.0.0" },
+};
+
+/** Open one V1 connection on the relay and run the handshake. */
+export async function connectV1(
+  relay: AcpRelayServer,
+  initialize: Record<string, unknown> = V1_INITIALIZE,
+): Promise<TestClient> {
+  const client = open(relay);
+  const response = await client.request("initialize", initialize);
+  expect(response.error).toBeUndefined();
+  expect(response.result).toMatchObject({ protocolVersion: 1 });
+  return client;
+}
+
+/** Create a session over the V1 face; the upstream names it `name`. */
+export async function newSessionV1(
+  client: TestClient,
+  upstream: FakeUpstream,
+  name: string,
+): Promise<string> {
+  answer(upstream, "session/new", { sessionId: name, configOptions: [] });
+  const response = await client.request("session/new", { cwd: WORKSPACE, mcpServers: [] });
+  expect(response.error).toBeUndefined();
+  expect(response.result).toMatchObject({ sessionId: name });
+  return name;
 }
 
 /** Create a session and return its id (the upstream names it `name`). */

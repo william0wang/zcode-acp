@@ -28,9 +28,19 @@ describe("relayProfileFor", () => {
     expect(relayProfileFor("antigravity")).toEqual({
       kind: "antigravity",
       label: "Antigravity",
+      shortName: "agy",
       builtin: true,
       spawn: { command: "agy", args: ["acp"], env: {} },
     });
+  });
+
+  it("resolves the built-in pi engine to the Engine Adapter under this interpreter", () => {
+    vi.stubEnv("XDG_CONFIG_HOME", scratch);
+    const pi = relayProfileFor("pi");
+    expect(pi).toMatchObject({ kind: "pi", label: "Pi", shortName: "pi", builtin: true });
+    expect(pi.spawn?.command).toBe(process.execPath);
+    expect(pi.spawn?.args).toHaveLength(1);
+    expect(pi.spawn?.args[0]).toMatch(/engines[/\\]pi[/\\]adapter-main\.js$/);
   });
 
   it("resolves a custom engine from the live config", () => {
@@ -53,7 +63,7 @@ describe("relayProfileFor", () => {
     vi.stubEnv("XDG_CONFIG_HOME", scratch);
     // A bare id is not a custom kind; a rejected config entry never registered.
     expect(() => relayProfileFor("claude")).toThrow(
-      /unknown backend "claude" — known: zcode, antigravity/,
+      /unknown backend "claude" — known: zcode, antigravity, pi/,
     );
     expect(() => relayProfileFor("custom:claude")).toThrow(/unknown backend "custom:claude"/);
   });

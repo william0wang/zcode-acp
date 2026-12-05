@@ -162,6 +162,32 @@ src/
 │                         40014/42001 one-retry), push.ts = pushIfOffline
 │                         dispatch (fires only at clients.size === 0) and the
 │                         §6 interaction-hold predicate
+├── engines/              The engine registry and what every engine shares (ADR-0040)
+│   ├── registry.ts        EngineProfile + loadEngineRegistry: zcode, antigravity, pi, custom:<id>;
+│   │                      `shortName` = the engine's `/engine:<name>` command
+│   ├── capabilities.ts    Capability Contract: what an upstream's `initialize` declares (the relay's single gate)
+│   ├── custom-config.ts   `backends.custom` read-modify-write under the config lock
+│   ├── probe.ts           One throwaway `initialize` per engine: ready / warning (-32000) / error
+│   ├── agents-command.ts  `zcode-acp agents`: engine table + paste-ready editor entries (never writes editor config)
+│   └── pi/                The pi Engine Adapter (ADR-0042): ACP v1 over stdio ↔ pi's JSONL RPC
+│       ├── adapter-main.ts  Entry the registry launches (process.execPath + this file)
+│       ├── agent.ts        ACP surface: one ACP session = one pi child, prompt queue, permission asks
+│       ├── turn.ts         pi events → ACP updates; a turn ends only at `agent_settled`
+│       ├── sessions.ts     pi's session files (its RPC has no list/delete), findExecutable
+│       ├── options.ts      model / thinking-level selects, the command list
+│       ├── rpc.ts          PiRpcProcess: strict-LF framing on bytes, request ids, orderly close
+│       └── bridge-extension.ts  Loaded into every pi child: MCP servers from ZCODE_ACP_PI_MCPS, tool gate
+├── relay/                The Relay Bridge (ADR-0040): every non-ZCode engine behind both faces
+│   ├── server.ts          AcpRelayServer: upstream link, Bridge Queue, state synthesis, the V1 + V2 apps
+│   ├── run.ts             `zcode-acp serve|server --backend <kind>`; relayRouter; the hosted idle exit
+│   ├── queue.ts           Bridge Queue: one upstream prompt at a time; each job settles a V1 answer
+│   ├── upstream.ts        AcpUpstream over JsonRpcChild — NOT the SDK's validating V1 client
+│   ├── state.ts           `state_update` synthesis for V2 clients
+│   ├── transcript.ts      Bounded transcript cache exportTranscript reads (Session Handoff)
+│   ├── interactions.ts    Upstream asks (permission, elicitation): first answer wins, resend on attach
+│   ├── engine-router.ts   Universal Entry (ADR-0041): `/engine:<short>`, frame routing to hosted relays
+│   ├── hosted-relay.ts    A relay child process of the Universal Entry and its handshake
+│   └── engine-aliases.ts  Durable outer id → (engine, upstream id) store + composite ids
 ├── cli.ts                Unified CLI entry (`zcode-acp`): subcommand dispatch
 │                         (bare invocation → Martty TUI) (ADR-0007, ADR-0020)
 ├── tui.ts                Martty launcher: spawn `martty --agent node
@@ -1949,6 +1975,210 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   `docs/RELEASING.md`; routine flow (gh write prefix, post-merge order) +
   setup + troubleshooting: `.zcode/docs/releasing-runbook.md` (gitignored) —
   read it BEFORE releasing.
+- **A Relay Bridge serves BOTH faces; its V1 face is a contract change on the
+  same relay (ADR-0040, 2026-12-05)**: `relayRouter` (src/relay/run.ts) hands
+  the connection to the SDK's protocol router exactly as the ZCode bridge
+  does — `protocolVersion >= 2` is the V2 app, anything else the V1 app
+  (`buildV1App`), both over ONE `AcpRelayServer` state. Invariants:
+  - **V1 `session/prompt` is answered at TURN END**, with the upstream's own
+    response and only after every update of the turn is on the wire
+    (`PromptJob.completion` → `flushSends`); V2 still answers at insertion.
+    Every exit of `runPrompt` must settle its job — a job never settled is a
+    V1 request that never answers — which is why `execute()` carries a
+    fallback outcome and `drop(pending)` settles cancelled ones.
+  - **Per-connection projection (`shapedFor`)**: V1 never receives
+    `state_update` or `replay_complete` (the SDK's V1 `SessionUpdate` union
+    has no such kinds), a native V2 `user_message` goes out as
+    `user_message_chunk`, and a `notice` reaches only a `session.notices`
+    advertiser — everyone else gets its text as an `agent_message_chunk`.
+    A replay goes to the requesting connection alone, and no
+    `replay_complete` is synthesized for V1.
+  - **Advertised capabilities are the upstream's declaration with every
+    relay-served key rewritten** to what its routes really do: a route is
+    registered exactly when it can be called, `session.close` always,
+    `authenticate` only when the upstream offers `authMethods`. `has()` in
+    engines/capabilities.ts (anything but undefined/null/false) gates the
+    route AND the advertisement — never split the two.
+  - **A hosted relay is not its own guest**: the connection whose
+    `clientInfo.name` is `HOST_CLIENT_NAME` (src/relay/hosted-relay.ts) does
+    not count in `hasGuestClients()`, and the relay exits by itself 10 min
+    after the last guest is gone and nothing runs (`watchHostedIdle`,
+    one-shot — a per-tick callback relaunched the exit on every tick).
+- **The Universal Entry's engine router wraps the stdio connection ALONE
+  (ADR-0041)**: `EngineRouter` (src/relay/engine-router.ts) sits between the
+  byte stream and the protocol router at the parsed-message level —
+  `engineRouter.wrap(acp.ndJsonStream(...))` in src/index.ts; the WS endpoint
+  is untouched, because product clients speak V2 and pick an engine when they
+  create a conversation. What bites whoever "simplifies" it:
+  - **The hosted child is the RELAY**, `zcode-acp server --backend <kind>`
+    through `runtimeSpawnParts(distCliEntry(), …)` (hosted-relay.ts) — never
+    the upstream agent directly, and never a plain `node cli.js` hop (that
+    re-execs to bun and leaves a Node parent per relay). Its env is
+    `hostedRelayEnv`: the host's per-role vars (`ZCODE_ACP_REMOTE_ORIGIN`,
+    `_REMOTE_PIN_CWD`, `ZCODE_ACP_RESUME_SESSION`, `_BOOT_CREATE_SESSION`,
+    `_SPAWN_NONCE`, `_TUI_CLI_PID`, `_TAB_TITLE`) are stripped or the child
+    acts as its host's twin; the handshake declares the EDITOR's own
+    `clientCapabilities`, so the relay asks the host for files, terminals and
+    notices as it would an editor.
+  - **A thread leaves ZCode only while KNOWN empty**: a `session/new` answer
+    proves it, so does a load that replayed no HISTORY_KINDS frame. Every
+    prompt ends it, and so does any conversation content an engine sends for
+    the thread (`noteHistory`) — a load's answer alone is not trusted.
+  - **ZCode's `available_commands_update` goes out BEFORE its `session/new`
+    answer**, when the thread is not yet known fresh: the injection cannot
+    ride that first frame, so `settleNew` re-pushes the list with the
+    `/engine:<short>` commands right after the answer (a microtask — the
+    response is already queued ahead on the single writer). Without the
+    re-push a brand-new thread shows no engine command at all.
+  - **`moving`**: from a `/engine:` command's arrival until its outcome, the
+    thread's other frames are routed afterwards (the `exclusive` chain). A
+    prompt typed while the relay starts (up to 90 s) would otherwise run on
+    ZCode and then be stranded behind a binding.
+  - **Ids**: `f-<ns>:<n>` a forwarded request, `relay-<ns>:<n>` one of the
+    relay's asks, `syn-<ns>:<n>` the router's own request to ZCode (its answer
+    is consumed in `fromEngine` and never shown). `$/cancel_request` is mapped
+    back for an ask id AND for the editor's own request on a bound thread
+    (`forwardedByEditorId`) — forwarded to ZCode instead, it reached nobody and
+    the engine's turn ran on; the relay treats that cancel as `session/cancel`
+    (`promptV1` reads the handler's `signal`). An ask entry survives the
+    cancel so a late answer still reaches the relay, and so does a `syn-`
+    entry after its timeout, as a tombstone: ZCode's late answer is swallowed
+    there instead of reaching the editor under an id it never sent.
+  - **Frames of a relay reach the editor only for a thread bound in THIS
+    process** (`outerBoundTo`): a relay registers with the hub and may carry
+    other clients' threads, and an answer or cancel from here would win the
+    relay's first-answer race.
+  - **`bind()`** parks what the relay sends for the new session before the
+    binding exists (`cradle`) and replays it after — that is the engine's
+    command list — then calls the ZCode engine's close path
+    (`retireOnEngine` → `zcodeBridgeTarget(server).closeSession(sid, {force:
+true})`). That path answers `unknown` for an untouched lazy placeholder,
+    and that is correct: nothing was resident and nothing is advertised — and
+    the placeholder STAYS, because it is what `/engine:zcode` resumes (on a
+    later process too, through the durable lazy-alias record); dropping it
+    would break the switch back instead of cleaning anything up.
+  - **A reopened thread carries its MCP servers again** (`mcpsOf`): the
+    thread's last-declared list (`threadInfo`, from its `session/new` or a
+    later load/resume) rides every `reopen`, because a resume REPLACES the
+    engine's list with whatever the request carries — pi registers servers
+    only at spawn, so `mcpServers: []` there silently took the thread's tools
+    away after the hosted relay's 10-minute idle exit. A failed ZCode
+    `session/list` is passed through as the error alone: rows merge into a
+    list, never into a refusal.
+  - **A thread that never ran a prompt is CREATED again when the engine cannot
+    reopen it** (`reopen` → `recreate`): pi writes no session file before a
+    session's first message, so after the hosted relay's idle exit its engine
+    knows an empty thread's id no more (the resume answers "unknown session"),
+    and refusing the thread for good would kill a conversation that has
+    nothing in it to lose. The alias record carries `started: true` from the
+    thread's first prompt (`markStarted`, durable like the binding — a later
+    process must know too): only a record without it may be re-created, under
+    a new engine id behind the editor's own. A thread with a history is
+    refused, never replaced.
+  - **`switchBack` asks ZCode FIRST** (a synthetic `session/resume`, whose
+    config and modes are pushed to the editor), then drops the alias and only
+    then closes the conversation on the relay — unbound BEFORE the close, so
+    what ZCode sends meanwhile is the thread's (a close waits on the
+    upstream). Reversed, a thread ZCode cannot reopen ends up on neither
+    engine. ZCode's frames for a still-bound thread are dropped, EXCEPT an
+    `available_commands_update`, which is kept in `zcodeCommands` and re-pushed
+    by the unbind: ZCode announces its list at 50/300/1000 ms (io.ts), and a
+    resume slower than all three would else leave the thread without ZCode's
+    commands on a process that never saw them. A composite id
+    (`e:<base64url(kind)>:<base64url(id)>`) never goes back — no ZCode thread
+    stands behind it.
+  - The list merge widens the FIRST page only (3 s budget per engine, a 10
+    min start cooldown a list respects and a command bypasses); a failed start
+    also takes that engine out of every fresh thread's menu. Commands are
+    offered on V1 non-martty connections only, and a typed command on martty
+    is answered AND settled with `$/zcode/turnState` + `_zcode/turnState`
+    `running:false` — without it martty stays in `RunState::Running`
+    (tests/engine-router.test.ts: a fake ZCode engine over `duplex()` and
+    fake relay processes through `spawnRelay`).
+- **The pi Engine Adapter is held to a stricter turn contract than pi itself
+  (ADR-0042; src/engines/pi/)**: one ACP session is ONE pi child
+  (`pi --mode rpc --no-themes -e <bridge-extension> [--session <file>]`) and
+  two children must never share a session file — two appenders corrupt the
+  branch, so `setupSession` closes a previous child registered under the same
+  id. **A turn ends only at `agent_settled`** (between `agent_end` and it pi
+  may auto-retry or compact-and-retry), exactly one pi `prompt` is in flight
+  per session through an adapter-side queue (never `steer` / `follow_up`), and
+  every notification is flushed down `emitChain` BEFORE the response resolves.
+  A failed run is a visible error notice plus a rejected prompt — never a clean
+  `end_turn`; credential-shaped errors answer `-32000`, which the engine probe
+  reads as `warning`. `PiRpcProcess` splits records on LF over BYTES (`Buffer`),
+  never through `readline` (it also splits on U+2028/U+2029, valid inside JSON
+  strings). Tool approval is the bundled extension's `tool_call` gate
+  (`bash` / `powershell` / `edit` / `write`; `ctx.ui.confirm` →
+  `extension_ui_request` → ACP `session/request_permission`), handled in the
+  SAME serialized chain as the events because `tool_execution_start` must
+  precede it for the tool name to resolve. What the pi 1.8.0 source (read, not
+  probed — `.zcode/scratch/pi-pkg-1.8.0/`) says that the adapter leans on:
+  - **The client's MCP servers must be known BEFORE the spawn** — pi has no
+    RPC to register one later, so they ride `ZCODE_ACP_PI_MCPS` and the
+    extension registers them. So the warm probe child (registered none) serves
+    a first `session/new` only when it declares NO server, and a held session
+    keeps whatever it was spawned with.
+  - **No `ZCODE_ACP_*` of the bridge reaches pi** (`withoutBridgePlumbing`,
+    utils.ts; the relay's `launchUpstream` applies the same strip for every
+    engine): a hub-incubated bridge's remote token would else sit in the env
+    of pi's `bash` and of every MCP server it spawns. `ZCODE_ACP_DEBUG` stays
+    (it only opens a log).
+  - **`session/cancel` ends the prompt `cancelled`, whatever pi reports for
+    the aborted work** (`/compact` included — pi fails that RPC with
+    "Compaction cancelled") and closes an open permission ask as a denial:
+    `askPermission` takes the session's abort signal with
+    `stopWaitingOnCancel`. Without it the ask sat on `eventChain` forever and
+    every later pi event queued behind it. A rejected prompt is one a client
+    may re-send; an unasked-for compaction must not run that way.
+  - **An extension command's `disposition: "handled"` describes the submitted
+    prompt only** (docs/rpc-commands.md): the handler may have started a run
+    (`ctx.sendUserMessage`) or still be waiting on a dialog. `settleHandled`
+    closes its prompt when pi is idle (`agent_start` counter, then
+    `get_state.isStreaming`), and an accept window that passes on an OPEN
+    dialog is waited out (`session.dialogs`), not failed.
+  - **Sign-in is `pi auth login` in a terminal and nothing else**:
+    `authenticate` answers the in-person error, `authMethods` is the same one
+    entry everywhere, and a pi with no model never answers the probe — it
+    prints its guidance to stderr and exits 1 (main.js). `withProbeChild`
+    reads that tail and maps it to the `-32000` verdict instead of a broken
+    install's `-32603`.
+  - **Session files follow pi 1.8.0 exactly** (sessions.ts): the default
+    root nests one `--<encoded cwd>--` directory per cwd, a CUSTOM session
+    dir (`PI_CODING_AGENT_SESSION_DIR`, or `sessionDir` in settings — a
+    project's `.pi/settings.json` ahead of the agent dir's, a relative path
+    from the working directory) is FLAT. `sessionLocations` lists a project's
+    dir together with the rung under it: pi reads project settings only for a
+    project it trusts, and the trust store is not guessed at. pi encodes its
+    own `process.cwd()` (symlinks followed), so `encodedCwdDir` resolves the
+    same way. Nothing is written before a session's first user/assistant
+    message (then the whole file at once, `wx`) — so an empty session is
+    invisible to `session/list` right after `session/new`, a load or resume
+    consults the LIVE child first (`heldSession`), and the adapter must never
+    create that file itself.
+  - **`session/load` replays the active branch of `get_entries`**
+    (`branchMessages`, to the requesting connection only): `get_messages` is
+    pi's working context, truncated at the last compaction. **`session/fork`
+    is pi's `clone`**: `fork` defaults to position "before" and needs a USER
+    entry, so it refused every finished conversation and dropped a pending
+    one. `set_thinking_level` is clamped by pi — the reported level is read
+    back (`refreshSelection`), never the one asked for.
+  - **The command list travels as `available_commands_update`, timed AFTER
+    the response** (50/300/1000 ms, `scheduleCommands`): pi sends no
+    commands-changed event on its RPC stream (1.8.0 docs), the list is read
+    once per session at `setupSession` (`get_commands`), and the relay
+    answers `session/new` with an EMPTY `availableCommands` of its own
+    (relay/server.ts) — a result field alone leaves every editor's and the
+    App's `/` menu empty. Every entry carries a string `description`: SDK
+    2.12.0's client SKIPS an entry that fails its schema (`vecSkipError`), so
+    a description-less pi command would silently vanish. Inline is wrong
+    twice: a client still adopting the session drops an early frame, and
+    inside a load's replay window the frame would be the replayer's alone.
+  - **Nothing here was verified against the real pi binary** — every test
+    runs the fake (`tests/fixtures/fake-pi/fake-pi.mjs`), which mirrors the
+    facts above on purpose (ONE `agent_settled` per run: a second one ended
+    the next prompt the moment it was registered); a live check is the first
+    step once pi is installed and a model is configured.
 
 ## Docs to read before sensitive changes
 

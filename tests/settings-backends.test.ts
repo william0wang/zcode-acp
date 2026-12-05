@@ -141,11 +141,19 @@ describe("GET /settings/backends", () => {
           probe: { status: "ready", checkedAt: 1, version: "9.9.9" },
           capabilities: null,
         },
+        {
+          kind: "pi",
+          label: "Pi",
+          builtin: true,
+          probe: { status: "ready", checkedAt: 1, version: "9.9.9" },
+          capabilities: null,
+        },
       ],
       rejected: [],
     });
     // A plain read takes the engines as they are: nothing is forced.
     expect(probe.mock.calls.map(([, options]) => options)).toEqual([
+      { force: false },
       { force: false },
       { force: false },
     ]);
@@ -169,6 +177,7 @@ describe("GET /settings/backends", () => {
     expect(engines.map((e) => [e.kind, e.label, e.builtin])).toEqual([
       ["zcode", "ZCode", true],
       ["antigravity", "Antigravity", true],
+      ["pi", "Pi", true],
       ["custom:claude", "Claude Code", false],
     ]);
     expect(json["rejected"]).toEqual([{ id: "Bad Id", reason: expect.any(String) }]);
@@ -184,7 +193,12 @@ describe("GET /settings/backends", () => {
     const byKind = Object.fromEntries(
       (json["engines"] as EngineProbe[]).map((e) => [e.kind, e.probe.status]),
     );
-    expect(byKind).toEqual({ zcode: "ready", antigravity: "error", "custom:claude": "warning" });
+    expect(byKind).toEqual({
+      zcode: "ready",
+      antigravity: "error",
+      pi: "ready",
+      "custom:claude": "warning",
+    });
   });
 });
 
@@ -193,8 +207,13 @@ describe("POST /settings/backends/refresh", () => {
     const { status, json } = await call("POST", "/settings/backends/refresh", {});
 
     expect(status).toBe(200);
-    expect((json["engines"] as EngineProbe[]).map((e) => e.kind)).toEqual(["zcode", "antigravity"]);
+    expect((json["engines"] as EngineProbe[]).map((e) => e.kind)).toEqual([
+      "zcode",
+      "antigravity",
+      "pi",
+    ]);
     expect(probe.mock.calls.map(([, options]) => options)).toEqual([
+      { force: true },
       { force: true },
       { force: true },
     ]);
@@ -244,6 +263,7 @@ describe("custom engines", () => {
     expect(loadEngineRegistry().get("custom:gemini")).toEqual({
       kind: "custom:gemini",
       label: "Gemini CLI",
+      shortName: "gemini",
       builtin: false,
       spawn: { command: "gemini", args: ["acp"], env: { GEMINI_API_KEY: "k" } },
     });
@@ -252,14 +272,14 @@ describe("custom engines", () => {
 
   it("defaults what the request leaves out: the id is the label, no args, no env", async () => {
     const { status, json } = await call("POST", "/settings/backends/custom", {
-      id: "pi",
-      command: "pi",
+      id: "codex",
+      command: "codex",
     });
 
     expect(status).toBe(200);
-    expect(json["custom"]).toEqual({ id: "pi", command: "pi", args: [] });
+    expect(json["custom"]).toEqual({ id: "codex", command: "codex", args: [] });
     expect(await readConfig()).toEqual({
-      backends: { custom: [{ id: "pi", command: "pi", args: [] }] },
+      backends: { custom: [{ id: "codex", command: "codex", args: [] }] },
     });
   });
 
@@ -268,6 +288,8 @@ describe("custom engines", () => {
       [{ id: "Bad Id", command: "x" }, "id must match"],
       [{ id: "zcode", command: "x" }, "reserved"],
       [{ id: "antigravity", command: "x" }, "reserved"],
+      [{ id: "pi", command: "x" }, "reserved"],
+      [{ id: "agy", command: "x" }, "reserved"], // a built-in's short name
       [{ command: "x" }, "id must match"],
       [{ id: "ok" }, "command"],
       [{ id: "ok", command: "   " }, "command"],
@@ -293,30 +315,30 @@ describe("custom engines", () => {
   });
 
   it("refuses a duplicate id — adding never replaces a launch line", async () => {
-    const first = await call("POST", "/settings/backends/custom", { id: "pi", command: "pi" });
+    const first = await call("POST", "/settings/backends/custom", { id: "codex", command: "x" });
     expect(first.status).toBe(200);
 
     const again = await call("POST", "/settings/backends/custom", {
-      id: "pi",
+      id: "codex",
       command: "other",
     });
 
     expect(again.status).toBe(400);
     expect(again.json["error"]).toContain("already exists");
     expect(await readConfig()).toEqual({
-      backends: { custom: [{ id: "pi", command: "pi", args: [] }] },
+      backends: { custom: [{ id: "codex", command: "x", args: [] }] },
     });
   });
 
   it("DELETE removes the engine; an unknown id is a 404 that touches nothing", async () => {
     await call("POST", "/settings/backends/custom", GEMINI);
-    await call("POST", "/settings/backends/custom", { id: "pi", command: "pi" });
+    await call("POST", "/settings/backends/custom", { id: "codex", command: "codex" });
 
     const removed = await call("DELETE", "/settings/backends/custom/gemini");
 
     expect(removed).toEqual({ status: 200, json: { ok: true, effect: "immediate" } });
     expect(await readConfig()).toEqual({
-      backends: { custom: [{ id: "pi", command: "pi", args: [] }] },
+      backends: { custom: [{ id: "codex", command: "codex", args: [] }] },
     });
     expect(isKnownEngineKind("custom:gemini")).toBe(false);
 
@@ -324,7 +346,7 @@ describe("custom engines", () => {
     expect(unknown.status).toBe(404);
     expect(unknown.json["error"]).toBe('unknown custom engine "gemini"');
     expect(await readConfig()).toEqual({
-      backends: { custom: [{ id: "pi", command: "pi", args: [] }] },
+      backends: { custom: [{ id: "codex", command: "codex", args: [] }] },
     });
   });
 
@@ -333,7 +355,10 @@ describe("custom engines", () => {
     vi.spyOn(process.stderr, "write").mockImplementation(() => true); // the reads warn
     await writeConfig(broken);
 
-    const create = await call("POST", "/settings/backends/custom", { id: "pi", command: "pi" });
+    const create = await call("POST", "/settings/backends/custom", {
+      id: "codex",
+      command: "codex",
+    });
     expect(create.status).toBe(500);
     expect(create.json["error"]).toContain("not valid JSON");
 
@@ -343,8 +368,9 @@ describe("custom engines", () => {
     expect((list.json["engines"] as EngineProbe[]).map((e) => e.kind)).toEqual([
       "zcode",
       "antigravity",
+      "pi",
     ]);
-    expect((await call("DELETE", "/settings/backends/custom/pi")).status).toBe(404);
+    expect((await call("DELETE", "/settings/backends/custom/codex")).status).toBe(404);
 
     expect(await readFile(configFile, "utf8")).toBe(broken);
   });
@@ -366,14 +392,14 @@ describe("the hub's machine-level mount", () => {
 
     const listed = await fetch(root, { headers: { Authorization: `Bearer ${TOKEN}` } });
     expect(await listed.json()).toMatchObject({ ok: true, rejected: [] });
-    expect(probe).toHaveBeenCalledTimes(2);
+    expect(probe).toHaveBeenCalledTimes(3);
 
     const created = await fetch(`${root}/custom`, {
       method: "POST",
       headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ id: "pi", command: "pi" }),
+      body: JSON.stringify({ id: "codex", command: "codex" }),
     });
     expect(await created.json()).toMatchObject({ ok: true, effect: "immediate" });
-    expect(isKnownEngineKind("custom:pi")).toBe(true);
+    expect(isKnownEngineKind("custom:codex")).toBe(true);
   });
 });

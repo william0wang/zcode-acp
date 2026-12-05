@@ -17,7 +17,7 @@ import {
   type CustomBackendUserConfig,
 } from "../config/user-config.js";
 import { writeJsonAtomic } from "../settings/atomic-write.js";
-import { ANTIGRAVITY_KIND, CUSTOM_ID_RE, ZCODE_KIND } from "./registry.js";
+import { CUSTOM_ID_RE, isReservedCustomId } from "./registry.js";
 
 /**
  * Syntax only a shell would make sense of. The command is an executable
@@ -58,7 +58,7 @@ export function parseCustomEngine(body: Record<string, unknown>): CustomBackendU
   if (typeof id !== "string" || !CUSTOM_ID_RE.test(id)) {
     throw new Error(`id must match ${CUSTOM_ID_RE.source}`);
   }
-  if (id === ZCODE_KIND || id === ANTIGRAVITY_KIND) {
+  if (isReservedCustomId(id)) {
     throw new Error(`id "${id}" is reserved for a built-in engine`);
   }
   const rawCommand = body["command"];
