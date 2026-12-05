@@ -1540,8 +1540,14 @@ describe("the hosted relay's launch", () => {
     vi.stubEnv("ZCODE_ACP_RUNTIME", "node");
     const launch = hostedRelayLaunch("pi", WORKSPACE, { HOME: "/home/me" });
     expect(launch.command).toBe(process.execPath);
-    expect(launch.args[0]).toMatch(/\/cli\.js$/);
-    expect(launch.args.slice(1)).toEqual(["server", "--backend", "pi"]);
+    // A Bun host runs the entry as `bun --smol <entry>`; Node runs it itself.
+    expect(launch.args).toEqual([
+      ...(process.versions.bun ? ["--smol"] : []),
+      expect.stringMatching(/\/cli\.js$/),
+      "server",
+      "--backend",
+      "pi",
+    ]);
     expect(launch.cwd).toBe(WORKSPACE);
     vi.unstubAllEnvs();
   });
