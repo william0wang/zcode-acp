@@ -6,7 +6,9 @@
  * the shell as synced — same message count — so the reply stays invisible
  * until the next prompt. waitForBackgroundTurnIdle gates every history read
  * on loadSession / resumeSession / resumeIntoSession behind the turn's
- * terminal event.
+ * terminal event — as a short bounded guard, never a lock on the attach
+ * (2026-12-05): the cap sits well inside the mobile attach budget, it is
+ * paid once per notification turn, and an unanswered ask skips it.
  *
  * Mock layout mirrors tests/load-tail.test.ts (tasks-index and the durable
  * alias store are mocked away; the fake backend serves session/messages and
@@ -93,6 +95,13 @@ function collectCx(): acp.AgentContext {
   } as unknown as acp.AgentContext;
 }
 
+/** An unanswered permission ask on the session, as requestWithTimeout registers it. */
+function openAsk(server: ZcodeAcpServer, sessionId: string): void {
+  (server as unknown as { _activeInteractions: Set<unknown> })._activeInteractions = new Set([
+    { settled: false, params: { sessionId } },
+  ]);
+}
+
 function loadParams(extra: Record<string, unknown> = {}): acp.LoadSessionRequest {
   return {
     sessionId: SID,
@@ -137,18 +146,93 @@ describe("waitForBackgroundTurnIdle", () => {
     expect(Date.now() - t0).toBeGreaterThanOrEqual(300);
   });
 
-  it("gives up after the settle cap when the turn never ends", async () => {
+  it("gives up after the 8s cap when the turn never ends", async () => {
     vi.useFakeTimers();
     const server = new ZcodeAcpServer();
     server.notifyTurnActiveSince.set("zs_stuck", Date.now());
-    const pending = waitForBackgroundTurnIdle(server, "zs_stuck");
-    // Drive the 250ms poll loop past the 45s cap.
     let settled: boolean | undefined;
-    void pending.then((v) => {
+    void waitForBackgroundTurnIdle(server, "zs_stuck").then((v) => {
       settled = v;
     });
-    await vi.advanceTimersByTimeAsync(46_000);
+    // Still waiting just inside the cap — which must clear a client's ~46s
+    // attach budget — and false once the cap is past.
+    await vi.advanceTimersByTimeAsync(7_900);
+    expect(settled).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(400);
     expect(settled).toBe(false);
+  });
+
+  it("waits once per notification turn: a later attach during the same turn reads at once", async () => {
+    vi.useFakeTimers();
+    const server = new ZcodeAcpServer();
+    server.notifyTurnActiveSince.set("zs_long", Date.now());
+    let first: boolean | undefined;
+    void waitForBackgroundTurnIdle(server, "zs_long").then((v) => {
+      first = v;
+    });
+    await vi.advanceTimersByTimeAsync(8_500);
+    expect(first).toBe(false);
+
+    // The turn outlived the cap: the attach ladder's next rung, and every
+    // later reconnect, must not pay it again.
+    let second: boolean | undefined;
+    void waitForBackgroundTurnIdle(server, "zs_long").then((v) => {
+      second = v;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(second).toBe(false);
+
+    // A NEW notification turn gets its own wait.
+    server.notifyTurnActiveSince.set("zs_long", Date.now());
+    let third: boolean | undefined;
+    void waitForBackgroundTurnIdle(server, "zs_long").then((v) => {
+      third = v;
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(third).toBeUndefined();
+  });
+
+  it("does not wait while the turn sits on an unanswered request", async () => {
+    const server = new ZcodeAcpServer();
+    server.registerSession("acp_ask", "zs_ask");
+    server.notifyTurnActiveSince.set("zs_ask", Date.now());
+    // The ask is addressed by the ACP alias, not by the backend id.
+    openAsk(server, "acp_ask");
+
+    const t0 = Date.now();
+    await expect(waitForBackgroundTurnIdle(server, "zs_ask")).resolves.toBe(false);
+    expect(Date.now() - t0).toBeLessThan(100);
+    // Only the wait ended; the turn is still running.
+    expect(server.notifyTurnActiveSince.has("zs_ask")).toBe(true);
+  });
+
+  it("ends the wait when a request opens mid-wait", async () => {
+    const server = new ZcodeAcpServer();
+    server.notifyTurnActiveSince.set("zs_mid", Date.now());
+    setTimeout(() => openAsk(server, "zs_mid"), 300);
+
+    const t0 = Date.now();
+    await expect(waitForBackgroundTurnIdle(server, "zs_mid")).resolves.toBe(false);
+    const waited = Date.now() - t0;
+    expect(waited).toBeGreaterThanOrEqual(300);
+    expect(waited).toBeLessThan(2_000);
+  });
+
+  it("an ask that ends the wait is no waited-out turn: answered, the tail guard runs again", async () => {
+    vi.useFakeTimers();
+    const server = new ZcodeAcpServer();
+    server.notifyTurnActiveSince.set("zs_mid", Date.now());
+    openAsk(server, "zs_mid");
+    await expect(waitForBackgroundTurnIdle(server, "zs_mid")).resolves.toBe(false);
+    // requestWithTimeout unregisters the entry once the ask is answered.
+    (server as unknown as { _activeInteractions: Set<unknown> })._activeInteractions = new Set();
+
+    let settled: boolean | undefined;
+    void waitForBackgroundTurnIdle(server, "zs_mid").then((v) => {
+      settled = v;
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).toBeUndefined();
   });
 });
 
@@ -184,6 +268,43 @@ describe("session/load waits out an active notification turn", () => {
     await loadSession(server, loadParams({ _meta: { zcode: { limit: 0 } } }), collectCx());
 
     expect(fb.fetchesWithMarkerSet).toBe(0);
+  });
+
+  it("an unanswered request lets the load through mid-turn", async () => {
+    const server = new ZcodeAcpServer();
+    const fb = fakeBackend(server, () => hist());
+    server.backend = fb.backend;
+    server.notifyTurnActiveSince.set(SID, Date.now());
+    openAsk(server, SID);
+
+    const t0 = Date.now();
+    await loadSession(server, loadParams(), collectCx());
+
+    // Read while the marker was still up — at once, not after the cap.
+    expect(fb.fetchesWithMarkerSet).toBeGreaterThan(0);
+    expect(Date.now() - t0).toBeLessThan(2_000);
+  });
+
+  it("a turn that outlasted the cap no longer holds the load", async () => {
+    const server = new ZcodeAcpServer();
+    const fb = fakeBackend(server, () => hist());
+    server.backend = fb.backend;
+    vi.useFakeTimers();
+    server.notifyTurnActiveSince.set(SID, Date.now());
+    let gaveUp: boolean | undefined;
+    void waitForBackgroundTurnIdle(server, SID).then((v) => {
+      gaveUp = v;
+    });
+    await vi.advanceTimersByTimeAsync(8_500);
+    expect(gaveUp).toBe(false);
+    vi.useRealTimers();
+
+    const t0 = Date.now();
+    await loadSession(server, loadParams(), collectCx());
+
+    // The same turn, still running: this attach reads at once.
+    expect(fb.fetchesWithMarkerSet).toBeGreaterThan(0);
+    expect(Date.now() - t0).toBeLessThan(2_000);
   });
 
   it("no marker → load proceeds with no settle delay", async () => {

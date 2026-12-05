@@ -2199,9 +2199,40 @@ export async function resumeIntoSession(
 
 /** Poll cadence / cap for waitForBackgroundTurnIdle (see below). */
 const BG_TURN_SETTLE_POLL_MS = 250;
-const BG_TURN_SETTLE_TIMEOUT_MS = 45_000;
+/**
+ * The wait has to clear a remote client's attach budget with room to spare:
+ * the mobile app drops a session load after ~46s and reconnects. At the
+ * former 45s cap every attach of a long notification turn spent its whole
+ * budget on the first request and the reconnect's attach did the same, so
+ * the session stayed unloadable until the turn ended (2026-12-05, a
+ * seven-minute background-task turn, seven reconnects). Notification turns
+ * are full working turns now (a finished background task re-invokes the
+ * agent), so most of them outlive any cap: the wait is a guard for a turn
+ * about to end, not a lock on the attach.
+ */
+const BG_TURN_SETTLE_TIMEOUT_MS = 8_000;
 /** Freshness bound for notifyTurnActiveSince, shared with the prompt path. */
 const BG_TURN_STALE_MS = 600_000;
+
+/**
+ * Per server: backend session → the turn marker a wait already gave up on.
+ * One wait per notification turn — the mobile attach is a ladder (metadata
+ * reconcile, then maybe the full replay), and every rung plus each later
+ * reconnect would otherwise pay the cap again.
+ */
+const waitedOutTurns = new WeakMap<ZcodeAcpServer, Map<string, number>>();
+
+/**
+ * True while a permission ask or form of the session awaits an answer. Asks
+ * are addressed by ACP alias, so both spellings of the session are checked.
+ */
+function hasOpenAsk(server: ZcodeAcpServer, zcodeSid: string): boolean {
+  const acpSid = server.resolveAcpSid?.(zcodeSid);
+  return (
+    server.hasOpenAsk?.(zcodeSid) === true ||
+    (acpSid !== undefined && acpSid !== zcodeSid && server.hasOpenAsk?.(acpSid) === true)
+  );
+}
 
 /**
  * Wait out an ACTIVE background notification turn (the model turn the backend
@@ -2221,7 +2252,16 @@ const BG_TURN_STALE_MS = 600_000;
  * new question to see the result). Waiting for the turn's terminal event
  * makes the subsequent read complete, and the wait runs BEFORE the client
  * attach takes effect (registerSession), so no live text-delta forwarding
- * interleaves with the replayed history either.
+ * interleaves with the replayed history.
+ *
+ * The wait is bounded well inside a client's attach budget, paid once per
+ * notification turn, and skipped while the session has an unanswered ask:
+ * only a client that LOADED the session can answer it, so a load waiting on
+ * an open ask never settles — the turn sat on the approval for as long as
+ * the cap allowed and the session stayed unloadable (2026-12-05). The attach
+ * re-sends the pending ask once the client is on (resendPendingInteractions).
+ * A load that did not wait attaches mid-turn, like any attach to an ordinary
+ * running turn: the replay goes out first, the live deltas follow.
  *
  * Best-effort and bounded: on timeout the read proceeds as before
  * (incomplete tail) instead of blocking the attach forever, and a marker
@@ -2236,7 +2276,17 @@ export async function waitForBackgroundTurnIdle(
   zcodeSid: string,
 ): Promise<boolean> {
   const activeAt = server.notifyTurnActiveSince.get(zcodeSid);
-  if (activeAt === undefined || Date.now() - activeAt >= BG_TURN_STALE_MS) return true;
+  if (activeAt === undefined || Date.now() - activeAt >= BG_TURN_STALE_MS) {
+    waitedOutTurns.get(server)?.delete(zcodeSid);
+    return true;
+  }
+  // The turn sits on a client answer no wait can deliver — let the client in.
+  if (hasOpenAsk(server, zcodeSid)) {
+    log(`  [bg-settle] notification turn waits on an unanswered request; reading history now`);
+    return false;
+  }
+  let waitedOut = waitedOutTurns.get(server);
+  if (waitedOut?.get(zcodeSid) === activeAt) return false;
   const startedAt = Date.now();
   log(
     `  [bg-settle] background notification turn active; waiting up to ` +
@@ -2253,6 +2303,17 @@ export async function waitForBackgroundTurnIdle(
     // FRESH replacement marker (a second notification turn started) keeps
     // the wait alive under the same overall cap.
     if (Date.now() - since >= BG_TURN_STALE_MS) break;
+    // An ask that opened during the wait ends it for the same reason as above.
+    if (hasOpenAsk(server, zcodeSid)) {
+      log(`  [bg-settle] notification turn now waits on an unanswered request; reading history`);
+      return false;
+    }
+  }
+  const current = server.notifyTurnActiveSince.get(zcodeSid);
+  if (current !== undefined) {
+    waitedOut ??= new Map();
+    waitedOut.set(zcodeSid, current);
+    waitedOutTurns.set(server, waitedOut);
   }
   warn(
     `  [bg-settle] notification turn still active after ` +
