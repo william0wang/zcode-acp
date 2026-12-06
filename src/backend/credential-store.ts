@@ -25,6 +25,7 @@ import { log, zcodeCredentialsPath } from "../utils.js";
 
 const ENCRYPTED_PREFIX = "enc:v1:";
 const V2_OS_PREFIX = "enc:v2:os:";
+const V2_ENV_PREFIX = "enc:v2:env:";
 const CIPHER_ALGORITHM = "aes-256-gcm";
 /** The desktop/CLI store the OS-keyring key under this service (bundle-verified 2026-11-11). */
 const KEYRING_SERVICE = "ZCode Credential Encryption";
@@ -112,19 +113,62 @@ function v2OsKeyForCredentialsFile(file: string): Buffer | null {
 }
 
 /**
- * Decrypt one `enc:v2:os:` value.
- *
- * Wire format (from the CLI's own encrypt, source-verified in the open-source
- * tree, systemCredentialCipher.ts): the full form is
- * `enc:v2:<source>:<fp24>:<ivB64url>.<tagB64url>.<dataB64url>` where source ∈
- * {os, env} and `<fp24>` = hex(sha256(key)).slice(0, 24) — a checksum of the
- * keyring key that lets us pick/verify the right key. V2_OS_PREFIX already
- * carries the `os` source, so the remainder is `<fp24>:<iv>.<tag>.<data>`.
- * The payload segments use the same GCM layout as v1 (iv 12B, tag 16B,
- * AES-256-GCM).
+ * Resolve the key for `enc:v2:env:` entries, mirroring upstream
+ * `resolveManagedCredentialSecret` (ZCode 4.x `systemCredentialCipher.ts`):
+ *   1. Reject if both `ZCODE_CREDENTIAL_SECRET` and `ZCODE_CREDENTIAL_SECRET_FILE` are set.
+ *   2. `ZCODE_CREDENTIAL_SECRET` (hashed with SHA-256).
+ *   3. `ZCODE_CREDENTIAL_SECRET_FILE` or the managed sibling `credential-secret`
+ *      next to `credentials.json` (regular file, 32–4096 UTF-8 bytes; managed
+ *      sibling additionally requires owner-only mode `0600` on POSIX).
  */
-export function decryptV2Os(value: string, key: Buffer): string {
-  const rest = value.slice(V2_OS_PREFIX.length);
+function v2EnvKeyForCredentialsFile(
+  file: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Buffer | null {
+  if (env.ZCODE_CREDENTIAL_SECRET && env.ZCODE_CREDENTIAL_SECRET_FILE) {
+    return null;
+  }
+  if (env.ZCODE_CREDENTIAL_SECRET) {
+    return createHash("sha256").update(env.ZCODE_CREDENTIAL_SECRET).digest();
+  }
+  const explicitFile = env.ZCODE_CREDENTIAL_SECRET_FILE;
+  const secretPath =
+    explicitFile || path.join(path.dirname(path.resolve(file)), "credential-secret");
+  try {
+    const st = statSync(secretPath);
+    if (!st.isFile()) return null;
+    if (!explicitFile && process.platform !== "win32" && (st.mode & 0o077) !== 0) {
+      return null;
+    }
+    const raw = readFileSync(secretPath, "utf8");
+    const len = Buffer.byteLength(raw, "utf8");
+    if (len < 32 || len > 4096) return null;
+    return createHash("sha256").update(raw).digest();
+  } catch {
+    return null;
+  }
+}
+
+function v2EnvSecretCacheKey(file: string, env: NodeJS.ProcessEnv): string {
+  if (env.ZCODE_CREDENTIAL_SECRET && env.ZCODE_CREDENTIAL_SECRET_FILE) {
+    return "conflict";
+  }
+  if (env.ZCODE_CREDENTIAL_SECRET) {
+    return `env:${createHash("sha256").update(env.ZCODE_CREDENTIAL_SECRET).digest("hex").slice(0, 16)}`;
+  }
+  const explicitFile = env.ZCODE_CREDENTIAL_SECRET_FILE;
+  const secretPath =
+    explicitFile || path.join(path.dirname(path.resolve(file)), "credential-secret");
+  try {
+    const st = statSync(secretPath);
+    return `${explicitFile ? "file" : "managed"}:${secretPath}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.mode}`;
+  } catch {
+    return `${explicitFile ? "file" : "managed"}:${secretPath}:missing`;
+  }
+}
+
+function decryptV2WithPrefix(value: string, prefix: string, key: Buffer): string {
+  const rest = value.slice(prefix.length);
   const colon = rest.indexOf(":");
   if (colon === -1) throw new Error("credential_decrypt_malformed");
   const fingerprint = rest.slice(0, colon);
@@ -145,18 +189,13 @@ export function decryptV2Os(value: string, key: Buffer): string {
   }
 }
 
-/**
- * Encrypt one value into the `enc:v2:os:` wire form (the CLI's own encrypt,
- * source-verified): `enc:v2:os:<fp24>:<iv>.<tag>.<data>`. Exported for the
- * cipher-op round-trip tests and parity with the desktop host.
- */
-export function encryptV2Os(value: string, key: Buffer): string {
+function encryptV2WithPrefix(value: string, prefix: string, key: Buffer): string {
   const fingerprint = createHash("sha256").update(key).digest("hex").slice(0, 24);
   const iv = randomBytes(12);
   const cipher = createCipheriv(CIPHER_ALGORITHM, key, iv);
   const cipherText = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return `${V2_OS_PREFIX}${fingerprint}:${[
+  return `${prefix}${fingerprint}:${[
     iv.toString("base64url"),
     tag.toString("base64url"),
     cipherText.toString("base64url"),
@@ -164,10 +203,40 @@ export function encryptV2Os(value: string, key: Buffer): string {
 }
 
 /**
- * Values carrying an `enc:` prefix this build cannot open (enc:v2:env: and
- * future variants) must never pass through as if they were plaintext — the
- * pre-v2 reader handed ciphertext to callers and every credential lookup
- * silently degraded (observed live 2026-11-12: all bridge turns failed with
+ * Decrypt one `enc:v2:os:` value.
+ */
+export function decryptV2Os(value: string, key: Buffer): string {
+  return decryptV2WithPrefix(value, V2_OS_PREFIX, key);
+}
+
+/**
+ * Decrypt one `enc:v2:env:` value (ZCode Linux/headless managed `credential-secret` or env secret).
+ */
+export function decryptV2Env(value: string, key: Buffer): string {
+  return decryptV2WithPrefix(value, V2_ENV_PREFIX, key);
+}
+
+/**
+ * Encrypt one value into the `enc:v2:os:` wire form (the CLI's own encrypt,
+ * source-verified): `enc:v2:os:<fp24>:<iv>.<tag>.<data>`. Exported for the
+ * cipher-op round-trip tests and parity with the desktop host.
+ */
+export function encryptV2Os(value: string, key: Buffer): string {
+  return encryptV2WithPrefix(value, V2_OS_PREFIX, key);
+}
+
+/**
+ * Encrypt one value into the `enc:v2:env:` wire form.
+ */
+export function encryptV2Env(value: string, key: Buffer): string {
+  return encryptV2WithPrefix(value, V2_ENV_PREFIX, key);
+}
+
+/**
+ * Values carrying an `enc:` prefix this build cannot open (unknown future
+ * variants) must never pass through as if they were plaintext — the pre-v2
+ * reader handed ciphertext to callers and every credential lookup silently
+ * degraded (observed live 2026-11-12: all bridge turns failed with
  * model_request_failed after the desktop 3.18.0 migration).
  */
 function hasUnhandledEncPrefix(value: string): boolean {
@@ -177,6 +246,7 @@ function hasUnhandledEncPrefix(value: string): boolean {
 export interface StoreCache {
   file: string;
   secret: string;
+  envSecretKey: string;
   mtimeMs: number;
   size: number;
   entries: Record<string, string>;
@@ -196,12 +266,22 @@ export interface StoreCache {
  */
 export function credentialCipherOp(operation: string, value: string): string | null {
   const file = zcodeCredentialsPath();
-  const key = v2OsKeyForCredentialsFile(file);
-  if (!key) return null;
+  const osKey = v2OsKeyForCredentialsFile(file);
+  const envKey = v2EnvKeyForCredentialsFile(file);
+  if (!osKey && !envKey) return null;
   if (operation === "decrypt") {
     if (value.startsWith(V2_OS_PREFIX)) {
+      if (!osKey) return null;
       try {
-        return decryptV2Os(value, key);
+        return decryptV2Os(value, osKey);
+      } catch {
+        return null;
+      }
+    }
+    if (value.startsWith(V2_ENV_PREFIX)) {
+      if (!envKey) return null;
+      try {
+        return decryptV2Env(value, envKey);
       } catch {
         return null;
       }
@@ -214,7 +294,14 @@ export function credentialCipherOp(operation: string, value: string): string | n
       return null;
     }
   }
-  if (operation === "encrypt") return encryptV2Os(value, key);
+  if (operation === "encrypt") {
+    const explicitEnv = Boolean(
+      process.env.ZCODE_CREDENTIAL_SECRET || process.env.ZCODE_CREDENTIAL_SECRET_FILE,
+    );
+    if (explicitEnv) return envKey ? encryptV2Env(value, envKey) : null;
+    if (osKey) return encryptV2Os(value, osKey);
+    if (envKey) return encryptV2Env(value, envKey);
+  }
   return null;
 }
 
@@ -243,10 +330,12 @@ export function readCredentialStoreSync(
     return {};
   }
   const secret = resolveCredentialSecret(env);
+  const envSecretKey = v2EnvSecretCacheKey(file, env);
   if (
     storeCache &&
     storeCache.file === file &&
     storeCache.secret === secret &&
+    storeCache.envSecretKey === envSecretKey &&
     storeCache.mtimeMs === mtimeMs &&
     storeCache.size === size
   ) {
@@ -258,10 +347,10 @@ export function readCredentialStoreSync(
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       throw new Error("not an object");
     }
-    // v2:os values are keyed by the OS-keyring key for THIS store file; fetch
-    // it once per read. null → the keyring holds no key for this file (legacy
-    // store) and every v2:os entry is skipped with a single note.
+    // v2:os values use the OS-keyring key; v2:env values use ZCODE_CREDENTIAL_SECRET
+    // or the managed sibling `credential-secret` file (Linux/headless ZCode 4.x fallback).
     let v2Key: Buffer | null | undefined;
+    let v2EnvKey: Buffer | null | undefined;
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
       if (typeof value !== "string") continue;
       try {
@@ -272,6 +361,17 @@ export function readCredentialStoreSync(
             continue;
           }
           out[key] = decryptV2Os(value, v2Key);
+          continue;
+        }
+        if (value.startsWith(V2_ENV_PREFIX)) {
+          if (v2EnvKey === undefined) v2EnvKey = v2EnvKeyForCredentialsFile(file, env);
+          if (v2EnvKey === null) {
+            log(
+              `credential-store: '${key}' is enc:v2:env but no credential-secret resolved — skipped`,
+            );
+            continue;
+          }
+          out[key] = decryptV2Env(value, v2EnvKey);
           continue;
         }
         if (hasUnhandledEncPrefix(value)) {
@@ -292,6 +392,6 @@ export function readCredentialStoreSync(
     );
     return {};
   }
-  storeCache = { file, secret, mtimeMs, size, entries: out };
+  storeCache = { file, secret, envSecretKey, mtimeMs, size, entries: out };
   return out;
 }

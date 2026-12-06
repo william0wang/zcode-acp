@@ -11,7 +11,7 @@
  */
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -32,7 +32,9 @@ import type { ZcodeAcpServer } from "../src/server.js";
 import {
   readCredentialStoreSync,
   resolveCredentialSecret,
+  decryptV2Env,
   decryptV2Os,
+  encryptV2Env,
   encryptV2Os,
 } from "../src/backend/credential-store.js";
 import { handleServerRequests } from "../src/handlers/server-requests.js";
@@ -122,6 +124,69 @@ describe("readCredentialStoreSync (hermetic HOME: no keyring key)", () => {
     writeStore({ legacy: `enc:v1:${upstreamSeal("fallback-secret", key)}` });
     expect(readCredentialStoreSync()["legacy"]).toBe("fallback-secret");
   });
+
+  it("decrypts enc:v2:env entries via sibling managed credential-secret file (0600)", () => {
+    const secret = "a".repeat(43);
+    const key = createHash("sha256").update(secret).digest();
+    const secretFile = path.join(homedir(), ".zcode", "v2", "credential-secret");
+    mkdirSync(path.dirname(secretFile), { recursive: true });
+    writeFileSync(secretFile, secret, { encoding: "utf8", mode: 0o600 });
+    chmodSync(secretFile, 0o600);
+    try {
+      const sealed = encryptV2Env("managed-env-secret", key);
+      expect(sealed.startsWith("enc:v2:env:")).toBe(true);
+      expect(decryptV2Env(sealed, key)).toBe("managed-env-secret");
+      writeStore({ officialApiKey: sealed });
+      expect(readCredentialStoreSync()["officialApiKey"]).toBe("managed-env-secret");
+    } finally {
+      rmSync(secretFile, { force: true });
+    }
+  });
+
+  it("rejects managed credential-secret with group/world permissions on POSIX", () => {
+    if (process.platform === "win32") return;
+    const secret = "b".repeat(43);
+    const key = createHash("sha256").update(secret).digest();
+    const secretFile = path.join(homedir(), ".zcode", "v2", "credential-secret");
+    mkdirSync(path.dirname(secretFile), { recursive: true });
+    writeFileSync(secretFile, secret, { encoding: "utf8", mode: 0o644 });
+    chmodSync(secretFile, 0o644);
+    try {
+      writeStore({ officialApiKey: encryptV2Env("should-not-open", key) });
+      expect(readCredentialStoreSync()["officialApiKey"]).toBeUndefined();
+    } finally {
+      rmSync(secretFile, { force: true });
+    }
+  });
+
+  it("decrypts enc:v2:env entries via ZCODE_CREDENTIAL_SECRET and ZCODE_CREDENTIAL_SECRET_FILE", () => {
+    const envSecret = "c".repeat(40);
+    const envKey = createHash("sha256").update(envSecret).digest();
+    writeStore({ fromEnv: encryptV2Env("val-from-env", envKey) });
+    expect(readCredentialStoreSync({ ZCODE_CREDENTIAL_SECRET: envSecret })["fromEnv"]).toBe(
+      "val-from-env",
+    );
+
+    const explicitFile = path.join(homedir(), ".zcode", "v2", "explicit-secret");
+    const fileSecret = "d".repeat(40);
+    const fileKey = createHash("sha256").update(fileSecret).digest();
+    writeFileSync(explicitFile, fileSecret, "utf8");
+    try {
+      writeStore({ fromFile: encryptV2Env("val-from-file", fileKey) });
+      expect(
+        readCredentialStoreSync({ ZCODE_CREDENTIAL_SECRET_FILE: explicitFile })["fromFile"],
+      ).toBe("val-from-file");
+      // Configuring both managed secret sources is refused (upstream parity).
+      expect(
+        readCredentialStoreSync({
+          ZCODE_CREDENTIAL_SECRET: envSecret,
+          ZCODE_CREDENTIAL_SECRET_FILE: explicitFile,
+        })["fromFile"],
+      ).toBeUndefined();
+    } finally {
+      rmSync(explicitFile, { force: true });
+    }
+  });
 });
 
 describe("interaction/requestCredentialCipher reply shape", () => {
@@ -189,6 +254,10 @@ describe("interaction/requestCredentialCipher reply shape", () => {
     ]);
     await handleServerRequests(makeServer(), backend, cx, "s1");
     expect(backend.sendReply).not.toHaveBeenCalled();
-    expect(backend.sendError).toHaveBeenCalledWith(503, -32601, expect.stringContaining("requestId"));
+    expect(backend.sendError).toHaveBeenCalledWith(
+      503,
+      -32601,
+      expect.stringContaining("requestId"),
+    );
   });
 });
