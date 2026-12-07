@@ -3,6 +3,8 @@ import type { ZcodeCreateResult } from "../backend/types.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { buildProviderRegistry } from "./provider-registry.js";
 import { pushAccountProviderConfig } from "./account-provider.js";
+import { warmTeamPlanVerdict } from "./team-plan-verdict.js";
+import { warmStartPlanVerdict } from "../quota/startplan.js";
 import { initialSessionMode } from "./settings.js";
 import { deferredProbeCapabilityVerified } from "./deferred-probe-capability.js";
 import { resolveZcodeCommand } from "../backend/resolve.js";
@@ -102,6 +104,8 @@ export async function probeInitialModelCatalog(
       if (expired) return null;
       const workspace = { workspacePath: cwd, workspaceKey: cwd };
       try {
+        await Promise.all([warmStartPlanVerdict(), warmTeamPlanVerdict()]);
+        if (expired) return null;
         await pushAccountProviderConfig(backend, () => activeServer.nextId());
         if (expired) return null;
         const registry = buildProviderRegistry();

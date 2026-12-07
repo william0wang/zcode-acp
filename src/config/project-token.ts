@@ -48,8 +48,10 @@ const FAMILY_ORIGIN: Record<CodingPlanFamily, string> = {
   bigmodel: "https://bigmodel.cn",
 };
 
-/** Key the desktop provisions per account for the ZCode client. */
+/** Key the desktop provisions per account for the ZCode client (personal vs team). */
 const ZCODE_KEY_NAME = "zcode-api-key";
+const ZCODE_TEAM_KEY_NAME = "zcode-team-api-key";
+const TEAM_API_KEY_TYPE = 2;
 /** Default organization / project names the desktop prefers (server-side literals). */
 const DEFAULT_ORGANIZATION_NAME = "默认机构";
 const DEFAULT_PROJECT_NAME = "默认项目";
@@ -156,6 +158,12 @@ export class ProjectTokenError extends Error {
   }
 }
 
+export interface TeamProjectTarget {
+  readonly organizationId: string;
+  readonly projectId: string;
+  readonly productId?: string;
+}
+
 export interface ProjectTokenMaterial {
   readonly token: string;
   readonly apiKeyId: string;
@@ -170,13 +178,24 @@ export interface ProjectTokenMaterial {
 /**
  * Account scope, computed like the desktop host's
  * (`accountProviderRequestAuthService.ts` `#scope`): sha256 hex over the
- * family, the plan kind and the current sign-in, so a new sign-in changes it.
+ * family, the plan kind, the team identity (or null for individual) and the
+ * current sign-in, so switching accounts or teams changes it.
  */
-function accountScopeFor(family: CodingPlanFamily, loginToken: string): string {
+function accountScopeFor(
+  family: CodingPlanFamily,
+  loginToken: string,
+  team?: TeamProjectTarget,
+): string {
   const zcodeJwt = readCredentialStoreSync()[ZCODE_JWT_CREDENTIAL_KEY]?.trim() || null;
+  const planKind = team ? "team-coding-plan" : "individual-coding-plan";
+  const teamScope = team ? [team.organizationId, team.projectId, team.productId ?? null] : null;
   return createHash("sha256")
-    .update(JSON.stringify([family, "individual-coding-plan", null, loginToken, zcodeJwt]))
+    .update(JSON.stringify([family, planKind, teamScope, loginToken, zcodeJwt]))
     .digest("hex");
+}
+
+function sessionCacheKey(family: CodingPlanFamily, team?: TeamProjectTarget): string {
+  return team ? `team:${family}:${team.organizationId}:${team.projectId}` : `individual:${family}`;
 }
 
 interface KeyLocation {
@@ -200,7 +219,7 @@ interface LoginSession {
   pending?: Promise<Omit<ProjectTokenMaterial, "accountScope">>;
 }
 
-const sessions = new Map<CodingPlanFamily, LoginSession>();
+const sessions = new Map<string, LoginSession>();
 
 type Network = typeof fetch;
 let network: Network = (input, init) => globalThis.fetch(input, init);
@@ -288,7 +307,11 @@ function keyListUrl(origin: string, org: string, project: string): string {
   return `${origin}/api/biz/v1/organization/${encodeURIComponent(org)}/projects/${encodeURIComponent(project)}/api_keys`;
 }
 
-async function resolveLocation(family: CodingPlanFamily, loginToken: string): Promise<KeyLocation> {
+async function resolveLocation(
+  family: CodingPlanFamily,
+  loginToken: string,
+  team?: TeamProjectTarget,
+): Promise<KeyLocation> {
   const origin = FAMILY_ORIGIN[family];
   const customer = envelopeData(
     await requestJson(`${origin}/api/biz/customer/getCustomerInfo`, {
@@ -299,71 +322,115 @@ async function resolveLocation(family: CodingPlanFamily, loginToken: string): Pr
   if (!customer || !Array.isArray(customer.organizations)) {
     throw new ProjectTokenError("project_token_invalid_response");
   }
-  type Project = { projectId: string; projectName?: string };
-  type Org = { organizationId: string; organizationName?: string; projects: Project[] };
-  const personal: Org[] = [];
-  for (const rawOrg of customer.organizations as unknown[]) {
-    const org = rawOrg as {
-      organizationId?: unknown;
-      organizationName?: unknown;
-      projects?: unknown;
-    };
-    const organizationId = nonEmpty(org?.organizationId);
-    if (!organizationId) continue;
-    const projects: Project[] = [];
-    for (const rawProject of Array.isArray(org.projects) ? org.projects : []) {
-      const project = rawProject as {
-        projectId?: unknown;
-        projectName?: unknown;
-        projectType?: unknown;
-      };
-      const projectId = nonEmpty(project?.projectId);
-      if (!projectId) continue;
-      if (String(project.projectType ?? "").trim() === TEAM_PROJECT_TYPE) continue;
-      projects.push({ projectId, projectName: nonEmpty(project.projectName) ?? undefined });
-    }
-    if (projects.length === 0) continue;
-    personal.push({
-      organizationId,
-      organizationName: nonEmpty(org.organizationName) ?? undefined,
-      projects,
-    });
-  }
-  const org =
-    personal.find((o) => o.organizationName?.includes(DEFAULT_ORGANIZATION_NAME)) ?? personal[0];
-  const project =
-    org?.projects.find((p) => p.projectName?.includes(DEFAULT_PROJECT_NAME)) ?? org?.projects[0];
-  if (!org || !project) throw new ProjectTokenError("project_token_project_unavailable");
 
-  const keys = envelopeData(
-    await requestJson(keyListUrl(origin, org.organizationId, project.projectId), {
-      method: "GET",
-      headers: {
-        // The desktop sends the zai key list with a Bearer prefix and bigmodel's bare.
+  let targetOrgId: string;
+  let targetProjectId: string;
+
+  if (team) {
+    // Team mode: verify the selected (organizationId, projectId) belongs to
+    // the signed-in account — never fall back to a personal project.
+    const targetOrg = team.organizationId.trim();
+    const targetProj = team.projectId.trim();
+    let matched = false;
+    for (const rawOrg of customer.organizations as unknown[]) {
+      const org = rawOrg as { organizationId?: unknown; projects?: unknown };
+      if (nonEmpty(org?.organizationId) !== targetOrg) continue;
+      for (const rawProject of Array.isArray(org.projects) ? org.projects : []) {
+        const project = rawProject as { projectId?: unknown };
+        if (nonEmpty(project?.projectId) === targetProj) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) break;
+    }
+    if (!matched) throw new ProjectTokenError("project_token_project_unavailable");
+    targetOrgId = targetOrg;
+    targetProjectId = targetProj;
+  } else {
+    type Project = { projectId: string; projectName?: string };
+    type Org = { organizationId: string; organizationName?: string; projects: Project[] };
+    const personal: Org[] = [];
+    for (const rawOrg of customer.organizations as unknown[]) {
+      const org = rawOrg as {
+        organizationId?: unknown;
+        organizationName?: unknown;
+        projects?: unknown;
+      };
+      const organizationId = nonEmpty(org?.organizationId);
+      if (!organizationId) continue;
+      const projects: Project[] = [];
+      for (const rawProject of Array.isArray(org.projects) ? org.projects : []) {
+        const project = rawProject as {
+          projectId?: unknown;
+          projectName?: unknown;
+          projectType?: unknown;
+        };
+        const projectId = nonEmpty(project?.projectId);
+        if (!projectId) continue;
+        if (String(project.projectType ?? "").trim() === TEAM_PROJECT_TYPE) continue;
+        projects.push({ projectId, projectName: nonEmpty(project.projectName) ?? undefined });
+      }
+      if (projects.length === 0) continue;
+      personal.push({
+        organizationId,
+        organizationName: nonEmpty(org.organizationName) ?? undefined,
+        projects,
+      });
+    }
+    const org =
+      personal.find((o) => o.organizationName?.includes(DEFAULT_ORGANIZATION_NAME)) ?? personal[0];
+    const project =
+      org?.projects.find((p) => p.projectName?.includes(DEFAULT_PROJECT_NAME)) ?? org?.projects[0];
+    if (!org || !project) throw new ProjectTokenError("project_token_project_unavailable");
+    targetOrgId = org.organizationId;
+    targetProjectId = project.projectId;
+  }
+
+  const keyListHeaders: Record<string, string> = team
+    ? {
+        // Desktop team lookup sends bare Authorization + team scope headers.
+        Authorization: loginToken,
+        "Content-Type": "application/json",
+        "bigmodel-organization": targetOrgId,
+        "bigmodel-project": targetProjectId,
+      }
+    : {
+        // The desktop sends the zai personal key list with a Bearer prefix and bigmodel's bare.
         Authorization: family === "zai" ? `Bearer ${loginToken}` : loginToken,
         "Content-Type": "application/json",
-      },
+      };
+
+  const keys = envelopeData(
+    await requestJson(keyListUrl(origin, targetOrgId, targetProjectId), {
+      method: "GET",
+      headers: keyListHeaders,
     }),
   );
   if (!Array.isArray(keys)) throw new ProjectTokenError("project_token_invalid_response");
-  const candidate = keys.find(
-    (entry) =>
-      !!entry && typeof entry === "object" && (entry as { name?: unknown }).name === ZCODE_KEY_NAME,
-  ) as { apiKey?: unknown } | undefined;
+  const expectedName = team ? ZCODE_TEAM_KEY_NAME : ZCODE_KEY_NAME;
+  const candidate = keys.find((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const rec = entry as { name?: unknown; keyType?: unknown };
+    if (rec.name !== expectedName) return false;
+    if (team && rec.keyType !== TEAM_API_KEY_TYPE) return false;
+    return true;
+  }) as { apiKey?: unknown } | undefined;
   // Never create the key (the desktop does on first use): the bridge stays read-only
   // towards the account, so a missing key is the user's cue to open the app once.
   if (!candidate) throw new ProjectTokenError("project_token_key_missing");
   const apiKeyId = nonEmpty(candidate.apiKey);
   if (!apiKeyId) throw new ProjectTokenError("project_token_invalid_response");
-  return { organizationId: org.organizationId, projectId: project.projectId, apiKeyId };
+  return { organizationId: targetOrgId, projectId: targetProjectId, apiKeyId };
 }
 
 async function issueToken(
   family: CodingPlanFamily,
   loginToken: string,
   session: LoginSession,
+  team?: TeamProjectTarget,
 ): Promise<Omit<ProjectTokenMaterial, "accountScope">> {
-  session.location ??= resolveLocation(family, loginToken);
+  session.location ??= resolveLocation(family, loginToken, team);
   let location: KeyLocation;
   try {
     location = await session.location;
@@ -428,11 +495,23 @@ async function issueToken(
  */
 export async function resolveOAuthProjectToken(
   family: CodingPlanFamily,
-  options: { rejectedFingerprint?: string; expectedAccountScope?: string } = {},
+  options: {
+    rejectedFingerprint?: string;
+    expectedAccountScope?: string;
+    team?: TeamProjectTarget;
+    verifyCurrentTeam?: () => TeamProjectTarget | null;
+  } = {},
 ): Promise<ProjectTokenMaterial> {
-  const loginToken = readLoginToken(family);
+  const store = readCredentialStoreSync();
+  const loginToken = codingPlanLoginToken(store, family);
   if (!loginToken) throw new ProjectTokenError("project_token_login_required");
-  const accountScope = accountScopeFor(family, loginToken);
+  if (options.team && family === "bigmodel") {
+    const zcodeJwt = store[ZCODE_JWT_CREDENTIAL_KEY]?.trim();
+    if (zcodeJwt && loginToken === zcodeJwt) {
+      throw new ProjectTokenError("project_token_login_required");
+    }
+  }
+  const accountScope = accountScopeFor(family, loginToken, options.team);
   if (options.rejectedFingerprint && !options.expectedAccountScope) {
     throw new ProjectTokenError("project_token_scope_invalidated");
   }
@@ -440,11 +519,12 @@ export async function resolveOAuthProjectToken(
     throw new ProjectTokenError("project_token_scope_invalidated");
   }
   const loginFingerprint = projectTokenFingerprint(loginToken);
-  let session = sessions.get(family);
+  const cacheKey = sessionCacheKey(family, options.team);
+  let session = sessions.get(cacheKey);
   if (!session || session.loginFingerprint !== loginFingerprint) {
     // A new sign-in (or a different account) invalidates every cached location and token.
     session = { loginFingerprint };
-    sessions.set(family, session);
+    sessions.set(cacheKey, session);
   }
   if (session.token && options.rejectedFingerprint === session.token.fingerprint) {
     session.token = undefined;
@@ -455,7 +535,12 @@ export async function resolveOAuthProjectToken(
   }
   const current = session;
   if (!current.pending) {
-    const pending: NonNullable<LoginSession["pending"]> = issueToken(family, loginToken, current)
+    const pending: NonNullable<LoginSession["pending"]> = issueToken(
+      family,
+      loginToken,
+      current,
+      options.team,
+    )
       .catch((error: unknown) => {
         const still = current.token;
         if (isTransient(error) && still && Date.now() < still.expiresAt) {
@@ -476,10 +561,21 @@ export async function resolveOAuthProjectToken(
     current.pending = pending;
   }
   const material = await current.pending;
-  // The sign-in may have changed while the exchange was in flight: never hand
-  // out a token under a scope it was not issued for.
+  // The sign-in (or selected team) may have changed while the exchange was in
+  // flight: never hand out a token under a scope it was not issued for.
   if (readLoginToken(family) !== loginToken) {
     throw new ProjectTokenError("project_token_scope_invalidated");
+  }
+  if (options.team && options.verifyCurrentTeam) {
+    const latest = options.verifyCurrentTeam();
+    if (
+      !latest ||
+      latest.organizationId !== options.team.organizationId ||
+      latest.projectId !== options.team.projectId ||
+      (latest.productId ?? null) !== (options.team.productId ?? null)
+    ) {
+      throw new ProjectTokenError("project_token_scope_invalidated");
+    }
   }
   return { ...material, accountScope };
 }
