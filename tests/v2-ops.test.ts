@@ -14,6 +14,13 @@ import { resetV4TrackerForTests } from "../src/v2/queue.js";
 import { resetToolsForTests } from "../src/v2/tools.js";
 import { connect, connectV2, faces, V2_INITIALIZE, type TestClient } from "./v2-helpers.js";
 
+// session/new awaits the cold catalog probe, which launches the real CLI on a
+// machine with a pinned desktop bundle — never inside a test, and it would
+// outrun the helper's 1s request wait (same mock as session-lazy.test.ts).
+vi.mock("../src/config/initial-model-catalog.js", () => ({
+  probeInitialModelCatalog: async () => null,
+}));
+
 const SESSION = "sess_v2";
 const ZSID = "zs_v2";
 const OTHER = "sess_other";
