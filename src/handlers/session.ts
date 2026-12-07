@@ -111,7 +111,6 @@ import { dispatchEvent } from "./dispatch.js";
 import {
   echoSteeredInputs,
   emitSessionTurnState,
-  enqueueSessionSend,
   sendAvailableCommandsDeferred,
   sendSessionUpdate,
   sendTextChunk,
@@ -269,57 +268,23 @@ function advertisedModelFrom(options: acp.SessionConfigOption[]): string | undef
   return model?.type === "select" ? model.currentValue : undefined;
 }
 
-/** Send only to the connection that adopted this still-unmodified placeholder. */
-function updateInitialCatalog(
+/**
+ * The catalog a `session/new` response is built from, awaiting the cold probe
+ * when it is still in flight (#491): the first response is the only model menu
+ * some clients (T3 Code) ever validate — they treat the advertised current as
+ * already selected, skip their own switch, and ignore the later
+ * `config_option_update`, so a menu built before the probe lands locks the
+ * thread to the shorter local list. The probe's own deadline bounds the wait;
+ * a null result degrades to the local projection
+ * (`canonicalizeInitialModelOption`) as before.
+ */
+async function initialCatalogForNew(
   server: ZcodeAcpServer,
   cwd: string,
-  sid: string,
-  client: acp.AgentContext | undefined,
-  flight: Promise<ZcodeCreateResult | null> | undefined,
-): void {
-  if (!flight) return;
-  const pending = server.pendingSessions.get(sid);
-  if (!pending) return;
-  const generation = server.backendGeneration;
-  const root = clientConnectionRoot(client);
-  const tracked =
-    !!client && server.clients.snapshot().some((cx) => clientConnectionRoot(cx) === root);
-  const valid = () =>
-    !server.disposed &&
-    server.backendGeneration === generation &&
-    server.sessionCwds.get(sid) === cwd &&
-    server.pendingSessions.get(sid) === pending &&
-    pending.cwd === cwd &&
-    !pending.creating &&
-    !server.resolveSid(sid) &&
-    (!tracked || server.clients.snapshot().some((cx) => clientConnectionRoot(cx) === root));
-  void flight.then((result) => {
-    if (!result || !valid()) return;
-    // The request handler returns synchronously after newSession. The SDK's
-    // response enters its per-connection write queue before this callback;
-    // that queue orders the update behind the response even under backpressure.
-    setImmediate(() => {
-      void (async () => {
-        if (!valid()) return;
-        const options = await buildInitialConfigOptions(server, root, result);
-        await enqueueSessionSend(sid, async () => {
-          if (!valid()) return;
-          // The probe snapshot is the truthful current model. A client may
-          // only ever see this later menu before it prompts, so the pin at
-          // materialization must follow the LATEST advertised value.
-          const advertised = advertisedModelFrom(options);
-          if (advertised) {
-            pending.advertisedModel = advertised;
-            recordAdvertisedModel(sid, advertised);
-          }
-          await (client ?? server.clients.broadcast()).notify("session/update", {
-            sessionId: sid,
-            update: { sessionUpdate: "config_option_update", configOptions: options },
-          });
-        });
-      })().catch((err) => log(`initial model catalog update failed: ${String(err)}`));
-    });
-  });
+): Promise<ZcodeCreateResult | null> {
+  const catalog = initialCatalog(server, cwd);
+  if (catalog.cached) return catalog.cached;
+  return (await catalog.flight) ?? null;
 }
 
 /**
@@ -880,15 +845,17 @@ export async function newSession(
     emitBootUsageUpdate(server, bindSid);
     scheduleQuotaDockBackstop(server);
     const cwd = server.sessionCwds.get(bindSid) ?? process.cwd();
-    const catalog = initialCatalog(server, cwd);
-    const configOptions = await buildInitialConfigOptions(server, bindRoot, catalog.cached);
+    const configOptions = await buildInitialConfigOptions(
+      server,
+      bindRoot,
+      await initialCatalogForNew(server, cwd),
+    );
     const boundPending = server.pendingSessions.get(bindSid);
     const boundModel = advertisedModelFrom(configOptions);
     if (boundPending && boundModel) {
       boundPending.advertisedModel = boundModel;
       recordAdvertisedModel(bindSid, boundModel);
     }
-    updateInitialCatalog(server, cwd, bindSid, client, catalog.flight);
     return attachProviderMeta({ sessionId: bindSid, modes, configOptions });
   }
   const bootResume = consumeBootResumeTarget();
@@ -1009,11 +976,11 @@ export async function newSession(
   server.lastMode.set(acpSid, modes.currentModeId);
   emitBootUsageUpdate(server, acpSid);
   scheduleQuotaDockBackstop(server);
-  const catalog = initialCatalog(server, cwd);
+  const catalog = await initialCatalogForNew(server, cwd);
   const configOptions = await buildInitialConfigOptions(
     server,
     clientConnectionRoot(client),
-    catalog.cached,
+    catalog,
   );
   const pendingAtNew = server.pendingSessions.get(acpSid);
   const advertisedModel = advertisedModelFrom(configOptions);
@@ -1021,7 +988,6 @@ export async function newSession(
     pendingAtNew.advertisedModel = advertisedModel;
     recordAdvertisedModel(acpSid, advertisedModel);
   }
-  updateInitialCatalog(server, cwd, acpSid, client, catalog.flight);
   return attachProviderMeta({ sessionId: acpSid, modes, configOptions });
 }
 

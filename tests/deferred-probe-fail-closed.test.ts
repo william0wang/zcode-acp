@@ -45,11 +45,10 @@ it("retains local model fallback without spawning an unverified backend after th
   const spawn = vi.spyOn(ZcodeAcpServer.prototype, "ensureBackend");
   try {
     const cwd = process.env.HOME!;
+    // #491: the response WAITS for the flight, so once it resolves the probe has
+    // already settled null (unverified backend declined) and the entry is gone.
     const response = await newSession(server, { cwd, mcpServers: [] });
-    const flight = server.initialCatalogFlights.get(cwd);
-    expect(flight).toBeDefined();
-    expect(await flight).toBeNull();
-    await vi.waitFor(() => expect(server.initialCatalogFlights.has(cwd)).toBe(false));
+    expect(server.initialCatalogFlights.has(cwd)).toBe(false);
     expect(response.sessionId).toBeTruthy();
     expect(response.configOptions?.find((option) => option.id === "model")).toMatchObject({
       id: "model",

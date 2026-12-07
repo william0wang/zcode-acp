@@ -25,8 +25,9 @@ import {
 import { ZcodeAcpServer } from "../src/server.js";
 
 vi.mock("../src/config/initial-model-catalog.js", () => ({
-  probeInitialModelCatalog: async () => null,
+  probeInitialModelCatalog: vi.fn(async () => null),
 }));
+import { probeInitialModelCatalog } from "../src/config/initial-model-catalog.js";
 
 // Record tasks-index upserts so tests can assert the App sync happens at
 // materialization (never at session/new). The real module writes the App's
@@ -218,6 +219,64 @@ describe("session/new lazy creation", () => {
     expect(resp.modes.currentModeId).toBe("yolo");
     const modeOpt = resp.configOptions.find((o) => o.id === "mode");
     expect(modeOpt?.currentValue).toBe("yolo");
+  });
+
+  it("withholds the first response until the in-flight probe lands (#491)", async () => {
+    // T3 Code validates the FIRST response's model menu and ignores the later
+    // config_option_update, so a cold session/new must not answer before the
+    // authoritative probe snapshot is in hand.
+    const snapshot = {
+      settings: {
+        model: {
+          current: {
+            providerId: "account:bigmodel-individual-coding-plan",
+            modelId: "GLM-5.4",
+          },
+          available: [
+            { ref: { providerId: "account:bigmodel-individual-coding-plan", modelId: "GLM-5.4" } },
+            { ref: { providerId: "account:bigmodel-individual-coding-plan", modelId: "GLM-5.3" } },
+          ],
+        },
+      },
+    };
+    const probe = vi.mocked(probeInitialModelCatalog);
+    let release!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    probe.mockImplementationOnce(() => pending as never);
+
+    const server = new ZcodeAcpServer();
+    const creating = newSession(server, newSessionParams("/tmp/cold-ws"));
+    let settled = false;
+    void creating.then(() => {
+      settled = true;
+    });
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledWith("/tmp/cold-ws"));
+    expect(settled).toBe(false);
+    release(snapshot);
+    const resp = await creating;
+
+    const model = resp.configOptions.find((o) => o.id === "model");
+    const values = model?.type === "select" ? model.options.map((o) => o.value) : [];
+    expect(values).toEqual([
+      "account:bigmodel-individual-coding-plan\\GLM-5.4",
+      "account:bigmodel-individual-coding-plan\\GLM-5.3",
+    ]);
+    expect(model?.type === "select" ? model.currentValue : undefined).toBe(
+      "account:bigmodel-individual-coding-plan\\GLM-5.4",
+    );
+    // The advertised current is the probe's truthful selection — the pin at
+    // materialization keeps it true for clients that skip their own switch.
+    expect(server.pendingSessions.get(resp.sessionId)?.advertisedModel).toBe(
+      "account:bigmodel-individual-coding-plan\\GLM-5.4",
+    );
+    // The snapshot is cached for the workspace: a SECOND session/new reads it
+    // without waiting on any probe.
+    probe.mockClear();
+    const second = await newSession(server, newSessionParams("/tmp/cold-ws"));
+    expect(probe).not.toHaveBeenCalled();
+    expect(second.configOptions.find((o) => o.id === "model")?.type === "select").toBe(true);
   });
 });
 

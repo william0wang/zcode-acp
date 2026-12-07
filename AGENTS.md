@@ -691,6 +691,20 @@ required for`); any other error aborts. Display side, `buildConfigOptions`
     (`account-provider:…:account:<uid>:api-key` exists but the `…:identity`
     half was never written on the observed machine), so the bridge cannot rely
     on it.
+- **The first `session/new` response WAITS for the cold catalog probe — do not
+  re-async it** (#491, 2026-12-07): `initialCatalogForNew` (handlers/session.ts)
+  awaits the in-flight `probeInitialModelCatalog` flight before the response's
+  configOptions are built, because some clients (T3 Code) validate the FIRST
+  response's model menu against it, treat the advertised current as already
+  selected, skip their own switch, and IGNORE the follow-up
+  `config_option_update` — a pre-probe menu locked the thread to the shorter
+  local-file list (observed: only GLM-5.3 where the backend holds GLM-5.4 +
+  GLM-5.3 + GLM-5.3-Flash, so GLM-5.4 + `max` was rejected before any prompt).
+  The probe's own 15s deadline bounds the wait and a null result degrades to
+  the local projection (`canonicalizeInitialModelOption`) — the old
+  fire-and-forget + deferred `config_option_update` shape was deleted with
+  `updateInitialCatalog`; the wait is per workspace and cached, so only the
+  first create of a cold bridge pays it.
 - **Desktop 3.12+ writes user-added models to `provider_config.json` and legacy
   config.json has STOPPED syncing — the dropdown must union both, EXCEPT custom
   providers where the personal list is authoritative** (observed
