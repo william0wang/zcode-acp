@@ -29,3 +29,6 @@ coverage/
 
 # Personal mise tool pins (project toolchain pin lives in .node-version)
 mise.local.toml
+
+# OpenCodeReview scan copies + reports (never commit; see docs/agents/code-review.md)
+.ocr-tmp/
