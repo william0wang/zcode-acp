@@ -39,18 +39,20 @@ pending-work signal the t3code flavor consumes as its documented fallback.
 1. **Exit observability** (`src/backend/jsonrpc-child.ts`):
    - `proc.on("exit", (code, signal))` → a single `warn()` line:
      `zcode backend exited code=… signal=…`;
-   - attribution: record the shutdown TRIGGER ("backend dead" poll / stdin
-     close / signal) separately from whether the bridge issued a kill —
-     reader death can be detected BEFORE the child exits, so a trigger-based
-     label alone can misread backend failure as host release. Exits the
-     bridge survives to observe get: `intentional` (kill requested) /
-     `self-exit` (no kill requested) / `unattributed` (no kill requested,
-     cause unknown). An exit CODE never identifies WHO killed the child.
-     Whole-tree kills (`taskkill /T /F` from an external releaser) can kill
-     the BRIDGE before its child-exit callback runs — that case is not
-     observable bridge-side at all and needs the T3-side release record to
-     correlate (cross-repo dependency, coordination contract below). The two
-     `shutdown()` sites' semantics are untouched;
+   - attribution: the exit log records OBSERVATIONS, never a proven cause —
+     the shutdown trigger ("backend dead" poll / stdin close / signal), and
+     the kill REQUEST and its OUTCOME as separate fields. `intentional` is
+     claimed only when a kill request was issued AND the child exit was
+     subsequently observed; a failed or raced kill, or a normal exit code
+     without one, stays `unattributed` — no bridge kill request does not
+     establish self-exit. When `exit` precedes the shutdown poll the
+     trigger is logged as `none-observed`. An exit CODE never identifies
+     WHO killed the child. Whole-tree kills (`taskkill /T /F` from an
+     external releaser) can kill the BRIDGE before its child-exit callback
+     runs — that case is not observable bridge-side at all and needs the
+     T3-side release record to correlate (cross-repo dependency,
+     coordination contract below). The two `shutdown()` sites' semantics
+     are untouched;
    - stderr capture: replace `"ignore"` with a bounded ring buffer
      (~256 KB, continuously drained so a chatty stderr can never apply
      backpressure to the backend). The one-line exit summary (code/signal +
@@ -61,12 +63,13 @@ pending-work signal the t3code flavor consumes as its documented fallback.
      config) with a defined sanitization (control bytes stripped) before
      they ever reach the diary. **Never into stdout** — that is the ACP
      JSON-RPC stream;
-   - exit-vs-tail race: Node can deliver `exit` before the last stderr
-     bytes, the POSIX SIGKILL fallback does not wait for the child, and
-     both shutdown paths call `process.exit(0)`. The exit log therefore
-     waits a bounded drain window (hundreds of ms, deadline-based —
-     descendants can keep the pipe open) before the forced-exit paths,
-     and a lost tail is accepted on that path rather than blocking exit.
+   - exit-vs-tail race: the summary is emitted IMMEDIATELY on `exit` —
+     it must not wait for, or be suppressed by, the optional stderr
+     drain. The tail drains separately with its own deadline (hundreds
+     of ms; descendants can keep the pipe open), and a forced shutdown
+     that wins the race logs an explicit "exit not observed before
+     deadline" outcome instead of silently dropping the primary
+     diagnostic. Both races get shutdown tests.
 2. **`_zcode/pendingBackgroundWork`** (read-only ACP extension method):
    - params REQUIRE the ACP `sessionId`; an unknown session is an ERROR,
      never an idle answer (a missing mapping must not read as "no work").
@@ -76,17 +79,37 @@ pending-work signal the t3code flavor consumes as its documented fallback.
    - returns `{state: "known"|"unknown", subagentsOutstanding, count,
      callIds, tasks:[{callId, toolName?, title?, startedAt?}]}`. The data
      source is the BackgroundTaskListener's EVENT-DERIVED cache, not a
-     backend roster query: a missed start event or a missing listener
-     reads "unknown" (the consumer must treat unknown as not-blocking or
-     re-query), a lost terminal event reads busy — `state:"unknown"` is
-     how the response admits those limits. `startedAt` is optional and
-     only populated where the listener retained it;
+     backend roster query, and an EMPTY cache is NOT proof of idle:
+     `state:"known"` requires the listener to have been attached across
+     the session's whole visible lifetime (subscribed before its first
+     event); a missing listener, a mid-flight attach/resume, or an
+     observed event gap answers `state:"unknown"` — the consumer must
+     treat unknown as not-blocking or re-query. A stale POSITIVE (a
+     lost terminal event) expires through two mechanisms: consumers
+     apply their own bounded pin (T3's 4h `maxIdlePin` budget is the
+     natural bound), and the bridge's roster reconciliation (the
+     `session/subagents` backstop) flips long-stale tracked tasks
+     terminal;
+   - "outstanding" spans CARD-TERMINAL until the completion
+     notification turn has finished forwarding — the terminal card
+     alone does not mean the result was delivered, and teardown inside
+     that window would still discard it. A decision-time query between
+     the two must read busy;
    - data source today: `BackgroundTaskListener
      .subagentWorkOutstanding()` (`src/handlers/background-tasks.ts:256`)
-     and `.outstandingSubagentCallIds()` (`:266`); roster reconciliation
-     (the `session/subagents` backstop) remains the held-prompt loop's
-     job and is NOT added here — this extension is the cheap peek, not
-     the authority;
+     and `.outstandingSubagentCallIds()` (`:266`), extended with the
+     known/unknown coverage flag above;
+3. **Inline heartbeat on bg cards**: the held-prompt loop's
+   `tool_call_update` re-sends for outstanding `bg_*` cards
+   (`src/handlers/session.ts:~5066-5080`) carry
+   `_meta.zcode.pendingBackgroundWork` (count). This is a POSITIVE-ONLY
+   hint: the loop emits while cards are outstanding and never publishes
+   zero, and it is silent for work outside a held prompt. The hint is
+   an attention marker, never a gate: T3 must call the extension before
+   EVERY idle-release decision whenever the bridge advertises it —
+   including when NO hint was ever seen (work outside a held prompt
+   emits none; gating on hint history would release exactly those
+   sessions).
    - registered like `_session/steering` (passthrough zod parser,
      `src/index.ts`) and declared in the initialize `_meta.zcode` block
      (`src/server.ts:1776-1784`, the `_meta.zcode.fs` declaration
@@ -125,10 +148,25 @@ pending-work signal the t3code flavor consumes as its documented fallback.
 The bridge delivers ① exit logs with attribution, ② the
 `_zcode/pendingBackgroundWork` extension + the inline `_meta` signal. Field
 spelling is final in the bridge PR; a mismatch is fixed by updating the
-t3code doc, not by silently diverging. Verification point A (the t3code
-probe's signal sources are all dark for zcode) is closed there; the explicit
-extension is the fallback signal when the flavor's wake-buffer path
-conflicts with the held-prompt semantics in live testing.
+t3code doc, not by silently diverging. Three additions from review round 2:
+
+- **T3 probe path, gate-independent**: the t3code handoff's v1
+  pending-work probe short-circuits when both `postSettleContinuation`
+  and v2 work-state are off. T3 must implement a capability-gated probe
+  that calls the advertised `_zcode/pendingBackgroundWork` extension
+  DIRECTLY on every idle-release decision (the `_meta.zcode` declaration
+  is the gate) — independent of the continuation flavor. The bridge-side
+  live verification runs with continuation disabled.
+- **Pre-teardown release record**: for the incident class this targets,
+  no bridge exit line may survive the `taskkill /T /F`. T3 records a
+  release entry (session/process identity, reason, timestamp, kill
+  outcome) BEFORE the teardown, joined to the bridge instance by a
+  shared correlation key — bridge PID + process start time (both sides
+  can read it). The whole-tree release path is verified against an
+  ACTUAL external teardown, not by killing only the backend.
+- The explicit extension is the fallback signal when the flavor's
+  wake-buffer path conflicts with the held-prompt semantics in live
+  testing (unchanged from round 1).
 
 ## Verification
 

@@ -31,4 +31,8 @@ coverage/
 mise.local.toml
 
 # OpenCodeReview scan copies + reports (never commit; see docs/agents/code-review.md)
-.ocr-tmp/
+# ocr's candidate set = unstaged modifications + untracked non-ignored files;
+# ignored or staged copies are INVISIBLE to it. Keep .ts copies untracked-visible,
+# keep reports/receipts invisible.
+.ocr-tmp/*
+!.ocr-tmp/*.ts

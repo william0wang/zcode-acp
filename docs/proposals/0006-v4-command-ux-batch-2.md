@@ -66,16 +66,22 @@ This proposal names what must be confirmed; it does not assert it.
     source-confirmed (and whether the command is row-targeting / CAS-bound
     at all — do not assume rewind's discipline transfers);
   - the supported feedback VALUES are enumerated, including whether
-    feedback can be CLEARED (retracting a rating);
+    feedback can be CLEARED (retracting a rating) — if the source shows
+    clear is unsupported, the contract states the rejection behavior
+    instead of pretending the value exists (round 2);
   - rejected acks surface to the caller verbatim (`result` disposition),
     never swallowed into a boolean success.
 - Capability-advertised in initialize `_meta.zcode` (the
   `_meta.zcode.rewind` floor pattern); the advertisement is VOIDED only by
   an explicit upstream unsupported-method/-command verdict (review round
   1: a stale target, an invalid value or a transient failure does NOT
-  mean the command is unsupported). Already-initialized clients are NOT
-  retroactively notified — a voided capability reaches them at their next
-  handshake; the handler still errors honestly in the meantime.
+  mean the command is unsupported), and the verdict is pinned PER BACKEND
+  GENERATION (round 2: a verdict from one backend must not suppress
+  feedback for a respawned or upgraded one — the `toolDenylistRejected`
+  house pattern; a late response from the old backend cannot disable the
+  new one). Already-initialized clients are NOT retroactively notified —
+  a voided capability reaches them at their next handshake; the handler
+  still errors honestly in the meantime.
 
 ### Slice 2 — queue management: `session/queue` (read) + ops
 
@@ -90,25 +96,33 @@ This proposal names what must be confirmed; it does not assert it.
   (`session/queue_edit`, `_reorder`, `_delete`, `_drain_now`,
   `_auto_drain`) mapping onto the v4 commands, following the house
   pattern of distinct methods (setModel / setMode / compact / goal).
-- CAS is established PER COMMAND, not assumed uniform (review round 1):
-  row-targeting ops (`editQueueItem`, `reorderQueueItem`,
-  `deleteQueueItem`) carry the fresh CAS pair from a rowsRange read —
-  which protects only the bridge's read-to-write interval, so the client
-  ALSO supplies the row id/anchor it was looking at, and the handler
-  verifies the target still matches before mutating (a retry must never
-  move the wrong item or overwrite another client's edit; test deleting a
-  reorder anchor and concurrent edits to the same item). `setAutoDrain`
-  is a queue SETTING with no row target — send it without a CAS pair
-  unless the source says otherwise. `sendQueuedNow`'s target semantics
-  (one item vs the whole queue) are source-confirmed before exposure.
+- CAS is established PER COMMAND, not assumed uniform (review round 1),
+  and a fresh CAS pair alone is NOT enough (round 2, high): a row ID
+  proves identity, not that the item is unchanged — if client A edits
+  between client B's view and B's bridge-side read, B's fresh pair
+  carries A's new revision and B silently overwrites A's edit. Every
+  row-targeting mutation therefore carries the version the CLIENT
+  actually observed from its queue read, validated on the FIRST attempt
+  and on every retry (a retry re-observes, never reuses a stale pair).
+  `setAutoDrain` is a queue SETTING with no row target — send it without
+  a CAS pair unless the source says otherwise. `sendQueuedNow`'s target
+  semantics (one item vs the whole queue) are source-confirmed before
+  exposure. Tests: an edit landing before the bridge's first read, one
+  between its read and write, deleting a reorder anchor, concurrent
+  edits to the same item.
 - A drain that starts a turn is CORRELATED to its own start event
-  (review round 1, high): the session-scoped rewind claim consumes the
-  next eligible `turn.started` without matching a command id, so a
-  concurrent start can steal it. The drain claim binds to the command
-  (id/ack correlation from the source), buffers if the child/start event
-  arrives before the ack is known, and covers: child start BEFORE the
-  ack, an unrelated same-session start, and an accepted command that
-  starts no turn.
+  (review round 1, high), with SHIP/NO-SHIP criteria (round 2): an ID on
+  the request and ack is NOT sufficient unless the start event shares a
+  stable correlation key — and a fork/drain needs a way to capture that
+  event BEFORE the child listener exists. Both are confirmed
+  end-to-end from source before the affected feature is advertised;
+  pending claims and buffers have defined RELEASE paths on rejection,
+  no-turn acceptance, timeout and disconnect (a start that never
+  matches must not leave stale claim state on a long-lived bridge).
+  The claim binds to the command (id/ack correlation from the source),
+  buffers if the child/start event arrives before the ack is known, and
+  covers: child start BEFORE the ack, an unrelated same-session start,
+  and an accepted command that starts no turn.
 - martty is the natural first consumer (it already renders steering
   queues); the App-side spec lives in zcode-acp-app's docs per AGENTS.md —
   the bridge PR links, not owns, those requirements.
@@ -126,11 +140,18 @@ This is the GATED slice — three review findings, all high:
    if a target cannot be mapped exactly, the slice keeps the v3 path for
    it (or ships as an explicit breaking change — decided in the PR, not
    silently).
-2. **Fallback only on an explicit unsupported verdict** (review round 1):
-   a v4 attempt that answers unsupported-method/-command may fall back to
-   v3; a timeout or an ambiguous result MUST NOT — two forks could exist.
-   (The double-fork hazard is the same reason the v4 stop captures
-   `expectedForegroundExecutionId`.)
+2. **Fallback only on an explicit unsupported verdict, and NEVER for a
+   restricted session** (review rounds 1–2): a v4 attempt that answers
+   unsupported-method/-command may fall back to v3; a timeout or an
+   ambiguous result MUST NOT — two forks could exist. But the v3 fork
+   path is the one documented to DROP the denylist (#340 residual), and
+   items 1 above can still route a restricted session to v3 (an
+   unmappable target or an explicit unsupported reply) — so inherited
+   policy is a PRECONDITION for EVERY fork path, v4 and v3 alike: when
+   the parent session has a non-empty denylist and the selected path
+   cannot prove it installs the policy before the child can execute,
+   the fork is REJECTED, not fallen back (round 2, security). Tests for
+   both fallback triggers assert that no legacy fork request is sent.
 3. **toolDenylist blocks the migration when it applies** (review round
    1, security): the known v3 gap is that a fork does not inherit the
    session's denylist (#340 residual) and the bridge only WARNS. A
@@ -167,11 +188,19 @@ id is known and its listener installed).
 
 - Unit tests with the mock backend per slice: ack/disposition handling
   (accepted / blocked / staleRevision — as distinct surfaces), CAS pair
-  construction per command, capability advertisement AND its
-  non-voiding on ordinary rejections (stale target → next valid request
-  still accepted), fork target mapping + child-start-before-ack +
-  denylist blocking, drain correlation (unrelated same-session start
-  does not steal the claim; accepted command that starts no turn).
+  construction per command + the client-observed-version precondition
+  (edit before first read; edit between read and write), capability
+  advertisement AND its non-voiding on ordinary rejections (stale
+  target → next valid request still accepted) plus per-generation
+  voiding (verdict from backend A does not suppress backend B after a
+  respawn; late A-response cannot disable B), fork target mapping +
+  child-start-before-ack + denylist rejection on BOTH paths (v4
+  unproven inheritance and v3 fallback — no legacy request sent),
+  drain correlation (unrelated same-session start does not steal the
+  claim; accepted command that starts no turn; claim/buffer release on
+  timeout and disconnect), feedback clear per the advertised contract
+  (supported → works; unsupported → contract rejection without
+  disabling the capability).
 - One live pass against the current desktop bundle per slice (feedback
   on a finished turn incl. clearing it; queue edit under a running turn;
   fork from a mid-conversation row).

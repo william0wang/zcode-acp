@@ -46,31 +46,49 @@ dark, and the 4.0-era version gates multiply the cost of staying dark.
 1. **Honor `ZCODE_BIN` as the bundle entry on ALL platforms**, aligning it
    with its existing meaning as the CLI override
    (`src/backend/resolve.ts:612`). Scope is TWO-TIER (review round 1 —
-   trust boundary):
+   trust boundary; round 2 — validation hardening):
    - **Version gates** (`desktopBundleAtLeast` — the rewind floor,
      `agentAlwaysBackgroundEnabled`, and future floors): the override
-     participates fully. Version reading requires a recognizable desktop
-     layout around the entry (`resources/app.asar` or the unpacked
-     `resources/app/` sibling — `readDesktopBundleVersion` already derives
-     that from the entry; macOS stays Info.plist-based). A readable file
-     WITHOUT that layout answers `unknown` — and an invalid or non-desktop
-     override yields UNKNOWN capabilities, never the default desktop's
-     version borrowed for a different backend.
+     participates fully, but ONLY after the override validates as a
+     desktop bundle ENTRY: a readable REGULAR FILE (not a directory, not
+     unreadable — `realpath` succeeds for both) whose surrounding layout
+     matches a supported shape (`resources/app.asar` or the unpacked
+     `resources/app/` sibling; macOS stays Info.plist-based with its
+     `.app` relationship). `ZCODE_BIN` also accepts commands and
+     wrappers — a wrapper passing near-valid metadata must NOT enable
+     desktop capabilities; metadata found two levels up proves nothing
+     about the selected file. Rejection tests: wrappers, directories,
+     unreadable files with metadata present.
+   - **ASAR reader hardening** (round 2, security): widening discovery
+     exposes `readAsarPackageVersion` to archives in arbitrary custom
+     trees. Bound the `package.json` buffer (small cap, validated
+     against the file size), validate the archive-supplied offset/size
+     before allocation, and bound the unpacked-app read. Malformed or
+     oversized metadata yields `unknown` without excessive memory.
    - **Probe execution** (`boundDeferredProbeCommand`): byte-identity with
      a pinned release is NOT sufficient on its own — the child loader
      derives module lookup paths from the entry's DIRECTORY, so a
      relocated tree can carry unaudited dynamically loaded code even when
      the entry bytes hash-match. The execution gate stays
-     directory-allowlisted to the audited published layouts. `ZCODE_BIN`
-     widens DISCOVERY (the version gates), never the execution
-     allow-list; machines outside the audited layouts keep the probe
-     fail-closed and still get the version gates.
+     directory-allowlisted to the audited published layouts, and the
+     allowed layout is derived INDEPENDENTLY of
+     `desktopBundleEntryPath()` (constant per-platform published paths) —
+     today `verifiedDigest` takes its entry from the discovery function,
+     so a future discovery change could silently admit custom trees
+     (round 2, high). A relocated target reached THROUGH an allowlisted
+     symlink is not newly allowlisted. `ZCODE_BIN` widens DISCOVERY (the
+     version gates), never the execution allow-list; machines outside
+     the audited layouts keep the probe fail-closed and still get the
+     version gates.
 2. **Normalization**: discovery and verification must AGREE on the same
-   path. Resolve `ZCODE_BIN` through realpath at discovery (Windows
-   comparison stays case-insensitive, as `parseEntryIndex` already is);
-   relative paths or symlinks/junctions that do not survive
-   canonicalization are discovery-rejected with a one-line warn — never
-   half-supported (discovery-ok, verification-never).
+   path under the SAME identity rules. The CANONICAL (realpath-resolved)
+   path is what flows everywhere — discovery, version gates, and the
+   argv handed to the backend (`parseEntryIndex` compares argv against
+   the entry: passing the original alias while verifying the realpath
+   makes the verifier reject what the version gate accepted, round 2).
+   Windows comparison stays case-insensitive. Relative paths, or
+   symlinks/junctions that do not survive canonicalization, are
+   discovery-rejected with a one-line warn — never half-supported.
 3. **Win32 path list**: keep `%LOCALAPPDATA%\Programs\ZCode` as the
    default; optionally append additional PUBLISHED layouts if confirmed
    (verify against a real per-machine install before adding). Do not guess
@@ -80,19 +98,31 @@ dark, and the 4.0-era version gates multiply the cost of staying dark.
    3.18/4.0 recipe: official installer/deb/rpm/pacman/AppImage, extract
    `resources/glm/zcode.cjs`, sha256, confirm cross-platform byte-identity
    before sharing the row. Never pin from a machine's local bundle alone —
-   that proves nothing about the published release. Two additions from
-   review round 1: (a) the WINDOWS published artifact must be part of the
-   hash evidence — two Linux package formats cannot establish the Windows
-   bytes; (b) the pin lands only with a release-specific pass of the
+   that proves nothing about the published release. Additions from review:
+   (a) the WINDOWS published artifact must be part of the hash evidence —
+   two Linux package formats cannot establish the Windows bytes (round 1);
+   (b) the pin lands only with a release-specific pass of the
    non-persisting deferred-create contract the allow-list protects — an
    isolated end-to-end catalog probe on the published bundle (probe →
    catalog returned → NO persisted session/conversation, cleanup on
    timeout). The 4.1.2 observation is bundle-probed only, so provenance
-   alone does not re-prove that contract.
+   alone does not re-prove that contract (round 1);
+   (c) TWO SEPARATE DECISIONS must stay separate (round 2): a KNOWN
+   version with an unknown/mismatching hash still drives the VERSION-only
+   gates — it only disables PROBE EXECUTION. The mismatch warn is
+   deduplicated with an explicit per-process flag (memoizing the hash
+   does not deduplicate `verifiedDigest`'s warn; repeated verification
+   attempts re-warn today — test the promised once-per-process warn);
 5. While in the file: confirm `parseEntryIndex`'s win32 branch
    (case-insensitive resolve + realpath) treats a `ZCODE_BIN`-supplied
    entry unchanged; add a test that the env var flows through both
    `desktopBundleEntryPath()` and the probe verification.
+6. **Known mismatch, documented out of scope for v1** (round 2): with
+   `ZCODE_BIN` UNSET, `discoverZcodeBin()` can pick a PATH CLI while the
+   version gate reads an installed desktop bundle — the version then
+   describes an executable the bridge is not launching. The correct v2
+   fix derives version metadata from the same selected backend entry;
+   v1 states the mismatch explicitly rather than half-fixing it.
 
 ## Semantics
 
@@ -103,14 +133,19 @@ dark, and the 4.0-era version gates multiply the cost of staying dark.
 
 ## Verification
 
-- Unit tests: `ZCODE_BIN` precedence (set → used; set-but-unreadable →
-  falls back closed; unset → platform list), win32 list contents, pin
-  lookup.
+- Unit tests: `ZCODE_BIN` precedence (set → used after validation;
+  set-but-unreadable / wrapper / directory → unknown capabilities, never
+  borrowed defaults; unset → platform list), win32 list contents, pin
+  lookup, warn dedup on repeated verification, malformed-ASAR bounds.
 - The pin row's PR body carries the hash evidence (package source, sha256,
   cross-platform comparison) — same bar as the 3.18/4.0 pins.
-- Manual: on a custom-install machine with `ZCODE_BIN` pointing at the
-  bundle, `catalogProbeDiagnostic()` reads `version=4.1.2 pin=match` and
-  the rewind/always-background gates engage.
+- Execution-boundary acceptance (round 2): the custom-install check must
+  show BOTH directions — a byte-identical custom tree passes the version
+  gates but `boundDeferredProbeCommand` returns null (probe denied), and
+  a published-layout fixture still executes the probe. `catalogProbeDiagnostic()`
+  alone proves byte identity, NOT execution authorization; the negative
+  test (matching version + digest in a custom tree → command binding
+  null) is required.
 
 ## Alternatives considered
 
