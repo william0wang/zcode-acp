@@ -21,21 +21,34 @@ vi.mock("../src/handlers/io.js", () => ({
   sendSessionUpdate: vi.fn().mockResolvedValue(undefined),
 }));
 
+const {
+  codingPlanRequestAuthFor,
+  oauthProjectTokenFamilyFor,
+  resolveTeamRequestContext,
+  startPlanRequestAuthFor,
+} = vi.hoisted(() => ({
+  codingPlanRequestAuthFor: vi.fn((providerId: string | undefined): { apiKey: string } | null =>
+    providerId === "account:bigmodel-individual-coding-plan" ? { apiKey: "test-key" } : null,
+  ),
+  oauthProjectTokenFamilyFor: vi.fn((providerId: string | undefined) =>
+    providerId === "account:zai-individual-coding-plan" ? "zai" : null,
+  ),
+  resolveTeamRequestContext: vi.fn((): unknown => null),
+  startPlanRequestAuthFor: vi.fn((providerId: string | undefined): { apiKey: string } | null =>
+    providerId === "account:zai-start-plan" ? { apiKey: "start-plan-jwt" } : null,
+  ),
+}));
+
 // Coding-plan request auth resolves against the user's real HOME files
 // (config.json + the builtin table); the hermetic tests mock both lookups.
 vi.mock("../src/config/account-provider.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/config/account-provider.js")>();
   return {
     ...actual,
-    codingPlanRequestAuthFor: vi.fn((providerId: string | undefined): { apiKey: string } | null =>
-      providerId === "account:bigmodel-individual-coding-plan" ? { apiKey: "test-key" } : null,
-    ),
-    oauthProjectTokenFamilyFor: vi.fn((providerId: string | undefined) =>
-      providerId === "account:zai-individual-coding-plan" ? "zai" : null,
-    ),
-    startPlanRequestAuthFor: vi.fn((providerId: string | undefined): { apiKey: string } | null =>
-      providerId === "account:zai-start-plan" ? { apiKey: "start-plan-jwt" } : null,
-    ),
+    codingPlanRequestAuthFor,
+    oauthProjectTokenFamilyFor,
+    resolveTeamRequestContext,
+    startPlanRequestAuthFor,
   };
 });
 
@@ -255,5 +268,138 @@ describe("answerProviderRuntimeHeaders — OAuth-derived project token (3.15+ la
       headersApplied: true,
       requestAuth: { apiKey: "start-plan-jwt" },
     });
+  });
+});
+
+describe("answerProviderRuntimeHeaders — Team Coding Plan branch", () => {
+  beforeEach(() => {
+    resolveOAuthProjectToken.mockReset();
+    resolveTeamRequestContext.mockReset();
+    resolveTeamRequestContext.mockReturnValue(null);
+    codingPlanRequestAuthFor.mockClear();
+    oauthProjectTokenFamilyFor.mockClear();
+    startPlanRequestAuthFor.mockClear();
+  });
+
+  const teamParams = {
+    providerId: "account:bigmodel-team-coding-plan",
+    modelSelection: { providerId: "account:bigmodel-team-coding-plan", modelId: "GLM-5.3" },
+    rejectedProjectTokenFingerprint: "c".repeat(64),
+    expectedAccountScope: "d".repeat(64),
+  };
+
+  it("issues a team-scoped project token for the selected organization and project", async () => {
+    const team = {
+      family: "bigmodel" as const,
+      organizationId: "org-team-1",
+      projectId: "proj-team-1",
+      productId: "prod-team-1",
+    };
+    resolveTeamRequestContext.mockReturnValueOnce({
+      ok: true,
+      family: "bigmodel",
+      team,
+    });
+    resolveOAuthProjectToken.mockResolvedValueOnce({
+      token: "team-pat-token",
+      apiKeyId: "team-key-1",
+      accountScope: "d".repeat(64),
+    });
+
+    const backend = makeBackend([]);
+    expect(
+      answerProviderRuntimeHeaders(
+        backend,
+        101,
+        "interaction/requestProviderRuntimeHeaders",
+        teamParams,
+      ),
+    ).toBe(true);
+    await vi.waitFor(() => expect(backend.sendReply).toHaveBeenCalledTimes(1));
+
+    expect(resolveOAuthProjectToken).toHaveBeenCalledWith(
+      "bigmodel",
+      expect.objectContaining({
+        rejectedFingerprint: "c".repeat(64),
+        expectedAccountScope: "d".repeat(64),
+        team,
+        verifyCurrentTeam: expect.any(Function),
+      }),
+    );
+    expect(backend.sendReply).toHaveBeenCalledWith(101, {
+      headersApplied: true,
+      requestAuth: {
+        apiKey: "team-pat-token",
+        apiKeyId: "team-key-1",
+        accountScope: "d".repeat(64),
+      },
+    });
+    // Must not touch personal auth paths.
+    expect(codingPlanRequestAuthFor).not.toHaveBeenCalled();
+    expect(oauthProjectTokenFamilyFor).not.toHaveBeenCalled();
+    expect(startPlanRequestAuthFor).not.toHaveBeenCalled();
+  });
+
+  it("fails closed with an explicit error when team credentials are missing — never falls back to personal", () => {
+    const reasons = [
+      "team_selection_missing",
+      "team_api_key_mode",
+      "team_scope_missing",
+      "team_login_required",
+    ] as const;
+
+    for (const [idx, reason] of reasons.entries()) {
+      resolveTeamRequestContext.mockReturnValueOnce({
+        ok: false,
+        family: "bigmodel",
+        reason,
+      });
+      const backend = makeBackend([]);
+      expect(
+        answerProviderRuntimeHeaders(
+          backend,
+          200 + idx,
+          "interaction/requestProviderRuntimeHeaders",
+          teamParams,
+        ),
+      ).toBe(true);
+      expect(backend.sendReply).toHaveBeenCalledTimes(1);
+      const [id, result] = vi.mocked(backend.sendReply).mock.calls[0]!;
+      expect(id).toBe(200 + idx);
+      expect(result).toMatchObject({ headersApplied: false });
+      expect((result as { errorMessage?: string }).errorMessage).toContain(reason);
+    }
+
+    expect(codingPlanRequestAuthFor).not.toHaveBeenCalled();
+    expect(oauthProjectTokenFamilyFor).not.toHaveBeenCalled();
+    expect(startPlanRequestAuthFor).not.toHaveBeenCalled();
+    expect(resolveOAuthProjectToken).not.toHaveBeenCalled();
+  });
+
+  it("fails closed with a team-specific error when the team PAT exchange fails", async () => {
+    resolveTeamRequestContext.mockReturnValueOnce({
+      ok: true,
+      family: "bigmodel",
+      team: { family: "bigmodel", organizationId: "org-team-1", projectId: "proj-team-1" },
+    });
+    resolveOAuthProjectToken.mockRejectedValueOnce(
+      new ProjectTokenError("project_token_key_missing"),
+    );
+
+    const backend = makeBackend([]);
+    answerProviderRuntimeHeaders(
+      backend,
+      102,
+      "interaction/requestProviderRuntimeHeaders",
+      teamParams,
+    );
+    await vi.waitFor(() => expect(backend.sendReply).toHaveBeenCalledTimes(1));
+
+    const [id, result] = vi.mocked(backend.sendReply).mock.calls[0]!;
+    expect(id).toBe(102);
+    expect(result).toMatchObject({ headersApplied: false });
+    expect((result as { errorMessage?: string }).errorMessage).toContain("zcode-team-api-key");
+    expect((result as { errorMessage?: string }).errorMessage).not.toContain("zcode-acp setup");
+    expect(codingPlanRequestAuthFor).not.toHaveBeenCalled();
   });
 });

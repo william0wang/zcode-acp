@@ -339,3 +339,140 @@ describe("a desktop 4.0 CN sign-in's linked BigModel plan", () => {
     expect(calls[0]!.authorization).toBe("direct-bigmodel-jwt");
   });
 });
+
+describe("resolveOAuthProjectToken — Team Coding Plan", () => {
+  const TEAM_KEYS_URL = `${ORIGIN}/api/biz/v1/organization/org-team/projects/proj-team/api_keys`;
+  const TEAM_TARGET = {
+    organizationId: "org-team",
+    projectId: "proj-team",
+    productId: "prod-team",
+  };
+
+  interface TeamCall {
+    url: string;
+    method: string;
+    authorization: string | null;
+    orgHeader: string | null;
+    projectHeader: string | null;
+  }
+
+  let teamCalls: TeamCall[];
+  let teamKeys: unknown[];
+
+  function installTeamNetwork(): void {
+    teamCalls = [];
+    setProjectTokenNetworkForTest(async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      teamCalls.push({
+        url,
+        method: init?.method ?? "GET",
+        authorization: headers.get("Authorization"),
+        orgHeader: headers.get("bigmodel-organization"),
+        projectHeader: headers.get("bigmodel-project"),
+      });
+      if (url === `${ORIGIN}/api/biz/customer/getCustomerInfo`) return json(200, CUSTOMER);
+      if (url === KEYS_URL && (init?.method ?? "GET") === "GET") {
+        return json(200, { code: 200, data: keyList });
+      }
+      if (url === `${KEYS_URL}/key-id-1/access_tokens`) {
+        return tokenOk("personal-token-1")();
+      }
+      if (url === TEAM_KEYS_URL && (init?.method ?? "GET") === "GET") {
+        return json(200, { code: 200, data: teamKeys });
+      }
+      if (url === `${TEAM_KEYS_URL}/team-key-1/access_tokens`) {
+        const next = tokenResponses.shift();
+        if (!next) throw new Error("unexpected team token request");
+        return next();
+      }
+      throw new Error(`unexpected request ${init?.method ?? "GET"} ${url}`);
+    });
+  }
+
+  beforeEach(() => {
+    teamKeys = [
+      { name: "zcode-api-key", apiKey: "wrong-personal-key", keyType: 1 },
+      { name: "zcode-team-api-key", apiKey: "wrong-type-key", keyType: 1 },
+      { name: "zcode-team-api-key", apiKey: "team-key-1", keyType: 2 },
+    ];
+    installTeamNetwork();
+  });
+
+  it("issues a short-lived PAT for the selected team org/project using zcode-team-api-key (keyType=2)", async () => {
+    tokenResponses.push(tokenOk("team-token-1"));
+    const material = await resolveOAuthProjectToken("zai", { team: TEAM_TARGET });
+    expect(material).toMatchObject({ token: "team-token-1", apiKeyId: "team-key-1" });
+    expect(material.accountScope).toMatch(/^[a-f0-9]{64}$/u);
+    expect(teamCalls).toEqual([
+      {
+        url: `${ORIGIN}/api/biz/customer/getCustomerInfo`,
+        method: "GET",
+        authorization: "login-jwt",
+        orgHeader: null,
+        projectHeader: null,
+      },
+      {
+        url: TEAM_KEYS_URL,
+        method: "GET",
+        authorization: "login-jwt",
+        orgHeader: "org-team",
+        projectHeader: "proj-team",
+      },
+      {
+        url: `${TEAM_KEYS_URL}/team-key-1/access_tokens`,
+        method: "POST",
+        authorization: "Bearer login-jwt",
+        orgHeader: null,
+        projectHeader: null,
+      },
+    ]);
+  });
+
+  it("isolates cached tokens and accountScope between personal and team plans", async () => {
+    tokenResponses.push(tokenOk("team-token-1"));
+    const personal = await resolveOAuthProjectToken("zai");
+    const team = await resolveOAuthProjectToken("zai", { team: TEAM_TARGET });
+    expect(personal.token).toBe("personal-token-1");
+    expect(team.token).toBe("team-token-1");
+    expect(team.accountScope).not.toBe(personal.accountScope);
+  });
+
+  it("fails closed when the team org/project is absent — never falls back to personal project", async () => {
+    await expect(
+      resolveOAuthProjectToken("zai", {
+        team: { organizationId: "org-missing", projectId: "proj-missing" },
+      }),
+    ).rejects.toMatchObject({ code: "project_token_project_unavailable" });
+    expect(teamCalls).toHaveLength(1);
+  });
+
+  it("requires zcode-team-api-key with keyType=2 and never creates a missing key", async () => {
+    teamKeys = [{ name: "zcode-api-key", apiKey: "personal-key", keyType: 2 }];
+    await expect(resolveOAuthProjectToken("zai", { team: TEAM_TARGET })).rejects.toMatchObject({
+      code: "project_token_key_missing",
+    });
+    expect(teamCalls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("rejects with project_token_scope_invalidated when selected team changes in flight", async () => {
+    tokenResponses.push(tokenOk("team-token-1"));
+    await expect(
+      resolveOAuthProjectToken("zai", {
+        team: TEAM_TARGET,
+        verifyCurrentTeam: () => ({ organizationId: "org-other", projectId: "proj-other" }),
+      }),
+    ).rejects.toMatchObject({ code: "project_token_scope_invalidated" });
+  });
+
+  it("rejects bigmodel team token exchange when access_token equals zcodejwttoken", async () => {
+    writeStore({
+      "oauth:bigmodel:access_token": "same-jwt",
+      zcodejwttoken: "same-jwt",
+    });
+    await expect(resolveOAuthProjectToken("bigmodel", { team: TEAM_TARGET })).rejects.toMatchObject(
+      { code: "project_token_login_required" },
+    );
+    expect(teamCalls).toHaveLength(0);
+  });
+});

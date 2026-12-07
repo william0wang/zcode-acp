@@ -34,8 +34,20 @@ import type { ZcodeBackend } from "../backend/client.js";
 import { BUILTIN_PROVIDER_ENV, builtinProviderEnv } from "../backend/resolve.js";
 import { log, warn, zcodePersonalProviderPath, ZCODE_CREDS_PATH } from "../utils.js";
 import { bridgeOverlays, readCredentialConfig } from "./bridge-accounts.js";
-import { type CodingPlanFamily, hasOAuthLogin, isCodingPlanFamily } from "./project-token.js";
+import {
+  codingPlanLoginToken,
+  type CodingPlanFamily,
+  hasOAuthLogin,
+  isCodingPlanFamily,
+} from "./project-token.js";
 import { startPlanVerdict } from "./start-plan-verdict.js";
+import {
+  inspectSelectedTeamContext,
+  isUsableTeamLoginToken,
+  readSelectedTeamContexts,
+  teamPlanVerdict,
+  type TeamSelection,
+} from "./team-plan-verdict.js";
 
 /** The bundled provider-table file the CLI boots from. */
 const PROVIDER_CONFIG_NAME = "zcode-builtin.json";
@@ -203,16 +215,18 @@ export function configProviderIdFor(providerId: string): string {
     return `builtin:${family}-${plan}`;
   }
   // Table-absent fallback (headless Linux: no desktop app bundle to read).
-  // The pairs are frozen upstream (session-store migration 0020 +
-  // legacy-model-provider-identity.ts; the table's zhipu rules also spell
-  // `account:<f>-start-plan`): `account:<f>-start-plan` →
-  // `builtin:<f>-start-plan`, and `account:<f>-[(individual|team)-]coding-plan`
-  // → `builtin:<f>-coding-plan` (team shares the family's legacy key — it has
-  // no builtin spelling of its own). Unknown shapes (off-peak, custom ids)
-  // pass through unchanged so model-limit lookups keep working without the
-  // table.
-  const m = /^account:([a-z0-9]+)-(start-plan|(?:individual-|team-)?coding-plan)$/.exec(providerId);
-  if (m) return `builtin:${m[1]}-${m[2] === "start-plan" ? "start-plan" : "coding-plan"}`;
+  // Match the table-present mapping above: `start-plan` and `team-coding-plan`
+  // keep their distinct suffixes so team entitlement and provider identity
+  // never collide with the individual coding plan (`builtin:<f>-coding-plan`).
+  // Unknown shapes (off-peak, custom ids) pass through unchanged so
+  // model-limit lookups keep working without the table.
+  const m = /^account:([a-z0-9]+)-(start-plan|team-coding-plan|(?:individual-)?coding-plan)$/.exec(
+    providerId,
+  );
+  if (m) {
+    const plan = m[2] === "start-plan" || m[2] === "team-coding-plan" ? m[2] : "coding-plan";
+    return `builtin:${m[1]}-${plan}`;
+  }
   return providerId;
 }
 
@@ -511,6 +525,29 @@ function startPlanBillingModelFilter(): Set<string> | null {
   return new Set(verdict.modelIds.map((id) => id.toLowerCase()));
 }
 
+/**
+ * Coding-plan families whose 4.x desktop connection selects an active Team
+ * Coding Plan (`setting.json` `providerFamilyConnectionSelections` with
+ * `kind: "team-coding-plan"` + non-empty `organizationId`/`projectId`, not in
+ * `apiKey` mode, valid OAuth login, and a verified `entitled` verdict from
+ * `team-plan-verdict.ts`).
+ */
+function oauthEntitledTeamPlanFamilies(
+  credsDir = path.dirname(ZCODE_CREDS_PATH),
+): Set<CodingPlanFamily> {
+  const out = new Set<CodingPlanFamily>();
+  const selections = readSelectedTeamContexts(credsDir);
+  if (selections.length === 0) return out;
+  const store = readCredentialStoreSync();
+  for (const selection of selections) {
+    const loginToken = codingPlanLoginToken(store, selection.family);
+    if (!isUsableTeamLoginToken(store, selection.family, loginToken)) continue;
+    if (teamPlanVerdict(selection, loginToken).status !== "entitled") continue;
+    out.add(selection.family);
+  }
+  return out;
+}
+
 /** Sources 1-3 above, read from the raw desktop files only. */
 function desktopEntitledBuiltinProviders(): Set<string> {
   const out = new Set<string>();
@@ -540,6 +577,9 @@ function desktopEntitledBuiltinProviders(): Set<string> {
   // surviving a 3.15+ upgrade would suppress this union — #359).
   for (const family of oauthSelectedCodingPlanFamilies(credsDir)) {
     out.add(`builtin:${family}-coding-plan`);
+  }
+  for (const family of oauthEntitledTeamPlanFamilies(credsDir)) {
+    out.add(`builtin:${family}-team-coding-plan`);
   }
   for (const family of oauthEntitledStartPlanFamilies(credsDir)) {
     out.add(`builtin:${family}-start-plan`);
@@ -597,6 +637,7 @@ export function entitledCodingPlanModels(): Array<{
       (r) =>
         r.config?.access?.type === "zhipu-account" &&
         (r.config.access.mode === "individual-coding-plan" ||
+          r.config.access.mode === "team-coding-plan" ||
           r.config.access.mode === "start-plan"),
     ) ?? [];
   if (rules.length === 0) return [];
@@ -613,6 +654,62 @@ export function entitledCodingPlanModels(): Array<{
     }
   }
   return out;
+}
+
+/**
+ * The family of `accountProviderId` when it names a Team Coding Plan provider
+ * (`account:<family>-team-coding-plan` or a bundled rule with
+ * `mode === "team-coding-plan"`), else null.
+ */
+export function teamCodingPlanFamilyFor(
+  accountProviderId: string | undefined,
+): CodingPlanFamily | null {
+  if (!accountProviderId?.startsWith("account:")) return null;
+  const rule = readBuiltinTable()?.table.config?.providerConfigRules?.providerRules?.find(
+    (r) => r.providerId === accountProviderId,
+  );
+  if (rule) {
+    if (rule.config?.access?.mode !== "team-coding-plan") return null;
+    const family = rule.config.access.accountType;
+    return family && isCodingPlanFamily(family) ? family : null;
+  }
+  const m = /^account:([a-z0-9]+)-team-coding-plan$/u.exec(accountProviderId);
+  return m?.[1] && isCodingPlanFamily(m[1]) ? m[1] : null;
+}
+
+export type TeamRequestContextResult =
+  | { readonly ok: true; readonly family: CodingPlanFamily; readonly team: TeamSelection }
+  | {
+      readonly ok: false;
+      readonly family: CodingPlanFamily;
+      readonly reason:
+        | "team_selection_missing"
+        | "team_api_key_mode"
+        | "team_scope_missing"
+        | "team_login_required";
+    };
+
+/**
+ * Resolve the selected Team Coding Plan context and verify that an OAuth login
+ * token is present for `accountProviderId`, or return a specific failure reason.
+ * Returns null only when `accountProviderId` is NOT a Team Coding Plan provider.
+ */
+export function resolveTeamRequestContext(
+  accountProviderId: string | undefined,
+  credsDir = path.dirname(ZCODE_CREDS_PATH),
+): TeamRequestContextResult | null {
+  const family = teamCodingPlanFamilyFor(accountProviderId);
+  if (!family) return null;
+  const selection = inspectSelectedTeamContext(family, credsDir);
+  if (!selection.ok) {
+    return { ok: false, family, reason: selection.reason };
+  }
+  const store = readCredentialStoreSync();
+  const loginToken = codingPlanLoginToken(store, family);
+  if (!isUsableTeamLoginToken(store, family, loginToken)) {
+    return { ok: false, family, reason: "team_login_required" };
+  }
+  return { ok: true, family, team: selection.selection };
 }
 
 /**

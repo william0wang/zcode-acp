@@ -52,9 +52,11 @@ import {
 import {
   codingPlanRequestAuthFor,
   oauthProjectTokenFamilyFor,
+  resolveTeamRequestContext,
   startPlanRequestAuthFor,
   storeStartPlanJwt,
 } from "../config/account-provider.js";
+import { readSelectedTeamContext } from "../config/team-plan-verdict.js";
 import { credentialCipherOp } from "../backend/credential-store.js";
 import {
   CLIENT_SIGNING_BUNDLE_FLOOR,
@@ -1580,6 +1582,58 @@ export function answerProviderRuntimeHeaders(
   const sel = (params as { modelSelection?: { providerId?: string }; providerId?: string })
     .modelSelection?.providerId;
   const providerId = sel ?? (params as { providerId?: string }).providerId;
+
+  // Team Coding Plan branch: strictly isolated from personal keys, bridge
+  // accounts, and Start Plan. Missing team selection, org/project scope, or
+  // OAuth login fails closed with an explicit error so a team request can
+  // never silently bill the personal plan.
+  const teamCtx = resolveTeamRequestContext(providerId);
+  if (teamCtx !== null) {
+    if (!teamCtx.ok) {
+      warn(
+        `  ⚠ provider runtime headers: team credential unavailable for ${providerId} (${teamCtx.reason})`,
+      );
+      sendZcodeReply(backend, reqId, {
+        headersApplied: false,
+        errorMessage: teamCredentialUnavailableMessage(teamCtx.reason),
+      });
+      return true;
+    }
+    const recovery = params as {
+      rejectedProjectTokenFingerprint?: unknown;
+      expectedAccountScope?: unknown;
+    };
+    const asString = (value: unknown) => (typeof value === "string" ? value : undefined);
+    void resolveOAuthProjectToken(teamCtx.family, {
+      rejectedFingerprint: asString(recovery.rejectedProjectTokenFingerprint),
+      expectedAccountScope: asString(recovery.expectedAccountScope),
+      team: teamCtx.team,
+      verifyCurrentTeam: () => readSelectedTeamContext(teamCtx.family),
+    }).then(
+      (material) => {
+        log("  provider runtime headers: serving a Team Coding Plan project token");
+        sendZcodeReply(backend, reqId, {
+          headersApplied: true,
+          requestAuth: {
+            apiKey: material.token,
+            apiKeyId: material.apiKeyId,
+            accountScope: material.accountScope,
+          },
+        });
+      },
+      (error: unknown) => {
+        const code =
+          error instanceof ProjectTokenError ? error.code : "project_token_request_failed";
+        warn(`  ⚠ provider runtime headers: team project token exchange failed (${code})`);
+        sendZcodeReply(backend, reqId, {
+          headersApplied: false,
+          errorMessage: teamProjectTokenUnavailableMessage(code),
+        });
+      },
+    );
+    return true;
+  }
+
   const requestAuth = codingPlanRequestAuthFor(providerId, {
     // #450: on a signing bundle a non-conforming key is skipped inside the
     // ladder instead of being served into a fail-closed dead loop.
@@ -1692,6 +1746,56 @@ const CODING_PLAN_CREDENTIAL_UNUSABLE =
   '(an "id.secret" console key or a project-access token is required). ' +
   "Re-run `zcode-acp setup` with an API key from the provider console, or " +
   "sign in on the ZCode desktop app.";
+
+/**
+ * Reason surfaced when a Team Coding Plan request cannot proceed due to missing
+ * team selection, organization/project scope, or OAuth login credentials.
+ */
+function teamCredentialUnavailableMessage(
+  reason:
+    "team_selection_missing" | "team_api_key_mode" | "team_scope_missing" | "team_login_required",
+): string {
+  switch (reason) {
+    case "team_selection_missing":
+      return (
+        "Team Coding Plan credentials are unavailable (team_selection_missing). " +
+        "Select a Team Coding Plan in the ZCode desktop app before using team models."
+      );
+    case "team_api_key_mode":
+      return (
+        "Team Coding Plan credentials are unavailable (team_api_key_mode). " +
+        "Switch the provider family from API key mode back to OAuth login in the ZCode desktop app."
+      );
+    case "team_scope_missing":
+      return (
+        "Team Coding Plan organization or project is missing (team_scope_missing). " +
+        "Re-select your team organization and project in the ZCode desktop app."
+      );
+    case "team_login_required":
+      return (
+        "Team Coding Plan OAuth sign-in is missing or expired (team_login_required). " +
+        "Sign in again in the ZCode desktop app."
+      );
+  }
+}
+
+/**
+ * Reason surfaced when the Team Coding Plan OAuth project-token exchange fails.
+ * Never suggests falling back to a personal API key.
+ */
+function teamProjectTokenUnavailableMessage(code: string): string {
+  const hint =
+    code === "project_token_key_missing"
+      ? "Open the ZCode desktop app once with this team selected so it provisions the team project's zcode-team-api-key"
+      : code === "project_token_login_required" ||
+          code === "project_token_scope_invalidated" ||
+          /^project_token_http_40[13]$/u.test(code)
+        ? "Sign in again and re-select your team in the ZCode desktop app"
+        : code === "project_token_disabled" || code === "project_token_project_unavailable"
+          ? "Check in the ZCode desktop app that your selected team organization and project are still active"
+          : "Retry, or check the network path to the Coding Plan API";
+  return `Could not obtain a Team Coding Plan request token (${code}). ${hint}.`;
+}
 
 /**
  * Reason surfaced when the OAuth project-token exchange fails. `code` is a

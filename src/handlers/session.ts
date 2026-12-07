@@ -65,6 +65,7 @@ import {
   startQuotaRefresher,
 } from "../quota/live.js";
 import { warmStartPlanVerdict } from "../quota/startplan.js";
+import { warmTeamPlanVerdict } from "../config/team-plan-verdict.js";
 import { noteUserActivity, pushSettled, pushSourceLabel } from "../push/push.js";
 import { goalLoopModules } from "../goal-loop/lazy.js";
 import { buildProviderRegistry } from "../config/provider-registry.js";
@@ -693,7 +694,7 @@ async function syncProviderRegistry(server: ZcodeAcpServer, cwd: string): Promis
     // synchronously. Bounded — an offline/slow gateway leaves `unknown` and
     // the legacy connection-selection gate decides (no credentials → no
     // network at all).
-    await warmStartPlanVerdict();
+    await Promise.all([warmStartPlanVerdict(), warmTeamPlanVerdict()]);
     await pushAccountProviderConfig(await server.ensureBackend(), () => server.nextId());
     const registry = buildProviderRegistry();
     if (registry.providers.length === 0) {
