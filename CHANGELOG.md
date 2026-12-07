@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.107.0](https://github.com/william0wang/zcode-acp/compare/v0.106.0...v0.107.0) (2026-12-07)
+
+
+### Features
+
+* **account-provider:** support Team Coding Plan models and team-scoped project tokens ([#490](https://github.com/william0wang/zcode-acp/issues/490)) ([d3c1fac](https://github.com/william0wang/zcode-acp/commit/d3c1facc0db38e150f5f69048b6e39e1acf752d7))
+* add an Antigravity segment to the quota dock line and fix the 5h window label ([ba3bd63](https://github.com/william0wang/zcode-acp/commit/ba3bd6385472f367a0c179d9a1635fcabd5e80d6))
+* offer every engine the hub catalogs instead of a per-client allowlist ([aba8c44](https://github.com/william0wang/zcode-acp/commit/aba8c4403753e0891e448439fcf3524c03cef429))
+
+
+### Bug Fixes
+
+* advertise ACP v2 commands to notification-only clients ([#488](https://github.com/william0wang/zcode-acp/issues/488)) ([f2f8a09](https://github.com/william0wang/zcode-acp/commit/f2f8a0946abff184da25e5d194328cd6d0be6c97))
+* await the cold catalog probe before answering session/new ([#492](https://github.com/william0wang/zcode-acp/issues/492)) ([c99b2ae](https://github.com/william0wang/zcode-acp/commit/c99b2ae1fca522fa4d3283124ed58b8ff6f739c4)), closes [#491](https://github.com/william0wang/zcode-acp/issues/491)
+* support enc:v2:env credential store entries on Linux/headless ([#489](https://github.com/william0wang/zcode-acp/issues/489)) ([b3bc5f2](https://github.com/william0wang/zcode-acp/commit/b3bc5f26ce0b69adbaf62d1cec4b1cd134da0235))
+
 ## [0.106.0](https://github.com/william0wang/zcode-acp/compare/v0.105.0...v0.106.0) (2026-12-05)
 
 
