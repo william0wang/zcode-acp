@@ -81,11 +81,11 @@ Zed를 재시작한 뒤 에이전트 드롭다운에서 **ZCode**를 선택합�
 
 ## 에디터에서 다른 엔진 사용
 
-같은 브리지가 ZCode 엔진 대신 다른 ACP 에이전트도 실행할 수 있습니다: **Antigravity**(`agy acp`), **Pi**(번들된 pi Engine Adapter 경유), 그리고 사용자 설정 파일의 `backends.custom`에 선언한 모든 에이전트. 각 엔진은 ACP v1과 v2를 모두 지원하며, 어느 쪽을 쓸지는 에디터가 `initialize`에서 협상합니다.
+같은 브리지가 ZCode 엔진 대신 다른 ACP 에이전트도 실행할 수 있습니다: **Antigravity**(`agy acp`), **DeepSeek Harness**(`dsh --profile acp`), **Pi**(번들된 pi Engine Adapter 경유), 그리고 사용자 설정 파일의 `backends.custom`에 선언한 모든 에이전트. 각 엔진은 ACP v1과 v2를 모두 지원하며, 어느 쪽을 쓸지는 에디터가 `initialize`에서 협상합니다.
 
 두 가지 연결 방법:
 
-- **Universal Entry** — 위의 `ZCode` 설정을 그대로 사용합니다. 새 스레드는 기본적으로 ZCode에서 실행되고, **첫 메시지를 보내기 전에** `/engine:<약어>`(`/engine:agy`, `/engine:pi`, 커스텀 엔진은 해당 id)를 보내면 그 엔진으로 옮겨갑니다. `/engine:zcode`를 보내면 다시 ZCode로 돌아옵니다. 스레드가 아직 비어 있는 동안에는 이 명령들이 에디터의 슬래시 메뉴에 표시됩니다. 세션 목록에는 모든 엔진의 스레드가 엔진 이름과 함께 나타납니다.
+- **Universal Entry** — 위의 `ZCode` 설정을 그대로 사용합니다. 새 스레드는 기본적으로 ZCode에서 실행되고, **첫 메시지를 보내기 전에** `/engine:<약어>`(`/engine:agy`, `/engine:pi`, `/engine:dsh`, 커스텀 엔진은 해당 id)를 보내면 그 엔진으로 옮겨갑니다. `/engine:zcode`를 보내면 다시 ZCode로 돌아옵니다. 스레드가 아직 비어 있는 동안에는 이 명령들이 에디터의 슬래시 메뉴에 표시됩니다. 세션 목록에는 모든 엔진의 스레드가 엔진 이름과 함께 나타납니다.
 - **Engine Entry** — 엔진별로 설정 하나(`zcode-acp server --backend <kind>`), 하나의 항목에 에이전트 하나.
 
 `zcode-acp agents`는 엔진 표(각 엔진의 준비 상태 포함)와 모든 항목에 바로 붙여넣을 수 있는 설정을 출력합니다(에디터의 설정 파일은 직접 수정하지 않습니다):

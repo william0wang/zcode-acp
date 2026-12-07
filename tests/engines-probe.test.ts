@@ -4,6 +4,9 @@
  * is orchestrated — the agent's own -32000 wording surfaces as a warning.
  */
 
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -11,7 +14,7 @@ import {
   ENGINE_HANDSHAKE_TIMEOUT_MS,
   probeEngine,
 } from "../src/engines/probe.js";
-import type { EngineProfile } from "../src/engines/registry.js";
+import { DSH_KIND, loadEngineRegistry, type EngineProfile } from "../src/engines/registry.js";
 import type { UpstreamHandle, UpstreamResult } from "../src/relay/upstream.js";
 
 const ANTIGRAVITY: EngineProfile = {
@@ -139,6 +142,29 @@ describe("probeEngine", () => {
     const probe = await probeEngine(ANTIGRAVITY, { launch });
     expect(probe.probe.status).toBe("error");
     expect(events).toContain("close");
+  });
+
+  it("a built-in dsh that is not installed is an error naming the engine — the real registry and transport", async () => {
+    // The real registry, its dsh launch line pointed at a path that cannot
+    // exist: what a machine without dsh reads in the settings surface.
+    const scratch = mkdtempSync(path.join(tmpdir(), "zacp-probe-dsh-"));
+    try {
+      mkdirSync(path.join(scratch, "zcode-acp"), { recursive: true });
+      writeFileSync(
+        path.join(scratch, "zcode-acp", "config.json"),
+        JSON.stringify({ backends: { dsh: { command: "/nonexistent/dir/dsh" } } }),
+      );
+      const profile = loadEngineRegistry({ XDG_CONFIG_HOME: scratch }).get(DSH_KIND)!;
+      const probe = await probeEngine(profile, { env: { PATH: process.env.PATH } });
+      expect(probe).toMatchObject({ kind: "dsh", label: "DeepSeek Harness", builtin: true });
+      expect(probe.probe.status).toBe("error");
+      expect(probe.probe.message).toMatch(
+        /upstream agent is gone \(spawn failed: \/nonexistent\/dir\/dsh not found — install the DeepSeek Harness agent/,
+      );
+      expect(probe.capabilities).toBeNull();
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   });
 
   it("caches per launch line until forced or cleared", async () => {

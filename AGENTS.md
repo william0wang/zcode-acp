@@ -163,7 +163,7 @@ src/
 │                         dispatch (fires only at clients.size === 0) and the
 │                         §6 interaction-hold predicate
 ├── engines/              The engine registry and what every engine shares (ADR-0040)
-│   ├── registry.ts        EngineProfile + loadEngineRegistry: zcode, antigravity, pi, custom:<id>;
+│   ├── registry.ts        EngineProfile + loadEngineRegistry: zcode, antigravity, pi, dsh, custom:<id>;
 │   │                      `shortName` = the engine's `/engine:<name>` command
 │   ├── capabilities.ts    Capability Contract: what an upstream's `initialize` declares (the relay's single gate)
 │   ├── custom-config.ts   `backends.custom` read-modify-write under the config lock
@@ -2111,6 +2111,27 @@ true})`). That path answers `unknown` for an untouched lazy placeholder,
     `running:false` — without it martty stays in `RunState::Running`
     (tests/engine-router.test.ts: a fake ZCode engine over `duplex()` and
     fake relay processes through `spawnRelay`).
+- **A supported engine is BUILT IN — `custom:<id>` is the owner's own
+  extension point, never the way an engine ships (owner, 2026-12-06)**: dsh
+  (DeepSeek Harness) rides the relay as the built-in `dsh` kind (`DSH_KIND`,
+  src/engines/registry.ts — launch line `dsh --profile acp`, overridable
+  through `backends.dsh` like `backends.antigravity`), exactly like
+  `antigravity` and `pi`; pointing the owner at a `custom` entry for it was
+  the 2026-12-05 miss. Nothing else is written per engine: the probe, the
+  hub's incubation, `/engine:dsh` and the `agents` table all follow the
+  registry. Facts NOT from a live run (dsh was not installed here; read from
+  the published packages, `@deepseek-ai/dsh-acp` 0.2.2-rc.5 and 0.2.3-alpha.4):
+  it needs Node >= 24.9 — on an older `node` the launch line must name a
+  launcher that has it; its ACP is automation-only BY DESIGN — `initialize`
+  declares `sessionCapabilities: {close, list, resume}` and no `loadSession`
+  (the package readme: "No transcript replay", `session/load` stays "outside
+  this automation surface") — so the relay attaches through `session/resume`,
+  a reopened conversation opens EMPTY though the model keeps its own context,
+  and a history view for dsh would have to read dsh's own session store (the
+  ADR-0030 route; antigravity answers `session/load`, pi replays from its
+  session files); no streaming, commands, modes, fork, rename or delete. The
+  `dsh` in `src/backend/adapter.ts` is the never-built native
+  adapter's dormant PR1 scaffolding (ADR-0023 / ADR-0030), not this engine.
 - **The pi Engine Adapter is held to a stricter turn contract than pi itself
   (ADR-0042; src/engines/pi/)**: one ACP session is ONE pi child
   (`pi --mode rpc --no-themes -e <bridge-extension> [--session <file>]`) and

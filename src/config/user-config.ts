@@ -321,8 +321,13 @@ export interface CustomBackendUserConfig extends BackendSpawnUserConfig {
 export interface BackendsUserConfig {
   /** Overrides the built-in `antigravity` launcher (default `agy acp`). */
   antigravity?: BackendSpawnUserConfig;
+  /** Overrides the built-in `dsh` launcher (default `dsh --profile acp`). */
+  dsh?: BackendSpawnUserConfig;
   custom?: CustomBackendUserConfig[];
 }
+
+/** The built-ins whose launcher the `backends` section may override. */
+const OVERRIDABLE_BUILTINS = ["antigravity", "dsh"] as const;
 
 export interface UserConfig {
   remote?: RemoteUserConfig;
@@ -682,9 +687,10 @@ export function loadUserConfig(env: NodeJS.ProcessEnv = process.env): UserConfig
   // the hub is a detached daemon, so a config edit must not need a restart.
   result.backends = parseSection(parsed, "backends", file, (body, label) => {
     const b: BackendsUserConfig = {};
-    if (body["antigravity"] !== undefined) {
-      const spawn = parseSpawnConfig(body["antigravity"], `${label}.antigravity`, file);
-      if (spawn) b.antigravity = spawn;
+    for (const kind of OVERRIDABLE_BUILTINS) {
+      if (body[kind] === undefined) continue;
+      const spawn = parseSpawnConfig(body[kind], `${label}.${kind}`, file);
+      if (spawn) b[kind] = spawn;
     }
     const custom = body["custom"];
     if (custom === undefined) return b;

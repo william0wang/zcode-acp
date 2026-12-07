@@ -81,11 +81,11 @@ pnpm build
 
 ## 在编辑器里使用其他引擎
 
-同一个 bridge 还可以让其他 ACP agent 代替 ZCode 引擎：**Antigravity**（`agy acp`）、**Pi**（通过内置的 pi Engine Adapter），以及在用户配置文件 `backends.custom` 下声明的任意 agent。每个引擎同时支持 ACP v1 和 v2——用哪个版本由编辑器在 `initialize` 时协商决定。
+同一个 bridge 还可以让其他 ACP agent 代替 ZCode 引擎：**Antigravity**（`agy acp`）、**DeepSeek Harness**（`dsh --profile acp`）、**Pi**（通过内置的 pi Engine Adapter），以及在用户配置文件 `backends.custom` 下声明的任意 agent。每个引擎同时支持 ACP v1 和 v2——用哪个版本由编辑器在 `initialize` 时协商决定。
 
 两种接入方式：
 
-- **万能入口（Universal Entry）**——沿用上面的 `ZCode` 配置。新线程默认跑在 ZCode 上；在**第一条消息之前**发送 `/engine:<缩写>`（`/engine:agy`、`/engine:pi`，自定义引擎用它的 id）即可把线程换到该引擎，`/engine:zcode` 换回。线程还空着时，这些命令会出现在编辑器的斜杠菜单里。会话列表会显示所有引擎的线程，标题前带引擎名。
+- **万能入口（Universal Entry）**——沿用上面的 `ZCode` 配置。新线程默认跑在 ZCode 上；在**第一条消息之前**发送 `/engine:<缩写>`（`/engine:agy`、`/engine:pi`、`/engine:dsh`，自定义引擎用它的 id）即可把线程换到该引擎，`/engine:zcode` 换回。线程还空着时，这些命令会出现在编辑器的斜杠菜单里。会话列表会显示所有引擎的线程，标题前带引擎名。
 - **引擎入口（Engine Entry）**——每个引擎一条配置（`zcode-acp server --backend <kind>`），适合一个入口只放一个 agent。
 
 `zcode-acp agents` 打印引擎表（含每个引擎的就绪状态）和每个入口可直接粘贴的配置（它不会替你改编辑器的设置）：

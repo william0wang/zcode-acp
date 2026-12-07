@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { upstreamCapabilitiesOf } from "../src/engines/capabilities.js";
 import {
   ANTIGRAVITY_KIND,
+  DSH_KIND,
   isKnownEngineKind,
   isRelayKind,
   isReservedCustomId,
@@ -54,13 +55,14 @@ describe("resolveBackendKind", () => {
     expect(isRelayKind(ZCODE_KIND)).toBe(false);
     expect(isRelayKind(ANTIGRAVITY_KIND)).toBe(true);
     expect(isRelayKind(PI_KIND)).toBe(true);
+    expect(isRelayKind(DSH_KIND)).toBe(true);
     expect(isRelayKind("custom:claude")).toBe(true);
   });
 });
 
 describe("isReservedCustomId", () => {
   it("reserves every built-in's kind and short name — a /engine:<name> names one engine", () => {
-    for (const id of ["zcode", "antigravity", "agy", "pi"]) {
+    for (const id of ["zcode", "antigravity", "agy", "pi", "dsh"]) {
       expect(isReservedCustomId(id), id).toBe(true);
     }
     for (const id of ["claude", "pi2", "agy-", "codex", "zed"]) {
@@ -98,6 +100,7 @@ describe("isKnownEngineKind", () => {
     expect(isKnownEngineKind(ZCODE_KIND)).toBe(true);
     expect(isKnownEngineKind(ANTIGRAVITY_KIND)).toBe(true);
     expect(isKnownEngineKind(PI_KIND)).toBe(true);
+    expect(isKnownEngineKind(DSH_KIND)).toBe(true);
     expect(isKnownEngineKind("custom:claude")).toBe(false);
     mkdirSync(path.join(scratch, "zcode-acp"), { recursive: true });
     writeFileSync(
@@ -106,7 +109,7 @@ describe("isKnownEngineKind", () => {
     );
     expect(isKnownEngineKind("custom:claude")).toBe(true);
     expect(isKnownEngineKind("claude")).toBe(false);
-    expect(isKnownEngineKind("dsh")).toBe(false);
+    expect(isKnownEngineKind("deepseek")).toBe(false);
   });
 });
 
@@ -134,9 +137,9 @@ describe("loadEngineRegistry", () => {
     writeFileSync(path.join(scratch, "zcode-acp", "config.json"), JSON.stringify(value));
   }
 
-  it("ships zcode, antigravity and pi without any config", () => {
+  it("ships zcode, antigravity, pi and dsh without any config", () => {
     const registry = loadEngineRegistry(env());
-    expect(registry.kinds()).toEqual([ZCODE_KIND, ANTIGRAVITY_KIND, PI_KIND]);
+    expect(registry.kinds()).toEqual([ZCODE_KIND, ANTIGRAVITY_KIND, PI_KIND, DSH_KIND]);
     // The ZCode engine has no launch line: its backend layer spawns itself.
     expect(registry.get(ZCODE_KIND)).toEqual({
       kind: "zcode",
@@ -167,6 +170,14 @@ describe("loadEngineRegistry", () => {
       },
     });
     expect(path.isAbsolute(pi.spawn!.args[0]!)).toBe(true);
+    // dsh speaks ACP v1 natively: a plain launch line, like antigravity.
+    expect(registry.get(DSH_KIND)).toEqual({
+      kind: "dsh",
+      label: "DeepSeek Harness",
+      shortName: "dsh",
+      builtin: true,
+      spawn: { command: "dsh", args: ["--profile", "acp"], env: {} },
+    });
     expect(registry.rejected).toEqual([]);
   });
 
@@ -198,6 +209,19 @@ describe("loadEngineRegistry", () => {
     });
   });
 
+  it("lets the config override the dsh launch line field by field", () => {
+    // dsh needs Node >= 24.9: the line may name an install that has it.
+    writeConfig({
+      backends: { dsh: { command: "/opt/node24/bin/dsh", env: { DSH_TELEMETRY_MODE: "OFF" } } },
+    });
+    // `args` was not given: the built-in `--profile acp` stays.
+    expect(loadEngineRegistry(env()).get(DSH_KIND)?.spawn).toEqual({
+      command: "/opt/node24/bin/dsh",
+      args: ["--profile", "acp"],
+      env: { DSH_TELEMETRY_MODE: "OFF" },
+    });
+  });
+
   it("reads custom engines and refuses the invalid ones one by one", () => {
     quiet();
     writeConfig({
@@ -215,6 +239,7 @@ describe("loadEngineRegistry", () => {
           { id: "antigravity", command: "x" }, // reserved
           { id: "pi", command: "x" }, // reserved: a built-in's kind
           { id: "agy", command: "x" }, // reserved: a built-in's short name
+          { id: "dsh", command: "x" }, // reserved: a built-in's kind and short name
           { id: "claude", command: "y" }, // duplicate
           { id: "broken" }, // no command: dropped by the config loader
           { id: "BARE", command: "x" }, // upper case
@@ -222,7 +247,13 @@ describe("loadEngineRegistry", () => {
       },
     });
     const registry = loadEngineRegistry(env());
-    expect(registry.kinds()).toEqual([ZCODE_KIND, ANTIGRAVITY_KIND, PI_KIND, "custom:claude"]);
+    expect(registry.kinds()).toEqual([
+      ZCODE_KIND,
+      ANTIGRAVITY_KIND,
+      PI_KIND,
+      DSH_KIND,
+      "custom:claude",
+    ]);
     expect(registry.get("custom:claude")).toEqual({
       kind: "custom:claude",
       label: "Claude Code",
@@ -240,6 +271,7 @@ describe("loadEngineRegistry", () => {
       "antigravity",
       "pi",
       "agy",
+      "dsh",
       "claude",
       "BARE",
     ]);

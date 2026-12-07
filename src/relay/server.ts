@@ -3,7 +3,7 @@
  * agent behind both protocol faces.
  *
  * The ZCode engine stays on `ZcodeAcpServer`; every other engine
- * (`antigravity`, `pi`, `custom:<id>`) runs on this class. It owns the
+ * (`antigravity`, `dsh`, `pi`, `custom:<id>`) runs on this class. It owns the
  * upstream link, the per-session Bridge Queue, the synthesized `state_update`
  * lifecycle and a light transcript cache, and reuses the shared remote layer
  * (ClientRegistry broadcast and first-answer-wins race, hub registration,

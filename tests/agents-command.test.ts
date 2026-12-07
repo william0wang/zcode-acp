@@ -65,6 +65,11 @@ function makeLaunch(): { launch: LaunchFn; launched: string[]; open: () => void 
         message: "pi is not on PATH — install it: npm i -g @earendil-works/pi-coding-agent",
       },
     },
+    // dsh not installed: the transport's install hint.
+    dsh: {
+      ok: false,
+      error: { code: -32603, message: "upstream agent is gone (dsh not found)" },
+    },
     "custom:claude": { ok: false, error: { code: -32000, message: "Authentication required" } },
   };
   const launch: LaunchFn = async (profile) => {
@@ -143,18 +148,20 @@ describe("buildAgentsReport", () => {
         ],
       },
     });
-    const report = await reportWith(3);
+    const report = await reportWith(4);
 
     expect(report.engines.map((e) => [e.profile.kind, e.probe.probe.status])).toEqual([
       ["zcode", "ready"],
       ["antigravity", "ready"],
       ["pi", "error"],
+      ["dsh", "error"],
       ["custom:claude", "warning"],
     ]);
     expect(report.engines.map((e) => e.entry.args)).toEqual([
       [CLI, "server"],
       [CLI, "server", "--backend", "antigravity"],
       [CLI, "server", "--backend", "pi"],
+      [CLI, "server", "--backend", "dsh"],
       [CLI, "server", "--backend", "custom:claude"],
     ]);
     expect(report.universal).toEqual(launchEntry(CLI));
@@ -164,9 +171,9 @@ describe("buildAgentsReport", () => {
     expect(report.engines[2]!.probe.probe.message).toMatch(/^\[-32603\] pi is not on PATH/);
   });
 
-  it("lists the three built-ins when nothing is configured", async () => {
-    const report = await reportWith(2);
-    expect(report.engines.map((e) => e.profile.shortName)).toEqual(["zcode", "agy", "pi"]);
+  it("lists the four built-ins when nothing is configured", async () => {
+    const report = await reportWith(3);
+    expect(report.engines.map((e) => e.profile.shortName)).toEqual(["zcode", "agy", "pi", "dsh"]);
     expect(report.rejected).toEqual([]);
   });
 });
@@ -176,19 +183,23 @@ describe("formatAgentsReport", () => {
     writeConfig({
       backends: { custom: [{ id: "claude", label: "Claude Code", command: "claude" }] },
     });
-    const text = formatAgentsReport(await reportWith(3));
+    const text = formatAgentsReport(await reportWith(4));
     const lines = text.split("\n");
 
     const row = (engine: string): string => lines.find((l) => l.startsWith(engine))!;
     expect(row("ZCode")).toMatch(/^ZCode\s+zcode\s+built-in\s+ready$/);
     expect(row("Antigravity")).toMatch(/^Antigravity\s+agy\s+built-in\s+ready \(1\.5\.21\)$/);
     expect(row("Pi")).toMatch(/^Pi\s+pi\s+built-in\s+error — \[-32603\] pi is not on PATH/);
+    expect(row("DeepSeek Harness")).toMatch(
+      /^DeepSeek Harness\s+dsh\s+built-in\s+error — \[-32603\] upstream agent is gone/,
+    );
     expect(row("Claude Code")).toMatch(
       /^Claude Code\s+claude\s+config\s+warning — \[-32000\] Authentication required$/,
     );
 
     expect(text).toContain(`  ${JSON.stringify(launchEntry(CLI))}`);
-    expect(text).toContain("/engine:agy, /engine:pi, /engine:claude");
+    // The first three switches, then an ellipsis for the rest.
+    expect(text).toContain("/engine:agy, /engine:pi, /engine:dsh, …");
     expect(text).toContain(`  Claude Code: ${JSON.stringify(launchEntry(CLI, CLAUDE))}`);
 
     // The paste-ready Zed block carries what works today and names the rest.
@@ -198,11 +209,12 @@ describe("formatAgentsReport", () => {
     expect(block.some((l) => l.includes('"--backend","pi"'))).toBe(false);
     expect(text).toContain("  Not included (not ready):");
     expect(text).toContain("    Pi — error — [-32603] pi is not on PATH");
+    expect(text).toContain("    DeepSeek Harness — error — [-32603] upstream agent is gone");
   });
 
   it("names a refused config entry with its reason", async () => {
     vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     writeConfig({ backends: { custom: [{ id: "Bad Id", command: "x" }] } });
-    expect(formatAgentsReport(await reportWith(2))).toContain("  Bad Id: id must match");
+    expect(formatAgentsReport(await reportWith(3))).toContain("  Bad Id: id must match");
   });
 });

@@ -227,8 +227,9 @@ describe("an engine the config does not hold", () => {
   it("is refused before anything is incubated — create, resume and listing alike", async () => {
     const hub = await startTestHub({ spawnServe: spawnSpy() });
 
+    // `deepseek`: no engine of that name is registered, built-in or declared.
     for (const [body, kind] of [
-      [{ workspacePath: PROJECT, backendKind: "dsh" }, "dsh"],
+      [{ workspacePath: PROJECT, backendKind: "deepseek" }, "deepseek"],
       [{ workspacePath: PROJECT, sessionId: "s1", backendKind: "claude" }, "claude"],
     ] as const) {
       const res = await post(hub, body);

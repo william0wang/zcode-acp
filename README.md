@@ -100,16 +100,17 @@ Restart Zed and pick **ZCode** from the agent dropdown.
 ## Other engines in your editor
 
 The same bridge can run other ACP agents in place of the ZCode engine:
-**Antigravity** (`agy acp`) and **Pi** (through the bundled pi Engine
-Adapter), plus any agent you declare under `backends.custom` in the user
-config file. Each engine speaks ACP v1 and v2 — the face is fixed by what
-your editor negotiates at `initialize`.
+**Antigravity** (`agy acp`), **DeepSeek Harness** (`dsh --profile acp`), and
+**Pi** (through the bundled pi Engine Adapter), plus any agent you declare
+under `backends.custom` in the user config file. Each engine speaks ACP v1
+and v2 — the face is fixed by what your editor negotiates at `initialize`.
 
 Two ways to reach them:
 
 - **Universal Entry** — keep the `ZCode` configuration above. A new thread
   runs on ZCode until, **before its first message**, you send
-  `/engine:<short>` (`/engine:agy`, `/engine:pi`, a custom engine by its id)
+  `/engine:<short>` (`/engine:agy`, `/engine:pi`, `/engine:dsh`, a custom
+  engine by its id)
   to move it to that engine; `/engine:zcode` moves it back. The commands are
   listed in the editor's slash menu while the thread is still empty. The
   session list shows every engine's threads, each titled with the engine's

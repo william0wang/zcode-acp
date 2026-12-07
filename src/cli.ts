@@ -148,12 +148,12 @@ Commands:
 
 Options for server | serve:
   --backend <kind>  Serve another ACP agent instead of ZCode (ADR-0040):
-                    'antigravity' runs \`agy acp\`, 'pi' runs the in-house
-                    adapter over the pi coding agent, 'custom:<id>' is one you
-                    declare under backends.custom in
-                    ~/.config/zcode-acp/config.json. Speaks ACP v1 and v2.
-                    Env spelling: ZCODE_ACP_BACKEND. Sign in to the agent
-                    first — the bridge orchestrates no auth.
+                    'antigravity' runs \`agy acp\`, 'dsh' runs \`dsh --profile
+                    acp\`, 'pi' runs the in-house adapter over the pi coding
+                    agent, 'custom:<id>' is one you declare under
+                    backends.custom in ~/.config/zcode-acp/config.json. Speaks
+                    ACP v1 and v2. Env spelling: ZCODE_ACP_BACKEND. Sign in to
+                    the agent first — the bridge orchestrates no auth.
 
 Examples:
   zcode-acp                                # chat interactively in this repo

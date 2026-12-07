@@ -24,7 +24,7 @@ const STORE_FILENAME = "acp-engine-aliases.json";
 
 /** Where a bound thread's conversation lives. */
 export interface EngineAlias {
-  /** The engine's kind (`antigravity`, `pi`, `custom:<id>`). */
+  /** The engine's kind (`antigravity`, `dsh`, `pi`, `custom:<id>`). */
   kind: string;
   /** The session id on that engine. */
   sessionId: string;

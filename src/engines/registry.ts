@@ -1,21 +1,23 @@
 /**
  * Engine registry (ADR-0040): the backend kinds a bridge can serve.
  *
- * Three built-ins — `zcode` (the ZCode Bridge, the default), `antigravity`
- * (`agy acp`) and `pi` (the in-house Engine Adapter over pi's RPC) — plus any
- * number of user-declared `custom:<id>` engines in
- * `~/.config/zcode-acp/config.json`. Read live on every lookup: the hub is a
- * detached daemon, so adding an engine must not need a restart. Zed's
- * `external_agents` directory is deliberately NOT scanned (ADR-0040 §4).
+ * Four built-ins — `zcode` (the ZCode Bridge, the default), `antigravity`
+ * (`agy acp`), `dsh` (DeepSeek Harness, `dsh --profile acp`) and `pi` (the
+ * in-house Engine Adapter over pi's RPC) — plus any number of user-declared
+ * `custom:<id>` engines in `~/.config/zcode-acp/config.json`. Read live on
+ * every lookup: the hub is a detached daemon, so adding an engine must not
+ * need a restart. Zed's `external_agents` directory is deliberately NOT
+ * scanned (ADR-0040 §4).
  */
 
 import { fileURLToPath } from "node:url";
 
-import { loadUserConfig } from "../config/user-config.js";
+import { loadUserConfig, type BackendSpawnUserConfig } from "../config/user-config.js";
 import { warn } from "../utils.js";
 
 export const ZCODE_KIND = "zcode";
 export const ANTIGRAVITY_KIND = "antigravity";
+export const DSH_KIND = "dsh";
 export const PI_KIND = "pi";
 const CUSTOM_PREFIX = "custom:";
 
@@ -34,6 +36,7 @@ const PI_ADAPTER_ENTRY = fileURLToPath(new URL("./pi/adapter-main.js", import.me
 const RESERVED_CUSTOM_IDS: ReadonlySet<string> = new Set([
   ZCODE_KIND,
   ANTIGRAVITY_KIND,
+  DSH_KIND,
   PI_KIND,
   "agy",
 ]);
@@ -130,6 +133,24 @@ const ZCODE_PROFILE: EngineProfile = {
 };
 
 const ANTIGRAVITY_DEFAULT: EngineSpawn = { command: "agy", args: ["acp"], env: {} };
+const DSH_DEFAULT: EngineSpawn = { command: "dsh", args: ["--profile", "acp"], env: {} };
+
+/**
+ * A launchable built-in's line: whatever `backends.<kind>` in the config
+ * overrides, the default for the rest. The override is for an install the
+ * default cannot reach — dsh needs Node >= 24.9, so on a machine whose `node`
+ * is older the line names a launcher that runs it under a newer one.
+ */
+function launchLine(
+  override: BackendSpawnUserConfig | undefined,
+  fallback: EngineSpawn,
+): EngineSpawn {
+  return {
+    command: override?.command ?? fallback.command,
+    args: override?.args ?? fallback.args,
+    env: override?.env ?? fallback.env,
+  };
+}
 
 /**
  * Load every engine from the live user config. Invalid custom entries are
@@ -140,17 +161,12 @@ export function loadEngineRegistry(env: NodeJS.ProcessEnv = process.env): Engine
   const rejected: Array<{ id: string; reason: string }> = [];
   const profiles = new Map<string, EngineProfile>([[ZCODE_KIND, ZCODE_PROFILE]]);
 
-  const antigravity = backends?.antigravity;
   profiles.set(ANTIGRAVITY_KIND, {
     kind: ANTIGRAVITY_KIND,
     label: "Antigravity",
     shortName: "agy",
     builtin: true,
-    spawn: {
-      command: antigravity?.command ?? ANTIGRAVITY_DEFAULT.command,
-      args: antigravity?.args ?? ANTIGRAVITY_DEFAULT.args,
-      env: antigravity?.env ?? ANTIGRAVITY_DEFAULT.env,
-    },
+    spawn: launchLine(backends?.antigravity, ANTIGRAVITY_DEFAULT),
   });
   profiles.set(PI_KIND, {
     kind: PI_KIND,
@@ -158,6 +174,15 @@ export function loadEngineRegistry(env: NodeJS.ProcessEnv = process.env): Engine
     shortName: PI_KIND,
     builtin: true,
     spawn: { command: process.execPath, args: [PI_ADAPTER_ENTRY], env: {} },
+  });
+  // dsh speaks ACP v1 natively, so it needs no adapter — only its own launch
+  // line, answered by the same relay as antigravity.
+  profiles.set(DSH_KIND, {
+    kind: DSH_KIND,
+    label: "DeepSeek Harness",
+    shortName: DSH_KIND,
+    builtin: true,
+    spawn: launchLine(backends?.dsh, DSH_DEFAULT),
   });
 
   for (const entry of backends?.custom ?? []) {

@@ -690,9 +690,10 @@ Notes that clients must honor:
 ### Engines
 
 A hub machine can serve more than the ZCode engine (0.104.0): the built-in
-`antigravity` (Google Antigravity over `agy acp`), the built-in `pi` (the pi
-coding agent, through the Engine Adapter bundled with this package), and any
-standard ACP v1 stdio agent registered as a `custom:<id>` engine.
+`antigravity` (Google Antigravity over `agy acp`), the built-in `dsh` (DeepSeek
+Harness over `dsh --profile acp`, 0.107.0), the built-in `pi` (the pi coding
+agent, through the Engine Adapter bundled with this package), and any standard
+ACP v1 stdio agent registered as a `custom:<id>` engine.
 `GET /settings/backends` is the catalog — every engine the hub can route to,
 each with its probe verdict (`capabilities` abbreviated here):
 
@@ -746,6 +747,16 @@ each with its probe verdict (`capabilities` abbreviated here):
   of its own. What pi does not have is hidden by the Capability Contract:
   no sandbox, subagents, background tasks or quota card, and no MCP server
   added to or removed from a running session.
+- `dsh` needs no registration either, only the agent; not installed, its
+  probe answers `error` with the install hint. Install it with
+  `npm i -g @deepseek-ai/dsh`. The agent requires Node >= 24.9 — on a machine
+  whose `node` is older, `backends.dsh` names a launcher that runs it under a
+  newer one (the same override `backends.antigravity` takes). What the
+  Capability Contract hides on it: dsh declares no `loadSession`, so the
+  bridge attaches through `session/resume` and a reopened conversation shows
+  only what arrives after the attach (the model keeps its own context); and
+  it has no streaming (whole messages), slash commands, modes, fork, rename or
+  delete.
 - Every engine but the ZCode one is served by a relay bridge that speaks
   both protocol faces: the face is fixed by the connection's `initialize`,
   so the same conversation is reachable from a product client (V2) and from

@@ -148,11 +148,19 @@ describe("GET /settings/backends", () => {
           probe: { status: "ready", checkedAt: 1, version: "9.9.9" },
           capabilities: null,
         },
+        {
+          kind: "dsh",
+          label: "DeepSeek Harness",
+          builtin: true,
+          probe: { status: "ready", checkedAt: 1, version: "9.9.9" },
+          capabilities: null,
+        },
       ],
       rejected: [],
     });
     // A plain read takes the engines as they are: nothing is forced.
     expect(probe.mock.calls.map(([, options]) => options)).toEqual([
+      { force: false },
       { force: false },
       { force: false },
       { force: false },
@@ -178,6 +186,7 @@ describe("GET /settings/backends", () => {
       ["zcode", "ZCode", true],
       ["antigravity", "Antigravity", true],
       ["pi", "Pi", true],
+      ["dsh", "DeepSeek Harness", true],
       ["custom:claude", "Claude Code", false],
     ]);
     expect(json["rejected"]).toEqual([{ id: "Bad Id", reason: expect.any(String) }]);
@@ -197,6 +206,7 @@ describe("GET /settings/backends", () => {
       zcode: "ready",
       antigravity: "error",
       pi: "ready",
+      dsh: "ready",
       "custom:claude": "warning",
     });
   });
@@ -211,8 +221,10 @@ describe("POST /settings/backends/refresh", () => {
       "zcode",
       "antigravity",
       "pi",
+      "dsh",
     ]);
     expect(probe.mock.calls.map(([, options]) => options)).toEqual([
+      { force: true },
       { force: true },
       { force: true },
       { force: true },
@@ -290,6 +302,7 @@ describe("custom engines", () => {
       [{ id: "antigravity", command: "x" }, "reserved"],
       [{ id: "pi", command: "x" }, "reserved"],
       [{ id: "agy", command: "x" }, "reserved"], // a built-in's short name
+      [{ id: "dsh", command: "x" }, "reserved"], // a built-in's kind and short name
       [{ command: "x" }, "id must match"],
       [{ id: "ok" }, "command"],
       [{ id: "ok", command: "   " }, "command"],
@@ -369,6 +382,7 @@ describe("custom engines", () => {
       "zcode",
       "antigravity",
       "pi",
+      "dsh",
     ]);
     expect((await call("DELETE", "/settings/backends/custom/codex")).status).toBe(404);
 
@@ -392,7 +406,8 @@ describe("the hub's machine-level mount", () => {
 
     const listed = await fetch(root, { headers: { Authorization: `Bearer ${TOKEN}` } });
     expect(await listed.json()).toMatchObject({ ok: true, rejected: [] });
-    expect(probe).toHaveBeenCalledTimes(3);
+    // One probe per engine of the registry, the four built-ins.
+    expect(probe).toHaveBeenCalledTimes(4);
 
     const created = await fetch(`${root}/custom`, {
       method: "POST",
