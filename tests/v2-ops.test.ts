@@ -12,7 +12,14 @@ import { ZcodeAcpServer } from "../src/server.js";
 import { collectSessions } from "../src/remote/endpoint.js";
 import { resetV4TrackerForTests } from "../src/v2/queue.js";
 import { resetToolsForTests } from "../src/v2/tools.js";
-import { connectV2, type TestClient } from "./v2-helpers.js";
+import { connect, connectV2, faces, V2_INITIALIZE, type TestClient } from "./v2-helpers.js";
+
+// session/new awaits the cold catalog probe, which launches the real CLI on a
+// machine with a pinned desktop bundle — never inside a test, and it would
+// outrun the helper's 1s request wait (same mock as session-lazy.test.ts).
+vi.mock("../src/config/initial-model-catalog.js", () => ({
+  probeInitialModelCatalog: async () => null,
+}));
 
 const SESSION = "sess_v2";
 const ZSID = "zs_v2";
@@ -118,6 +125,61 @@ describe("v2 archive", () => {
     const response = await c.request("session/archive", { sessionId: "sess_nope" });
     expect(response.error).toMatchObject({ code: -32002 });
   });
+});
+
+describe("v2 session command snapshots", () => {
+  it.each(["session/new", "session/resume", "session/fork"])(
+    "advertises commands to the requesting client during %s",
+    async (method) => {
+      const { backend } = fakeBackend();
+      const server = setup(backend);
+      const commands = [
+        { name: "model", description: "Pick a model", input: { hint: "model name" } },
+        { name: "example:review", description: "Plugin command" },
+        { name: "$example", description: "Skill" },
+      ];
+      const routes = faces(server, commands);
+      const c = connect(routes);
+      const peer = connect(routes);
+      for (const connection of [c, peer]) {
+        expect((await connection.request("initialize", V2_INITIALIZE)).result).toMatchObject({
+          protocolVersion: 2,
+        });
+      }
+      const peerHandle = server.clients.v2Handles()[1]!;
+      peerHandle.attached.add(SESSION);
+
+      const params = {
+        cwd: process.env.HOME!,
+        ...(method !== "session/new" ? { sessionId: SESSION } : {}),
+      };
+      const response = await c.request(method, params);
+      expect(response.error).toBeUndefined();
+      const result = response.result as { sessionId?: string; availableCommands: unknown[] };
+      const sessionId = method === "session/resume" ? SESSION : result.sessionId;
+      expect(sessionId).toEqual(expect.any(String));
+      const updates = c.sessionUpdates().filter(
+        (p) => p.update.sessionUpdate === "available_commands_update",
+      );
+      expect(updates).toEqual([
+        {
+          sessionId,
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands: result.availableCommands,
+          },
+        },
+      ]);
+      const updateFrame = c.notifications("session/update").find((m) => m.params === updates[0]);
+      expect(c.received.indexOf(updateFrame!)).toBeLessThan(c.received.indexOf(response));
+      expect(result.availableCommands).toEqual([
+        { ...commands[0], type: "command", input: { type: "text", hint: "model name" } },
+        { ...commands[1], type: "command" },
+        { ...commands[2], type: "command" },
+      ]);
+      expect(peer.updateKinds()).not.toContain("available_commands_update");
+    },
+  );
 });
 
 describe("v2 session/fork", () => {

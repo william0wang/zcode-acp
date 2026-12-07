@@ -89,8 +89,11 @@ export const V2_INITIALIZE = {
 };
 
 /** Build both faces and register connection tracking on the server's registry. */
-export function faces(server: ZcodeAcpServer): ProtocolFaces {
-  const f = buildProtocolRouter(server, []);
+export function faces(
+  server: ZcodeAcpServer,
+  commands: Parameters<typeof buildProtocolRouter>[1] = [],
+): ProtocolFaces {
+  const f = buildProtocolRouter(server, commands);
   trackConnections(f.v1, server.clients);
   trackV2Connections(f.v2, server.clients);
   return f;
