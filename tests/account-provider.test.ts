@@ -993,6 +993,65 @@ describe("Team Coding Plan entitlement and ACP model exposure", () => {
     expect(zcodeCredentialsPresent()).toBe(true);
   });
 
+  it("keeps the individual plan entitled beside a verified team selection when only the store key evidences it", () => {
+    writeTeamTable();
+    writeCredentialStore({
+      "oauth:bigmodel:access_token": "team-login-jwt",
+      "account-provider:coding-plan:account:bigmodel-individual-coding-plan:account:108:api-key":
+        "stored-individual-key",
+    });
+    // One selection per family: choosing the team replaced the individual
+    // OAuth selection, so the stored key (#320) is the individual plan's only
+    // evidence. The team verdict must not silence that source.
+    writeTeamSetting({
+      bigmodel: {
+        kind: "team-coding-plan",
+        organizationId: "org-team-1",
+        projectId: "proj-team-1",
+        productId: "prod-team-1",
+      },
+    });
+    setTeamPlanVerdict(TEAM_SELECTION, "team-login-jwt", { status: "entitled" });
+
+    const payload = buildAccountProviderConfig()!;
+    expect(payload.providers["account:bigmodel-team-coding-plan"]!.access.entitled).toBe(true);
+    expect(payload.providers["account:bigmodel-individual-coding-plan"]!.access.entitled).toBe(
+      true,
+    );
+    expect(codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan")).toEqual({
+      apiKey: "stored-individual-key",
+    });
+  });
+
+  it("keeps the last-resort selection record out once a team verdict spoke", () => {
+    writeTeamTable();
+    writeCredentialStore({ "oauth:bigmodel:access_token": "team-login-jwt" });
+    // The remembered pick names an individual plan the account does not hold
+    // (no stored key, no OAuth selection): a SELECTION record, never an
+    // entitlement — and never unioned with an authoritative source.
+    writeFileSync(
+      path.join(dataRoot.value, "setting.json"),
+      JSON.stringify({
+        providerFamilyConnectionSelections: {
+          bigmodel: {
+            kind: "team-coding-plan",
+            organizationId: "org-team-1",
+            projectId: "proj-team-1",
+            productId: "prod-team-1",
+          },
+        },
+        modelProviderFamilySelectedKeys: { bigmodel: "builtin:bigmodel-coding-plan" },
+      }),
+    );
+    setTeamPlanVerdict(TEAM_SELECTION, "team-login-jwt", { status: "entitled" });
+
+    const payload = buildAccountProviderConfig()!;
+    expect(payload.providers["account:bigmodel-team-coding-plan"]!.access.entitled).toBe(true);
+    expect(payload.providers["account:bigmodel-individual-coding-plan"]!.access.entitled).toBe(
+      false,
+    );
+  });
+
   it("blocks team entitlement in apiKey mode or when bigmodel token equals zcodejwttoken", () => {
     writeTeamTable();
     writeCredentialStore({

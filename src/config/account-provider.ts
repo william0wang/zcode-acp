@@ -578,13 +578,21 @@ function desktopEntitledBuiltinProviders(): Set<string> {
   for (const family of oauthSelectedCodingPlanFamilies(credsDir)) {
     out.add(`builtin:${family}-coding-plan`);
   }
-  for (const family of oauthEntitledTeamPlanFamilies(credsDir)) {
-    out.add(`builtin:${family}-team-coding-plan`);
-  }
   for (const family of oauthEntitledStartPlanFamilies(credsDir)) {
     out.add(`builtin:${family}-start-plan`);
   }
-  if (out.size > 0) return out;
+  // A Team plan is independent of the individual sources below (upstream loads
+  // the individual provider's stored plan key regardless of the selected
+  // kind), so its verdict joins at every exit instead of feeding `out` here:
+  // counted among them it satisfied the early return, source 2) never ran, and
+  // an individual plan evidenced only by its stored key vanished as soon as
+  // the desktop selected a team.
+  const teamFamilies = oauthEntitledTeamPlanFamilies(credsDir);
+  const withTeams = (): Set<string> => {
+    for (const family of teamFamilies) out.add(`builtin:${family}-team-coding-plan`);
+    return out;
+  };
+  if (out.size > 0) return withTeams();
   // 2) Fresh desktop-only layout (#320): no verdict-bearing source spoke, but
   //    the encrypted store holds the account's individual plan key.
   if (!sawVerdict) {
@@ -599,7 +607,9 @@ function desktopEntitledBuiltinProviders(): Set<string> {
       }
     }
   }
-  if (out.size > 0) return out;
+  // A team verdict is an authoritative source too: it keeps the pick record
+  // (3) out exactly like the sources above.
+  if (out.size > 0 || teamFamilies.size > 0) return withTeams();
   // 3) Last resort only (everything above empty — a machine that has never
   //    written them): the Settings UI's remembered pick per family. This is a
   //    SELECTION record, not an entitlement — `zai` sitting there means the
@@ -617,7 +627,7 @@ function desktopEntitledBuiltinProviders(): Set<string> {
   } catch {
     // setting.json absent (headless-only) — nothing to infer
   }
-  return out;
+  return withTeams();
 }
 
 /**
