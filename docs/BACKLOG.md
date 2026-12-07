@@ -406,6 +406,60 @@ first on PATH under mise — is skipped upfront instead of costing one dead
 spawn per boot; a future bun that implements node:sea passes the probe
 again.
 
+**4.1.2 observation (2026-12-02, bundle-probe ONLY — the public source mirror is
+still at `a4b44451`/4.0.0, so this is NOT a source audit; re-prove from source
+when upstream pushes)**: the desktop auto-updated 4.0.0 → 4.1.2 (this machine,
+Windows, custom install `D:\Develop\Agent\Zcode`; bundle replaced 2026-11-30
+21:30 local; `zcode.cjs` sha256 `4d21a0e0…`; the CLI self-report moved
+0.18.0 → **0.18.3** — bundle constant `mH="0.18.3"`; `app.asar`
+`package.json` version `4.1.2`). Bridge health on the new bundle over
+2026-12-01/02 live traffic: clean — no "Unrecognized key", no
+unsupported-request warns, no `model_request_failed`; every load-bearing
+surface the Gotchas depend on is still present in the bundle
+(`readReplyLanguage`, `requestProviderRuntimeHeaders`,
+`requestCredentialCipher`, `agentAlwaysBackgroundEnabled` (still default
+true), `session/lifecycle/getState`/`changed`, `toolDenylist`,
+`resumeWorkflowRun`, `enc:v2:os`, `replyLanguage`). NO new `session/*` or
+`interaction/*` method and no removed method (string-level diff of the
+bundle against the 4.0.0 schema). What IS new, by theme:
+
+1. **Browser automation stack** (the big one): bundled
+   `zcode-playwright-loader.cjs` + a playwright-core download/cache under a
+   versioned `0.18.3/<target>/<hash>` dir, plus new `_meta.zcode.*` keys
+   `browserUse`, `browserTurnScreenshot`,
+   `browserScreenshotContentIndices`, `nodeReplBrowserUse`,
+   `nodeReplComputerUse`, `nodeReplCuaApp` (Node-REPL-driven browser /
+   computer use / CUA app control), `toolSurface`, `errorPresentation`,
+   `officialMcpServerRequestId`.
+2. **3D model file support**: new MIME literals `model/3mf`,
+   `model/gltf-binary`, `model/obj`, `model/stl`, `model/mtl`, `model/iges`,
+   `model/mesh`, `model/vrml`, `model/x3d-vrml` (attachment/visualization
+   surface).
+3. **Media projection in model/compact requests**: log-event literals
+   `compact.request.media_projection` / `…media_capability_projection` /
+   `…media_too_large.retry` — media content is projected/validated through
+   compaction too.
+4. **New runtime-preferences keys** (bridge-visible, defaulted):
+   `proactiveSuggestionsEnabled`, `pluginAutoRecommendationEnabled` (false),
+   `modelIoFullRetentionEnabled` (false), `startPlanRecommendationDismissed`
+   (false), `providerFamilyDomain`/`…UpdatedAt`/`…Migrated`,
+   `remoteConversationWorkspaceBySourceServerId`, `sourceServers`,
+   `lastWorkspaceSession`, `onboardingOccupation`. None requires bridge
+   action (they ride the same strict schema the bridge already forwards/omits
+   correctly).
+
+Bridge follow-ups: (a) the `AUDITED` pin table
+(deferred-probe-capability.ts) has no `4.1.2` row → the catalog probe fails
+closed on STANDARD installs after this desktop update (hash observed from
+this machine's bundle; cross-platform byte-identity unverified — pin only
+after hashing a published package, same recipe as the 3.18/4.0 pins). No
+effect on this machine either way: its custom install path means
+`desktopBundleEntryPath()` (win32 = `%LOCALAPPDATA%\Programs\ZCode` only)
+never finds a bundle and the gate was already fail-closed BEFORE the update
+— pre-existing gap, same bucket as the "no readable desktop bundle" known
+gap (b) that path list could learn a `ZCODE_BIN`-style override for custom
+install locations (the env var is only honored on Linux today).
+
 **3.17.2 + 3.18.0 audit (2026-11-11, commits `a9fe401e`/`b95ebaff` — checkout
 synced, purely additive protocol, ONE follow-up = #371)**: the machine's
 desktop auto-updated 3.17.1 → 3.17.2 (runtime provider sync already ran; its

@@ -25,7 +25,12 @@ see docs/BACKLOG.md). The bridge runs desktop **4.0.0** (auto-updated
 2026-11-24, observed same day; the CLI self-reports 0.18.0; `zcode.cjs`
 sha256 `0de95ddd…`, matching the catalog-probe pin in
 `src/config/deferred-probe-capability.ts`; the 3.18.2 pin `08726b5e…` stays
-for rollbacks). The 3.18.x audit found the protocol surface purely additive EXCEPT
+for rollbacks). **2026-11-30 the desktop auto-updated to 4.1.2 (CLI 0.18.3,
+`zcode.cjs` sha256 `4d21a0e0…`) — bundle-probed only, the public source
+mirror is STILL at `a4b44451`/4.0.0; no new session/interaction method, no
+bridge-breaking change, new faces are browser-automation + 3D-model + media
+projection (see docs/BACKLOG.md "4.1.2 observation"; the `AUDITED` pin table
+lacks a 4.1.2 row — hash a published package before pinning).** The 3.18.x audit found the protocol surface purely additive EXCEPT
 that ADR-0031's "no physical delete path" premise is gone: upstream added a
 v4-only permanent-deletion face
 (`storage/sessionData/*`, `bootstrap/src/zcode-protocol/session-data/
@@ -83,6 +88,7 @@ with `git reset --hard origin/main`, not a local divergence.
 | Lint                        | `pnpm lint`                           |
 | Format (changed files only) | `pnpm prettier --write <path>`        |
 | Smoke test                  | `pnpm smoke`                          |
+| AI code review              | `ocr` — see docs/agents/code-review.md |
 
 **Package manager**: pnpm. **Node**: >=22. **Module system**: ESM (`"type": "module"`).
 
@@ -165,6 +171,10 @@ ZCode protocol types into ACP notifications directly — always translate.
   `warn()`, never thrown into the event loop (would crash the bridge).
 - **Tests**: mock `node:fs` with `vi.mock` and Map/Set-based fake filesystem.
   See `tests/plugin-commands.test.ts` for the pattern.
+- **AI code review**: every completed work unit (proposal/design doc or
+  code change) is committed, then sent to OpenCodeReview (`ocr`) before a
+  PR opens. Workflow, tool limits and finding triage:
+  `docs/agents/code-review.md`.
 
 ## Gotchas
 
