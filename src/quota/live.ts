@@ -22,8 +22,10 @@ import { pushActive } from "../push/config.js";
 import { log, warn } from "../utils.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { enqueueSessionSend } from "../handlers/io.js";
+import { antigravityUsageStats } from "./antigravity.js";
 import {
   composeQuotaDock,
+  formatAgyDockSegment,
   formatGoDockSegment,
   formatOcDockSegment,
   formatQuotaDock,
@@ -122,9 +124,10 @@ export async function fetchDockText(env: NodeJS.ProcessEnv = process.env): Promi
       // hub absent/restarting — silent fallback below
     }
   }
-  // Go and Ollama Cloud are best-effort: not_configured / auth_error / fetch
-  // failure renders as no segment, never blocking the GLM line.
-  const [glm, go, oc] = await Promise.all([
+  // Go, Ollama Cloud, and Antigravity are best-effort: not_configured /
+  // auth_error / fetch failure renders as no segment, never blocking the GLM
+  // line.
+  const [glm, go, oc, agy] = await Promise.all([
     queryQuota().then(formatQuotaDock),
     queryGoUsage()
       .then(formatGoDockSegment)
@@ -132,8 +135,11 @@ export async function fetchDockText(env: NodeJS.ProcessEnv = process.env): Promi
     queryOcUsage()
       .then(formatOcDockSegment)
       .catch(() => null),
+    antigravityUsageStats()
+      .then(formatAgyDockSegment)
+      .catch(() => null),
   ]);
-  return composeQuotaDock(glm, go, oc);
+  return composeQuotaDock(glm, go, oc, agy);
 }
 
 /**

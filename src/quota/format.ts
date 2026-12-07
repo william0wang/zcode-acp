@@ -16,6 +16,7 @@
  */
 
 import { pickOverlay, renderColorBar } from "./color.js";
+import type { AntigravityQueryResult } from "./antigravity.js";
 import type { OcQueryResult } from "./ollama-cloud/types.js";
 import type { GoQueryResult } from "./opencode-go/types.js";
 import { roundTenth } from "./rounding.js";
@@ -365,6 +366,28 @@ export function formatOcDockSegment(oc: OcQueryResult): string | null {
     return `oc ${pct(oc.session)}%${clock ? ` ${clock}` : ""}`;
   }
   return null;
+}
+
+/**
+ * Compact Antigravity segment for the dock: the first group's weekly window as
+ * `agy 1.2% 12-13` — percent at one-decimal precision plus the reset DATE (the
+ * weekly window resets in days; any other window falls back to a clock time,
+ * like the oc segment). The parse already keeps the Gemini family only, so the
+ * first group is its group. `null` when the engine is not usable (CLI missing,
+ * unavailable, or no buckets).
+ */
+export function formatAgyDockSegment(ag: AntigravityQueryResult): string | null {
+  if (ag.kind !== "success") return null;
+  const group = ag.groups[0];
+  const bucket = group?.buckets.find((b) => b.window === "weekly") ?? group?.buckets[0];
+  if (!bucket) return null;
+  const pct = roundTenth(Math.max(0, Math.min(100, bucket.usagePercent)));
+  const label = Number.isInteger(pct) ? String(pct) : pct.toFixed(1);
+  const reset =
+    bucket.window === "weekly"
+      ? formatResetDate(bucket.resetsAt)
+      : formatResetClock(bucket.resetsAt);
+  return `agy ${label}%${reset ? ` ${reset}` : ""}`;
 }
 
 /** Join the dock segments; `null` when all are absent. */

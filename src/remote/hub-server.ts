@@ -95,6 +95,7 @@ import {
 import { antigravityUsageStats } from "../quota/antigravity.js";
 import {
   composeQuotaDock,
+  formatAgyDockSegment,
   formatGoDockSegment,
   formatOcDockSegment,
   formatQuotaDock,
@@ -1027,8 +1028,13 @@ function getQuotaDock(): Promise<{ formatted: string | null; fetchedAt: number }
     queryOcUsage()
       .then(formatOcDockSegment)
       .catch(() => null),
-  ]).then(([glm, go, oc]) => {
-    dockCache = { formatted: composeQuotaDock(glm, go, oc), at: Date.now() };
+    // The Antigravity read waits for its own CLI (≤8s) once per TTL — the
+    // same cost the /api/quota route already accepts for its section.
+    antigravityUsageStats()
+      .then(formatAgyDockSegment)
+      .catch(() => null),
+  ]).then(([glm, go, oc, agy]) => {
+    dockCache = { formatted: composeQuotaDock(glm, go, oc, agy), at: Date.now() };
     return { formatted: dockCache.formatted, fetchedAt: dockCache.at };
   });
 }

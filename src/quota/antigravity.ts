@@ -32,9 +32,9 @@ import { warn } from "../utils.js";
 const USAGE_ARGS = ["-p", "/usage", "--print-timeout", "20s", "--output-format", "json"];
 
 /**
- * How long an answer stands: the limits are weekly windows, and a new answer
- * is a process start — asked for when a request finds this much time gone
- * by, never on a timer.
+ * How long an answer stands: the limits are weekly and 5-hour windows, and a
+ * new answer is a process start — asked for when a request finds this much
+ * time gone by, never on a timer.
  */
 export const ANTIGRAVITY_TTL_MS = 30 * 60_000;
 /**
@@ -86,8 +86,8 @@ export type AntigravityQueryResult =
   | { kind: "not_configured" }
   | { kind: "unavailable" };
 
-/** Row labels in the card's vocabulary (`Week`, like Opencode Go's weekly window). */
-const WINDOW_LABELS: Record<string, string> = { weekly: "Week", monthly: "Month" };
+/** Row labels in the card's vocabulary (`5h` / `Week`, like the GLM card's). */
+const WINDOW_LABELS: Record<string, string> = { weekly: "Week", monthly: "Month", "5h": "5h" };
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);

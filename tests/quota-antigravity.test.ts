@@ -16,8 +16,11 @@ import {
   queryAntigravityUsage,
   resetAntigravityCacheForTests,
   setAntigravityQueryForTests,
+  type AntigravityBucket,
+  type AntigravityGroup,
   type AntigravityQueryResult,
 } from "../src/quota/antigravity.js";
+import { formatAgyDockSegment } from "../src/quota/format.js";
 
 /** The CLI's answer on 1.5.21 (2026-12-04), field for field. */
 const LIVE_ANSWER = {
@@ -87,12 +90,12 @@ describe("parseAntigravityUsage", () => {
       parseAntigravityUsage(
         usageAnswer([
           {
-            name: "Claude Models",
+            name: "Gemini Models",
             buckets: [
               {
-                id: "claude-5h",
-                name: "5-Hour Limit Remaining",
-                window: "5h",
+                id: "gemini-daily",
+                name: "Daily Limit Remaining",
+                window: "daily",
                 remaining_fraction: 0.5,
               },
             ],
@@ -103,13 +106,69 @@ describe("parseAntigravityUsage", () => {
       kind: "success",
       groups: [
         {
-          name: "Claude Models",
+          name: "Gemini Models",
           buckets: [
-            { id: "claude-5h", window: "5h", label: "5-Hour Limit Remaining", usagePercent: 50 },
+            {
+              id: "gemini-daily",
+              window: "daily",
+              label: "Daily Limit Remaining",
+              usagePercent: 50,
+            },
           ],
         },
       ],
     });
+  });
+
+  it("passes every group through (live 1.5.2x shape); the 5h window reads in the card's vocabulary", () => {
+    const result = parseAntigravityUsage(
+      usageAnswer([
+        {
+          name: "Gemini Models",
+          description: "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+          buckets: [
+            {
+              id: "gemini-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remaining_fraction: 0.9878664016723633,
+              reset_time: "2026-12-13T07:45:51Z",
+            },
+            {
+              id: "gemini-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 1,
+              reset_time: "2026-12-07T10:42:58Z",
+            },
+          ],
+        },
+        {
+          name: "Claude and GPT models",
+          description: "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+          buckets: [
+            {
+              id: "3p-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remaining_fraction: 1,
+              reset_time: "1970-01-01T00:00:00Z",
+            },
+            {
+              id: "3p-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 1,
+              reset_time: "1970-01-01T00:00:00Z",
+            },
+          ],
+        },
+      ]),
+    );
+    if (!result || result.kind !== "success") throw new Error("expected a success");
+    // Group selection is the clients' business — the wire keeps every group.
+    expect(result.groups.map((g) => g.name)).toEqual(["Gemini Models", "Claude and GPT models"]);
+    expect(result.groups[0]!.buckets.map((b) => b.label)).toEqual(["Week", "5h"]);
   });
 
   it("drops what it cannot read and clamps the fraction", () => {
@@ -429,5 +488,77 @@ describe("antigravityUsageStats cache", () => {
 describe("ANTIGRAVITY_TTL_MS", () => {
   it("is long — the limits are weekly windows, and each new answer is a process start", () => {
     expect(ANTIGRAVITY_TTL_MS).toBeGreaterThanOrEqual(15 * 60_000);
+  });
+});
+
+describe("formatAgyDockSegment", () => {
+  // The dock stamps are LOCAL-time strings; derive the expected one from the
+  // same epoch so the assertion holds in any timezone.
+  const localStamp = (epochMs: number, kind: "date" | "clock"): string => {
+    const d = new Date(epochMs);
+    const p = (n: number): string => String(n).padStart(2, "0");
+    return kind === "date"
+      ? `${p(d.getMonth() + 1)}-${p(d.getDate())}`
+      : `${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+
+  const bucket = (over: Partial<AntigravityBucket>): AntigravityBucket => ({
+    id: "gemini-weekly",
+    window: "weekly",
+    label: "Week",
+    usagePercent: 0,
+    ...over,
+  });
+  const success = (groups: AntigravityGroup[]): AntigravityQueryResult => ({
+    kind: "success",
+    groups,
+  });
+
+  it("renders the first group's weekly window as `agy NN% MM-DD`, one-decimal percent", () => {
+    const resetsAt = Date.parse("2026-12-13T07:45:51Z");
+    expect(
+      formatAgyDockSegment(
+        success([
+          { name: "Gemini Models", buckets: [bucket({ usagePercent: 13.8086, resetsAt })] },
+        ]),
+      ),
+    ).toBe(`agy 13.8% ${localStamp(resetsAt, "date")}`);
+  });
+
+  it("prefers the weekly bucket over the 5h one", () => {
+    const weekly = bucket({ usagePercent: 13.8, resetsAt: Date.parse("2026-12-13T07:45:51Z") });
+    const fiveHour = bucket({
+      id: "gemini-5h",
+      window: "5h",
+      label: "5h",
+      usagePercent: 4,
+      resetsAt: Date.parse("2026-12-07T10:42:58Z"),
+    });
+    expect(
+      formatAgyDockSegment(success([{ name: "Gemini Models", buckets: [fiveHour, weekly] }])),
+    ).toBe(`agy 13.8% ${localStamp(weekly.resetsAt!, "date")}`);
+  });
+
+  it("falls back to the first bucket with a clock stamp when there is no weekly window", () => {
+    const resetsAt = Date.parse("2026-12-07T10:42:58Z");
+    expect(
+      formatAgyDockSegment(
+        success([
+          {
+            name: "Gemini Models",
+            buckets: [
+              bucket({ id: "gemini-5h", window: "5h", label: "5h", usagePercent: 4, resetsAt }),
+            ],
+          },
+        ]),
+      ),
+    ).toBe(`agy 4% ${localStamp(resetsAt, "clock")}`);
+  });
+
+  it("is null for the non-success kinds and answers without buckets", () => {
+    expect(formatAgyDockSegment({ kind: "not_configured" })).toBeNull();
+    expect(formatAgyDockSegment({ kind: "unavailable" })).toBeNull();
+    expect(formatAgyDockSegment(success([]))).toBeNull();
+    expect(formatAgyDockSegment(success([{ name: "Gemini Models", buckets: [] }]))).toBeNull();
   });
 });
