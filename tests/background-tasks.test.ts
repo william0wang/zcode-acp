@@ -36,6 +36,9 @@ interface FakeServer {
   notifyTurnActiveSince: Map<string, number>;
   /** Mirrors ZcodeAcpServer.foreignActiveTurns (foreign-turn running state). */
   foreignActiveTurns: Map<string, string>;
+  /** Mirrors ZcodeAcpServer.backgroundListeners (Proposal 0003 coverage
+   *  witness reads it at listener construction). */
+  backgroundListeners: Map<string, unknown>;
   /** Mirrors ZcodeAcpServer.pendingTurns (steer-echo turn-loop gate). */
   pendingTurns: Map<number, { zcodeSid: string }>;
   /** Mirrors ZcodeAcpServer.acpSidByZcodeSid (zcode → acp id reverse index). */
@@ -55,6 +58,7 @@ function makeServer(): TestServer {
     terminalSentData: new Map<string, string>(),
     notifyTurnActiveSince: new Map<string, number>(),
     foreignActiveTurns: new Map<string, string>(),
+    backgroundListeners: new Map<string, unknown>(),
     pendingTurns: new Map<number, { zcodeSid: string }>(),
     acpSidByZcodeSid,
     // Mirrors ZcodeAcpServer.sessionPlanState (out-of-turn mode transitions).

@@ -311,6 +311,44 @@ describe("held prompt turn (prompt level)", () => {
     expect(elapsed).toBeLessThan(3_000);
   }, 10_000);
 
+  it("hold heartbeat re-sends carry the positive-only pendingBackgroundWork hint (Proposal 0003)", async () => {
+    const f = fakeBackend({ onSend: () => ownTurn(f.ev) });
+    setHeldPromptHeartbeatMsForTests(40);
+    const server = setup(f.backend);
+    const { cx, updates } = recordingCx();
+
+    const p = prompt(server, promptParams("go"), cx, 1);
+    expect(await waitForHolding(server)).toBe(true);
+    // The task finishes after several heartbeats (the loop's pollEvent(500)
+    // cadence puts the first heartbeat at ~500ms); the chain then settles
+    // through the grace window.
+    setTimeout(() => f.push([taskTerminal(f.ev)]), 1300);
+
+    const result = await p;
+    expect(result.stopReason).toBe("end_turn");
+
+    const hinted = updates
+      .map((args) => {
+        const params = (args as [string, { update?: Record<string, unknown> }])[1];
+        return params?.update as
+          | { toolCallId?: string; _meta?: { zcode?: { pendingBackgroundWork?: number } } }
+          | undefined;
+      })
+      .filter(
+        (u) =>
+          u?.toolCallId?.startsWith("bg_") &&
+          typeof u?._meta?.zcode?.pendingBackgroundWork === "number",
+      );
+    // The hint rode the heartbeat re-sends while work was outstanding.
+    expect(hinted.length).toBeGreaterThanOrEqual(1);
+    for (const u of hinted) {
+      // POSITIVE-ONLY: every published count is ≥ 1, never zero.
+      expect(u!._meta!.zcode!.pendingBackgroundWork!).toBeGreaterThanOrEqual(1);
+    }
+    // And nothing anywhere published a zero hint.
+    expect(updatesContaining(updates, '"pendingBackgroundWork":0')).toBe(0);
+  }, 10_000);
+
   it("cancel while holding → cancelled; the follow-up that later runs is NOT dispatched", async () => {
     const f = fakeBackend({ onSend: () => ownTurn(f.ev) });
     const server = setup(f.backend);
@@ -634,6 +672,9 @@ function makeListenerServer(pendingTurns: Array<{ zcodeSid: string; holding?: bo
     pendingTurns: new Map(pendingTurns.map((t, i) => [`req${i}`, t])),
     notifyTurnActiveSince: new Map<string, number>(),
     foreignActiveTurns: new Map<string, string>(),
+    // Mirrors ZcodeAcpServer.backgroundListeners — the Proposal 0003 coverage
+    // witness reads it at listener construction.
+    backgroundListeners: new Map<string, BackgroundTaskListener>(),
     terminalSentData: new Map<string, string>(),
     acpSidByZcodeSid: new Map<string, string>([["zs_held", "acp_held"]]),
     sessionMap: new Map<string, string>([["acp_held", "zs_held"]]),
@@ -774,5 +815,60 @@ describe("BackgroundTaskListener: window vs forwarding under a held prompt", () 
     l.handleEvent(bgEvent("turn.completed", "RW", { resultType: "success" }));
     expect(l.isForwardingTurn("RW")).toBe(false);
     l.releaseRewindClaim(token);
+  });
+
+  it("pendingBackgroundWorkSnapshot: delivery window spans card-terminal until the notification turn settles", async () => {
+    const { server } = makeListenerServer();
+    const l = new BackgroundTaskListener(server, "zs_held");
+    l.handleEvent(
+      bgEvent("session.updated", "", { taskId: "t9", taskKind: "subagent", status: "running" }),
+    );
+    await flushAsync();
+    let snap = l.pendingBackgroundWorkSnapshot();
+    expect(snap.coverage).toBe("known");
+    expect(snap.outstanding).toBe(true);
+    expect(snap.count).toBe(1);
+
+    // Card terminal → the pre-turn gap still reads busy (the completion
+    // notification turn is imminent, and its result is not yet delivered).
+    l.handleEvent(
+      bgEvent("session.updated", "", { taskId: "t9", taskKind: "subagent", status: "completed" }),
+    );
+    await flushAsync();
+    snap = l.pendingBackgroundWorkSnapshot();
+    expect(snap.outstanding).toBe(true);
+    expect(snap.count).toBe(0);
+
+    // The notification turn runs and settles → delivery done, idle.
+    l.handleEvent(bgEvent("turn.started", "T9", { inputSource: "background_task" }));
+    expect(server.notifyTurnActiveSince.has("zs_held")).toBe(true);
+    l.handleEvent(bgEvent("turn.completed", "T9", { resultType: "success" }));
+    snap = l.pendingBackgroundWorkSnapshot();
+    expect(snap.outstanding).toBe(false);
+    expect(snap.count).toBe(0);
+  });
+
+  it("a rewind-claimed replacement turn does NOT consume a pending delivery", async () => {
+    const { server } = makeListenerServer();
+    const l = new BackgroundTaskListener(server, "zs_held");
+    l.handleEvent(
+      bgEvent("session.updated", "", { taskId: "t8", taskKind: "subagent", status: "running" }),
+    );
+    await flushAsync();
+    l.handleEvent(
+      bgEvent("session.updated", "", { taskId: "t8", taskKind: "subagent", status: "completed" }),
+    );
+    await flushAsync();
+    // A user-initiated rewind replacement runs in between (not a delivery).
+    const token = l.claimRewindTurn();
+    l.handleEvent(bgEvent("turn.started", "RW", {}));
+    l.handleEvent(bgEvent("turn.completed", "RW", { resultType: "success" }));
+    l.releaseRewindClaim(token);
+    // The delivery is still pending — the rewind turn must not eat it.
+    expect(l.pendingBackgroundWorkSnapshot().outstanding).toBe(true);
+    // The real notification turn settles it.
+    l.handleEvent(bgEvent("turn.started", "T8", { inputSource: "background_task" }));
+    l.handleEvent(bgEvent("turn.completed", "T8", { resultType: "success" }));
+    expect(l.pendingBackgroundWorkSnapshot().outstanding).toBe(false);
   });
 });

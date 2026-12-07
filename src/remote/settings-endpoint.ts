@@ -1777,7 +1777,7 @@ async function handleBackendRestart(
   server.cancelAllPendingTurns();
   let closed = false;
   try {
-    await server.backend?.close();
+    await server.backend?.close("settings backend restart");
     closed = true;
   } catch (error) {
     warn(

@@ -288,6 +288,20 @@ export interface DeleteUserConfig {
   purge?: boolean;
 }
 
+/** The `backend` section: backend-subprocess diagnostics (Proposal 0003). */
+export interface BackendUserConfig {
+  /**
+   * true = dump the last ~40 sanitized stderr lines of the ZCode backend to
+   * the diary (`warn()`) when the subprocess exits. Default false — backend
+   * stderr can carry credentials, prompt text and terminal control
+   * characters, so the raw tail never lands on disk unless opted in. The
+   * one-line exit summary (code/signal + attribution) is always emitted; this
+   * only widens it with the raw tail. Same setting via env
+   * ZCODE_ACP_BACKEND_STDERR_TAIL=1.
+   */
+  stderrTail?: boolean;
+}
+
 /** The `memory` section: ZCode Project Memory (auto MEMORY.md recall/save). */
 export interface MemoryUserConfig {
   /**
@@ -318,6 +332,7 @@ export interface UserConfig {
   subagents?: SubagentsUserConfig;
   delete?: DeleteUserConfig;
   memory?: MemoryUserConfig;
+  backend?: BackendUserConfig;
 }
 
 /** Resolve the config file path: $XDG_CONFIG_HOME/zcode-acp or ~/.config/zcode-acp. */
@@ -563,6 +578,19 @@ export function loadUserConfig(env: NodeJS.ProcessEnv = process.env): UserConfig
       else warn(`config: ${label}.purge=${JSON.stringify(purge)} is not a boolean — ignoring`);
     }
     return d;
+  });
+
+  result.backend = parseSection(parsed, "backend", file, (body, label) => {
+    const b: BackendUserConfig = {};
+    const stderrTail = body["stderrTail"];
+    if (stderrTail !== undefined) {
+      if (typeof stderrTail === "boolean") b.stderrTail = stderrTail;
+      else
+        warn(
+          `config: ${label}.stderrTail=${JSON.stringify(stderrTail)} is not a boolean — ignoring`,
+        );
+    }
+    return b;
   });
 
   result.memory = parseSection(parsed, "memory", file, (body, label) => {

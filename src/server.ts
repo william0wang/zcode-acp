@@ -1095,7 +1095,7 @@ export class ZcodeAcpServer {
     warn("sandbox: global switch armed mid-run — restarting backend under sandbox-exec");
     this.cancelAllPendingTurns();
     try {
-      await this.backend.close();
+      await this.backend.close("sandbox flip");
     } catch (e) {
       warn(`sandbox: backend kill failed: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -1777,6 +1777,10 @@ export class ZcodeAcpServer {
           zcode: {
             fs: true,
             turnState: [...TURN_STATE_METHODS],
+            // Read-only pending-work probe (Proposal 0003): the gate the
+            // t3code idle-release flavor consults before every teardown
+            // decision — bridge-local state only, no backend-version floor.
+            pendingBackgroundWork: true,
             ...(desktopBundleAtLeast(REWIND_BUNDLE_FLOOR) ? { rewind: true } : {}),
           },
         },

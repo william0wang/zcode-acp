@@ -207,6 +207,13 @@ export interface BackendAdapter {
   registerEventListener(sessionId: string, listener: EventListener): void;
   unregisterEventListener(sessionId: string, listener: EventListener): void;
 
-  /** Kill the whole backend process group and wait for it to die. */
-  close(): Promise<void>;
+  /**
+   * Kill the whole backend process group and wait for it to die.
+   *
+   * `trigger` records WHY the shutdown runs ("stdin closed", a signal name,
+   * "backend dead", …) — it feeds the exit summary's attribution (Proposal
+   * 0003: observations only; the trigger is the caller's shutdown reason,
+   * never a proven cause of the exit).
+   */
+  close(trigger?: string): Promise<void>;
 }

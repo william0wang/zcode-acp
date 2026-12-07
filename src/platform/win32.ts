@@ -19,8 +19,14 @@ export function isWindows(): boolean {
  * Windows: `taskkill /T /F` — `/T` walks the tree, `/F` force-terminates
  * (console children ignore graceful WM_CLOSE, so the non-/F form is useless
  * for a Node child with piped stdio).
+ *
+ * `onFailed` fires when the kill did not verifiably happen: taskkill could
+ * not spawn AND the last-resort single kill also failed, or taskkill exited
+ * nonzero (e.g. "process not found" — the tree died before the kill landed,
+ * or a tree member refused). Callers use it for exit attribution (Proposal
+ * 0003): a failed or raced kill must not read as an intentional teardown.
  */
-export function killTree(pid: number): void {
+export function killTree(pid: number, onFailed?: () => void): void {
   if (!isWindows()) {
     try {
       process.kill(-pid, "SIGKILL");
@@ -39,14 +45,22 @@ export function killTree(pid: number): void {
       try {
         process.kill(pid);
       } catch {
-        // already gone
+        // already gone — and the kill did not happen
+        onFailed?.();
       }
+    });
+    // A nonzero exit means taskkill did not verifiably terminate the tree:
+    // "not found" = it died before the kill landed (race), access denied = a
+    // member refused. Either way the kill request failed → report it.
+    tk.on("exit", (code) => {
+      if (code !== 0) onFailed?.();
     });
   } catch {
     try {
       process.kill(pid);
     } catch {
-      // already gone
+      // already gone — and the kill did not happen
+      onFailed?.();
     }
   }
 }

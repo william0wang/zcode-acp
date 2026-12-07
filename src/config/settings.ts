@@ -152,3 +152,17 @@ export function languageOverride(env: NodeJS.ProcessEnv = process.env): "zh" | "
   };
   return pick(loadUserConfig(env).lang) ?? pick(env.ZCODE_ACP_LANG);
 }
+
+/**
+ * Raw backend-stderr tail dump on backend exit (Proposal 0003), default OFF —
+ * backend stderr can carry credentials, prompt text and terminal control
+ * characters, so the raw tail only reaches the durable diary when opted in.
+ * The one-line exit summary is unconditional regardless of this setting.
+ */
+export function backendStderrTailEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const file = loadUserConfig(env).backend?.stderrTail;
+  if (file !== undefined) return file;
+  const raw = (env.ZCODE_ACP_BACKEND_STDERR_TAIL ?? "").trim();
+  if (raw === "") return false;
+  return !/^(0|false|off|no)$/i.test(raw);
+}

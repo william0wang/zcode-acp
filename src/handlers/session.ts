@@ -5068,12 +5068,21 @@ export async function runEventTurn(
           lastHoldHeartbeatAt = Date.now();
           // Keep clients' ~300s idle deadlines fed: refresh the outstanding
           // bg_* cards, then poll the roster for the stale-outstanding net.
-          for (const cardId of bgTasks?.outstandingSubagentCallIds() ?? []) {
+          // Each refresh carries _meta.zcode.pendingBackgroundWork (count) —
+          // a POSITIVE-ONLY attention marker (Proposal 0003): it tells a
+          // client there is something to re-query via
+          // _zcode/pendingBackgroundWork before any idle-release decision.
+          // Never a gate, never published as zero — the loop heartbeats only
+          // while work is outstanding, and work outside a held prompt emits
+          // no hint at all.
+          const outstandingIds = bgTasks?.outstandingSubagentCallIds() ?? [];
+          for (const cardId of outstandingIds) {
             try {
               await sendSessionUpdate(cx, acpSid, {
                 sessionUpdate: "tool_call_update",
                 toolCallId: cardId,
                 status: "in_progress",
+                _meta: { zcode: { pendingBackgroundWork: outstandingIds.length } },
               });
             } catch (e) {
               warn(

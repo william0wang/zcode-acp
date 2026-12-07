@@ -101,6 +101,19 @@ interface TrackedTask {
    */
   taskKind?: string;
   /**
+   * Originating tool name from the first sighting's `session.updated`
+   * (e.g. "Agent"/"Task" for subagents, "Bash" for background shells).
+   * Carried on the card's `_meta.backgroundTask` (t3code classification)
+   * and in the `_zcode/pendingBackgroundWork` snapshot (Proposal 0003).
+   */
+  toolName?: string;
+  /**
+   * Backend-provided launch timestamp (ISO) from the first sighting — the
+   * pending-work snapshot's `startedAt`. Undefined when the backend never
+   * sent one.
+   */
+  startedAt?: string;
+  /**
    * True when acpCallId === sourceToolCallId (background Bash reusing the
    * launch terminal card). Drives the terminal_exit + terminalSentData cleanup
    * on completion so Zed's terminal UI closes cleanly.
@@ -184,10 +197,53 @@ export class BackgroundTaskListener implements EventListener {
   private rewindClaimAt: number | null = null;
   private rewindClaimToken: number | null = null;
   private rewindClaimTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * Background tasks whose terminal card is recorded but whose completion
+   * notification turn has not settled yet (Proposal 0003 delivery window):
+   * armed once per task in pushTaskTerminal, settled once per background
+   * notification turn terminal. "Outstanding" spans CARD-TERMINAL until the
+   * result was delivered, so a decision-time query between the two reads
+   * busy. A notification turn that never arrives (upstream drop) leaves a
+   * stale positive — the same bounded-staleness class as the busy window
+   * itself; consumers apply their own pin and the roster backstop reconciles.
+   */
+  private pendingDeliveries = 0;
+  /**
+   * Whether the CURRENT window turn (`windowTurnId`) is a background_task
+   * notification turn — only such a turn settles a delivery; a
+   * rewind-claimed replacement turn must not consume one.
+   */
+  private windowIsNotification = false;
+  /**
+   * True while this listener provably covers the session's whole visible
+   * lifetime (see the constructor for the witness rule). Read by the
+   * `_zcode/pendingBackgroundWork` snapshot; never flipped back once lost —
+   * a lost coverage verdict stays unknown (the consumer re-queries or treats
+   * the answer as not-blocking).
+   */
+  private readonly coverageKnown: boolean;
 
   constructor(server: ZcodeAcpServer, zcodeSid: string) {
     this.server = server;
     this.zcodeSid = zcodeSid;
+    // Coverage witness (Proposal 0003 `_zcode/pendingBackgroundWork`): the
+    // event-derived cache answers "idle" honestly only when this listener
+    // provably covers the session's whole visible lifetime — attached before
+    // the first event this bridge observed for the session. A construction
+    // while the server still shows a PRIOR listener for the same backend
+    // session, or live out-of-band activity (a notification busy window, a
+    // foreign turn), means events already flowed that this instance never
+    // saw (a mid-flight attach/resume or an observed event gap) — its cache
+    // may be incomplete and the snapshot must answer state:"unknown" until
+    // consumers re-query against the reconciled state. A fresh instance for
+    // a session with none of these witnesses attached at the session's
+    // first appearance in this bridge process (create/fork/resume/load into
+    // a backend process that holds no live subagent work — a backend respawn
+    // or restart leaves none), so its emptiness is truthful.
+    this.coverageKnown =
+      !server.backgroundListeners.has(zcodeSid) &&
+      !server.notifyTurnActiveSince.has(zcodeSid) &&
+      !server.foreignActiveTurns.has(zcodeSid);
   }
 
   /**
@@ -271,6 +327,73 @@ export class BackgroundTaskListener implements EventListener {
       ids.push(task.acpCallId);
     }
     return ids;
+  }
+
+  /**
+   * True while a background NOTIFICATION turn (the backend's result-delivery
+   * turn) is still active, or a terminal card's delivery is still expected.
+   * The server-side busy window (`notifyTurnActiveSince`) is the
+   * authoritative "a notification turn is active" signal — it settles on the
+   * turn's terminal in BOTH arms (forwarding-armed or held). Read ONLY by
+   * the `_zcode/pendingBackgroundWork` snapshot (Proposal 0003): the
+   * held-prompt loop deliberately does NOT read this — its chain adoption
+   * owns that window, and held-prompt semantics stay untouched.
+   */
+  private resultDeliveryPending(): boolean {
+    return this.server.notifyTurnActiveSince.has(this.zcodeSid) || this.pendingDeliveries > 0;
+  }
+
+  /** Settle one delivery expectation at a notification turn's terminal. */
+  private settleDeliveryWindow(): void {
+    if (this.windowIsNotification && this.pendingDeliveries > 0) this.pendingDeliveries--;
+    this.windowIsNotification = false;
+  }
+
+  /**
+   * Pending-background-work snapshot for the `_zcode/pendingBackgroundWork`
+   * extension (Proposal 0003) — the event-derived cache plus the coverage
+   * verdict. NEVER a backend roster query.
+   *
+   * `outstanding` is delivery-aware: it spans CARD-TERMINAL until the
+   * completion notification turn has finished forwarding (the terminal card
+   * alone does not mean the result was delivered), so a decision-time query
+   * between the two reads busy. It can therefore be true with `count` 0 —
+   * the count/callIds/tasks fields describe the card-level subagent work,
+   * `outstanding` the teardown-safety verdict. `coverage:"unknown"` means
+   * the listener is missing or attached mid-flight — an empty cache is then
+   * NOT proof of idle and the consumer must treat the answer as
+   * not-blocking or re-query.
+   */
+  pendingBackgroundWorkSnapshot(): {
+    coverage: "known" | "unknown";
+    outstanding: boolean;
+    count: number;
+    callIds: string[];
+    tasks: Array<{ callId: string; toolName?: string; title?: string; startedAt?: string }>;
+  } {
+    const callIds = this.outstandingSubagentCallIds();
+    const tasks: Array<{ callId: string; toolName?: string; title?: string; startedAt?: string }> =
+      [];
+    for (const task of this.tasks.values()) {
+      if (task.taskKind !== "subagent") continue;
+      if (task.lastStatus === "completed" || task.lastStatus === "failed") continue;
+      // The RAW backend description, not the localized card title — a
+      // machine consumer must not depend on the bridge's UI language.
+      const title = task.description.trim() ? task.description : undefined;
+      tasks.push({
+        callId: task.acpCallId,
+        toolName: task.toolName,
+        title,
+        startedAt: task.startedAt,
+      });
+    }
+    return {
+      coverage: this.coverageKnown ? "known" : "unknown",
+      outstanding: callIds.length > 0 || this.resultDeliveryPending(),
+      count: callIds.length,
+      callIds,
+      tasks,
+    };
   }
 
   /**
@@ -365,6 +488,7 @@ export class BackgroundTaskListener implements EventListener {
           // real model turn) holds the prompt lock, and the load/resume wait
           // + steering liveness read the same map.
           this.windowTurnId = turnId || null;
+          this.windowIsNotification = true;
           this.server.notifyTurnActiveSince.set(this.zcodeSid, Date.now());
           // Text forwarding arms ONLY when no held prompt turn is registered:
           // the held loop adopts that turn and dispatches it through the full
@@ -412,8 +536,10 @@ export class BackgroundTaskListener implements EventListener {
           this.activeNotifyTurnId = turnId || null;
           this.firstMessageId = null;
           // The rewind claim arms BOTH arms (window + forwarding) for a
-          // non-background turn — unchanged by the held-prompt split.
+          // non-background turn — unchanged by the held-prompt split. The
+          // window turn is NOT a delivery turn.
           this.windowTurnId = turnId || null;
+          this.windowIsNotification = false;
           this.server.notifyTurnActiveSince.set(this.zcodeSid, Date.now());
           this.releaseRewindClaim(this.rewindClaimToken!);
           log(`  [bg] rewind replacement turn claimed (${(turnId || "?").slice(-8)})`);
@@ -427,6 +553,10 @@ export class BackgroundTaskListener implements EventListener {
           log(`  [bg] stale notification state cleared by normal turn (${turnId.slice(-8)})`);
           this.activeNotifyTurnId = null;
           this.firstMessageId = null;
+          // The superseded notification turn never delivered its terminal —
+          // treat its delivery as settled so a lost terminal cannot hold the
+          // pending-work answer busy forever (bounded-staleness tradeoff).
+          this.settleDeliveryWindow();
           this.server.notifyTurnActiveSince.delete(this.zcodeSid);
         }
         // Foreign-turn running state (upstream taskActivityTracker parity):
@@ -472,6 +602,7 @@ export class BackgroundTaskListener implements EventListener {
           this.server.notifyTurnActiveSince.has(this.zcodeSid) &&
           (!settleTurnId || settleTurnId === this.windowTurnId)
         ) {
+          this.settleDeliveryWindow();
           this.server.notifyTurnActiveSince.delete(this.zcodeSid);
           this.windowTurnId = null;
           log(`  [bg] notification busy window settled (${event.type})`);
@@ -511,6 +642,7 @@ export class BackgroundTaskListener implements EventListener {
           if (foreignTurn) return;
           log(`  [bg] background notification turn ended (${event.type})`);
           this.activeNotifyTurnId = null;
+          this.settleDeliveryWindow();
           this.server.notifyTurnActiveSince.delete(this.zcodeSid);
           // Reset the result messageId so the NEXT background task in this
           // session gets its own — otherwise the editor would merge/overwrite
@@ -613,6 +745,8 @@ export class BackgroundTaskListener implements EventListener {
             description: p.description ?? "",
             lastStatus: "",
             taskKind: p.taskKind,
+            toolName: p.toolName,
+            startedAt: p.startedAt,
           });
           if (acpStatus !== "in_progress") stopWorkflowRunPoller(taskId);
           else {
@@ -652,6 +786,8 @@ export class BackgroundTaskListener implements EventListener {
           description: p.description ?? "",
           lastStatus: "",
           taskKind: p.taskKind,
+          toolName: p.toolName,
+          startedAt: p.startedAt,
         };
         this.tasks.set(taskId, task);
         // The launch card already exists (dispatch created it in the main
@@ -670,6 +806,8 @@ export class BackgroundTaskListener implements EventListener {
         description: p.description ?? "",
         lastStatus: "",
         taskKind: p.taskKind,
+        toolName: p.toolName,
+        startedAt: p.startedAt,
       };
       this.tasks.set(taskId, task);
       const meta: Record<string, unknown> = {
@@ -678,6 +816,12 @@ export class BackgroundTaskListener implements EventListener {
           agentId: p.terminalId ?? undefined,
           outputPath: p.outputPath ?? undefined,
           sourceToolCallId: p.toolCallId ?? undefined,
+          // Classification only (Proposal 0003): what a client needs to tell
+          // a subagent card from a bash/workflow one. The RESULT text is
+          // deliberately NOT mirrored here — results already stream to
+          // clients as background-notification turn text.
+          toolName: p.toolName ?? undefined,
+          description: p.description ?? undefined,
         },
       };
       const ok = await this.server.notifyByZcodeSid(this.zcodeSid, {
@@ -725,6 +869,10 @@ export class BackgroundTaskListener implements EventListener {
   ): void {
     if (task.terminalPushed || p.taskKind === "workflow") return;
     task.terminalPushed = true;
+    // Arm the delivery window (Proposal 0003): the terminal card alone does
+    // not mean the result was delivered — the backend's completion
+    // notification turn still has to run. Once-per-task (terminalPushed).
+    this.pendingDeliveries++;
     pushSettled(this.server, {
       kind: "task",
       label: pushSourceLabel(this.server),
@@ -749,7 +897,13 @@ export class BackgroundTaskListener implements EventListener {
     if (task.lastStatus === acpStatus && !task.reusesLaunchCard) return;
 
     const meta: Record<string, unknown> = {
-      backgroundTask: { taskId: p.taskId },
+      backgroundTask: {
+        taskId: p.taskId,
+        // Classification only (Proposal 0003) — from the first sighting's
+        // stored values, since later status events may omit them.
+        toolName: task.toolName,
+        description: task.description || undefined,
+      },
     };
     if (p.outputPath) (meta.backgroundTask as Record<string, unknown>)["outputPath"] = p.outputPath;
 

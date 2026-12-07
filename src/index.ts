@@ -42,6 +42,7 @@ import { echoUserPromptToOthers, sendAvailableCommandsDeferred } from "./handler
 import { loadEarlier } from "./handlers/replay.js";
 import { editUserMessage, retryTurn } from "./handlers/rewind.js";
 import { steering } from "./handlers/steering.js";
+import { pendingBackgroundWork } from "./handlers/pending-work.js";
 import { resendPendingInteractions } from "./handlers/server-requests.js";
 import { loadPluginCommands } from "./config/plugin-commands.js";
 import { loadSkillCommands } from "./config/skill-discovery.js";
@@ -124,7 +125,7 @@ export async function main(): Promise<void> {
     // Stop the remote endpoint (bounded by its 1.5s unregister timeout);
     // the hub's heartbeat TTL also prunes us if this doesn't complete.
     if (remoteHandle) await remoteHandle.stop();
-    if (server.backend) await server.backend.close();
+    if (server.backend) await server.backend.close(reason);
     process.exit(0);
   };
   for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
@@ -305,6 +306,14 @@ export function buildAgentApp(
       // convention, #352): inject text into the running turn via the v4
       // command API — the successor to the v3 session/steer removed in 0.16+.
       .onRequest("_session/steering", extParams, (ctx) => steering(server, ctx.params, ctx.client))
+      // Read-only pending-work probe (Proposal 0003): the explicit signal the
+      // t3code idle-release flavor consumes before EVERY teardown decision
+      // (the `_meta.zcode.pendingBackgroundWork` declaration is the gate).
+      // Passthrough params like the other extensions; the handler requires
+      // sessionId and errors on an unknown session rather than reading idle.
+      .onRequest("_zcode/pendingBackgroundWork", extParams, (ctx) =>
+        pendingBackgroundWork(server, ctx.params),
+      )
       .onNotification("session/cancel", (ctx) => cancel(server, ctx.params))
   );
 }
@@ -371,7 +380,7 @@ export async function runHeadless(): Promise<void> {
     // that remoteHandle.stop() tears down (#194).
     await server.emitBackgroundTaskShutdownRecords();
     if (remoteHandle) await remoteHandle.stop();
-    if (server.backend) await server.backend.close();
+    if (server.backend) await server.backend.close(`serve: ${reason}`);
     process.exit(0);
   };
   for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {

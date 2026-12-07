@@ -22,6 +22,7 @@ import { isWindows, killTree } from "../platform/win32.js";
 import { createInterface } from "node:readline";
 import process from "node:process";
 
+import { backendStderrTailEnabled } from "../config/settings.js";
 import { log, warn } from "../utils.js";
 import type {
   BackendAdapter,
@@ -35,6 +36,118 @@ import type { ZcodeEvent, ZcodeInbound, ZcodeResponse } from "./types.js";
 interface PendingRequest {
   resolve: (resp: ZcodeResponse) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+/** Bounded stderr ring: the last ~256 KB, continuously drained. */
+const STDERR_RING_MAX_BYTES = 256 * 1024;
+/** Post-exit stderr drain deadline — descendants can keep the pipe open. */
+const STDERR_TAIL_DRAIN_MS = 500;
+/** Opt-in raw tail caps (diary lines / characters). */
+const STDERR_TAIL_MAX_LINES = 40;
+const STDERR_TAIL_MAX_CHARS = 8 * 1024;
+
+/**
+ * Kill-stage labels for the exit summary's `kill` field — observations of
+ * what the bridge REQUESTED, never a proven cause of the exit.
+ */
+export type BackendKillStage = "taskkill-tree" | "sigterm-group" | "sigkill-group";
+
+/**
+ * Observed-shutdown bookkeeping behind the backend exit summary (Proposal
+ * 0003). The exit log records OBSERVATIONS, never a proven cause: the
+ * shutdown trigger noted by the caller, and the kill REQUEST and its OUTCOME
+ * as separate fields. `intentional` is claimed only when a kill request was
+ * issued AND the child exit was subsequently observed; a failed or raced
+ * kill, or a normal exit code without one, stays `unattributed` — the
+ * absence of a bridge kill request does not establish self-exit. When the
+ * exit precedes the shutdown poll the trigger reads `none-observed`. An exit
+ * CODE never identifies WHO killed the child.
+ *
+ * Pure state machine — unit tests drive it without any process.
+ */
+export class BackendExitObserver {
+  private trigger: string | null = null;
+  private killLabel: string | null = null;
+  private killFailed = false;
+  private exitObserved = false;
+
+  /**
+   * Record the shutdown trigger (backend-dead poll / stdin close / signal /
+   * sandbox flip / …). First observation wins; a note arriving after the exit
+   * is ignored — the summary already went out with `none-observed`, which is
+   * exactly the "exit preceded the shutdown decision" case.
+   */
+  noteShutdownTrigger(trigger: string): void {
+    if (this.exitObserved || this.trigger !== null) return;
+    this.trigger = trigger;
+  }
+
+  /** A kill request succeeded (stage label of the most recent successful call). */
+  noteKillRequest(stage: BackendKillStage): void {
+    if (this.killFailed) return;
+    this.killLabel = stage;
+  }
+
+  /**
+   * A kill request errored. Its exit — whenever it arrives — stays
+   * unattributed: a failed kill proves nothing about why the child died.
+   * Returns whether the exit summary already went out (the caller then logs a
+   * retraction — the summary's `intentional` claim was based on the
+   * observations available at exit time, and the failure verdict landed
+   * later, e.g. taskkill's asynchronous "not found").
+   */
+  noteKillFailed(): boolean {
+    this.killFailed = true;
+    this.killLabel = null;
+    return this.exitObserved;
+  }
+
+  /** True once the exit event has been observed (the summary was emitted). */
+  get exitSeen(): boolean {
+    return this.exitObserved;
+  }
+
+  /**
+   * The one-shot exit summary line. Emitted IMMEDIATELY on the exit event —
+   * it never waits for, or is suppressed by, the optional stderr tail drain.
+   */
+  summarize(code: number | null, signal: string | null, name: string): string {
+    this.exitObserved = true;
+    const kill = this.killFailed ? "failed" : (this.killLabel ?? "none");
+    const attribution = this.killLabel !== null ? "intentional" : "unattributed";
+    return (
+      `${name} backend exited code=${code ?? "null"} signal=${signal ?? "none"}` +
+      ` trigger=${this.trigger ?? "none-observed"} kill=${kill}` +
+      ` killOutcome=exit-observed attribution=${attribution}`
+    );
+  }
+
+  /**
+   * Outcome line for a forced shutdown that finished without observing the
+   * child exit — the primary diagnostic is then this explicit outcome instead
+   * of a silently dropped summary. Null when no kill was issued or the exit
+   * was already observed.
+   */
+  notObservedLine(name: string): string | null {
+    if (!this.killLabel || this.exitObserved) return null;
+    return `${name} backend exit not observed before deadline (kill=${this.killLabel})`;
+  }
+}
+
+/**
+ * Strip control bytes before a stderr tail can reach the durable diary:
+ * keeps \n and \t, drops the other C0 controls, DEL, and the C1 range
+ * (terminal control characters would otherwise corrupt log consumers).
+ */
+export function sanitizeBackendStderr(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    const c = ch.codePointAt(0) ?? 0;
+    if (c === 0x0a || c === 0x09 || (c >= 0x20 && c !== 0x7f && !(c >= 0x80 && c <= 0x9f))) {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 export interface JsonRpcChildOptions {
@@ -69,11 +182,22 @@ export abstract class JsonRpcChild implements BackendAdapter {
   private sendIdCounter = 1_000_000_000;
   /** Watchdog process that kills the backend group if this bridge dies (SIGKILL). */
   private watchdog: ChildProcess | null = null;
+  /** Exit-attribution bookkeeping (Proposal 0003) — observations only. */
+  private readonly exitObserver = new BackendExitObserver();
+  /** Bounded stderr ring — the last ~256 KB of backend stderr, continuously drained. */
+  private readonly stderrRing: Buffer[] = [];
+  private stderrRingBytes = 0;
+  /** In-flight post-exit stderr tail drain, if any (close() awaits it when opted in). */
+  private stderrTailDrain: Promise<void> | null = null;
 
   protected constructor(opts: JsonRpcChildOptions) {
     this.name = opts.name;
     this.proc = spawn(opts.argv[0]!, opts.argv.slice(1), {
-      stdio: ["pipe", "pipe", "ignore"],
+      // stderr is CAPTURED (bounded ring), not discarded: the exit summary can
+      // offer a raw tail, and a chatty stderr can no longer backpressure the
+      // backend (the ring drops old chunks). Never routed to stdout — that is
+      // the ACP JSON-RPC stream.
+      stdio: ["pipe", "pipe", "pipe"],
       env: opts.env,
       detached: true, // own process group → kill(-pid) reaps the whole tree
       windowsHide: process.platform === "win32", // headless GUI-bridge child: suppress the console flash
@@ -97,6 +221,11 @@ export abstract class JsonRpcChild implements BackendAdapter {
       this.readerDead = true;
       warn(`backend: stdin error: ${err.message}`);
     });
+    // Exit observability (Proposal 0003): a one-shot summary with observed
+    // attribution, emitted IMMEDIATELY on exit; the optional raw stderr tail
+    // drains separately afterwards.
+    this.proc.stderr?.on("data", (chunk: Buffer) => this.captureStderr(chunk));
+    this.proc.on("exit", (code, signal) => this.onBackendExit(code, signal));
     this.startReader();
     this.startWatchdog(opts.sanitizeWatchdog === true);
     log(`backend: started ${opts.logLabel} (pid=${this.proc.pid})`);
@@ -150,6 +279,59 @@ export abstract class JsonRpcChild implements BackendAdapter {
       env,
     });
     this.watchdog.unref();
+  }
+
+  // ---------- exit observability (Proposal 0003) ----------
+
+  /** Feed the bounded stderr ring. Drops old chunks — never backpressures. */
+  private captureStderr(chunk: Buffer): void {
+    if (chunk.length === 0) return;
+    this.stderrRing.push(chunk);
+    this.stderrRingBytes += chunk.length;
+    while (this.stderrRingBytes > STDERR_RING_MAX_BYTES && this.stderrRing.length > 1) {
+      const dropped = this.stderrRing.shift()!;
+      this.stderrRingBytes -= dropped.length;
+    }
+  }
+
+  /**
+   * The exit event: emit the one-line summary IMMEDIATELY (never waits for,
+   * never suppressed by, the optional stderr tail drain), then start the
+   * opt-in raw tail drain. Both land in the diary via warn() — never stdout.
+   */
+  private onBackendExit(code: number | null, signal: string | null): void {
+    warn(this.exitObserver.summarize(code, signal, this.name));
+    if (backendStderrTailEnabled()) {
+      this.stderrTailDrain = this.drainStderrTail();
+    }
+  }
+
+  /**
+   * Opt-in raw stderr tail: give late stderr (buffered chunks, descendants
+   * holding the pipe) a bounded window, then dump the sanitized last lines to
+   * the diary. The tail is NOT persisted by default — backend stderr can
+   * carry credentials, prompt text and terminal control characters.
+   */
+  private async drainStderrTail(): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, STDERR_TAIL_DRAIN_MS));
+    try {
+      const text = Buffer.concat(this.stderrRing).toString("utf8");
+      const lines = sanitizeBackendStderr(text)
+        .split("\n")
+        .filter((line) => line.trim().length > 0);
+      if (lines.length === 0) return;
+      const tail = lines.slice(-STDERR_TAIL_MAX_LINES);
+      let body = tail.join("\n");
+      if (body.length > STDERR_TAIL_MAX_CHARS) body = body.slice(-STDERR_TAIL_MAX_CHARS);
+      warn(`backend: stderr tail (last ${tail.length} line(s), sanitized):\n${body}`);
+    } catch {
+      // Best-effort diagnostics — never throw into the event loop.
+    }
+  }
+
+  /** Note the shutdown trigger before a deliberate close (attribution input). */
+  noteShutdownTrigger(trigger: string): void {
+    this.exitObserver.noteShutdownTrigger(trigger);
   }
 
   // ---------- read loop ----------
@@ -394,56 +576,106 @@ export abstract class JsonRpcChild implements BackendAdapter {
    * `exitCode === null` instead. Async so the caller can `await` a full reap
    * before the parent exits (an unref'd timer could be skipped on fast exit,
    * leaving orphans).
+   *
+   * `trigger` (Proposal 0003) records why the shutdown runs — it feeds the
+   * exit summary's OBSERVATION fields (a kill request is noted as a REQUEST;
+   * `intentional` is claimed only when the request was issued AND the exit was
+   * subsequently observed; a failed/raced kill stays unattributed). A forced
+   * shutdown that finishes without observing the exit logs the explicit
+   * "exit not observed before deadline" outcome instead of dropping the
+   * primary diagnostic. The opt-in stderr tail drain (if started by the exit
+   * event) is awaited last so a fast process.exit cannot cut it off.
    */
-  async close(): Promise<void> {
+  async close(trigger?: string): Promise<void> {
     const proc = this.proc;
     if (!proc.pid) return;
-    if (isWindows()) {
-      // Windows has no process groups: taskkill /T /F reaps the whole tree in
-      // one shot (a graceful stage has no console-app equivalent).
-      if (proc.exitCode !== null || proc.signalCode) return;
-      killTree(proc.pid);
-      await new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => resolve(false), 3000);
-        proc.once("exit", () => {
-          clearTimeout(timer);
-          resolve(true);
-        });
-      });
-      return;
-    }
+    if (trigger) this.exitObserver.noteShutdownTrigger(trigger);
     try {
-      // Already exited?
-      if (proc.exitCode !== null || proc.signalCode) return;
-      try {
-        process.kill(-proc.pid, "SIGTERM");
-      } catch {
-        return; // group already gone
+      if (isWindows()) {
+        // Windows has no process groups: taskkill /T /F reaps the whole tree in
+        // one shot (a graceful stage has no console-app equivalent).
+        if (proc.exitCode !== null || proc.signalCode) return;
+        killTree(proc.pid, () => {
+          const retracted = this.exitObserver.noteKillFailed();
+          if (retracted) {
+            // The exit summary claimed `intentional` on the observations
+            // available at exit time; taskkill's failure verdict arrived
+            // later — retract it on the record.
+            warn(
+              `${this.name} backend kill request reported failure after the exit summary — attribution retracted`,
+            );
+          }
+        });
+        this.exitObserver.noteKillRequest("taskkill-tree");
+        const observed = await new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), 3000);
+          proc.once("exit", () => {
+            clearTimeout(timer);
+            resolve(true);
+          });
+        });
+        if (!observed) {
+          const line = this.exitObserver.notObservedLine(this.name);
+          if (line) warn(line);
+        }
+        return;
       }
-      // Wait up to 3s for a clean exit.
-      const exited = await new Promise<boolean>((resolve) => {
-        let timer: ReturnType<typeof setTimeout>;
-        const done = () => {
-          clearTimeout(timer); // don't let the timeout keep the event loop alive
-          resolve(true);
-        };
-        proc.once("exit", done);
-        timer = setTimeout(() => {
-          proc.removeListener("exit", done);
-          resolve(false);
-        }, 3000);
-      });
-      if (exited) return;
-      // Still alive → SIGKILL the whole group.
       try {
-        if (proc.pid && proc.exitCode === null) process.kill(-proc.pid, "SIGKILL");
-      } catch {
-        // already gone
+        // Already exited?
+        if (proc.exitCode !== null || proc.signalCode) return;
+        try {
+          process.kill(-proc.pid, "SIGTERM");
+        } catch {
+          return; // group already gone — no kill request was issued
+        }
+        this.exitObserver.noteKillRequest("sigterm-group");
+        // Wait up to 3s for a clean exit.
+        const exited = await new Promise<boolean>((resolve) => {
+          let timer: ReturnType<typeof setTimeout>;
+          const done = () => {
+            clearTimeout(timer); // don't let the timeout keep the event loop alive
+            resolve(true);
+          };
+          proc.once("exit", done);
+          timer = setTimeout(() => {
+            proc.removeListener("exit", done);
+            resolve(false);
+          }, 3000);
+        });
+        if (exited) return;
+        // Still alive → SIGKILL the whole group.
+        try {
+          if (proc.pid && proc.exitCode === null) {
+            process.kill(-proc.pid, "SIGKILL");
+            this.exitObserver.noteKillRequest("sigkill-group");
+          }
+        } catch {
+          // already gone
+        }
+        // Bounded post-kill grace: the exit event should land within moments;
+        // if it never does, log the explicit not-observed outcome.
+        const observed = await new Promise<boolean>((resolve) => {
+          if (this.exitObserver.exitSeen) {
+            resolve(true);
+            return;
+          }
+          const timer = setTimeout(() => resolve(false), 1000);
+          proc.once("exit", () => {
+            clearTimeout(timer);
+            resolve(true);
+          });
+        });
+        if (!observed) {
+          const line = this.exitObserver.notObservedLine(this.name);
+          if (line) warn(line);
+        }
+      } finally {
+        // Stop the watchdog — it would self-exit on its next tick once the
+        // backend group is gone, but killing it here avoids the up-to-2s delay.
+        this.killWatchdog();
       }
     } finally {
-      // Stop the watchdog — it would self-exit on its next tick once the
-      // backend group is gone, but killing it here avoids the up-to-2s delay.
-      this.killWatchdog();
+      if (this.stderrTailDrain) await this.stderrTailDrain;
     }
   }
 
