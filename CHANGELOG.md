@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.109.1](https://github.com/william0wang/zcode-acp/compare/v0.109.0...v0.109.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **session:** stopping a turn no longer arms the auto-compaction that kept the session busy ([#500](https://github.com/william0wang/zcode-acp/issues/500)) ([ae7a007](https://github.com/william0wang/zcode-acp/commit/ae7a0079b39b57457b49bb8a7546e99467150ebd))
+
 ## [0.109.0](https://github.com/william0wang/zcode-acp/compare/v0.108.0...v0.109.0) (2026-12-08)
 
 
