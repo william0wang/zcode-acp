@@ -838,6 +838,14 @@ POST /settings/reset-cards/history-read   { providerId }
 - `credentials_unavailable` means the machine's encrypted credential store
   could not be decrypted (missing file, wrong `ZCODE_CREDENTIAL_SECRET`, or a
   different machine's store).
+- A missing sign-in answers `400` with a message to show as is: "not signed in
+  to ZCode on this machine — … sign in again, then reopen this page" when the
+  store holds no ZCode login, or the same naming the plan's family when that
+  plan's sign-in is absent. A headless bridge cannot sign in; the user does it
+  in the ZCode app and the next read works. `/settings/all` keeps `reason` a
+  code for these (`coding_plan_zcode_jwt_required`,
+  `coding_plan_maas_jwt_required`) and leaves `credentials: true` — the store
+  itself is readable.
 - Known limit: a **team** plan needs organization/project scope headers whose
   ids are not in the credential store a headless process can read, so team-plan
   resets answer a backend error. Personal plans work.
