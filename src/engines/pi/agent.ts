@@ -19,11 +19,15 @@
  *   - A pi child exiting mid-turn rejects every prompt of that session at
  *     once; writes to a dead child's stdin are logged no-ops.
  *
- * Tool approval: pi's `tool_call` gate is implemented by the bundled
- * extension (bridge-extension.ts); its `ctx.ui.confirm` arrives here as an
+ * Tool approval: pi has no permission mode of its own, so the session's `mode`
+ * (build / guarded / plan / yolo) is the adapter's, enforced by the bundled
+ * extension (bridge-extension.ts) and handed to the child through one file
+ * per child (mode-file.ts). In `build` — the default — the mutating tools'
+ * `tool_call` gate asks through `ctx.ui.confirm`, which arrives here as an
  * `extension_ui_request` and is forwarded to the holding connections as an
- * ACP `session/request_permission`. "Allow for this session" is recorded
- * per session in memory only.
+ * ACP `session/request_permission`. "Allow for this session" is recorded per
+ * session in memory only. A mode lives as long as the session's child: a
+ * reloaded session starts in `build` again.
  */
 
 import { fileURLToPath } from "node:url";
@@ -34,13 +38,19 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { clientConnectionRoot, log, warn, withoutBridgePlumbing } from "../../utils.js";
 import {
+  DEFAULT_PI_MODE,
   buildAvailableCommands,
   buildConfigOptions,
+  isPiMode,
+  modeState,
   splitModelValue,
+  MODE_OPTION_ID,
   type PiCommand,
   type PiCommandSource,
   type PiConfigOption,
+  type PiMode,
 } from "./options.js";
+import { MODE_FILE_ENV, createModeFile, removeModeFile, writeMode } from "./mode-file.js";
 import { PiRpcProcess, type PiLaunchSpec, type PiRecord } from "./rpc.js";
 import { deleteSessionFile, findExecutable, findSessionRow, listSessions } from "./sessions.js";
 import {
@@ -67,6 +77,11 @@ const COMPACT_TIMEOUT_MS = 600_000;
 const PROMPT_ACCEPT_TIMEOUT_MS = 60_000;
 /** Idle lifetime of the initialize probe's warm child. */
 const WARM_IDLE_MS = 60_000;
+/**
+ * The context gauge of a session being opened goes out this long after the
+ * answer — past a client's adoption of the session, like the command list.
+ */
+const INITIAL_USAGE_DELAY_MS = 100;
 /** Sessions per page. */
 const PAGE_SIZE = 50;
 /**
@@ -137,11 +152,19 @@ interface PiSession {
   eventChain: Promise<void>;
   closed: boolean;
   allowedTools: Set<string>;
-  models: Array<{ id: string; provider: string; name?: string }>;
+  models: Array<{ id: string; provider: string; name?: string; contextWindow?: number }>;
   levels: string[];
   level: string;
   model: { provider: string; id: string } | undefined;
+  /** The active model's context window in tokens (0 = pi reported none). */
+  contextWindow: number;
+  /** The session's pi mode; the child enforces it. */
+  mode: PiMode;
+  /** The file the mode reaches this session's child through (mode-file.ts). */
+  modeFile: string | undefined;
   title?: string;
+  /** The session ran no prompt yet: its first one gives it a provisional title. */
+  fresh: boolean;
   permissionAbort: AbortController | null;
   /** Pending `available_commands_update` repeats; cleared when the session detaches. */
   commandTimers: Set<ReturnType<typeof setTimeout>>;
@@ -315,6 +338,8 @@ export class PiAgent {
     if (mcpServers.length > 0) {
       env["ZCODE_ACP_PI_MCPS"] = JSON.stringify(mcpServers);
     }
+    // This child's own mode file, gone again when the child exits.
+    env[MODE_FILE_ENV] = createModeFile(DEFAULT_PI_MODE);
     return { command: piPath, args, env };
   }
 
@@ -427,6 +452,7 @@ export class PiAgent {
       return {
         sessionId: session.id,
         configOptions: this.currentConfigOptions(session),
+        modes: modeState(session.mode),
         availableCommands: sessionCommands(session),
       } as acp.NewSessionResponse;
     } catch (e) {
@@ -446,7 +472,8 @@ export class PiAgent {
     if (held) {
       await this.replayTo(client, held);
       this.scheduleCommands(held);
-      return { configOptions: this.currentConfigOptions(held) };
+      this.scheduleInitialUsage(held);
+      return this.sessionOptions(held);
     }
     const row = findSessionRow(params.sessionId, this.env, cwd);
     if (!row) {
@@ -461,7 +488,8 @@ export class PiAgent {
       const session = await this.setupSession(spawned, row.cwd || cwd, client);
       await this.replayTo(client, session);
       this.scheduleCommands(session);
-      return { configOptions: this.currentConfigOptions(session) };
+      this.scheduleInitialUsage(session);
+      return this.sessionOptions(session);
     } catch (e) {
       if (spawned.child.alive) await spawned.child.close().catch(() => undefined);
       throw e;
@@ -477,7 +505,8 @@ export class PiAgent {
       // ACP resume replays nothing: the joining connection gets the session as is.
       const session = this.sessions.get(params.sessionId)!;
       this.scheduleCommands(session);
-      return { configOptions: this.currentConfigOptions(session) };
+      this.scheduleInitialUsage(session);
+      return this.sessionOptions(session);
     }
     const row = findSessionRow(params.sessionId, this.env, cwd);
     if (!row) {
@@ -491,7 +520,8 @@ export class PiAgent {
     try {
       const session = await this.setupSession(spawned, row.cwd || cwd, client);
       this.scheduleCommands(session);
-      return { configOptions: this.currentConfigOptions(session) };
+      this.scheduleInitialUsage(session);
+      return this.sessionOptions(session);
     } catch (e) {
       if (spawned.child.alive) await spawned.child.close().catch(() => undefined);
       throw e;
@@ -573,9 +603,20 @@ export class PiAgent {
       session.cwd = cwd;
       session.child = child;
       session.spec = spec as unknown as PiRecord;
+      session.contextWindow = contextWindowOf(state, models);
+      session.mode = DEFAULT_PI_MODE;
+      session.modeFile = spec.env[MODE_FILE_ENV];
+      session.title =
+        typeof state["sessionName"] === "string" && state["sessionName"]
+          ? state["sessionName"]
+          : undefined;
+      // pi's `get_state.messageCount` is its working context's size: zero
+      // only for a session that ran nothing yet.
+      session.fresh = state["messageCount"] === 0;
       session.mapper = new TurnMapper({
         configOptions: () => this.currentConfigOptions(session),
         cwd,
+        contextWindow: () => session.contextWindow,
       });
       session.commands = commands;
       session.holders = new Set();
@@ -685,9 +726,11 @@ export class PiAgent {
       const session = await this.setupSession(spawned, cwd, client);
       log(`pi agent: session ${params.sessionId} forked into ${session.id}`);
       this.scheduleCommands(session);
+      this.scheduleInitialUsage(session);
       return {
         sessionId: session.id,
         configOptions: this.currentConfigOptions(session),
+        modes: modeState(session.mode),
         availableCommands: sessionCommands(session),
       } as acp.ForkSessionResponse;
     } catch (e) {
@@ -725,7 +768,7 @@ export class PiAgent {
     return {}; // idempotent: an unknown id answers {}
   }
 
-  // ---------- model / thinking controls ----------
+  // ---------- model / thinking / mode controls ----------
 
   private async handleSetConfigOption(
     params: acp.SetSessionConfigOptionRequest,
@@ -741,6 +784,10 @@ export class PiAgent {
         COMMAND_TIMEOUT_MS,
       );
       await this.refreshSelection(session);
+      // The context did not change, the window it is measured against may
+      // have: re-show the gauge at the new model's size.
+      const usage = session.mapper.usageUpdate();
+      if (usage) await this.emitUpdate(session, usage);
       return { configOptions: this.currentConfigOptions(session) };
     }
     if (params.configId === "thinking") {
@@ -752,20 +799,46 @@ export class PiAgent {
       await this.refreshSelection(session);
       return { configOptions: this.currentConfigOptions(session) };
     }
+    if (params.configId === MODE_OPTION_ID) {
+      await this.switchMode(session, String(params.value));
+      return { configOptions: this.currentConfigOptions(session) };
+    }
     throw new acp.RequestError(-32602, `unknown config option: ${params.configId}`);
   }
 
   /**
-   * `set_mode` is the second thinking entry point the surface collapses
-   * away: it maps onto the SAME control as `session/set_config_option`.
+   * `session/set_mode` is ACP's own control for the pi mode — the
+   * same one the ZCode engine serves — so it switches that, like the `mode`
+   * config option. A thinking level is not a mode: it has its own option.
    */
   private async handleSetMode(params: acp.SetSessionModeRequest): Promise<void> {
     const session = this.liveSession(params.sessionId);
-    await session.child.request(
-      { type: "set_thinking_level", level: params.modeId },
-      COMMAND_TIMEOUT_MS,
-    );
-    await this.refreshSelection(session);
+    await this.switchMode(session, params.modeId);
+  }
+
+  /**
+   * Switch the session's pi mode. The file is the whole hand-off to
+   * the child — it reads the mode wherever it enforces it — so nothing is
+   * awaited there. What clients are told comes from here: both ACP mode
+   * controls from the one value, as the ZCode engine publishes them (the
+   * option list for the product clients, `current_mode_update` for V1 hosts;
+   * the V2 face drops the latter).
+   */
+  private async switchMode(session: PiSession, value: string): Promise<void> {
+    if (!isPiMode(value)) {
+      throw new acp.RequestError(-32602, `unknown mode: ${value}`);
+    }
+    if (session.modeFile) writeMode(session.modeFile, value);
+    session.mode = value;
+    log(`pi agent: session ${session.id} switched to ${value}`);
+    await this.emitUpdate(session, {
+      sessionUpdate: "config_option_update",
+      configOptions: this.currentConfigOptions(session),
+    });
+    await this.emitUpdate(session, {
+      sessionUpdate: "current_mode_update",
+      currentModeId: value,
+    });
   }
 
   /** Re-read state + levels after a model or thinking-level switch (either may have clamped). */
@@ -779,13 +852,30 @@ export class PiAgent {
         await session.child.request({ type: "get_available_thinking_levels" }, COMMAND_TIMEOUT_MS),
       );
       if (levels.length > 0) session.levels = levels;
+      // A model pi reports no window for leaves the previous one standing.
+      const window = contextWindowOf(state, session.models);
+      if (window > 0) session.contextWindow = window;
     } catch (e) {
       warn(`pi agent: refresh after model switch failed: ${errorText(e)}`);
     }
   }
 
   private currentConfigOptions(session: PiSession): PiConfigOption[] {
-    return buildConfigOptions(session.models, session.model, session.levels, session.level);
+    return buildConfigOptions(
+      session.models,
+      session.model,
+      session.levels,
+      session.level,
+      session.mode,
+    );
+  }
+
+  /** What an open, load or resume answer carries about a session's controls. */
+  private sessionOptions(session: PiSession): {
+    configOptions: PiConfigOption[];
+    modes: ReturnType<typeof modeState>;
+  } {
+    return { configOptions: this.currentConfigOptions(session), modes: modeState(session.mode) };
   }
 
   private liveSession(sessionId: string): PiSession {
@@ -823,6 +913,9 @@ export class PiAgent {
     const runsBefore = session.runs;
     try {
       const { text, images } = promptOf(entry.blocks);
+      // This prompt's usage sums its own responses (a turn spans retries).
+      session.mapper.beginTurn();
+      await this.titleFirstPrompt(session, text);
       const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(text.trim());
       if (compact) {
         // pi's own compaction; the rest of the line is its instruction.
@@ -909,7 +1002,11 @@ export class PiAgent {
     await this.finishPrompt(session, entry, { stopReason: "end_turn" });
   }
 
-  /** Flush the emit chain, THEN resolve — no update of the turn after its response. */
+  /**
+   * Flush the emit chain, THEN resolve — no update of the turn after its
+   * response. A turn that ran to its end reports its usage (the ACP
+   * `PromptResponse.usage` of a turn); a stopped one reports none.
+   */
   private async finishPrompt(
     session: PiSession,
     entry: QueuedPrompt,
@@ -918,8 +1015,33 @@ export class PiAgent {
     entry.settled = true;
     if (session.current === entry) session.current = null;
     await session.emitChain;
-    entry.resolve(result as acp.PromptResponse);
+    const usage = result.stopReason === "end_turn" ? session.mapper.turnUsage() : null;
+    entry.resolve(
+      usage ? ({ ...result, usage } as acp.PromptResponse) : (result as acp.PromptResponse),
+    );
     this.pump(session);
+  }
+
+  /**
+   * A session's first prompt names it provisionally — the ZCode engine's
+   * `first_input` title (its first non-empty line, 80 characters). pi's own
+   * fallback for an unnamed session is its first message, so a later listing
+   * agrees; the generated title (bridge-extension.ts) replaces this when it
+   * lands. A command is not a message and names nothing — the session stays
+   * fresh for the prompt that is.
+   */
+  private async titleFirstPrompt(session: PiSession, text: string): Promise<void> {
+    if (!session.fresh) return;
+    if (text.trimStart().startsWith("/")) return;
+    session.fresh = false;
+    const title = session.title ? undefined : provisionalTitle(text);
+    if (!title) return;
+    session.title = title;
+    await this.emitUpdate(session, {
+      sessionUpdate: "session_info_update",
+      title,
+      updatedAt: new Date().toISOString(),
+    });
   }
 
   /**
@@ -1211,9 +1333,51 @@ export class PiAgent {
     session.commandTimers.clear();
   }
 
+  /**
+   * Show the context gauge of a session with a past once its open has
+   * answered — a client still adopting the session drops an early frame.
+   * A fresh session has nothing to show: like the ZCode engine, its gauge
+   * starts with the first response.
+   */
+  private scheduleInitialUsage(session: PiSession): void {
+    if (session.fresh) return;
+    // Rides the command timers: a session leaving this process clears both.
+    const timer = setTimeout(() => {
+      session.commandTimers.delete(timer);
+      void this.emitInitialUsage(session).catch(() => undefined);
+    }, INITIAL_USAGE_DELAY_MS);
+    session.commandTimers.add(timer);
+  }
+
+  /**
+   * pi's own context estimate for the resumed session (`get_session_stats`:
+   * the number its footer shows). `tokens` is null right after a compaction
+   * until a response reports a fresh usage — then nothing is shown yet.
+   */
+  private async emitInitialUsage(session: PiSession): Promise<void> {
+    if (session.closed) return;
+    const stats = await session.child
+      .request({ type: "get_session_stats" }, COMMAND_TIMEOUT_MS)
+      .catch(() => undefined);
+    const context = stats?.["contextUsage"];
+    if (!context || typeof context !== "object") return;
+    const usage = context as Record<string, unknown>;
+    const window = usage["contextWindow"];
+    if (typeof window === "number" && window > 0) session.contextWindow = window;
+    const tokens = usage["tokens"];
+    if (typeof tokens !== "number" || tokens <= 0 || session.contextWindow <= 0) return;
+    await this.emitUpdate(session, {
+      sessionUpdate: "usage_update",
+      used: tokens,
+      size: session.contextWindow,
+    });
+  }
+
   // ---------- child lifecycle hooks ----------
 
   private noteChildExit(spec: PiLaunchSpec, reason: string): void {
+    // The warm probe child has no session: its mode file goes all the same.
+    removeModeFile(spec.env[MODE_FILE_ENV]);
     const session = sessionRefOf(spec);
     if (!session) return;
     if (session.closed || this.shuttingDown) return;
@@ -1267,6 +1431,27 @@ function modelOfState(state: PiRecord): { provider: string; id: string } | undef
 function levelsOf(payload: PiRecord): string[] {
   const levels = payload["levels"];
   return Array.isArray(levels) ? levels.map((level) => String(level)) : [];
+}
+
+/** The active model's context window: `get_state`'s model first, else its entry in the model list. */
+function contextWindowOf(state: PiRecord, models: PiSession["models"]): number {
+  const model = (state["model"] ?? {}) as Record<string, unknown>;
+  if (typeof model["contextWindow"] === "number" && model["contextWindow"] > 0) {
+    return model["contextWindow"];
+  }
+  const listed = models.find(
+    (entry) => entry.provider === model["provider"] && entry.id === model["id"],
+  );
+  return listed?.contextWindow ?? 0;
+}
+
+/** The ZCode engine's `first_input` title: the first non-empty line, 80 characters. */
+function provisionalTitle(text: string): string | undefined {
+  const line = text
+    .split(/\r\n|\r|\n/)
+    .map((candidate) => candidate.trim())
+    .find((candidate) => candidate.length > 0);
+  return line ? line.slice(0, 80) : undefined;
 }
 
 function commandsOf(payload: PiRecord): PiCommandSource[] {

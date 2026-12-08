@@ -154,6 +154,8 @@ const EDIT_SCRIPT = [
 
 const INFO_SCRIPT = [
   { type: "session_info_changed", name: "My new title" },
+  // pi lets an empty name clear the title.
+  { type: "session_info_changed", name: "" },
   { type: "thinking_level_changed", level: "high" },
   { type: "compaction_start", reason: "threshold" },
   {
@@ -294,10 +296,12 @@ describe("pi adapter sessions and tool mapping", () => {
     try {
       const sessionId = await newSession(harness);
       await prompt(harness, sessionId, "meta");
-      const title = harness.updates.find(
-        (entry) => entry.update.sessionUpdate === "session_info_update",
-      );
-      expect(title?.update).toMatchObject({ title: "My new title" });
+      // The prompt's provisional title came first, then pi's own rename; a
+      // cleared name is forwarded as no title.
+      const titles = harness.updates
+        .filter((entry) => entry.update.sessionUpdate === "session_info_update")
+        .map((entry) => entry.update.title);
+      expect(titles).toEqual(["meta", "My new title", null]);
       const options = harness.updates.find(
         (entry) => entry.update.sessionUpdate === "config_option_update",
       );
@@ -629,19 +633,21 @@ describe("pi adapter sessions and tool mapping", () => {
     }
   }, 30_000);
 
-  it("session/set_mode maps onto the same thinking control", async () => {
+  it("session/set_mode switches the pi mode; a thinking level stays with set_config_option", async () => {
     const harness = await startAdapter({});
     try {
       const sessionId = await newSession(harness);
-      await harness.call.request("session/set_mode", { sessionId, modeId: "low" });
+      await harness.call.request("session/set_mode", { sessionId, modeId: "guarded" });
       const response = (await harness.call.request("session/set_config_option", {
         sessionId,
         configId: "thinking",
         value: "high",
       })) as { configOptions: Array<Record<string, unknown>> };
-      // set_mode took effect before the explicit set back to high.
       expect(response.configOptions.find((option) => option.id === "thinking")).toMatchObject({
         currentValue: "high",
+      });
+      expect(response.configOptions.find((option) => option.id === "mode")).toMatchObject({
+        currentValue: "guarded",
       });
     } finally {
       await harness.close();

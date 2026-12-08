@@ -39,18 +39,36 @@ export interface TurnMapperOptions {
   cwd: string;
   /** File reader for the pre/post edit snapshots (tests inject a fake). */
   readFile?: (path: string) => Promise<string>;
+  /** The active model's context window in tokens (0/undefined = unknown). */
+  contextWindow?: () => number | undefined;
+}
+
+/** One prompt's token usage in ACP's spelling (`PromptResponse.usage`): summed over the turn's responses. */
+export interface TurnUsage {
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  /** Summed when a provider reports it, null when none did. */
+  thoughtTokens: number | null;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
 }
 
 export class TurnMapper {
   private readonly toolCalls = new Map<string, ToolCallState>();
   private readonly configOptions: () => PiConfigOption[];
   private readonly readFile: (path: string) => Promise<string>;
+  private readonly contextWindow: () => number | undefined;
   private readonly cwd: string;
   private runError: string | undefined;
+  /** Context tokens of the last response that reported a valid usage. */
+  private contextTokens: number | undefined;
+  private usage: TurnUsage | null = null;
 
   constructor(options: TurnMapperOptions) {
     this.configOptions = options.configOptions;
     this.readFile = options.readFile ?? defaultReadFile;
+    this.contextWindow = options.contextWindow ?? (() => undefined);
     this.cwd = options.cwd;
   }
 
@@ -66,6 +84,27 @@ export class TurnMapper {
    */
   errorText(): string | undefined {
     return this.runError;
+  }
+
+  /** A prompt is leaving: its usage sums its own responses alone (a turn spans retries). */
+  beginTurn(): void {
+    this.usage = null;
+  }
+
+  /** The turn's usage once something reported one; absent otherwise — no synthetic zeros. */
+  turnUsage(): TurnUsage | null {
+    return this.usage;
+  }
+
+  /**
+   * The context gauge as an ACP `usage_update` — the same two numbers the
+   * ZCode engine sends — when both are known. Re-read on demand: the window
+   * follows a model switch, the tokens the last response.
+   */
+  usageUpdate(): AcpUpdate | null {
+    const size = this.contextWindow();
+    if (this.contextTokens === undefined || !size || size <= 0) return null;
+    return { sessionUpdate: "usage_update", used: this.contextTokens, size };
   }
 
   /** Map one pi event to zero or more ACP updates, in order. */
@@ -85,8 +124,7 @@ export class TurnMapper {
       case "compaction_start":
         return [notice("info", "Compacting context…")];
       case "compaction_end": {
-        const update = this.onCompactionEnd(event);
-        return update ? [update] : [];
+        return this.onCompactionEnd(event);
       }
       case "auto_retry_start":
         return [
@@ -105,8 +143,13 @@ export class TurnMapper {
       }
       case "session_info_changed": {
         const name = event["name"];
+        // An empty name is pi's clear (session-manager.js): no title, as the
+        // listing then falls back to the first message.
         return [
-          { sessionUpdate: "session_info_update", title: typeof name === "string" ? name : null },
+          {
+            sessionUpdate: "session_info_update",
+            title: typeof name === "string" && name ? name : null,
+          },
         ];
       }
       case "thinking_level_changed":
@@ -292,26 +335,58 @@ export class TurnMapper {
       // A retry that recovered clears the marker from the failed attempt.
       this.runError = undefined;
     }
-    return [];
+    this.addTurnUsage(message);
+    // The gauge follows the last response that describes the context.
+    const context = contextTokensOf(message);
+    if (context === undefined) return [];
+    this.contextTokens = context;
+    const update = this.usageUpdate();
+    return update ? [update] : [];
   }
 
-  private onCompactionEnd(event: PiEvent): AcpUpdate | null {
+  private onCompactionEnd(event: PiEvent): AcpUpdate[] {
     if (event["aborted"] === true) {
-      return notice("warning", "Compaction cancelled");
+      return [notice("warning", "Compaction cancelled")];
     }
     const errorMessage = event["errorMessage"];
     if (typeof errorMessage === "string" && errorMessage) {
       // A /compact's own failure is reported by its rejected prompt (agent.ts).
       return event["reason"] === "manual"
-        ? null
-        : notice("error", "Compaction failed", errorMessage);
+        ? []
+        : [notice("error", "Compaction failed", errorMessage)];
     }
     const result = event["result"] as Record<string, unknown> | undefined;
     const description =
       result && typeof result["tokensBefore"] === "number"
         ? `tokens ${String(result["tokensBefore"])} → ~${String(result["estimatedTokensAfter"] ?? "?")}`
         : undefined;
-    return notice("info", "Context compacted", description);
+    // The last response's usage still describes the pre-compaction context;
+    // pi's own estimate of what remains is the closer number until the next
+    // response reports a real one.
+    const after = result?.["estimatedTokensAfter"];
+    if (typeof after === "number" && after > 0) this.contextTokens = after;
+    const update = this.usageUpdate();
+    const compacted = notice("info", "Context compacted", description);
+    return update ? [compacted, update] : [compacted];
+  }
+
+  /** Add one response's usage to the turn's sums; a response without usage adds nothing. */
+  private addTurnUsage(message: Record<string, unknown>): void {
+    const usage = usageOf(message);
+    if (!usage || totalTokensOf(usage) <= 0) return;
+    const num = (key: string): number =>
+      typeof usage[key] === "number" ? (usage[key] as number) : 0;
+    const thought = typeof usage["reasoning"] === "number" ? (usage["reasoning"] as number) : null;
+    const soFar = this.usage;
+    this.usage = {
+      totalTokens: (soFar?.totalTokens ?? 0) + num("totalTokens"),
+      inputTokens: (soFar?.inputTokens ?? 0) + num("input"),
+      outputTokens: (soFar?.outputTokens ?? 0) + num("output"),
+      thoughtTokens:
+        thought === null ? (soFar?.thoughtTokens ?? null) : (soFar?.thoughtTokens ?? 0) + thought,
+      cachedReadTokens: (soFar?.cachedReadTokens ?? 0) + num("cacheRead"),
+      cachedWriteTokens: (soFar?.cachedWriteTokens ?? 0) + num("cacheWrite"),
+    };
   }
 
   private refreshTitle(state: ToolCallState, input: unknown): void {
@@ -343,9 +418,42 @@ export function modelsOf(payload: unknown): PiModelInfo[] {
         id: record["id"],
         provider: record["provider"],
         ...(typeof record["name"] === "string" ? { name: record["name"] } : {}),
+        ...(positiveNumber(record["contextWindow"])
+          ? { contextWindow: record["contextWindow"] }
+          : {}),
       },
     ];
   });
+}
+
+/** A pi assistant message's usage, when it carries one (pi-ai `Usage`). */
+function usageOf(message: Record<string, unknown>): Record<string, unknown> | undefined {
+  const usage = message["usage"];
+  return usage && typeof usage === "object" ? (usage as Record<string, unknown>) : undefined;
+}
+
+/** pi's `calculateContextTokens`: the provider's total, else its four buckets summed. */
+function totalTokensOf(usage: Record<string, unknown>): number {
+  const num = (key: string): number =>
+    typeof usage[key] === "number" ? (usage[key] as number) : 0;
+  return num("totalTokens") || num("input") + num("output") + num("cacheRead") + num("cacheWrite");
+}
+
+function positiveNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+/**
+ * The context an assistant response found itself in — the number pi's own
+ * footer shows. An aborted, an error or an all-zero response says nothing
+ * about the context (pi's `getAssistantUsage` rule) and reports none.
+ */
+export function contextTokensOf(message: Record<string, unknown>): number | undefined {
+  if (message["stopReason"] === "error" || message["stopReason"] === "aborted") return undefined;
+  const usage = usageOf(message);
+  if (!usage) return undefined;
+  const tokens = totalTokensOf(usage);
+  return tokens > 0 ? tokens : undefined;
 }
 
 /** Tool kind per ACP: read→read, write/edit→edit, bash→execute, else other. */

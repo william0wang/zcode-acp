@@ -46,6 +46,8 @@ export interface AdapterHarness {
   workDir: string;
   /** pi's session dir (PI_CODING_AGENT_SESSION_DIR). */
   sessionDir: string;
+  /** Where the fake pi logs its spawn env (options.envLog); "" otherwise. */
+  envLog: string;
   updateKinds(sessionId?: string): string[];
   /** The conversation's updates alone — the command list is announced apart. */
   conversation(sessionId?: string): Array<{ sessionId: string; update: Record<string, unknown> }>;
@@ -69,6 +71,11 @@ export interface HarnessOptions {
   permission?: (params: acp.RequestPermissionRequest) => string | null | Promise<string | null>;
   /** Also install a fake `trash` on PATH (delete tests). Returns the trash bin dir. */
   fakeTrashInto?: string;
+  /**
+   * Have every child log the env it was spawned with to `harness.envLog`
+   * (FAKE_PI_ENV_LOG; each child overwrites it at its start).
+   */
+  envLog?: boolean;
   /** Omit the `pi` shim entirely (not-installed test). */
   withoutPi?: boolean;
   /** PATH = the test bin dir alone (no system binaries; the rm-fallback test). */
@@ -77,6 +84,11 @@ export interface HarnessOptions {
   skipHandshake?: boolean;
   /** Shorten the adapter's prompt acceptance window. */
   promptAcceptTimeoutMs?: number;
+  /**
+   * Run in another harness's workspace and session dir — a successor adapter
+   * opening the sessions its predecessor wrote. Shut that agent down first.
+   */
+  shareWith?: AdapterHarness;
 }
 
 /**
@@ -85,15 +97,19 @@ export interface HarnessOptions {
  * binary resolution, argv and env propagation.
  */
 export async function startAdapter(options: HarnessOptions = {}): Promise<AdapterHarness> {
+  const shared = options.shareWith;
   // realpath: the child's getcwd() resolves /tmp → /private/tmp on macOS,
   // and the session-dir encoding keys on the cwd — all sides must agree.
-  const workDir = realpathSync(mkdtempSync(path.join(tmpdir(), "pi-adapter-test-")));
+  const workDir =
+    shared?.workDir ?? realpathSync(mkdtempSync(path.join(tmpdir(), "pi-adapter-test-")));
   const binDir = path.join(workDir, "bin");
   const sessionDir = path.join(workDir, "pi-sessions");
   const trashDir = path.join(workDir, "trash");
-  mkdirSync(binDir, { recursive: true });
-  mkdirSync(sessionDir, { recursive: true });
-  mkdirSync(trashDir, { recursive: true });
+  if (!shared) {
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(sessionDir, { recursive: true });
+    mkdirSync(trashDir, { recursive: true });
+  }
   // Directories now exist, so the realpath matches what children resolve.
   const realSessionDir = realpathSync(sessionDir);
 
@@ -102,10 +118,10 @@ export async function startAdapter(options: HarnessOptions = {}): Promise<Adapte
     writeFileSync(file, body, "utf8");
     chmodSync(file, 0o755);
   };
-  if (!options.withoutPi) {
+  if (!options.withoutPi && !shared) {
     shim("pi", `#!/bin/sh\nexec "${process.execPath}" "${FAKE_PI}" "$@"\n`);
   }
-  if (options.fakeTrashInto) {
+  if (options.fakeTrashInto && !shared) {
     const target = options.fakeTrashInto;
     shim(
       "trash",
@@ -113,11 +129,13 @@ export async function startAdapter(options: HarnessOptions = {}): Promise<Adapte
     );
   }
 
+  const envLog = options.envLog ? path.join(workDir, "pi-env.log") : "";
   const env: Record<string, string> = {
     ...process.env,
     PATH: options.isolatedPath ? binDir : `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
     PI_CODING_AGENT_SESSION_DIR: realSessionDir,
     FAKE_PI_SCRIPT: JSON.stringify(options.script ?? []),
+    ...(envLog ? { FAKE_PI_ENV_LOG: envLog } : {}),
     ...options.env,
   } as Record<string, string>;
 
@@ -165,6 +183,7 @@ export async function startAdapter(options: HarnessOptions = {}): Promise<Adapte
     permissionAsks,
     workDir,
     sessionDir: realSessionDir,
+    envLog,
     updateKinds(sessionId?: string): string[] {
       return updates
         .filter((entry) => !sessionId || entry.sessionId === sessionId)
@@ -194,7 +213,8 @@ export async function startAdapter(options: HarnessOptions = {}): Promise<Adapte
       await agent.shutdown().catch(() => undefined);
       connection.close();
       await new Promise((resolve) => setTimeout(resolve, 50));
-      rmSync(workDir, { recursive: true, force: true });
+      // A shared workspace is its first harness's to remove.
+      if (!shared) rmSync(workDir, { recursive: true, force: true });
     },
   };
 }
