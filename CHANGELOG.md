@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.109.0](https://github.com/william0wang/zcode-acp/compare/v0.108.0...v0.109.0) (2026-12-08)
+
+
+### Features
+
+* align the bridge with ZCode 4.2.0 (subagent resume, parked, PAT scope, data root) ([#498](https://github.com/william0wang/zcode-acp/issues/498)) ([e7c5db7](https://github.com/william0wang/zcode-acp/commit/e7c5db79263b5eade9b294ab217619a0ad3fffb4))
+
+
+### Bug Fixes
+
+* **settings:** reset cards answer a missing sign-in with an actionable error ([#497](https://github.com/william0wang/zcode-acp/issues/497)) ([40bb51d](https://github.com/william0wang/zcode-acp/commit/40bb51d988028bc11bc70d1bbe970def896e01bb))
+
 ## [0.108.0](https://github.com/william0wang/zcode-acp/compare/v0.107.0...v0.108.0) (2026-12-08)
 
 
