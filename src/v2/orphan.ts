@@ -239,15 +239,13 @@ export async function runOrphanTurn(
     // prompt drained after the last one, a long notification turn, a
     // `startNow` that preempted — and leaves the context just as full. Arm
     // the DETACHED compaction where runOneTurn's finally arms it: after this
-    // chain's cleanup and the idle transition. Only when nothing else took
-    // the session (that loop's own end arms the next one), and never on a
-    // stall-recovered end (see runOneTurn). Until 2026-12-02 this path armed
-    // nothing, and on the V2 face most turns are backend-owned: the
-    // threshold was never reached from here.
-    const autoCompactDue =
-      enteredLoop &&
-      !turn.stallRecovered &&
-      (stopReason === "end_turn" || (stopReason === "cancelled" && turn.userCancelled === true));
+    // chain's cleanup and the idle transition, on an end_turn alone — a turn
+    // the user stopped goes idle and arms nothing, exactly as in runOneTurn —
+    // and never on a stall-recovered end (see runOneTurn). Only when
+    // nothing else took the session (that loop's own end arms the next one).
+    // Until 2026-12-02 this path armed nothing, and on the V2 face most turns
+    // are backend-owned: the threshold was never reached from here.
+    const autoCompactDue = enteredLoop && !turn.stallRecovered && stopReason === "end_turn";
     let compaction: Promise<void> | undefined;
     if (autoCompactDue && !stillBusy) {
       try {

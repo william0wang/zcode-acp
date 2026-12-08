@@ -451,16 +451,17 @@ describe("compact() occupancy verdict", () => {
 });
 
 /**
- * session/compact is refused while a prompt is running. A turn the user
- * cancelled finalises after its stop and the post-turn compaction is armed by
- * that turn's own cleanup, so the request can land inside the unwind window —
- * that refusal must be waited out, not reported as a failed compaction.
+ * session/compact is refused while a prompt is running. A stopped turn
+ * finalises after its stop while the bridge's own turn is already gone, so a
+ * manual /compact requested right behind one can land inside the unwind
+ * window — that refusal must be waited out, not reported as a failed
+ * compaction.
  */
 describe("compact() busy retry", () => {
   const ACCEPTED = { response: "", compact: { state: "accepted" } };
   const BUSY = { code: -32010, message: "Cannot compact while a prompt is running" };
 
-  it("waits out the unwind window of a just-cancelled turn", async () => {
+  it("waits out the unwind window of a just-stopped turn", async () => {
     const { server, compactRequests } = makeServer({
       compactResult: ACCEPTED,
       compactErrors: [BUSY],

@@ -122,15 +122,6 @@ export interface PendingTurn {
    */
   sandboxRestart?: boolean;
   /**
-   * Set by cancel() only — the USER stopped this turn (ESC / stop button). The
-   * post-turn auto-compact arms on a cancelled turn when this is set: a cancel
-   * is exactly when a long turn leaves the context at its largest. Preempt (a
-   * new prompt interrupting), the sandbox restart wave, instance shutdown and
-   * remote force-close cancel turns too and must not arm one — a prompt is
-   * already on its way, or the session is going away.
-   */
-  userCancelled?: boolean;
-  /**
    * Set when the turn was rejected because a detached auto-compact held the
    * backend prompt lock (busy 1308): the send was never delivered and the
    * caller told the user to resend. The goal-loop driver keys its

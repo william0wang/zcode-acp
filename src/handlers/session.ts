@@ -2782,12 +2782,8 @@ export async function runOneTurn(
   void snapshot;
   backend.registerEventListener(zcodeSid, listener);
   // Armed (not run) on a successful end_turn — the finally starts the detached
-  // compaction AFTER this turn's cleanup (see runAutoCompactDetached). A turn
-  // the user cancelled arms it too (userCancelArmed), unless another turn of
-  // the session took over while the cancelled loop was unwinding — see the
-  // finally.
+  // compaction AFTER this turn's cleanup (see runAutoCompactDetached).
   let autoCompactDue = false;
-  let userCancelArmed = false;
 
   try {
     // Transient turn failures (e.g. provider network blips surfaced as
@@ -3131,13 +3127,20 @@ export async function runOneTurn(
         // Auto-compact: if context usage exceeds the threshold, compact before
         // the NEXT prompt needs the room. Configured via
         // ZCODE_ACP_AUTO_COMPACT_THRESHOLD (absolute token count; 0/unset =
-        // disabled). On end_turn, and on a turn the USER cancelled — that is
-        // when a long turn leaves the context at its largest. Every other
-        // cancel (a preempt has a new prompt already on its way, which would
-        // meet the compaction at the send gate) and max_turn_requests skip
-        // compaction, as does a stall-recovered end_turn (the completion was
-        // inferred by the stall heuristic, not confirmed by turn.completed —
-        // compressing an in-flight task's work would destroy it).
+        // disabled). On end_turn ONLY. A turn the user stopped goes idle as
+        // soon as it unwinds and arms nothing (it used to arm too — "a
+        // cancelled long turn leaves the context at its largest"): the
+        // compaction reports the session busy for as long as it runs, minutes
+        // on a full context, so stopping a long turn left the client spinning
+        // and a second stop landed on a compaction it must not kill (observed
+        // 2026-12-08, reported as "the stop does not work"). The context
+        // stays as it is; the next turn that runs to its end arms it. Every
+        // other cancel (a preempt has a new prompt already on its way, which
+        // would meet the compaction at the send gate) and max_turn_requests
+        // skip compaction, as does a stall-recovered end_turn (the completion
+        // was inferred by the stall heuristic, not confirmed by
+        // turn.completed — compressing an in-flight task's work would destroy
+        // it).
         // ARMED here, RUN detached from the finally: awaiting it inside the
         // turn kept the finished turn in pendingTurns for the whole
         // compaction, so any cancel/follow-up preempt killed the compaction's
@@ -3145,11 +3148,8 @@ export async function runOneTurn(
         // still reported a false "✓ compressed". Detached, the response
         // returns at once and the running indicator settles before the
         // compaction too.
-        userCancelArmed = result.stopReason === "cancelled" && turn.userCancelled === true;
         autoCompactDue =
-          opts.autoCompact !== false &&
-          (result.stopReason === "end_turn" || userCancelArmed) &&
-          !turn.stallRecovered;
+          opts.autoCompact !== false && result.stopReason === "end_turn" && !turn.stallRecovered;
         lastUsage = result.usage ?? undefined;
         const metaUsage = (
           result._meta as { zcode?: { usage?: Record<string, unknown> } } | undefined
@@ -3407,9 +3407,8 @@ export async function runOneTurn(
     // running:false turnState: from here on a cancel or follow-up prompt finds
     // no turn to preempt (the compaction is untouchable housekeeping), and a
     // prompt racing it is rejected outright instead of killing it.
-    // A user-cancelled turn arms it only when nothing took over the session:
-    // the cancel flag is polled, so a prompt can pass the hold gate and
-    // register while the cancelled loop is still unwinding. That prompt is
+    // Armed only when nothing took over the session: the chained hand-off
+    // above registered its turn BEFORE the stillBusy check, and that turn is
     // already on its way — a compaction armed now would meet it at the send
     // gate and bounce it. Its own end arms the next one.
     let compaction: Promise<void> | undefined;
@@ -3879,11 +3878,7 @@ export async function cancel(
   }
   const zcodeSid = server.resolveSid(params.sessionId);
   if (!zcodeSid) return;
-  // userInitiated: the user is stopping the turn, so its end may arm the
-  // post-turn compaction (PendingTurn.userCancelled). The remote force-close
-  // path shares cancelSessionTurns WITHOUT the flag — a session that is going
-  // away must not start a compaction.
-  cancelSessionTurns(server, zcodeSid, { userInitiated: true });
+  cancelSessionTurns(server, zcodeSid);
   log(`session/cancel → ${zcodeSid}`);
 }
 
@@ -3902,17 +3897,12 @@ export async function cancel(
  * matched. Exported for the remote force-close path, which needs ESC
  * semantics without a client connection.
  */
-export function cancelSessionTurns(
-  server: ZcodeAcpServer,
-  zcodeSid: string,
-  opts?: { userInitiated?: boolean },
-): boolean {
+export function cancelSessionTurns(server: ZcodeAcpServer, zcodeSid: string): boolean {
   let matched = false;
   for (const [, turn] of server.pendingTurns) {
     if (turn.zcodeSid === zcodeSid) {
       matched = true;
       turn.cancelled = true;
-      if (opts?.userInitiated) turn.userCancelled = true;
       if (!turn.stopSent) {
         void stopBackendTurn(server, zcodeSid, turn);
         turn.stopSent = true;

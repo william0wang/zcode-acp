@@ -8,10 +8,11 @@
  * compaction's internal-turn stream as its own output.
  *
  * Mock layout mirrors tests/turn-state.test.ts, plus compaction controls:
- * session/read reports a HIGH contextUsed on the first read only (the
- * post-compaction refresh and later turns read low), session/goal show
- * reports the lock held until releaseGoal(), and follow-up session/sends
- * are busy (1308) while that lock is held.
+ * session/read reports a HIGH contextUsed until releaseGoal() (the
+ * post-compaction refresh and later turns read low), a session/compact request
+ * makes session/goal report the prompt lock held until releaseGoal() — the
+ * compaction's internal turn — and follow-up session/sends are busy (1308)
+ * while that lock is held.
  */
 
 import type * as acp from "@agentclientprotocol/sdk/unstable";
@@ -22,12 +23,7 @@ const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 import type { ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent } from "../src/backend/types.js";
-import {
-  cancel,
-  cancelSessionTurns,
-  preemptInFlightTurn,
-  prompt,
-} from "../src/handlers/session.js";
+import { cancel, prompt } from "../src/handlers/session.js";
 import { ZcodeAcpServer } from "../src/server.js";
 
 vi.mock("../src/tasks-index.js", () => ({
@@ -85,13 +81,14 @@ function makeBackend(opts: { holdTurns?: boolean } = {}): {
   releaseGoal: () => void;
   /** Reject the next N sends with the whole-turn busy error, then accept. */
   busySends: (n: number) => void;
-  /** holdTurns only: deliver the running turn's terminal event (the backend honouring a stop). */
-  completeTurn: () => void;
+  /** holdTurns only: deliver the held turn's terminal event (cancelled unless told otherwise). */
+  completeTurn: (resultType?: string) => void;
 } {
   const counts = new Map<string, number>();
   const sentFrames: SentFrame[] = [];
   const listeners: Array<{ handleEvent: (e: ZcodeEvent) => void }> = [];
-  let goalLock = true;
+  let compacting = false;
+  let usageHigh = true;
   let sendCount = 0;
   let busySendsLeft = 0;
   const bump = (m: string) => counts.set(m, (counts.get(m) ?? 0) + 1);
@@ -115,7 +112,7 @@ function makeBackend(opts: { holdTurns?: boolean } = {}): {
                 // Usage is HIGH until the compaction settles, LOW after —
                 // turn 1's arming read trips the threshold; the post-compact
                 // refresh and any later turn read the compacted usage.
-                contextUsed: goalLock ? 150_000 : 1_000,
+                contextUsed: usageHigh ? 150_000 : 1_000,
               },
               settings: {},
             },
@@ -123,21 +120,22 @@ function makeBackend(opts: { holdTurns?: boolean } = {}): {
         case "session/messages":
           return { result: { messages: [] } };
         case "session/compact":
+          compacting = true;
           return { result: {} };
         case "session/goal":
-          return goalLock
+          return compacting
             ? { error: { code: -32000, message: "prompt is running" } }
             : { result: {} };
         case "session/send": {
           sendCount++;
-          // The compaction's lock released (goalLock=false) but the backend is
-          // still winding its internal turn down: a send landing in that window
-          // is rejected and must be retried, not answered as a failure.
+          // The compaction's lock released (compacting=false) but the backend
+          // is still winding its internal turn down: a send landing in that
+          // window is rejected and must be retried, not answered as a failure.
           if (busySendsLeft > 0) {
             busySendsLeft--;
             return { error: { code: 1308, message: "prompt is running" } };
           }
-          if (sendCount > 1 && goalLock) {
+          if (sendCount > 1 && compacting) {
             return { error: { code: 1308, message: "prompt is running" } };
           }
           // A held turn only starts: its terminal event comes from completeTurn().
@@ -167,11 +165,15 @@ function makeBackend(opts: { holdTurns?: boolean } = {}): {
     backend,
     counts,
     sentFrames,
-    releaseGoal: () => (goalLock = false),
+    releaseGoal: () => {
+      compacting = false;
+      usageHigh = false;
+    },
     busySends: (n: number) => {
       busySendsLeft = n;
     },
-    completeTurn: () => deliver([{ type: "turn.completed", payload: { resultType: "cancelled" } }]),
+    completeTurn: (resultType: string = "cancelled") =>
+      deliver([{ type: "turn.completed", payload: { resultType } }]),
   };
 }
 
@@ -388,9 +390,9 @@ describe("detached auto-compact", () => {
     expect(counts.get("session/send")).toBe(2);
   }, 30_000);
 
-  it("ESC mid-turn arms the compaction too — a cancelled long turn leaves the context at its largest", async () => {
-    const { backend, counts, releaseGoal, completeTurn } = makeBackend({ holdTurns: true });
-    const { cx } = collectCx();
+  it("ESC mid-turn arms NO compaction — the stopped session is idle at once and stays idle", async () => {
+    const { backend, counts, completeTurn } = makeBackend({ holdTurns: true });
+    const { cx, turnStates, texts } = collectCx();
     const server = setup(backend, cx);
 
     const running = prompt(server, promptParams(), cx, 1);
@@ -401,54 +403,47 @@ describe("detached auto-compact", () => {
     completeTurn();
     expect(await running).toEqual({ stopReason: "cancelled" });
 
-    // The arming read trips the threshold → the detached compaction runs.
-    await vi.waitFor(() => expect(counts.get("session/compact")).toBe(1), { timeout: 10_000 });
-    expect(server.autoCompactInFlight.has("zs_ac")).toBe(true);
+    // Nothing is armed — although the context is still over the threshold.
+    // Until 2026-12-08 the arming read here tripped it, and the detached
+    // compaction then reported the session busy for minutes: the stop looked
+    // like it did nothing, and a second stop landed on a compaction it must
+    // not kill.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(counts.get("session/compact")).toBeUndefined();
+    expect(server.autoCompactInFlight.has("zs_ac")).toBe(false);
+    expect(texts.filter((t) => t.includes("auto-compact"))).toEqual([]);
+    // The client saw ONE busy period — the turn itself — and nothing after.
+    expect(turnStates.map((t) => t.running)).toEqual([true, false]);
+  }, 30_000);
 
+  it("the context a stop left behind is compacted when the NEXT turn runs to its end", async () => {
+    const { backend, counts, releaseGoal, completeTurn } = makeBackend({ holdTurns: true });
+    const { cx, texts } = collectCx();
+    const server = setup(backend, cx);
+
+    // Turn 1 is stopped by the user: nothing is armed (the test above).
+    const stopped = prompt(server, promptParams(), cx, 1);
+    await vi.waitFor(() => expect(counts.get("session/send")).toBe(1));
+    await cancel(server, { sessionId: "sess_ac" } as acp.CancelNotification);
+    completeTurn();
+    expect(await stopped).toEqual({ stopReason: "cancelled" });
+    expect(counts.get("session/compact")).toBeUndefined();
+
+    // Turn 2 runs on that un-compacted context and ends on its own.
+    const second = prompt(server, promptParams(), cx, 2);
+    await vi.waitFor(() => expect(counts.get("session/send")).toBe(2));
+    completeTurn("success");
+    expect(await second).toEqual({ stopReason: "end_turn" });
+
+    // Its end arms the compaction the stop deferred — once.
+    await vi.waitFor(() => expect(counts.get("session/compact")).toBe(1), { timeout: 10_000 });
+    expect(texts.some((t) => t.includes("🔄 auto-compact"))).toBe(true);
+
+    // Settle it so no probe loop outlives the test.
     releaseGoal();
     await vi.waitFor(() => expect(server.autoCompactInFlight.has("zs_ac")).toBe(false), {
       timeout: 10_000,
     });
-  }, 30_000);
-
-  it("only the user's cancel marks a turn as user-cancelled — preempt and the remote force-close do not", async () => {
-    const { backend } = makeBackend();
-    const server = setup(backend);
-    const first = { zcodeSid: "zs_ac", cancelled: false };
-    const second = { zcodeSid: "zs_ac", cancelled: false };
-    server.pendingTurns.set(1, first as never);
-    server.pendingTurns.set(2, second as never);
-
-    // A new prompt interrupting the first one (preempt)…
-    preemptInFlightTurn(server, "zs_ac", 2);
-    expect(first).not.toHaveProperty("userCancelled");
-    // …and the remote force-close path: ESC semantics without the user flag.
-    cancelSessionTurns(server, "zs_ac");
-    expect(second).not.toHaveProperty("userCancelled");
-
-    await cancel(server, { sessionId: "sess_ac" } as acp.CancelNotification);
-    expect(first).toMatchObject({ userCancelled: true });
-    expect(second).toMatchObject({ userCancelled: true });
-  });
-
-  it("a user-cancelled turn does NOT arm the compaction when another turn of the session took over while it unwound", async () => {
-    const { backend, counts, completeTurn } = makeBackend({ holdTurns: true });
-    const { cx } = collectCx();
-    const server = setup(backend, cx);
-
-    const running = prompt(server, promptParams(), cx, 1);
-    await vi.waitFor(() => expect(counts.get("session/send")).toBe(1));
-    await cancel(server, { sessionId: "sess_ac" } as acp.CancelNotification);
-    // The cancelled loop polls its flag (up to ~500ms): a prompt that arrived
-    // in that window has passed the hold gate and is already on its way.
-    server.pendingTurns.set(2, { zcodeSid: "zs_ac", cancelled: false } as never);
-    completeTurn();
-    expect(await running).toEqual({ stopReason: "cancelled" });
-
-    // Let the cancelled turn's cleanup (and any arming it might do) land.
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(server.autoCompactInFlight.has("zs_ac")).toBe(false);
-    expect(counts.get("session/compact")).toBeUndefined();
-    server.pendingTurns.delete(2);
+    expect(counts.get("session/compact")).toBe(1);
   }, 30_000);
 });
