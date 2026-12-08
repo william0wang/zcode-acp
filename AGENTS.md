@@ -871,7 +871,12 @@ required for`); any other error aborts. Display side, `buildConfigOptions`
   merge-at-write) — never `writeFileSync` the store path directly. Tests run
   under a hermetic temp HOME (`tests/setup/hermetic-home.ts`, set by direct
   `process.env.HOME` assignment so `vi.unstubAllEnvs()` cannot leak back to
-  the real HOME); the same setup DELETES `ZCODE_ACP_REMOTE_ORIGIN` /
+  the real HOME), and it FAILS CLOSED — no test of the file runs — when the
+  host's own `os.homedir()` does not answer inside the temp dir (Node follows
+  the reassigned HOME at call time; Bun resolves it once at launch, so a
+  `bun --bun x vitest` run must be started with `HOME="$(mktemp -d)"` — the
+  2026-12-08 rewrite of the real credential store was a Bun run without it);
+  the same setup DELETES `ZCODE_ACP_REMOTE_ORIGIN` /
   `ZCODE_ACP_TUI_CLI_PID`, because a vitest run started from inside an
   incubated TUI inherits them and the session-close endpoint would signal the
   REAL window's process tree from a test (observed live 2026-09-08 — the run

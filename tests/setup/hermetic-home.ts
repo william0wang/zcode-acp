@@ -82,17 +82,29 @@
  * desktop's sign-in: on 2026-12-07 the real ~/.zcode/v2/credentials.json was
  * found overwritten with a test fixture value (`fromEnv`), and with it every
  * login was gone — the reset cards answered `coding_plan_zcode_jwt_required`
- * and only a fresh sign-in restored them. tests/credential-cipher.test.ts
- * asserts its target is inside the hermetic HOME before every write.
+ * and only a fresh sign-in restored them. No test plants data in a store
+ * under a `homedir()` path again: the block of tests/credential-cipher.test.ts
+ * that wrote fixture stores was removed for that reason.
+ *
+ * This file FAILS CLOSED when the host did not follow the redirect. Assigning
+ * process.env.HOME moves `os.homedir()` on Node (read at call time) but not on
+ * Bun, which resolves HOME once at launch: under `bun --bun x vitest` the
+ * suite ran with the REAL home behind every `homedir()` path — the user
+ * config, the push credentials, the credential store — while process.env.HOME
+ * looked hermetic, and that run rewrote the real store a second time
+ * (2026-12-08). Such a run now stops here, before a single test; on that host
+ * start the process with HOME already pointing at a fresh temp dir.
  */
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
 import { afterAll } from "vitest";
 
 const home = mkdtempSync(path.join(tmpdir(), "zacp-test-home-"));
 process.env.HOME = home;
+// Windows resolves os.homedir() from USERPROFILE, not HOME.
+if (process.platform === "win32") process.env.USERPROFILE = home;
 delete process.env.ZCODE_HOME;
 delete process.env.ZCODE_DATA_BASE_DIR;
 delete process.env.ZCODE_CREDENTIALS_FILE;
@@ -122,3 +134,34 @@ afterAll(() => {
   // handles those.
   rmSync(home, { recursive: true, force: true });
 });
+
+/**
+ * The redirect above must be the one the HOST's own lookup answers: every
+ * `homedir()` the suite resolves (the bridge's config, credential and store
+ * paths) has to land inside the temp dir, or no test of this file runs.
+ * Symlinks are resolved on both sides (macOS: /var → /private/var, /tmp →
+ * /private/tmp) so a spelling difference cannot pass or fail the check.
+ */
+function assertHomeIsHermetic(): void {
+  // Path comparison is case-insensitive on Windows only.
+  const fold = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
+  let hostHome: string | null;
+  try {
+    hostHome = realpathSync(homedir());
+  } catch {
+    hostHome = null;
+  }
+  if (hostHome !== null && fold(hostHome).startsWith(fold(realpathSync(tmpdir())) + path.sep)) {
+    return;
+  }
+  throw new Error(
+    `tests/setup/hermetic-home.ts: refusing to run — os.homedir() answers ${
+      hostHome ?? "nothing readable"
+    }, which is not inside the temp dir. This host did not follow the reassigned HOME ` +
+      "(Bun resolves HOME at launch, Node at call time), so every homedir()-derived path " +
+      "would read and write the REAL home. Start the process with HOME pointing at a fresh " +
+      'temp dir: HOME="$(mktemp -d)" bun --bun x vitest run …',
+  );
+}
+
+assertHomeIsHermetic();
