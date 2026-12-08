@@ -179,6 +179,68 @@ describe("resolveOAuthProjectToken", () => {
     expect(next.accountScope).toBe(first.accountScope);
   });
 
+  it("keeps the account scope across a login-token rotation, and voids it on a new sign-in", async () => {
+    writeStore({ "oauth:zai:access_token": "login-jwt-1", zcodejwttoken: "zcode-jwt-1" });
+    tokenResponses.push(tokenOk("project-token-1"), tokenOk("project-token-2"));
+    const first = await resolveOAuthProjectToken("zai");
+
+    // The desktop rotates the login's access token in the background (a
+    // profile refresh): upstream 4.2 keeps the scope off it, or a running
+    // task's retry read as another account.
+    writeStore({ "oauth:zai:access_token": "login-jwt-2", zcodejwttoken: "zcode-jwt-1" });
+    const rotated = await resolveOAuthProjectToken("zai", {
+      rejectedFingerprint: projectTokenFingerprint("project-token-1"),
+      expectedAccountScope: first.accountScope,
+    });
+    expect(rotated.token).toBe("project-token-2");
+    expect(rotated.accountScope).toBe(first.accountScope);
+
+    // A new sign-in brings a new ZCode JWT: the earlier answer's scope is void.
+    writeStore({ "oauth:zai:access_token": "login-jwt-3", zcodejwttoken: "zcode-jwt-2" });
+    await expect(
+      resolveOAuthProjectToken("zai", {
+        rejectedFingerprint: projectTokenFingerprint("project-token-2"),
+        expectedAccountScope: first.accountScope,
+      }),
+    ).rejects.toMatchObject({ code: "project_token_scope_invalidated" });
+  });
+
+  it("expires a token by its relative lifetime alone — the server's absolute expiry is a format check", async () => {
+    // The server's clock behind this machine's by more than the lifetime
+    // (upstream ZCT-2124785841883095040): under the old `min` of the two,
+    // every fresh token read as expired.
+    tokenResponses.push(() =>
+      json(200, {
+        code: 200,
+        data: {
+          accessToken: "project-token-1",
+          tokenType: "Bearer",
+          expiresIn: 1800,
+          expiresAt: Math.floor(Date.now() / 1000) - 3600,
+        },
+      }),
+    );
+    const material = await resolveOAuthProjectToken("zai");
+    expect(material.token).toBe("project-token-1");
+  });
+
+  it("still refuses a response whose expiresAt is not a positive number", async () => {
+    tokenResponses.push(() =>
+      json(200, {
+        code: 200,
+        data: {
+          accessToken: "project-token-1",
+          tokenType: "Bearer",
+          expiresIn: 1800,
+          expiresAt: 0,
+        },
+      }),
+    );
+    await expect(resolveOAuthProjectToken("zai")).rejects.toMatchObject({
+      code: "project_token_invalid_response",
+    });
+  });
+
   it("single-flights concurrent callers into one exchange", async () => {
     tokenResponses.push(tokenOk("project-token-1"));
     const [a, b] = await Promise.all([

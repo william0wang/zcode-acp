@@ -212,6 +212,35 @@ export class ChildMirror {
     this.unsubscribe = undefined;
   }
 
+  /**
+   * Go silent for a finished child, but keep following its topic. A run
+   * SendMessage resumes opens on the child's topic BEFORE the bridge has
+   * worked the spawn event through (`SubagentSpawned {background, resumed}`
+   * arrives on the parent's stream, behind the listener's own handling) and
+   * takes the mirror back: those opening rows — the message that resumed the
+   * agent, its first reply — are tracked here, unheard by any client, and
+   * `replayHeld()` sends them once the run is announced. A mirror that
+   * dropped its frames there lost them for good: the topic stays subscribed,
+   * so no snapshot ever re-sent them. Only `stop()` drops the frames.
+   */
+  release(): void {
+    this.stopped = true;
+  }
+
+  /**
+   * Back to live for a run SendMessage resumed (upstream writes
+   * `SubagentSpawned {background, resumed}` when the child is ready again):
+   * the child session is the same, and the rows it wrote since the release
+   * were followed. A topic whose subscription died with the backend is
+   * ensured again — the fresh snapshot then re-sends the history.
+   */
+  resume(): void {
+    if (!this.unsubscribe) return; // stopped for good: the conversation closed
+    this.stopped = false;
+    this.state = "running";
+    void ensureV4Conversation(this.server, this.childSessionId).catch(() => undefined);
+  }
+
   /** Send one update addressed to the child session to V2 holders and V1 subagents clients. */
   private async send(update: WireUpdate): Promise<void> {
     if (this.stopped) return;
@@ -335,6 +364,20 @@ export class ChildMirror {
     return out;
   }
 
+  /**
+   * Send what this mirror holds to whoever listens now: the rows as whole
+   * updates, then the child's state. For an announcement that just told the
+   * audience to clear the child's transcript (one that carries
+   * capabilities) — a resumed run, whose earlier transcript this mirror
+   * still holds.
+   */
+  replayHeld(): Promise<void> {
+    const sends: Promise<void>[] = [];
+    for (const update of this.replayRows()) sends.push(this.send(update));
+    sends.push(this.send(this.stateUpdate()));
+    return Promise.allSettled(sends).then(() => undefined);
+  }
+
   /** V1-projected replay rows for a V1 client advertising `subagents`. */
   replayRowsV1(): acp.SessionUpdate[] {
     const seenTools = new Set<string>();
@@ -447,6 +490,8 @@ export class ChildMirror {
     if (!phase) return;
     const next: "idle" | "running" = phase === "running" ? "running" : "idle";
     this.state = next;
+    // Released: noted, told to nobody — the item on the parent is finished.
+    if (this.stopped) return;
     void this.send({ sessionUpdate: "state_update", state: next });
     this.emitState(next);
   }

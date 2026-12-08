@@ -87,9 +87,51 @@ const states = (client: TestClient) =>
     .filter((p) => p.update.sessionUpdate === "state_update")
     .map((p) => p.update);
 
+/** The parent's `subagent_update`s, in order. */
+const subagentUpdates = (client: TestClient) =>
+  client
+    .sessionUpdates(SESSION)
+    .filter((p) => p.update.sessionUpdate === "subagent_update")
+    .map((p) => p.update);
+
+/** The child's update kinds, from the `from`-th one. */
+const childKinds = (client: TestClient, from = 0) =>
+  client
+    .sessionUpdates(CHILD)
+    .slice(from)
+    .map((p) => String(p.update.sessionUpdate));
+
+// v4 conversation frames as the backend pushes them for the child's topic.
+const TOPIC = `conversation/${CHILD}`;
+const v4Snapshot = (rows: unknown[]) =>
+  ingestV4Frame({
+    frame: {
+      topic: TOPIC,
+      payload: {
+        kind: "snapshot",
+        snapshot: {
+          sessionId: CHILD,
+          logEpoch: "e",
+          revision: 1,
+          rows: { window: rows },
+          control: { phase: "running" },
+        },
+      },
+    },
+  });
+const v4Deltas = (deltas: unknown[]) =>
+  ingestV4Frame({ frame: { topic: TOPIC, payload: { kind: "deltas", deltas } } });
+/** An assistant row that starts streaming (`row.appended` carries no text yet). */
+const streamingRow = (rowId: number, entityId: string) =>
+  ({
+    op: "row.appended",
+    row: { rowId, kind: "assistantText", entityId, text: "", state: "streaming" },
+  }) as const;
+
 beforeEach(() => vi.stubEnv("ZCODE_ACP_LANG", "en"));
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.useRealTimers();
   resetV4TrackerForTests();
   resetBackgroundForTests();
 });
@@ -481,6 +523,347 @@ describe("v2 subagents", () => {
       expect(states(client).at(-1)).toMatchObject({ background: [] });
     },
   );
+
+  // A subagent's first run as the listener sees it: the task event, the
+  // child's transcript, the end.
+  const FIRST_RUN_ROWS = [
+    { rowId: 1, kind: "userInput", entityId: "msg_u1", text: "check the file" },
+    { rowId: 2, kind: "assistantText", entityId: "msg_a1", text: "first pass" },
+  ];
+  const firstRun = (ev: (type: string, payload?: Record<string, unknown>) => ZcodeEvent) =>
+    ev("session.updated", {
+      taskId: "agent_kid",
+      toolCallId: "call_a",
+      taskKind: "subagent",
+      status: "running",
+      childSessionId: CHILD,
+      description: "count the entries",
+    });
+  const endedRun = (ev: (type: string, payload?: Record<string, unknown>) => ZcodeEvent) =>
+    ev("session.updated", {
+      taskId: "agent_kid",
+      toolCallId: "call_a",
+      taskKind: "subagent",
+      childSessionId: CHILD,
+      status: "completed",
+      parked: false,
+      terminalId: "agent_kid",
+    });
+  /** What upstream writes when SendMessage resumes a FINISHED background agent. */
+  const resumedSpawn = (ev: (type: string, payload?: Record<string, unknown>) => ZcodeEvent) =>
+    ev("session.updated", {
+      agentId: "agent_kid",
+      taskId: "agent_kid",
+      executionId: "ex_2",
+      agentType: "Explore",
+      background: true,
+      childSessionId: CHILD,
+      description: "count the entries",
+      parentToolCallId: "call_a",
+      resumed: true,
+      status: "running",
+    });
+
+  it("lists a finished subagent again when SendMessage resumes it, replays what its mirror kept, and ends it a second time", async () => {
+    const { server, client, ev, push } = await setup();
+    push([firstRun(ev)]);
+    await settle();
+    v4Snapshot(FIRST_RUN_ROWS);
+    await settle();
+    expect(childKinds(client)).toEqual(["user_message", "agent_message", "state_update"]);
+    // Announced once: the mirror's own state updates carry no capabilities.
+    expect(subagentUpdates(client).filter((u) => u.capabilities !== undefined)).toHaveLength(1);
+
+    push([endedRun(ev)]);
+    await settle();
+    expect(subagentUpdates(client).at(-1)).toMatchObject({
+      capabilities: null,
+      state: { state: "idle", stopReason: "end_turn" },
+    });
+    expect(states(client).at(-1)).toMatchObject({ background: [] });
+
+    // SendMessage resumes the finished agent. Upstream writes ONLY this event
+    // for that run — the spawn carrying `resumed`; no task start follows it.
+    const childSeen = client.sessionUpdates(CHILD).length;
+    push([resumedSpawn(ev)]);
+    await settle();
+    expect(subagentUpdates(client).at(-1)).toMatchObject({
+      sessionId: CHILD,
+      capabilities: { cancel: {} },
+      state: { state: "running" },
+      _meta: { zcode: { taskId: "agent_kid", resumed: true } },
+    });
+    expect(states(client).at(-1)).toMatchObject({
+      background: [{ type: "subagent", sessionId: CHILD }],
+    });
+    // The announcement is a client's signal to clear the child transcript:
+    // the earlier run's rows, which the same mirror kept, follow it whole.
+    expect(childKinds(client, childSeen)).toEqual([
+      "user_message",
+      "agent_message",
+      "state_update",
+    ]);
+    expect(client.sessionUpdates(CHILD).at(-1)?.update).toMatchObject({ state: "running" });
+
+    // The resumed run streams on the same child session.
+    v4Deltas([
+      streamingRow(3, "msg_a2"),
+      { op: "row.delta", rowId: 3, path: "text", append: "second pass" },
+    ]);
+    await settle();
+    expect(client.sessionUpdates(CHILD).at(-1)?.update).toMatchObject({
+      sessionUpdate: "agent_message_chunk",
+      messageId: "msg_a2",
+      content: { type: "text", text: "second pass" },
+    });
+
+    // A connection joining during the resumed run reads both runs' rows.
+    const joiner = await connectV2(server);
+    const response = await joiner.request("session/resume", {
+      sessionId: SESSION,
+      cwd: process.env.HOME!,
+    });
+    expect(response.error).toBeUndefined();
+    expect(subagentUpdates(joiner).at(-1)).toMatchObject({
+      sessionId: CHILD,
+      capabilities: { cancel: {} },
+      _meta: { zcode: { taskId: "agent_kid", replayed: true } },
+    });
+    expect(childKinds(joiner)).toEqual([
+      "user_message",
+      "agent_message",
+      "agent_message",
+      "state_update",
+    ]);
+
+    // It ends a second time.
+    push([endedRun(ev)]);
+    await settle();
+    for (const c of [client, joiner]) {
+      expect(subagentUpdates(c).at(-1)).toMatchObject({
+        capabilities: null,
+        state: { state: "idle", stopReason: "end_turn" },
+      });
+      expect(states(c).at(-1)).toMatchObject({ background: [] });
+    }
+  });
+
+  it("keeps a resumed run's mirror past the release it cancels, and takes a released mirror back", async () => {
+    const { client, ev, push } = await setup();
+    push([firstRun(ev)]);
+    await settle();
+    v4Snapshot(FIRST_RUN_ROWS);
+    await settle();
+
+    vi.useFakeTimers();
+    const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+    push([endedRun(ev)]);
+    await advance(50);
+    // Resumed inside the release grace (late rows): the pending release is
+    // cancelled, so the mirror outlives the deadline that release had.
+    push([resumedSpawn(ev)]);
+    await advance(50);
+    expect(subagentUpdates(client).at(-1)).toMatchObject({
+      capabilities: { cancel: {} },
+      _meta: { zcode: { resumed: true } },
+    });
+    await advance(3_500);
+    const seen = client.sessionUpdates(CHILD).length;
+    v4Deltas([streamingRow(3, "msg_a2")]);
+    await advance(50);
+    expect(childKinds(client, seen)).toEqual(["agent_message"]);
+
+    // The second end releases the mirror again: while it is released, a
+    // frame goes out to nobody.
+    push([endedRun(ev)]);
+    await advance(50);
+    await advance(3_100);
+    const released = client.sessionUpdates(CHILD).length;
+    v4Deltas([streamingRow(4, "msg_a3")]);
+    await advance(50);
+    expect(client.sessionUpdates(CHILD).length).toBe(released);
+
+    // Resumed after the release: the mirror is back live, with the rows it
+    // kept — the one that arrived while it was released included.
+    push([resumedSpawn(ev)]);
+    await advance(50);
+    expect(subagentUpdates(client).at(-1)).toMatchObject({
+      capabilities: { cancel: {} },
+      _meta: { zcode: { resumed: true } },
+    });
+    expect(childKinds(client, released)).toEqual([
+      "user_message",
+      "agent_message",
+      "agent_message",
+      "agent_message",
+      "state_update",
+    ]);
+    v4Deltas([streamingRow(5, "msg_a4")]);
+    await advance(50);
+    expect(client.sessionUpdates(CHILD).at(-1)?.update).toMatchObject({
+      sessionUpdate: "agent_message",
+      messageId: "msg_a4",
+    });
+  });
+
+  it("keeps the rows a resumed run writes before its spawn event is worked through, silent until the run is announced", async () => {
+    const { client, ev, push } = await setup();
+    push([firstRun(ev)]);
+    await settle();
+    v4Snapshot(FIRST_RUN_ROWS);
+    await settle();
+
+    vi.useFakeTimers();
+    const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+    push([endedRun(ev)]);
+    await advance(50);
+    await advance(3_100);
+
+    // SendMessage resumes the finished agent. The child's topic carries the
+    // run at once; the spawn event still has the parent's stream and the
+    // listener's own handling to go through — so these frames land on a
+    // RELEASED mirror: the message that resumed the agent, the reply it
+    // started, and the child's phase.
+    const childSeen = client.sessionUpdates(CHILD).length;
+    const parentSeen = subagentUpdates(client).length;
+    v4Deltas([
+      { op: "state.updated", patch: { control: { phase: "running" } } },
+      {
+        op: "row.appended",
+        row: { rowId: 3, kind: "userInput", entityId: "msg_u2", text: "and the tests?" },
+      },
+      streamingRow(4, "msg_a2"),
+      { op: "row.delta", rowId: 4, path: "text", append: "checking" },
+    ]);
+    await advance(50);
+    // Tracked, told to nobody — on the child's session or the parent's.
+    expect(client.sessionUpdates(CHILD).length).toBe(childSeen);
+    expect(subagentUpdates(client).length).toBe(parentSeen);
+
+    push([resumedSpawn(ev)]);
+    await advance(50);
+    expect(subagentUpdates(client).at(-1)).toMatchObject({
+      capabilities: { cancel: {} },
+      _meta: { zcode: { resumed: true } },
+    });
+    // The announcement clears the child transcript; both runs follow whole,
+    // the resumed run's opening rows included.
+    expect(childKinds(client, childSeen)).toEqual([
+      "user_message",
+      "agent_message",
+      "user_message",
+      "agent_message",
+      "state_update",
+    ]);
+    const replayed = client
+      .sessionUpdates(CHILD)
+      .slice(childSeen)
+      .map((p) => p.update);
+    expect(replayed[2]).toMatchObject({
+      sessionUpdate: "user_message",
+      messageId: "msg_u2",
+      content: [{ type: "text", text: "and the tests?" }],
+    });
+    expect(replayed[3]).toMatchObject({
+      sessionUpdate: "agent_message",
+      messageId: "msg_a2",
+      content: [{ type: "text", text: "checking" }],
+    });
+    expect(replayed.at(-1)).toMatchObject({ state: "running" });
+
+    // What streams after the announcement is appended, never repeated.
+    v4Deltas([{ op: "row.delta", rowId: 4, path: "text", append: " them" }]);
+    await advance(50);
+    expect(client.sessionUpdates(CHILD).at(-1)?.update).toMatchObject({
+      sessionUpdate: "agent_message_chunk",
+      messageId: "msg_a2",
+      content: { type: "text", text: " them" },
+    });
+  });
+
+  it("keeps a parked subagent listed and cancellable with the flag on its updates, and ends it only at its real terminal", async () => {
+    const { client, calls, ev, push } = await setup();
+    push([firstRun(ev)]);
+    await settle();
+    v4Snapshot([]);
+    await settle();
+    const childSeen = client.sessionUpdates(CHILD).length;
+    const parkedChange = (parked: boolean) =>
+      ev("session.updated", {
+        taskId: "agent_kid",
+        toolName: "Agent",
+        taskKind: "subagent",
+        childSessionId: CHILD,
+        description: "count the entries",
+        status: "running",
+        parked,
+      });
+
+    // The agent's round ended while background work of its own still runs:
+    // the task stays `running` — upstream's `parked`.
+    push([parkedChange(true)]);
+    await settle();
+    const parked = subagentUpdates(client).at(-1);
+    expect(parked).toMatchObject({
+      sessionId: CHILD,
+      _meta: { zcode: { taskId: "agent_kid", parked: true } },
+    });
+    expect(parked?.state).toBeUndefined();
+    expect(parked?.capabilities).toBeUndefined();
+    expect(states(client).at(-1)).toMatchObject({
+      background: [{ type: "subagent", sessionId: CHILD }],
+    });
+
+    // A sighting that omits the flag is no news: the agent stays parked.
+    const parkedSeen = subagentUpdates(client).length;
+    push([
+      ev("session.updated", {
+        taskId: "agent_kid",
+        toolCallId: "call_a",
+        taskKind: "subagent",
+        childSessionId: CHILD,
+        description: "count the entries",
+        status: "running",
+      }),
+    ]);
+    await settle();
+    expect(subagentUpdates(client).length).toBe(parkedSeen);
+
+    // The child's own phase (its round ended) keeps the flag on its update.
+    v4Deltas([{ op: "state.updated", patch: { control: { phase: "idle" } } }]);
+    await settle();
+    expect(subagentUpdates(client).at(-1)).toMatchObject({
+      state: { state: "idle" },
+      _meta: { zcode: { taskId: "agent_kid", parked: true } },
+    });
+    expect(childKinds(client, childSeen)).toEqual(["state_update"]);
+
+    // A message starts its next round: no longer parked, and not ended.
+    push([parkedChange(false)]);
+    await settle();
+    expect(subagentUpdates(client).at(-1)?._meta).toEqual({ zcode: { taskId: "agent_kid" } });
+    expect(states(client).at(-1)).toMatchObject({
+      background: [{ type: "subagent", sessionId: CHILD }],
+    });
+
+    // Parked again, it is still cancelled through its own session.
+    push([parkedChange(true)]);
+    await settle();
+    client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: CHILD } });
+    await vi.waitFor(() =>
+      expect(calls.some((c) => c.method === "session/cancelBackgroundTask")).toBe(true),
+    );
+    expect(calls.find((c) => c.method === "session/cancelBackgroundTask")?.params).toMatchObject({
+      sessionId: ZSID,
+      taskId: "agent_kid",
+    });
+    await settle();
+    expect(subagentUpdates(client).at(-1)).toMatchObject({
+      capabilities: null,
+      state: { state: "idle", stopReason: "cancelled" },
+    });
+    expect(states(client).at(-1)).toMatchObject({ background: [] });
+  });
 
   it("mirrors the child's v4 conversation rows as updates addressed to the child", async () => {
     const { client, ev, push } = await setup();

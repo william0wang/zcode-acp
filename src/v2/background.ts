@@ -39,8 +39,14 @@ export interface BackgroundTask {
   toolCallId: string;
   childSessionId?: string;
   title: string;
-  /** Set once its terminal update went out (the item left the list). */
+  /** Set once its terminal update went out (the item left the list) — until a finished subagent runs again. */
   done?: boolean;
+  /**
+   * A subagent whose round ended while background work of its own still runs
+   * (upstream 4.2 `parked`): the task itself has not ended — it stays listed
+   * and cancellable.
+   */
+  parked?: boolean;
   /** Last output of a shell task (what a resume replays for it). */
   outputTail?: string;
   /** The last output snapshot upstream sent for a shell task, diffed against the next. */
@@ -50,6 +56,8 @@ export interface BackgroundTask {
   mirror?: ChildMirror;
   /** The mirror's start, shared by everyone who asks for it at the same time. */
   mirrorStart?: Promise<ChildMirror>;
+  /** A finished subagent's pending mirror release (it goes silent, still following the child); a resumed run cancels it. */
+  mirrorRelease?: ReturnType<typeof setTimeout>;
 }
 
 /**
@@ -78,6 +86,16 @@ const tasks = new Map<string, Map<string, BackgroundTask>>();
 
 /** Grace after a subagent finished before its transcript mirror is released (late rows). */
 const MIRROR_RELEASE_MS = 3_000;
+
+/** The `_meta.zcode` of a subagent's update: its task, and whether it waits on work of its own. */
+function subagentMeta(
+  task: BackgroundTask,
+  extra: Record<string, unknown> = {},
+): { zcode: Record<string, unknown> } {
+  return {
+    zcode: { taskId: task.taskId, ...(task.parked ? { parked: true } : {}), ...extra },
+  };
+}
 
 /** How often a live shell's output file is read for what it gained. */
 const OUTPUT_POLL_MS = 500;
@@ -207,6 +225,7 @@ function mirrorFor(
         sessionUpdate: "subagent_update",
         sessionId: childSessionId,
         state: { state },
+        _meta: subagentMeta(task),
       });
     }).then((mirror) => {
       task.mirror = mirror;
@@ -286,20 +305,90 @@ export function snapshotDelta(previous: string | undefined, next: string): strin
   return next;
 }
 
+/** What a `session.updated` task sighting carries that the V2 item reads. */
+export interface TaskSighting {
+  taskId: string;
+  taskKind?: string;
+  status?: string;
+  description?: string;
+  childSessionId?: string;
+  background?: boolean;
+  resumed?: boolean;
+  parked?: boolean;
+}
+
+/**
+ * The spawn event of a run SendMessage resumed (`SubagentSpawned
+ * {background, resumed}`, written when the child is ready again). It is the
+ * only start that run has — no `BackgroundTaskStarted` follows — and
+ * upstream's task projection answers it by replacing the finished entry with
+ * a running one in place (`applyResumedSubagentSpawned`).
+ */
+function isResumedSubagentSpawn(payload: TaskSighting): boolean {
+  return payload.background === true && payload.resumed === true;
+}
+
+/**
+ * A finished subagent runs again: back in the list under the card the
+ * listener tracks now, its transcript mirror live again. The rows the mirror
+ * holds stay — the resumed run continues the same child session — and they
+ * are complete: a released mirror keeps following the child, because the
+ * run's opening rows reach the bridge before its spawn event does.
+ */
+function reopenTask(
+  task: BackgroundTask,
+  payload: TaskSighting,
+  toolCallId: string,
+): BackgroundTask {
+  if (task.mirrorRelease) clearTimeout(task.mirrorRelease);
+  task.mirrorRelease = undefined;
+  task.done = undefined;
+  task.parked = undefined;
+  task.tail = undefined;
+  task.outputSnapshot = undefined;
+  task.toolCallId = toolCallId;
+  task.title = (payload.description ?? "").trim() || task.title;
+  task.mirror?.resume();
+  return task;
+}
+
+/**
+ * A subagent parked, or picked its own work up again (upstream 4.2: its round
+ * ended while background work of its own still runs; the task stays
+ * `running`). The item stays listed and cancellable — only the flag changes,
+ * and like upstream's v4 summary it rides every later update of the item.
+ */
+async function noteV2Parked(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+  task: BackgroundTask,
+  payload: TaskSighting,
+): Promise<void> {
+  // No flag is no news (upstream's merge keeps the value an update omits).
+  if (payload.parked === undefined || Boolean(task.parked) === payload.parked) return;
+  task.parked = payload.parked === true;
+  // A terminal sighting's own update, which follows at once, says everything.
+  if (v2TaskOutcome(payload.status) || task.kind !== "subagent" || !task.childSessionId) return;
+  const acpSid = acpSidOf(server, zcodeSid);
+  if (!acpSid) return;
+  await emitSubagentUpdate(server, acpSid, {
+    sessionUpdate: "subagent_update",
+    sessionId: task.childSessionId,
+    _meta: subagentMeta(task),
+  });
+}
+
 /**
  * First sighting of a background task on a session a V2 connection holds:
  * announce it in its V2 form and list it. `payload` is the listener's
  * `session.updated` task status; `toolCallId` the card the listener tracks.
+ * A subagent that runs again after it finished (SendMessage) is announced
+ * and listed a second time, its transcript mirror back live.
  */
 export async function noteV2TaskRegistered(
   server: ZcodeAcpServer,
   zcodeSid: string,
-  payload: {
-    taskId: string;
-    taskKind?: string;
-    description?: string;
-    childSessionId?: string;
-  },
+  payload: TaskSighting,
   toolCallId: string,
 ): Promise<void> {
   let byTask = tasks.get(zcodeSid);
@@ -307,19 +396,31 @@ export async function noteV2TaskRegistered(
     byTask = new Map();
     tasks.set(zcodeSid, byTask);
   }
-  if (byTask.has(payload.taskId)) return;
-  const kind = kindOf(payload);
-  const task: BackgroundTask = {
-    zcodeSid,
-    taskId: payload.taskId,
-    kind,
-    toolCallId,
-    title: (payload.description ?? "").trim(),
-    ...(payload.childSessionId ? { childSessionId: payload.childSessionId } : {}),
-  };
-  // A shell the listener tracks under its launch card: the terminal is that card.
-  if (kind === "bash" || kind === "other") task.terminalId = toolCallId;
-  byTask.set(payload.taskId, task);
+  let task = byTask.get(payload.taskId);
+  let resumed = false;
+  if (task) {
+    if (!task.done || !isResumedSubagentSpawn(payload)) {
+      await noteV2Parked(server, zcodeSid, task, payload);
+      return;
+    }
+    task = reopenTask(task, payload, toolCallId);
+    resumed = true;
+  } else {
+    const kind = kindOf(payload);
+    task = {
+      zcodeSid,
+      taskId: payload.taskId,
+      kind,
+      toolCallId,
+      title: (payload.description ?? "").trim(),
+      ...(payload.childSessionId ? { childSessionId: payload.childSessionId } : {}),
+      ...(payload.parked ? { parked: true } : {}),
+    };
+    // A shell the listener tracks under its launch card: the terminal is that card.
+    if (kind === "bash" || kind === "other") task.terminalId = toolCallId;
+    byTask.set(payload.taskId, task);
+  }
+  const kind = task.kind;
   const acpSid = acpSidOf(server, zcodeSid);
   const v2Held = Boolean(acpSid && server.v2?.held(server, acpSid));
   const v1Sub = v1SubagentsClients(server).length > 0;
@@ -343,9 +444,14 @@ export async function noteV2TaskRegistered(
       state: { state: "running" },
       // The listener's task id (a workflow run's is its run id): the one
       // link between a V2 item and the task the hub's workflow routes name.
-      _meta: { zcode: { taskId: task.taskId } },
+      // `resumed` marks the announcement of an item that had finished: what
+      // the client held for it is superseded, the transcript follows again.
+      _meta: subagentMeta(task, resumed ? { resumed: true } : {}),
     });
-    await mirrorFor(server, acpSid, task);
+    const mirror = await mirrorFor(server, acpSid, task);
+    // A mirror that kept the earlier run's rows re-sends them: the
+    // announcement above is a client's signal to clear the child transcript.
+    if (resumed) await mirror.replayHeld();
   }
   if (v2Held && (kind === "workflow" || (kind !== "bash" && kind !== "subagent"))) {
     await emit(server, acpSid, {
@@ -607,6 +713,7 @@ export async function noteV2TaskTerminal(
   if (!task || task.done) return;
   // Marked before the first await: a cancel and the end event may both land here.
   task.done = true;
+  task.parked = undefined;
   await flushV2OutputFile(zcodeSid, taskId);
   task.tail = undefined;
   const acpSid = acpSidOf(server, zcodeSid);
@@ -648,16 +755,25 @@ export async function noteV2TaskTerminal(
   if (v2Held) {
     await publish(server, zcodeSid);
   }
-  // Late rows of a finished child still arrive for a moment.
+  // Late rows of a finished child still go out for a moment — until the
+  // release, or a resumed run that takes the mirror back (reopenTask). A
+  // released mirror goes silent but keeps following the child: the next
+  // run's opening rows reach the bridge before its spawn event does, and
+  // they belong to the transcript the reopened item replays.
   const mirror = task.mirror;
   if (mirror) {
-    setTimeout(() => mirror.stop(), MIRROR_RELEASE_MS).unref?.();
+    task.mirrorRelease = setTimeout(() => {
+      task.mirrorRelease = undefined;
+      mirror.release();
+    }, MIRROR_RELEASE_MS);
+    task.mirrorRelease.unref?.();
   }
 }
 
 /** Forget a session's tasks (the conversation closed). */
 export function forgetBackground(zcodeSid: string): void {
   for (const task of tasks.get(zcodeSid)?.values() ?? []) {
+    if (task.mirrorRelease) clearTimeout(task.mirrorRelease);
     task.mirror?.stop();
     task.tail = undefined;
   }
@@ -668,6 +784,7 @@ export function forgetBackground(zcodeSid: string): void {
 export function resetBackgroundForTests(): void {
   for (const byTask of tasks.values()) {
     for (const task of byTask.values()) {
+      if (task.mirrorRelease) clearTimeout(task.mirrorRelease);
       task.mirror?.stop();
       task.tail = undefined;
     }
@@ -772,7 +889,7 @@ export async function replayBackground(
         title: task.title || "Subagent",
         capabilities: { cancel: {} },
         state: { state: task.mirror?.state ?? "running" },
-        _meta: { zcode: { taskId: task.taskId, replayed: true } },
+        _meta: subagentMeta(task, { replayed: true }),
       });
       for (const update of task.mirror?.replayRows() ?? []) send(task.childSessionId, update);
       if (task.mirror) send(task.childSessionId, task.mirror.stateUpdate());
@@ -830,7 +947,7 @@ export async function replayV1Subagents(
       title: task.title || "Subagent",
       capabilities: { cancel: {} },
       state: { state: task.mirror?.state ?? "running" },
-      _meta: { zcode: { taskId: task.taskId, replayed: true } },
+      _meta: subagentMeta(task, { replayed: true }),
     });
     for (const update of task.mirror?.replayRowsV1() ?? []) {
       send(childId, update);

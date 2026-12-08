@@ -157,3 +157,37 @@ describe("zcodeDataBaseDirEnv (ZCODE_HOME → ZCODE_DATA_BASE_DIR)", () => {
     });
   });
 });
+
+describe("zcodeHomeDirFor (the bridge's data root, resolved like the backend's)", () => {
+  const isolated = { HOME: "/home/me" };
+
+  it("is ~/.zcode under HOME by default", async () => {
+    const { zcodeHomeDirFor } = await import("../src/utils.js");
+    expect(zcodeHomeDirFor(isolated)).toBe(path.join("/home/me", ".zcode"));
+  });
+
+  it("follows ZCODE_DATA_BASE_DIR — the PARENT of .zcode, the backend's own spelling", async () => {
+    const { zcodeHomeDirFor } = await import("../src/utils.js");
+    // The backend spawned with this variable reads <base>/.zcode (its
+    // getDataBaseDir reads the env alone); the bridge must read the same
+    // tree, or discovery and credentials split in two.
+    expect(zcodeHomeDirFor({ ...isolated, ZCODE_DATA_BASE_DIR: " /srv/zcode-data " })).toBe(
+      path.join("/srv/zcode-data", ".zcode"),
+    );
+    // Blank is unset.
+    expect(zcodeHomeDirFor({ ...isolated, ZCODE_DATA_BASE_DIR: "  " })).toBe(
+      path.join("/home/me", ".zcode"),
+    );
+  });
+
+  it("lets ZCODE_HOME replace the root outright, above ZCODE_DATA_BASE_DIR", async () => {
+    const { zcodeHomeDirFor } = await import("../src/utils.js");
+    expect(
+      zcodeHomeDirFor({
+        ...isolated,
+        ZCODE_DATA_BASE_DIR: "/srv/zcode-data",
+        ZCODE_HOME: "/x/.zcode",
+      }),
+    ).toBe("/x/.zcode");
+  });
+});

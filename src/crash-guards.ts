@@ -35,6 +35,8 @@ import process from "node:process";
 function zcodeHomeDir(): string {
   const explicit = process.env.ZCODE_HOME;
   if (explicit) return explicit;
+  const baseDir = process.env.ZCODE_DATA_BASE_DIR?.trim();
+  if (baseDir) return path.join(baseDir, ".zcode");
   return path.join(process.env.HOME || process.env.USERPROFILE || "~", ".zcode");
 }
 

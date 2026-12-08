@@ -20,8 +20,8 @@ methods and streams events back as ACP `session/update` notifications.
 
 ZCode went open source (Apache-2.0): a local checkout lives at
 `~/Develop/NoBackup/ZCode` (remote `github.com/zai-org/ZCode`; checkout synced
-to source root **4.0.0** — commit `a4b44451`, CLI 0.18.0, audited 2026-11-24 —
-see docs/BACKLOG.md; public source has not synced 4.1.x yet). The bridge runs
+to source root **v4.2.0** — commit `82a618d4`, one sync commit on 2026-12-07,
+audited 2026-12-08 — see docs/BACKLOG.md). The bridge runs
 desktop **4.1.2** (build `4.1.2.11125`, observed and bundle-audited 2026-12-03;
 the CLI self-reports 0.18.3; `zcode.cjs` sha256 `4d21a0e0…`, matching the
 catalog-probe pin in `src/config/deferred-probe-capability.ts`; the 4.0.0 pin
@@ -42,7 +42,9 @@ telemetry-only, 3.18.2 adds host-only credential features and a Start-Plan
 identity split, neither touches the bridge's wires), and the 4.0.0 audit
 (2026-11-24 — protocol purely additive again; ONE default behavior change,
 Agent calls always in the background, plus two new host handshakes — see the
-two 4.0 Gotchas below); the bundle
+two 4.0 Gotchas below), and the v4.2.0 source sync (2026-12-08 — the V3
+schema byte-identical, everything else additive; four bridge items aligned —
+see the 4.2 Gotchas below); the bundle
 recipe in docs/BACKLOG.md "Verification method" remains the way to re-prove a
 note against the binary. The agent runtime is under `apps/zcode-cli/packages/core/`;
 `packages/zcode-server-cli` is only a thin CLI shell. **Read the source BEFORE
@@ -53,8 +55,10 @@ reference. Key map:
 - `packages/shared/src/zcode-protocol/index.ts` — the full RPC schema: method
   enums, request/response zod shapes, server→client requests, event union
   (this is what `zcode.cjs` minifies; `docs/BACKLOG.md` audits against it)
-- `packages/zcode-server-cli/` — the `zcode app-server` CLI (`src/cli.ts`,
-  `src/main.ts`, `src/server-core/`, `src/runtime/`)
+- `apps/zcode-cli/packages/bootstrap/src/zcode-protocol/` — the
+  `zcode app-server` protocol server (`server-operations.ts`, `validation.ts`);
+  `packages/zcode-server-cli/` is the SSH Source Server shell, not the
+  app-server
 - `packages/server/` + `packages/services/` — session/turn/provider runtime
 - `packages/client/` — what the official client sends and expects
 - `packages/provider/` / `packages/provider-node/` — provider registry &
@@ -337,6 +341,44 @@ ZCode protocol types into ACP notifications directly — always translate.
     `spawn_error`, `lost` (+ runtime `killed` / `stopped`): anything not
     known to mean live ends the V2 item (`v2TaskOutcome`), so no wording can
     strand it in the `background` list.
+  - **A subagent that SendMessage resumes is a SECOND run of the same V2
+    item** (source 2026-12-08, v4.2.0 `subagent/runner.ts:1519-1540`,
+    `event-reducer-helpers.ts:165-205`; in the 4.1.2 bundle too): the resumed
+    run writes ONLY `SubagentSpawned {background: true, resumed: true,
+status: "running"}` — no `BackgroundTaskStarted` follows — and upstream's
+    task projection replaces the finished entry with a running one in place.
+    `noteV2TaskRegistered` returned on a known task id, so the item stayed
+    `done`: unlisted, the child never re-announced, its mirror dead, the run's
+    terminal swallowed. Now that sighting reopens the item under the
+    listener's current card and `ChildMirror.resume()` takes its mirror back
+    with the rows it kept (the same child session continues; a NEW mirror
+    would have got no snapshot — `ensureV4Conversation` is idempotent per
+    backend generation), the announcement carries `_meta.zcode.resumed: true`
+    and is followed by `replayHeld()` (an announcement with `capabilities` is
+    the clients' signal to CLEAR the child transcript), and `mirrorRelease`
+    cancels the pending 3s release. **A released mirror is SILENT, never
+    deaf**: the run's opening rows — the message that resumed the agent, its
+    first reply — travel on the child's OWN topic and reach the bridge BEFORE
+    the spawn event is worked through (that one arrives on the parent's
+    stream, behind `onTaskStatus`), so a mirror that unsubscribed on release
+    lost them for good (the topic stays subscribed: no snapshot ever re-sends
+    them; caught in review). `release()` mutes the sends and the phase
+    callbacks alone; only `stop()` (the conversation closed) drops the frames.
+    The listener resets `terminalPushed` on the same sighting, or the second
+    end never pushes. A parked agent is NOT this case: it never
+    finished, so no spawn is written (see the next bullet).
+  - **`parked` is not a terminal** (source 2026-12-08, v4.2.0
+    `subagent/runner.ts:1803-1924`; in the 4.1.2 bundle too): a background
+    subagent whose round ended while background work of its own still runs
+    sends `BackgroundTaskUpdated {status: "running", parked: true}`; the
+    terminal event carries `parked: false`. The task stays listed and
+    cancellable, and the flag rides `_meta.zcode.parked` on every
+    `subagent_update` of the item (a `_meta` is read whole, never merged); a
+    sighting that omits the flag is no news — upstream's merge keeps the value
+    an update leaves out. The
+    interim `<status>parked</status>` notification turn is an ordinary
+    notification turn here: its text is forwarded, nothing is pushed, and the
+    held prompt keeps waiting (the task is still outstanding).
   - **Only a client that declared `_meta.terminal_output` (Zed) reuses the
     launch card** — `terminalSentData` is seeded by `dispatchTerminalUpdate`
     alone — so the product clients' tasks mint `bg_<uuid>` cards, and those
@@ -882,6 +924,61 @@ required for`); any other error aborts. Display side, `buildConfigOptions`
   REAL window's process tree from a test (observed live 2026-09-08 — the run
   killed its own host window). Keep new tests store-safe by default and don't
   bypass the setup file.
+- **The bridge's data root has a MIDDLE rung: `ZCODE_DATA_BASE_DIR`** (source
+  2026-12-08, v4.2.0): `zcodeHomeDirFor` (utils.ts) resolves `ZCODE_HOME` >
+  `$ZCODE_DATA_BASE_DIR/.zcode` > `~/.zcode` — the backend's own order for the
+  env (`getDataBaseDir`, `packages/services/src/paths.ts:80-92`; the CLI reads
+  the env alone, `adapters/src/config/config-factory.ts:603-610`). The
+  variable names the PARENT of `.zcode`, and the desktop passes it to its
+  agents once the data directory was moved; a bridge that ignored it read
+  `~/.zcode` while the backend it spawned read `<base>/.zcode`. The bootstrap
+  `dataBaseDir` in `~/.zcode/v2/setting.json` is the desktop main's own
+  (`desktop/src/main/desktopDataBaseDirBootstrap.ts`) and is deliberately not
+  read — nothing the bridge spawns reads it. `ZCODE_CREDENTIALS_FILE` is not
+  honored either: upstream sets it only as a Source Server Core's process
+  assembly and deletes it at desktop boot. `crash-guards.ts` keeps a COPY of
+  the resolution (a static import cycle keeps it off utils) — a change to the
+  rungs is a change to both — and the hermetic setup DELETES the variable so a
+  developer's export cannot pull the suite off the temp HOME.
+- **A project access token expires by its RELATIVE lifetime, and the account
+  scope is off the login's access token** (source 2026-12-08, v4.2.0
+  `packages/shared/src/project-access-token.ts:214-222`,
+  `accountProviderRequestAuthService.ts:125-149`): the local expiry is
+  `startedAt + expiresIn` alone — the server's absolute `expiresAt` is on the
+  SERVER's clock and a format check only; under the old `min` of the two a
+  machine clock ahead by more than `expiresIn` read every fresh PAT as expired
+  (`project_token_invalid_response` on each issue). A PAT the server really
+  expired comes back as a 401 and is re-issued through the reject fingerprint.
+  `accountScopeFor` hashes family / plan kind / team ids / the ZCode JWT — not
+  the login token: the desktop rotates that in the background, and a scope
+  that moved with it answered a running task's retry
+  `project_token_scope_invalidated`, which nothing retries (a new login always
+  brings a new JWT, so an account switch still moves the scope).
+- **NEVER write a credential store outside the hermetic HOME — the real one
+  holds the desktop's sign-in, and the bridge can only read it** (incidents
+  2026-12-07 and 2026-12-08): the real `~/.zcode/v2/credentials.json` was
+  found overwritten with a test fixture value (`{"fromEnv": "<enc:v2:env …>"}`
+  — byte-identical to what `tests/credential-cipher.test.ts`'s `fromEnv`
+  write left behind), and with `zcodejwttoken` and every `oauth:*` entry
+  gone. Model turns kept working (the legacy `config.json` API key) but all
+  four coding-plan providers' reset cards answered
+  `coding_plan_zcode_jwt_required` — reported as "the feature is completely
+  unusable". No bridge code writes that file; only a re-login in the ZCode
+  app restores it. Root cause (2026-12-08, replayed): the suite's hermetic
+  HOME is a reassigned `process.env.HOME`, which `os.homedir()` follows on
+  Node but NOT on Bun (resolved once at launch) — under `bun --bun x vitest`
+  every `homedir()` path was the REAL home, and the test's fixture store
+  landed on the real file. Guards since: the hermetic setup deletes
+  `ZCODE_DATA_BASE_DIR` / `ZCODE_CREDENTIALS_FILE` /
+  `ZCODE_CREDENTIAL_SECRET(_FILE)`, FAILS CLOSED when the host's
+  `os.homedir()` does not answer inside the temp dir, and no test writes a
+  credential store file any more (that block is gone; a store-writing
+  `credential-secret` would RE-KEY real `enc:v2:env` entries). A store that
+  decrypts but holds no sign-in now answers a typed
+  `SignInRequiredError` (`src/settings/errors.ts`): `code` stays
+  `coding_plan_zcode_jwt_required` / `coding_plan_maas_jwt_required` for a
+  client to match (`/settings/all`'s `resetCards.reason`), the message says to
+  sign in again — never collapse the two back into a bare code.
 - **DWF journal rows can LIE about a living run — the hub corrects them
   server-side; never trust `dwf_run.status` for liveness** (source + live
   2026-10-02): upstream's orphan reconciliation (`reconcileOrphanRuns`,

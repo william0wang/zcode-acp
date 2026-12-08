@@ -282,6 +282,98 @@ ladder is unaffected; at most a model-list divergence on
 CN-unlinked-Start machines (host lists Start models the bridge's snapshot
 does not). The CLI still self-reports `0.17.1` (apps/zcode-cli/package.json).
 
+**4.0.0 → 4.2.0 source sync (2026-12-08, commit `82a618d4` — checkout
+fast-forwarded to source root v4.2.0; the desktop on this machine is still
+`4.1.2.11125`, whose bundle already carries the subagent behavior of items 1–2;
+V3 schema byte-identical, everything else additive; four bridge items aligned,
+one audited as pass-through)**: one sync commit, 1,315 files. The V3 schema
+(`packages/shared/src/zcode-protocol/index.ts`) has ZERO diff.
+`server-operations.ts` is +53/−21 (managed-worktree roots, `sendPrompt`
+`inputSyntax`, `listSessionSubagents` through `resolveSubagentLeftoverInput`) —
+no hunk on stop / -32010 / setModel / toolDenylist / compact.
+`packages/zcode-server-cli` is the SSH Source Server shell, not the app-server.
+The v4 family only grows: `editUserQuery` no longer creates a child session and
+carries `replacementKind`; state patches add `activityAvatarDismissed` /
+`latestFileChanges`; `v4/telemetry/turn-failure` is a new notification. Events:
+new `workspace_file_change_summary`, `BackgroundTaskPayloadBase.parked`,
+`ModelAnomalyWarningCategory` `repeated_tool_result` / `repetition_loop`,
+`TurnFileChangeSummary` `messageId` / `version` / `discontinuous`. The
+credential store gains NO variant (`enc:v1:` / `enc:v2:os:` / `enc:v2:env:`
+unchanged); the Z.AI sign-in now stores the business JWT exchanged at login
+(`auth-login.ts:142-148,169-179`). Provider table revision 44 → 53 (`GLM-5.4`
+at a 500k window, Google protocol templates). Detailed audit with `file:line`
+evidence: `.zcode/scratch/upstream-4.2.0/credentials-providers.md` and
+`product-features.md`.
+
+Bridge items:
+
+1. **ALIGNED — a subagent that SendMessage resumes is listed again on the V2
+   face.** Upstream writes ONLY `SubagentSpawned {background, resumed}` for
+   that run — no `BackgroundTaskStarted`
+   (`core/src/subagent/runner.ts:1519-1540`) — and its task projection replaces
+   the finished entry with a running one in place
+   (`contracts/src/events/event-reducer-helpers.ts:165-205`). The bridge's
+   `noteV2TaskRegistered` returned on a known task id, so the item stayed
+   `done`: not listed, the child never re-announced, the transcript mirror
+   never restarted, and the run's real terminal was swallowed. Now the item
+   reopens under the listener's current card, `ChildMirror.resume()` takes the
+   mirror back with its rows kept (the run continues the same child session; a
+   topic whose subscription died with the backend is ensured again), the
+   announcement carries `_meta.zcode.resumed: true` and is followed by the
+   rows it holds, the pending mirror release is cancelled (`mirrorRelease`),
+   and the listener resets `terminalPushed` so the second end pushes again.
+   A released mirror is SILENT, not deaf: the run's opening rows reach the
+   bridge on the child's topic before the spawn event does, so `release()`
+   keeps following the child (only `stop()` drops the frames) and the replay
+   holds them. The 4.1.2 bundle already carries the upstream half
+   (`applyResumedSubagentSpawned` is in `zcode.cjs`).
+2. **ALIGNED — `parked` is not a terminal.** A background subagent whose round
+   ended while background work of its own still runs stays `status: "running"`
+   with `parked: true` (`runner.ts:1803-1924`); the terminal event carries
+   `parked: false`. The item stays listed and cancellable; the flag rides
+   `_meta.zcode.parked` on every `subagent_update` of the item. An interim
+   `<status>parked</status>` notification turn is an ordinary notification
+   turn here (its text is forwarded, nothing is pushed).
+3. **ALIGNED — the project token's local expiry is its relative lifetime
+   alone, and the account scope is off the login's access token.** Upstream
+   dropped `min(server expiresAt, startedAt + expiresIn)` — a machine clock
+   ahead by more than `expiresIn` read every fresh PAT as expired
+   (`packages/shared/src/project-access-token.ts:214-222`) — and removed the
+   short-lived access token (and `sessionRevision`) from `#scope()`, which a
+   background token rotation turned into a non-retryable
+   `project_token_scope_invalidated` on running tasks
+   (`accountProviderRequestAuthService.ts:125-149`). `src/config/project-token.ts`
+   mirrors both; the server's `expiresAt` stays a positive-number format check.
+4. **ALIGNED — the bridge's data root follows `ZCODE_DATA_BASE_DIR`.** The CLI
+   resolves its data tree from the env alone
+   (`adapters/src/config/config-factory.ts:603-610` — `ZCODE_DATA_BASE_DIR`
+   or `homedir()`); the bootstrap `dataBaseDir` in `setting.json` is read by
+   the desktop main only (`desktop/src/main/desktopDataBaseDirBootstrap.ts`),
+   which passes the variable to its agents. A bridge started with the variable
+   set read `~/.zcode` while the backend it spawned read `<base>/.zcode`.
+   `zcodeHomeDirFor` (utils.ts; the two copies that cannot import it —
+   crash-guards.ts, relay/engine-aliases.ts — carry the same rung) now
+   resolves `ZCODE_HOME` > `$ZCODE_DATA_BASE_DIR/.zcode` > `~/.zcode`.
+   `ZCODE_CREDENTIALS_FILE` is deliberately NOT honored: upstream sets it only
+   as a Source Server Core's process assembly ("Desktop 不设置"), never user
+   config.
+5. **AUDITED, no change — file-change summaries, rewind, archive.**
+   `_zcode/turn_summaries` and `_zcode/rewind/*` pass the v4 result through,
+   so `fileChanges.version` / `discontinuous` and the new rejection reasons
+   (`goal_rewind_requires_atomic_target_restore`) reach clients as they are; a
+   non-accepted or blocked ack never read as success. The bridge writes
+   `archived=1` only (never 1 → 0), so upstream's new `unarchived_at` — written
+   by the host on that transition alone — has no counterpart here.
+
+Not live until the desktop updates past 4.1.2: the repetition-loop guard
+(`repetition_loop` is absent from the 4.1.2 bundle; the bridge ignores
+`model_anomaly_warning`), and the provider table at revision 53 — re-pin
+`zcode.cjs` in `src/config/deferred-probe-capability.ts` and re-check
+`GLM-5.4`'s 500k window then. Open on the App side (zcode-acp-app):
+`applyBackgroundUpdate` ignores a `subagent_update` without a `stopReason` on
+a finished subagent ("Finished is final"), so a resumed run's card stays
+"ended" there until it honors `_meta.zcode.resumed`.
+
 **4.1.2 bundle audit (2026-12-03 — desktop `4.1.2.11125`, CLI `0.18.3`;
 public source checkout still at `4.0.0` `a4b44451`; bundle-audited + live
 probed, no protocol drift, pin added)**: the machine's desktop updated

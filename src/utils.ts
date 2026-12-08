@@ -39,15 +39,31 @@ export const AGENT_INFO = {
 } as const;
 
 /**
- * Root of the ZCode data directory. `ZCODE_HOME` replaces `~/.zcode` outright,
- * so a bridge can run against an isolated ZCode install (a second account, a
- * container mount, a test fixture) without touching the user's real one.
+ * Root of the ZCode data directory, resolved like the backend resolves its
+ * own (`getDataBaseDir`, packages/services/src/paths.ts — it reads the env
+ * alone; the bootstrap `dataBaseDir` in setting.json is the desktop's).
  * Resolved at call time so a caller can change the env before reading.
+ *
+ *   1. `ZCODE_HOME` replaces `~/.zcode` outright, so a bridge can run against
+ *      an isolated ZCode install (a second account, a container mount, a test
+ *      fixture) without touching the user's real one.
+ *   2. `ZCODE_DATA_BASE_DIR` — the backend's own spelling of a relocated data
+ *      tree: the PARENT of `.zcode`, which the desktop passes to its agents
+ *      once the data directory was moved. Without this rung a bridge started
+ *      with the variable set read one tree while the backend it spawned read
+ *      another.
+ *   3. `~/.zcode` under HOME.
  */
-export function zcodeHomeDir(): string {
-  const explicit = process.env.ZCODE_HOME;
+export function zcodeHomeDirFor(env: NodeJS.ProcessEnv): string {
+  const explicit = env.ZCODE_HOME;
   if (explicit) return explicit;
-  return path.join(process.env.HOME || process.env.USERPROFILE || "~", ".zcode");
+  const baseDir = env.ZCODE_DATA_BASE_DIR?.trim();
+  if (baseDir) return path.join(baseDir, ".zcode");
+  return path.join(env.HOME || env.USERPROFILE || "~", ".zcode");
+}
+
+export function zcodeHomeDir(): string {
+  return zcodeHomeDirFor(process.env);
 }
 
 /**
