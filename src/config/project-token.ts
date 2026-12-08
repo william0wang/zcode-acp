@@ -176,21 +176,22 @@ export interface ProjectTokenMaterial {
 }
 
 /**
- * Account scope, computed like the desktop host's
- * (`accountProviderRequestAuthService.ts` `#scope`): sha256 hex over the
- * family, the plan kind, the team identity (or null for individual) and the
- * current sign-in, so switching accounts or teams changes it.
+ * Account scope, after the desktop host's
+ * (`accountProviderRequestAuthService.ts` `#scope`, upstream 4.2): sha256 hex
+ * over the family, the plan kind, the team identity (or null for individual)
+ * and the sign-in's ZCode JWT, so switching accounts (a new login always
+ * brings a new JWT) or teams changes it. The login's own access token is NOT
+ * part of it: the desktop rotates that in the background (profile
+ * refreshes), and a scope that moved with it read a running task as another
+ * account — `project_token_scope_invalidated`, which nothing retries. A PAT
+ * is issued from the current token anyway.
  */
-function accountScopeFor(
-  family: CodingPlanFamily,
-  loginToken: string,
-  team?: TeamProjectTarget,
-): string {
+function accountScopeFor(family: CodingPlanFamily, team?: TeamProjectTarget): string {
   const zcodeJwt = readCredentialStoreSync()[ZCODE_JWT_CREDENTIAL_KEY]?.trim() || null;
   const planKind = team ? "team-coding-plan" : "individual-coding-plan";
   const teamScope = team ? [team.organizationId, team.projectId, team.productId ?? null] : null;
   return createHash("sha256")
-    .update(JSON.stringify([family, planKind, teamScope, loginToken, zcodeJwt]))
+    .update(JSON.stringify([family, planKind, teamScope, zcodeJwt]))
     .digest("hex");
 }
 
@@ -468,7 +469,13 @@ async function issueToken(
   if (!token || data?.tokenType !== "Bearer" || !(expiresIn > 0) || !(expiresAtSec > 0)) {
     throw new ProjectTokenError("project_token_invalid_response");
   }
-  const expiresAt = Math.min(expiresAtSec * 1000, startedAt + expiresIn * 1000);
+  // expiresIn counts from the issue request: the network time is no extra
+  // life. The server's `expiresAt` is on the SERVER's clock and a format check
+  // alone (upstream ZCT-2124785841883095040): a machine whose clock runs ahead
+  // by more than expiresIn read every fresh PAT as expired under the old
+  // `min` of the two. A PAT the server really expired comes back as a 401 and
+  // is re-issued through the reject fingerprint.
+  const expiresAt = startedAt + expiresIn * 1000;
   if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
     throw new ProjectTokenError("project_token_invalid_response");
   }
@@ -511,7 +518,7 @@ export async function resolveOAuthProjectToken(
       throw new ProjectTokenError("project_token_login_required");
     }
   }
-  const accountScope = accountScopeFor(family, loginToken, options.team);
+  const accountScope = accountScopeFor(family, options.team);
   if (options.rejectedFingerprint && !options.expectedAccountScope) {
     throw new ProjectTokenError("project_token_scope_invalidated");
   }

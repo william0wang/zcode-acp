@@ -250,6 +250,53 @@ describe("V2 WeCom push notifications (subagents, ask notices)", () => {
     expect(sent[1]).toBe(`[${PROJ} / 研究 ACP v2] subagent timed_out\nSlow review · timed_out`);
   });
 
+  it("pushes again when a finished subagent is resumed and ends a second time", async () => {
+    h.cfg = { contentDetail: "full", notify: { task: true }, quietMs: 0 };
+    const server = new ZcodeAcpServer();
+    server.registerSession("acp_s1", "zs_s1");
+    server.sessionTitles.set("acp_s1", "研究 ACP v2");
+    server.notifyByZcodeSid = async () => true;
+    const btl = new BackgroundTaskListener(server, "zs_s1");
+    const sighting = (seq: number, payload: Record<string, unknown>) =>
+      btl.handleEvent({ sessionId: "zs_s1", seq, type: "session.updated", payload } as never);
+    const ended = (seq: number) =>
+      sighting(seq, {
+        taskId: "sub_1",
+        taskKind: "subagent",
+        childSessionId: "child_1",
+        description: "Audit bridge diff",
+        status: "completed",
+      });
+
+    sighting(1, {
+      taskId: "sub_1",
+      taskKind: "subagent",
+      childSessionId: "child_1",
+      description: "Audit bridge diff",
+      status: "running",
+    });
+    ended(2);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+
+    // SendMessage resumes the finished agent: its spawn event carries
+    // `resumed`, and no task start follows it.
+    sighting(3, {
+      agentId: "sub_1",
+      taskId: "sub_1",
+      background: true,
+      resumed: true,
+      childSessionId: "child_1",
+      description: "Audit bridge diff",
+      status: "running",
+    });
+    await new Promise((r) => setTimeout(r, 20)); // the resumed run takes time
+    ended(4);
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toBe(
+      `[${PROJ} / 研究 ACP v2] subagent completed\nAudit bridge diff · completed`,
+    );
+  });
+
   it("gates pushAskNotice on push.notify.ask regardless of connected clients", () => {
     h.cfg = { contentDetail: "full", notify: { ask: false } };
     pushAskNotice({

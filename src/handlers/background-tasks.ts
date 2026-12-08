@@ -84,6 +84,11 @@ interface TaskStatusPayload {
   startedAt?: string;
   completedAt?: string;
   childSessionId?: string;
+  /** `SubagentSpawned` of a background agent: `background` on every one, `resumed` on a run SendMessage resumed. */
+  background?: boolean;
+  resumed?: boolean;
+  /** A subagent parked (its round ended, background work of its own still running). */
+  parked?: boolean;
 }
 
 /** Tracked background task → the ACP tool_call_id we address its updates with. */
@@ -895,6 +900,9 @@ export class BackgroundTaskListener implements EventListener {
       if (p.childSessionId && !tracked.childSessionId) {
         tracked.childSessionId = p.childSessionId;
       }
+      // A finished subagent runs again (SendMessage): its next end is a new
+      // result, and the offline push goes out for it once more.
+      if (p.background === true && p.resumed === true) tracked.terminalPushed = false;
       tracked.rawStatus = status; // the liveness authority stays current (see rawStatus)
     }
     // Dynamic-workflow run (taskKind "workflow"; taskId ≡ runId upstream).

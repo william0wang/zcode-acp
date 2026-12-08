@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import path from "node:path";
 import process from "node:process";
 
-import { warn } from "../utils.js";
+import { warn, zcodeHomeDirFor } from "../utils.js";
 
 const STORE_FILENAME = "acp-engine-aliases.json";
 
@@ -42,8 +42,7 @@ type AliasTable = Record<string, EngineAlias>;
 
 /** Resolved at call time so tests can stub HOME/ZCODE_HOME without re-import. */
 function storePath(env: NodeJS.ProcessEnv): string {
-  const home = env.ZCODE_HOME || path.join(env.HOME || env.USERPROFILE || "~", ".zcode");
-  return path.join(home, "v2", STORE_FILENAME);
+  return path.join(zcodeHomeDirFor(env), "v2", STORE_FILENAME);
 }
 
 function isAlias(value: unknown): value is EngineAlias {
