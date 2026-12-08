@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.108.0](https://github.com/william0wang/zcode-acp/compare/v0.107.0...v0.108.0) (2026-12-08)
+
+
+### Features
+
+* **relay:** finish the antigravity engine's history, config options and queue for both faces ([48235b0](https://github.com/william0wang/zcode-acp/commit/48235b0c76595d8aa172a8665b11eb3fd79ec9c1))
+
 ## [0.107.0](https://github.com/william0wang/zcode-acp/compare/v0.106.0...v0.107.0) (2026-12-07)
 
 
