@@ -133,7 +133,9 @@ describe("pendingBackgroundWork handler", () => {
 
   it("answers known + outstanding while a subagent card runs", async () => {
     const { server, backgroundListeners } = makeServer();
-    const listener = new BackgroundTaskListener(server, "sess_test");
+    // The caller passes the POSITIVE witness (ocr round 1): the backend saw
+    // no event for this session before the listener attached.
+    const listener = new BackgroundTaskListener(server, "sess_test", true);
     backgroundListeners.set("sess_test", listener);
     listener.handleEvent(
       zcodeEvent("session.updated", {
@@ -163,7 +165,7 @@ describe("pendingBackgroundWork handler", () => {
 
   it("outstanding spans card-terminal until the completion notification turn finished", async () => {
     const { server, backgroundListeners } = makeServer();
-    const listener = new BackgroundTaskListener(server, "sess_test");
+    const listener = new BackgroundTaskListener(server, "sess_test", true);
     backgroundListeners.set("sess_test", listener);
     listener.handleEvent(
       zcodeEvent("session.updated", {
@@ -207,7 +209,7 @@ describe("pendingBackgroundWork handler", () => {
 
   it("bash background tasks never read as subagent work", async () => {
     const { server, backgroundListeners } = makeServer();
-    const listener = new BackgroundTaskListener(server, "sess_test");
+    const listener = new BackgroundTaskListener(server, "sess_test", true);
     backgroundListeners.set("sess_test", listener);
     listener.handleEvent(
       zcodeEvent("session.updated", {
@@ -224,15 +226,84 @@ describe("pendingBackgroundWork handler", () => {
     expect(result.count).toBe(0);
   });
 
-  it("answers unknown for a listener attached mid-flight (events already flowed)", async () => {
-    const { server, backgroundListeners, foreignActiveTurns } = makeServer();
-    // A foreign turn was already observed before this listener attached —
-    // its event-derived cache cannot cover the session's visible lifetime.
-    foreignActiveTurns.set("sess_test", "turn_x");
-    const listener = new BackgroundTaskListener(server, "sess_test");
+  it("answers unknown when the registration witness says events routed before attach", async () => {
+    const { server, backgroundListeners } = makeServer();
+    // A mid-flight attach/resume: the caller computed coverageKnown=false
+    // from the backend's positive event witness (events routed — and were
+    // possibly dropped — before this listener attached). Absence of map
+    // entries must NOT read as coverage (ocr round 1).
+    const listener = new BackgroundTaskListener(server, "sess_test", false);
     backgroundListeners.set("sess_test", listener);
     const result = await pendingBackgroundWork(server, { sessionId: "acp_test" });
     expect(result.state).toBe("unknown");
+  });
+
+  it("coverage is invalidated when the bridge itself observes a dropped terminal", async () => {
+    const { server, backgroundListeners } = makeServer();
+    const listener = new BackgroundTaskListener(server, "sess_test", true);
+    backgroundListeners.set("sess_test", listener);
+    listener.handleEvent(
+      zcodeEvent("session.updated", {
+        taskId: "task_gap",
+        taskKind: "subagent",
+        status: "running",
+      }),
+    );
+    await flushAsync();
+    expect((await pendingBackgroundWork(server, { sessionId: "acp_test" })).state).toBe("known");
+    // The roster backstop infers a terminal the event stream never delivered
+    // — an observed event gap: coverage flips unknown permanently.
+    expect(listener.markOutstandingSubagentsTerminal()).toBe(1);
+    const result = await pendingBackgroundWork(server, { sessionId: "acp_test" });
+    expect(result.state).toBe("unknown");
+    expect(result.subagentsOutstanding).toBe(false);
+  });
+
+  it("stays busy while a fire-and-forget text forward is still queued (delivery tail)", async () => {
+    const { server, backgroundListeners } = makeServer();
+    const listener = new BackgroundTaskListener(server, "sess_test", true);
+    backgroundListeners.set("sess_test", listener);
+    // Deferred send: notifyByZcodeSid resolves only when the test releases it
+    // (the shape of a send queued behind a replay batch).
+    let release!: (v: boolean) => void;
+    const gate = new Promise<boolean>((r) => (release = r));
+    (server as unknown as { notifyByZcodeSid: unknown }).notifyByZcodeSid = async () => gate;
+
+    listener.handleEvent(
+      zcodeEvent("session.updated", {
+        taskId: "task_tail",
+        taskKind: "subagent",
+        status: "running",
+      }),
+    );
+    await flushAsync();
+    listener.handleEvent(
+      zcodeEvent("session.updated", {
+        taskId: "task_tail",
+        taskKind: "subagent",
+        status: "completed",
+      }),
+    );
+    await flushAsync();
+    // Notification turn runs with text, then completes.
+    listener.handleEvent(
+      zcodeEvent("turn.started", { inputSource: "background_task" }, { turnId: "turn_t" }),
+    );
+    listener.handleEvent(
+      zcodeEvent("model.streaming", { kind: "text_delta", delta: "result" }, { turnId: "turn_t" }),
+    );
+    await flushAsync(); // forwardText started; its send is parked on the gate
+    listener.handleEvent(zcodeEvent("turn.completed", {}, { turnId: "turn_t" }));
+    await flushAsync();
+    // The terminal event cleared the counters, but the text chunk has not
+    // landed on the client yet — a decision-time query must read busy.
+    let result = await pendingBackgroundWork(server, { sessionId: "acp_test" });
+    expect(result.subagentsOutstanding).toBe(true);
+    // The send lands → idle.
+    release(true);
+    await flushAsync();
+    result = await pendingBackgroundWork(server, { sessionId: "acp_test" });
+    expect(result.subagentsOutstanding).toBe(false);
   });
 
   it("resolves through the caller's own session alias only (no cross-session leakage)", async () => {

@@ -189,6 +189,12 @@ export abstract class JsonRpcChild implements BackendAdapter {
   private stderrRingBytes = 0;
   /** In-flight post-exit stderr tail drain, if any (close() awaits it when opted in). */
   private stderrTailDrain: Promise<void> | null = null;
+  /**
+   * Sessions (backend sids) for which ANY event has routed through this
+   * backend process incarnation — the positive coverage witness
+   * (`hasEventWitness`) behind the pending-background-work verdict.
+   */
+  private readonly sessionEventWitness = new Set<string>();
 
   protected constructor(opts: JsonRpcChildOptions) {
     this.name = opts.name;
@@ -392,6 +398,12 @@ export abstract class JsonRpcChild implements BackendAdapter {
   /** Deliver a backend event to every listener registered for its session. */
   protected dispatchEvent(ev: ZcodeEvent): void {
     const sid = ev.sessionId;
+    // Positive coverage witness (Proposal 0003): EVERY event routed for a
+    // session marks it, listener or not — `hasEventWitness(sid) === false`
+    // then positively proves no event for that session ever arrived in THIS
+    // backend process incarnation, which is what lets a listener registered
+    // later claim it was "subscribed before the session's first event".
+    if (sid) this.sessionEventWitness.add(sid);
     const set = sid ? this.listeners.get(sid) : undefined;
     if (set) {
       // Iterate a snapshot so a listener that (un)registers during dispatch
@@ -406,6 +418,16 @@ export abstract class JsonRpcChild implements BackendAdapter {
         }
       }
     }
+  }
+
+  /**
+   * Whether any backend event for `sessionId` has routed through this
+   * backend process incarnation (regardless of listeners). The positive
+   * coverage witness behind `_zcode/pendingBackgroundWork`'s known/unknown
+   * verdict — see {@link dispatchEvent}.
+   */
+  hasEventWitness(sessionId: string): boolean {
+    return this.sessionEventWitness.has(sessionId);
   }
 
   private resolvePending(id: number, resp: ZcodeResponse): void {
@@ -595,16 +617,23 @@ export abstract class JsonRpcChild implements BackendAdapter {
         // Windows has no process groups: taskkill /T /F reaps the whole tree in
         // one shot (a graceful stage has no console-app equivalent).
         if (proc.exitCode !== null || proc.signalCode) return;
-        killTree(proc.pid, () => {
-          const retracted = this.exitObserver.noteKillFailed();
-          if (retracted) {
-            // The exit summary claimed `intentional` on the observations
-            // available at exit time; taskkill's failure verdict arrived
-            // later — retract it on the record.
-            warn(
-              `${this.name} backend kill request reported failure after the exit summary — attribution retracted`,
-            );
-          }
+        // taskkill's own verdict (its asynchronous "process not found" /
+        // access-denied exit) is NOT known when the child's exit event fires —
+        // a raced kill can exit the backend before taskkill reports failure.
+        // The retraction below must land BEFORE close() resolves (the
+        // shutdown paths process.exit(0) immediately after), so the verdict
+        // is collected within the shutdown budget (see the await after the
+        // exit wait).
+        let retractionEmitted = false;
+        const emitRetraction = () => {
+          if (retractionEmitted) return;
+          retractionEmitted = true;
+          warn(
+            `${this.name} backend kill verdict unconfirmed after the exit summary — attribution retracted`,
+          );
+        };
+        const tkVerdict = killTree(proc.pid, () => {
+          if (this.exitObserver.noteKillFailed()) emitRetraction();
         });
         this.exitObserver.noteKillRequest("taskkill-tree");
         const observed = await new Promise<boolean>((resolve) => {
@@ -617,6 +646,18 @@ export abstract class JsonRpcChild implements BackendAdapter {
         if (!observed) {
           const line = this.exitObserver.notObservedLine(this.name);
           if (line) warn(line);
+        }
+        // Collect the kill verdict (bounded — the child's exit event usually
+        // follows taskkill's own exit within moments): verdict 0 confirms the
+        // tree kill; anything else (nonzero, spawn failure, deadline) leaves
+        // the summary's `intentional` claim retracted on the record.
+        const verdict = await Promise.race([
+          tkVerdict,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 750)),
+        ]);
+        if (verdict !== 0) {
+          this.exitObserver.noteKillFailed();
+          emitRetraction();
         }
         return;
       }

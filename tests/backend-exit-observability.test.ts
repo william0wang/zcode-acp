@@ -12,6 +12,8 @@
  *    ~/.zcode — see tests/setup/hermetic-home.ts.
  */
 
+import { spawn } from "node:child_process";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BackendExitObserver, sanitizeBackendStderr } from "../src/backend/jsonrpc-child.js";
@@ -259,4 +261,66 @@ describe("posix kill escalation", () => {
     expect(summary).toContain("attribution=intentional");
     expect(summary).toContain("trigger=test shutdown");
   }, 20000);
+});
+
+describe("positive event witness (ocr round 1: coverage needs proof, not absence)", () => {
+  it("marks every routed session/event and answers hasEventWitness per sid", () => {
+    // An idling child keeps the reader alive; routing is driven directly
+    // (same pattern as backend.test.ts).
+    const b = new ZcodeBackend([process.execPath, "-e", "process.stdin.resume()"], process.env);
+    const route = (params: Record<string, unknown>): void =>
+      (b as unknown as { route(msg: unknown): void }).route({
+        method: "session/event",
+        params,
+      });
+    expect(b.hasEventWitness("sess_w1")).toBe(false);
+    // An event with NO registered listener still marks the witness — that is
+    // the point (dropped events are exactly what the witness must record).
+    route({ sessionId: "sess_w1", seq: 1, type: "turn.started", payload: {} });
+    expect(b.hasEventWitness("sess_w1")).toBe(true);
+    expect(b.hasEventWitness("sess_other")).toBe(false);
+    b.close();
+  });
+});
+
+describe("killTree verdict (ocr round 1: launching taskkill is not a confirmed kill)", () => {
+  it("a successful tree kill resolves verdict 0", async () => {
+    if (process.platform !== "win32") return; // taskkill-only contract
+    // A timer keep-alive child: stdin-based keep-alives die instantly under
+    // stdio:"ignore" (nothing holds the pipe), and a dead target would turn
+    // this into the raced-kill case (verdict 128) instead.
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e9)"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    await new Promise((r) => setTimeout(r, 300)); // let it settle
+    const failures: number[] = [];
+    const verdict = await killTree(child.pid!, () => failures.push(1));
+    expect(verdict).toBe(0);
+    expect(failures).toHaveLength(0);
+    await new Promise((r) => setTimeout(r, 200));
+  }, 15000);
+
+  it("taskkill against an already-gone pid resolves NONZERO — the raced-kill verdict", async () => {
+    if (process.platform !== "win32") return;
+    const failures: number[] = [];
+    const verdict = await killTree(999_999_999, () => failures.push(1));
+    // "The process ... not found." — exactly the verdict a raced kill
+    // produces after the backend's own exit event already fired.
+    expect(verdict).not.toBe(0);
+    expect(failures).toHaveLength(1);
+  }, 15000);
+});
+
+describe("deliberate close verdict handling (Windows)", () => {
+  it("a confirmed tree kill emits NO retraction and keeps attribution intentional", async () => {
+    if (process.platform !== "win32") return;
+    const b = new ZcodeBackend([process.execPath, "-e", "process.stdin.resume()"], process.env);
+    await b.close("stdin closed");
+    const summary = warnLines.find((l) => l.includes("zcode backend exited"));
+    expect(summary).toBeTruthy();
+    expect(summary).toContain("attribution=intentional");
+    // verdict 0 → no retraction on the record.
+    expect(warnLines.some((l) => l.includes("attribution retracted"))).toBe(false);
+  }, 15000);
 });

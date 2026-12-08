@@ -215,35 +215,49 @@ export class BackgroundTaskListener implements EventListener {
    */
   private windowIsNotification = false;
   /**
-   * True while this listener provably covers the session's whole visible
-   * lifetime (see the constructor for the witness rule). Read by the
-   * `_zcode/pendingBackgroundWork` snapshot; never flipped back once lost —
-   * a lost coverage verdict stays unknown (the consumer re-queries or treats
-   * the answer as not-blocking).
+   * Notification-turn text chunks whose `notifyByZcodeSid` send is still in
+   * flight (ocr round 1): `forwardText` is fire-and-forget, and the turn's
+   * terminal event does not wait for it — the send may sit queued behind a
+   * replay batch. The pending-work snapshot stays busy until these drain,
+   * so a decision-time query cannot read idle while the result text is
+   * still on its way to the client.
    */
-  private readonly coverageKnown: boolean;
+  private forwardSendsInFlight = 0;
+  /**
+   * True while this listener provably covers the session's whole visible
+   * lifetime. POSITIVE witness only (ocr round 1): the caller
+   * (`ensureBackgroundListener`) passes `!backend.hasEventWitness(zcodeSid)`
+   * — the backend records every event routed for a session REGARDLESS of
+   * listeners, so a false witness at registration positively proves no event
+   * for this session ever arrived in this backend process incarnation before
+   * the listener attached. Absence-of-evidence checks (empty maps) are NOT
+   * accepted: a mid-flight resume/load whose pre-registration events were
+   * dropped would look identical to a fresh create. Flipped permanently
+   * false by `invalidateCoverage` when the bridge itself observes a dropped
+   * event (roster-reconciled terminal, stale notification clear) — a lost
+   * coverage verdict stays unknown (the consumer re-queries or treats the
+   * answer as not-blocking).
+   */
+  private coverageKnown: boolean;
 
-  constructor(server: ZcodeAcpServer, zcodeSid: string) {
+  constructor(server: ZcodeAcpServer, zcodeSid: string, coverageKnown = false) {
     this.server = server;
     this.zcodeSid = zcodeSid;
-    // Coverage witness (Proposal 0003 `_zcode/pendingBackgroundWork`): the
-    // event-derived cache answers "idle" honestly only when this listener
-    // provably covers the session's whole visible lifetime — attached before
-    // the first event this bridge observed for the session. A construction
-    // while the server still shows a PRIOR listener for the same backend
-    // session, or live out-of-band activity (a notification busy window, a
-    // foreign turn), means events already flowed that this instance never
-    // saw (a mid-flight attach/resume or an observed event gap) — its cache
-    // may be incomplete and the snapshot must answer state:"unknown" until
-    // consumers re-query against the reconciled state. A fresh instance for
-    // a session with none of these witnesses attached at the session's
-    // first appearance in this bridge process (create/fork/resume/load into
-    // a backend process that holds no live subagent work — a backend respawn
-    // or restart leaves none), so its emptiness is truthful.
-    this.coverageKnown =
-      !server.backgroundListeners.has(zcodeSid) &&
-      !server.notifyTurnActiveSince.has(zcodeSid) &&
-      !server.foreignActiveTurns.has(zcodeSid);
+    this.coverageKnown = coverageKnown;
+  }
+
+  /**
+   * The bridge observed a dropped event for this session (a terminal the
+   * roster backstop had to infer, a notification terminal a normal turn
+   * superseded): events demonstrably went missing, so the listener's cache
+   * can no longer claim to cover the session's lifetime. Permanent —
+   * unknown is the honest verdict from here on.
+   */
+  private invalidateCoverage(): void {
+    if (this.coverageKnown) {
+      this.coverageKnown = false;
+      log(`  [bg] pending-work coverage invalidated (observed event gap)`);
+    }
   }
 
   /**
@@ -340,7 +354,21 @@ export class BackgroundTaskListener implements EventListener {
    * owns that window, and held-prompt semantics stay untouched.
    */
   private resultDeliveryPending(): boolean {
-    return this.server.notifyTurnActiveSince.has(this.zcodeSid) || this.pendingDeliveries > 0;
+    if (this.server.notifyTurnActiveSince.has(this.zcodeSid)) return true;
+    if (this.pendingDeliveries > 0) return true;
+    // Forwarding is fire-and-forget: the terminal event can clear the two
+    // counters above while the last text chunk is still queued behind a
+    // replay batch. Busy until the sends actually drain.
+    if (this.forwardSendsInFlight > 0) return true;
+    // A HELD prompt turn is still registered: the loop adopts follow-up
+    // turns and dispatches their output (or fetches/sends the final reply)
+    // — that dispatch can trail the adopted turn's terminal event. Held
+    // turns only: an ordinary foreground prompt is not background-work
+    // forwarding (and its own run hasn't settled, so no release decision is
+    // being made against it).
+    return [...this.server.pendingTurns.values()].some(
+      (t) => t.zcodeSid === this.zcodeSid && t.holding,
+    );
   }
 
   /** Settle one delivery expectation at a notification turn's terminal. */
@@ -414,6 +442,10 @@ export class BackgroundTaskListener implements EventListener {
       flipped++;
     }
     if (flipped > 0) {
+      // The bridge just inferred a terminal the event stream never delivered
+      // — an observed event gap. The cache is still correct about the tasks
+      // it tracked, but its "I see everything" claim is gone.
+      this.invalidateCoverage();
       warn(
         `  [bg] ${flipped} outstanding subagent task(s) marked terminal without a status event ` +
           `(dropped terminal suspected; roster twice reported empty)`,
@@ -557,6 +589,9 @@ export class BackgroundTaskListener implements EventListener {
           // treat its delivery as settled so a lost terminal cannot hold the
           // pending-work answer busy forever (bounded-staleness tradeoff).
           this.settleDeliveryWindow();
+          // An observed event gap (the terminal was dropped): the coverage
+          // witness is gone.
+          this.invalidateCoverage();
           this.server.notifyTurnActiveSince.delete(this.zcodeSid);
         }
         // Foreign-turn running state (upstream taskActivityTracker parity):
@@ -1009,11 +1044,18 @@ export class BackgroundTaskListener implements EventListener {
       msgId = `bg_msg_${randomUUID().slice(0, 12)}`;
       this.firstMessageId = msgId;
     }
-    await this.server.notifyByZcodeSid(this.zcodeSid, {
-      sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: delta },
-      messageId: msgId,
-    });
+    // The send may queue behind a replay batch; the pending-work snapshot
+    // stays busy until it lands (see forwardSendsInFlight).
+    this.forwardSendsInFlight++;
+    try {
+      await this.server.notifyByZcodeSid(this.zcodeSid, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: delta },
+        messageId: msgId,
+      });
+    } finally {
+      this.forwardSendsInFlight--;
+    }
   }
 
   private firstMessageId: string | null = null;

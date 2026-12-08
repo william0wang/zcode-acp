@@ -25,44 +25,59 @@ export function isWindows(): boolean {
  * nonzero (e.g. "process not found" — the tree died before the kill landed,
  * or a tree member refused). Callers use it for exit attribution (Proposal
  * 0003): a failed or raced kill must not read as an intentional teardown.
+ *
+ * Resolves with taskkill's own exit code — the KILL VERDICT, which arrives
+ * asynchronously and can land AFTER the target's exit event (a raced kill
+ * reports "not found" posthumously). 0 = the tree kill was confirmed; null
+ * = unconfirmed (taskkill never spawned / the last-resort single kill was
+ * used / POSIX — the group signal's confirmation is the caller's exit
+ * wait). Callers collect it within their shutdown budget so an attribution
+ * retraction cannot be cut off by process.exit.
  */
-export function killTree(pid: number, onFailed?: () => void): void {
+export function killTree(pid: number, onFailed?: () => void): Promise<number | null> {
   if (!isWindows()) {
     try {
       process.kill(-pid, "SIGKILL");
     } catch {
       // group already gone
     }
-    return;
+    return Promise.resolve(null);
   }
-  try {
-    const tk = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    // taskkill itself missing (PATH stripped) → last-resort single kill.
-    tk.on("error", () => {
+  return new Promise((resolve) => {
+    try {
+      const tk = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      // taskkill itself missing (PATH stripped) → last-resort single kill.
+      // A bare single-pid kill is NOT a confirmed TREE kill (children can
+      // survive) — the verdict stays unconfirmed.
+      tk.on("error", () => {
+        try {
+          process.kill(pid);
+        } catch {
+          // already gone — and the kill did not happen
+        }
+        onFailed?.();
+        resolve(null);
+      });
+      // A nonzero exit means taskkill did not verifiably terminate the tree:
+      // "not found" = it died before the kill landed (race), access denied =
+      // a member refused. Either way the kill request failed → report it.
+      tk.on("exit", (code) => {
+        if (code !== 0) onFailed?.();
+        resolve(code);
+      });
+    } catch {
       try {
         process.kill(pid);
       } catch {
         // already gone — and the kill did not happen
-        onFailed?.();
       }
-    });
-    // A nonzero exit means taskkill did not verifiably terminate the tree:
-    // "not found" = it died before the kill landed (race), access denied = a
-    // member refused. Either way the kill request failed → report it.
-    tk.on("exit", (code) => {
-      if (code !== 0) onFailed?.();
-    });
-  } catch {
-    try {
-      process.kill(pid);
-    } catch {
-      // already gone — and the kill did not happen
       onFailed?.();
+      resolve(null);
     }
-  }
+  });
 }
 
 /** POSIX group-liveness probe; Windows has no group → falls back to the root pid. */

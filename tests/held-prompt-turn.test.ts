@@ -819,7 +819,7 @@ describe("BackgroundTaskListener: window vs forwarding under a held prompt", () 
 
   it("pendingBackgroundWorkSnapshot: delivery window spans card-terminal until the notification turn settles", async () => {
     const { server } = makeListenerServer();
-    const l = new BackgroundTaskListener(server, "zs_held");
+    const l = new BackgroundTaskListener(server, "zs_held", true);
     l.handleEvent(
       bgEvent("session.updated", "", { taskId: "t9", taskKind: "subagent", status: "running" }),
     );
@@ -850,7 +850,7 @@ describe("BackgroundTaskListener: window vs forwarding under a held prompt", () 
 
   it("a rewind-claimed replacement turn does NOT consume a pending delivery", async () => {
     const { server } = makeListenerServer();
-    const l = new BackgroundTaskListener(server, "zs_held");
+    const l = new BackgroundTaskListener(server, "zs_held", true);
     l.handleEvent(
       bgEvent("session.updated", "", { taskId: "t8", taskKind: "subagent", status: "running" }),
     );

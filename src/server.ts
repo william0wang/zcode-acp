@@ -1583,8 +1583,20 @@ export class ZcodeAcpServer {
     if (existing && this.backgroundListenerBackend.get(zcodeSid) === backend) return existing;
     // Fresh session, or the backend was respawned since registration —
     // (re-)register on the CURRENT instance; the old instance's listener set
-    // died with it, so there is no duplicate-registration risk.
-    const listener = existing ?? new BackgroundTaskListener(this, zcodeSid);
+    // died with it, so there is no duplicate-registration risk. Coverage
+    // verdict (Proposal 0003, positive witness — ocr round 1): the backend
+    // records EVERY event routed for a session regardless of listeners, so
+    // `!hasEventWitness` at registration positively proves no event for this
+    // session arrived in this backend process incarnation before the
+    // listener attached. A resume/load whose pre-registration flight dropped
+    // events reads witnessed → unknown; a create/fork (or a resume into a
+    // fresh backend, which holds no live work) reads witnessed-free → known.
+    // Feature-detected at the adapter seam: the method is deliberately NOT
+    // on the BackendAdapter interface, and partial stand-ins (test fakes)
+    // answer unknown rather than throwing.
+    const witnessed =
+      typeof backend.hasEventWitness === "function" ? backend.hasEventWitness(zcodeSid) : true;
+    const listener = existing ?? new BackgroundTaskListener(this, zcodeSid, !witnessed);
     this.backgroundListeners.set(zcodeSid, listener);
     backend.registerEventListener(zcodeSid, listener);
     // The session-scoped title listener rides the same registration site and
