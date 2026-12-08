@@ -14,12 +14,15 @@
 
 import { createCipheriv, randomBytes, createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { homedir, platform, tmpdir, userInfo } from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { resetCardEligibility, createSettingsHandler } from "../src/remote/settings-endpoint.js";
+import { SignInRequiredError } from "../src/settings/errors.js";
 import { readUsageStats } from "../src/settings/usage-stats.js";
 import {
   isCodingPlanProvider,
@@ -276,5 +279,76 @@ describe("coding plan — spending a card", () => {
     }));
     const result = await requestResetOpportunity(BIGMODEL, "key-2", fetchImpl);
     expect(result).toEqual({ granted: false, nextTryAt: 999 });
+  });
+});
+
+/**
+ * A store that decrypts but holds no sign-in — how the real one was found on
+ * 2026-12-07 (one unrelated entry; every login gone). The reset cards then
+ * answered a bare `coding_plan_zcode_jwt_required`, which read as "the feature
+ * is broken": the answer has to say what to do.
+ */
+async function seedStore(entries: Record<string, string>): Promise<void> {
+  await mkdir(path.join(home, "v2"), { recursive: true });
+  await writeFile(path.join(home, "v2", "credentials.json"), JSON.stringify(entries), "utf8");
+}
+const STORE_WITHOUT_LOGIN = { fromEnv: "enc:v2:env:0123456789abcdef01234567:a.b.c" };
+
+describe("coding plan — a store without a sign-in", () => {
+  it("answers with a stable code and the cue to sign in again, making no request", async () => {
+    await seedStore(STORE_WITHOUT_LOGIN);
+    const { fetchImpl, calls } = makeFetch(() => ({ body: { code: 0, data: {} } }));
+    const error: unknown = await readResetStatus(BIGMODEL, fetchImpl).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SignInRequiredError);
+    expect(error).toMatchObject({ code: "coding_plan_zcode_jwt_required" });
+    expect((error as Error).message).toMatch(/sign in again/u);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("names the family whose plan sign-in is missing", async () => {
+    await seedStore({ zcodejwttoken: encryptCredential("zcode-jwt") });
+    const { fetchImpl } = makeFetch(() => ({ body: { code: 0, data: {} } }));
+    const error: unknown = await readResetStatus(BIGMODEL, fetchImpl).catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: "coding_plan_maas_jwt_required" });
+    expect((error as Error).message).toMatch(/bigmodel Coding Plan/u);
+  });
+
+  it("keeps /settings/all's reason a code while the section stays enabled", async () => {
+    await seedStore(STORE_WITHOUT_LOGIN);
+    const eligibility = await resetCardEligibility();
+    expect(eligibility).toMatchObject({
+      credentials: true,
+      reason: "coding_plan_zcode_jwt_required",
+    });
+    expect(eligibility.providers).toContain(BIGMODEL);
+  });
+});
+
+describe("coding plan — the reset-cards route without a sign-in", () => {
+  let base: string;
+  let close: () => Promise<void>;
+
+  beforeEach(async () => {
+    const handler = createSettingsHandler(null); // the hub's mount: no bridge needed
+    const http = createServer((req, res) => handler(req, res));
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+    const address = http.address();
+    base = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+    close = () => new Promise<void>((resolve) => http.close(() => resolve()));
+  });
+
+  afterEach(async () => {
+    await close();
+  });
+
+  it("answers 400 with the message a client shows as is", async () => {
+    await seedStore(STORE_WITHOUT_LOGIN);
+    const response = await fetch(
+      `${base}/settings/reset-cards?providerId=${encodeURIComponent(BIGMODEL)}`,
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(body.error).toMatch(/sign in again/u);
   });
 });

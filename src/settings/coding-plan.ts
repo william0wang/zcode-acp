@@ -38,7 +38,7 @@ import { readFile } from "node:fs/promises";
 import { readCredentialStoreSync } from "../backend/credential-store.js";
 import { codingPlanLoginToken } from "../config/project-token.js";
 import { zcodeCredentialsPath } from "../utils.js";
-import { UpstreamError } from "./errors.js";
+import { SignInRequiredError, UpstreamError } from "./errors.js";
 
 /** The only provider ids that own a coding plan. */
 const CODING_PLAN_PROVIDER_PREFIX = "account:";
@@ -116,8 +116,9 @@ export function isCodingPlanProvider(providerId: string): boolean {
  * Resolve both tokens for a reset request.
  *
  * @throws `coding_plan_provider_required` for a non-account provider,
- *         `credentials_unavailable` when the store cannot be decrypted, and
- *         `coding_plan_<x>_jwt_required` when a token is missing.
+ *         `credentials_unavailable` when the store cannot be decrypted, and a
+ *         `SignInRequiredError` (`coding_plan_<x>_jwt_required`) when a token
+ *         is missing — its message says to sign in again.
  */
 export async function resolveResetAuthorization(
   providerId: string,
@@ -128,10 +129,10 @@ export async function resolveResetAuthorization(
   }
   const credentials = await loadCredentials(env);
   const zcodeJwt = credentials[ZCODE_JWT_KEY]?.trim();
-  if (!zcodeJwt) throw new Error("coding_plan_zcode_jwt_required");
+  if (!zcodeJwt) throw new SignInRequiredError("coding_plan_zcode_jwt_required");
   const family = resetFamilyFor(providerId);
   const codingPlanJwt = codingPlanLoginToken(credentials, family);
-  if (!codingPlanJwt) throw new Error("coding_plan_maas_jwt_required");
+  if (!codingPlanJwt) throw new SignInRequiredError("coding_plan_maas_jwt_required", family);
   return {
     zcodeAuthorization: /^Bearer\s/iu.test(zcodeJwt) ? zcodeJwt : `Bearer ${zcodeJwt}`,
     codingPlanAuthorization: codingPlanJwt,

@@ -65,6 +65,25 @@
  * ZCODE_ACP_BACKEND is DELETED for the same reason (ADR-0040): a developer
  * who exported it would flip every "which engine does this entry serve" test
  * onto a relay instead of the default ZCode engine.
+ *
+ * ZCODE_DATA_BASE_DIR is DELETED for the same reason as ZCODE_HOME (observed
+ * 2026-12-08): zcodeHomeDir now resolves it as the backend does — the PARENT
+ * of `.zcode` — so a developer with it exported would point every data-root
+ * read at that tree instead of the hermetic HOME.
+ *
+ * ZCODE_CREDENTIALS_FILE / ZCODE_CREDENTIAL_SECRET / ZCODE_CREDENTIAL_SECRET_FILE
+ * are DELETED for the same reason: each redirects or re-keys the credential
+ * store's decryption (an assigned store file, an explicit v2:env secret), so an
+ * exported one would make the suite decrypt fixture stores with the
+ * developer's real secret, or read a real store. Tests that need the explicit
+ * secret pass it in the `env` argument of the reader.
+ *
+ * NEVER write a credential store outside this HOME. The real one holds the
+ * desktop's sign-in: on 2026-12-07 the real ~/.zcode/v2/credentials.json was
+ * found overwritten with a test fixture value (`fromEnv`), and with it every
+ * login was gone — the reset cards answered `coding_plan_zcode_jwt_required`
+ * and only a fresh sign-in restored them. tests/credential-cipher.test.ts
+ * asserts its target is inside the hermetic HOME before every write.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -75,6 +94,10 @@ import { afterAll } from "vitest";
 const home = mkdtempSync(path.join(tmpdir(), "zacp-test-home-"));
 process.env.HOME = home;
 delete process.env.ZCODE_HOME;
+delete process.env.ZCODE_DATA_BASE_DIR;
+delete process.env.ZCODE_CREDENTIALS_FILE;
+delete process.env.ZCODE_CREDENTIAL_SECRET;
+delete process.env.ZCODE_CREDENTIAL_SECRET_FILE;
 delete process.env.XDG_CONFIG_HOME;
 delete process.env.ZCODE_ACP_SANDBOX;
 delete process.env.ZCODE_DYNAMIC_WORKFLOW_MODE;

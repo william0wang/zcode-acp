@@ -76,7 +76,7 @@ import {
 } from "../settings/skills.js";
 import { fetchMcpHealth } from "../settings/mcp-status.js";
 import { listBackups, readJsonDocument, writeJsonAtomic } from "../settings/atomic-write.js";
-import { BrokenConfigError, UpstreamError } from "../settings/errors.js";
+import { BrokenConfigError, SignInRequiredError, UpstreamError } from "../settings/errors.js";
 import {
   appBundlePath,
   appUpdateState,
@@ -921,11 +921,14 @@ async function handleWorkflowGateSet(
  * error, because the store is encrypted per machine and its absence is normal.
  *
  * Only `credentials_unavailable` (the store is missing or unreadable) counts as
- * "no credentials" — a store that decrypts but lacks a JWT is a linked-account
- * problem the status call will report precisely, so the snapshot says
- * `credentials: true` and lets that call answer.
+ * "no credentials" — a store that decrypts but lacks a sign-in is a problem the
+ * status call reports with the cue to act on (`SignInRequiredError`), so the
+ * snapshot says `credentials: true` and lets that call answer. `reason` stays
+ * a code a client can match: a sign-in error's message is prose for the user.
+ *
+ * Exported for the settings tests.
  */
-async function resetCardEligibility(): Promise<{
+export async function resetCardEligibility(): Promise<{
   providers: string[];
   credentials: boolean;
   reason?: string;
@@ -935,7 +938,7 @@ async function resetCardEligibility(): Promise<{
     await resolveResetAuthorization(providers[0]!);
     return { providers, credentials: true };
   } catch (error) {
-    const reason = messageOf(error);
+    const reason = error instanceof SignInRequiredError ? error.code : messageOf(error);
     return { providers, credentials: reason !== "credentials_unavailable", reason };
   }
 }

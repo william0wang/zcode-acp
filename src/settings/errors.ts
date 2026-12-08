@@ -24,3 +24,33 @@ export class BrokenConfigError extends Error {}
  * request immediately will not.
  */
 export class UpstreamError extends Error {}
+
+export type SignInRequiredCode = "coding_plan_zcode_jwt_required" | "coding_plan_maas_jwt_required";
+
+/**
+ * A sign-in the request needs is absent from this machine's credential store
+ * — the desktop app's, which a headless process only reads. `code` is the
+ * stable identity a client matches; the message is the user's cue, because
+ * only the user can fix it: sign in again in the ZCode app.
+ *
+ * Observed 2026-12-07: the store had lost every login (it was overwritten with
+ * a test fixture), and every reset-card call answered the bare code
+ * `coding_plan_zcode_jwt_required` — a feature that read as broken, with
+ * nothing to act on.
+ */
+export class SignInRequiredError extends Error {
+  constructor(
+    readonly code: SignInRequiredCode,
+    /** The family whose plan sign-in is missing (`coding_plan_maas_jwt_required`). */
+    family = "",
+  ) {
+    super(
+      code === "coding_plan_zcode_jwt_required"
+        ? "not signed in to ZCode on this machine — the credential store holds no ZCode login; " +
+            "open the ZCode app, sign in again, then reopen this page"
+        : `not signed in to the ${family} Coding Plan on this machine — open the ZCode app, ` +
+            "sign in to the plan, then reopen this page",
+    );
+    this.name = "SignInRequiredError";
+  }
+}

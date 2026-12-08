@@ -12,7 +12,7 @@
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -98,11 +98,36 @@ describe("enc:v2:os wire format (upstream parity)", () => {
 });
 
 describe("readCredentialStoreSync (hermetic HOME: no keyring key)", () => {
-  function writeStore(entries: Record<string, string>): void {
-    const file = path.join(homedir(), ".zcode", "v2", "credentials.json");
-    mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify(entries), "utf8");
+  /**
+   * The hermetic `<HOME>/.zcode/v2`, asserted to lie under the temp dir
+   * before anything is created in it. Under the real HOME this is the
+   * directory of the desktop's own credential store, and this suite writes
+   * the same file names there (`credentials.json`, `credential-secret`): the
+   * real store was found overwritten with this suite's `fromEnv` fixture on
+   * 2026-12-07, and every login was gone with it. A run whose HOME was not
+   * redirected fails here, before the first write.
+   */
+  function v2Dir(): string {
+    const dir = path.join(homedir(), ".zcode", "v2");
+    if (!path.resolve(dir).startsWith(path.resolve(tmpdir()) + path.sep)) {
+      throw new Error(`refusing to touch a credential store outside the hermetic HOME: ${dir}`);
+    }
+    mkdirSync(dir, { recursive: true });
+    return dir;
   }
+
+  function writeStore(entries: Record<string, string>): void {
+    writeFileSync(path.join(v2Dir(), "credentials.json"), JSON.stringify(entries), "utf8");
+  }
+
+  it("refuses to touch a credential store under a HOME that is not the hermetic one", () => {
+    vi.stubEnv("HOME", path.resolve("/definitely-not-a-temp-dir"));
+    try {
+      expect(() => writeStore({ fromEnv: "x" })).toThrow(/outside the hermetic HOME/u);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it("keeps plaintext, skips every enc: value it cannot open (never ciphertext-as-plaintext)", () => {
     const wrongKey = createHash("sha256").update("not-the-fallback").digest();
@@ -128,8 +153,7 @@ describe("readCredentialStoreSync (hermetic HOME: no keyring key)", () => {
   it("decrypts enc:v2:env entries via sibling managed credential-secret file (0600)", () => {
     const secret = "a".repeat(43);
     const key = createHash("sha256").update(secret).digest();
-    const secretFile = path.join(homedir(), ".zcode", "v2", "credential-secret");
-    mkdirSync(path.dirname(secretFile), { recursive: true });
+    const secretFile = path.join(v2Dir(), "credential-secret");
     writeFileSync(secretFile, secret, { encoding: "utf8", mode: 0o600 });
     chmodSync(secretFile, 0o600);
     try {
@@ -147,8 +171,7 @@ describe("readCredentialStoreSync (hermetic HOME: no keyring key)", () => {
     if (process.platform === "win32") return;
     const secret = "b".repeat(43);
     const key = createHash("sha256").update(secret).digest();
-    const secretFile = path.join(homedir(), ".zcode", "v2", "credential-secret");
-    mkdirSync(path.dirname(secretFile), { recursive: true });
+    const secretFile = path.join(v2Dir(), "credential-secret");
     writeFileSync(secretFile, secret, { encoding: "utf8", mode: 0o644 });
     chmodSync(secretFile, 0o644);
     try {
@@ -167,7 +190,7 @@ describe("readCredentialStoreSync (hermetic HOME: no keyring key)", () => {
       "val-from-env",
     );
 
-    const explicitFile = path.join(homedir(), ".zcode", "v2", "explicit-secret");
+    const explicitFile = path.join(v2Dir(), "explicit-secret");
     const fileSecret = "d".repeat(40);
     const fileKey = createHash("sha256").update(fileSecret).digest();
     writeFileSync(explicitFile, fileSecret, "utf8");
