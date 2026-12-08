@@ -15,7 +15,8 @@ import {
 import * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { installCrashGuards } from "../crash-guards.js";
-import { loadEngineRegistry, type EngineProfile } from "../engines/registry.js";
+import { AntigravityHistory } from "../engines/antigravity/history.js";
+import { ANTIGRAVITY_KIND, loadEngineRegistry, type EngineProfile } from "../engines/registry.js";
 import { trackConnections, trackV2Connections } from "../remote/broadcast.js";
 import { parseRemoteConfig } from "../remote/config.js";
 import { startBridgeEndpoint, type RemoteEndpointHandle } from "../remote/endpoint.js";
@@ -117,6 +118,10 @@ export async function runRelay(kind: string, mode: RelayMode): Promise<void> {
   // process (same rule as the ZCode entries).
   installCrashGuards();
   const relay = new AcpRelayServer(profile, process.cwd());
+  // The engine's own store answers the history its agent cannot replay. The
+  // upstream inherits this process's working directory (launchUpstream passes
+  // none), which is the one the agent titles a file read relative to.
+  if (profile.kind === ANTIGRAVITY_KIND) relay.history = new AntigravityHistory();
   try {
     await relay.start();
   } catch (e) {

@@ -89,6 +89,69 @@ describe("RelayTranscript", () => {
     expect(rows(transcript)).toEqual(["user:hello", "user:next", "assistant:reply"]);
   });
 
+  it("a replay that leaves out the reply a turn is still streaming keeps that reply whole", () => {
+    const transcript = new RelayTranscript();
+    transcript.noteUserPrompt("s1", [{ type: "text", text: "second" }]);
+    transcript.observe("s1", chunk("Sure, "));
+    transcript.observe("s1", chunk("adding "));
+
+    // The engine's store, read while the turn runs: every finished row, and
+    // none of the reply still being generated.
+    transcript.replayStarted("s1", true);
+    transcript.observe("s1", {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: "first" },
+    });
+    transcript.observe("s1", chunk("an earlier answer"));
+    transcript.observe("s1", {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: "second" },
+    });
+    transcript.replayEnded("s1");
+    transcript.observe("s1", chunk("it now."));
+
+    expect(rows(transcript)).toEqual([
+      "user:first",
+      "assistant:an earlier answer",
+      "user:second",
+      "assistant:Sure, adding it now.",
+    ]);
+  });
+
+  it("with no reply being streamed, nothing is kept and the turn's next reply is its own entry", () => {
+    const transcript = new RelayTranscript();
+    transcript.noteUserPrompt("s1", [{ type: "text", text: "second" }]);
+    transcript.replayStarted("s1", true);
+    transcript.observe("s1", {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: "first" },
+    });
+    transcript.observe("s1", chunk("an earlier answer"));
+    transcript.observe("s1", {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: "second" },
+    });
+    transcript.replayEnded("s1");
+    transcript.observe("s1", chunk("a new reply"));
+
+    expect(rows(transcript)).toEqual([
+      "user:first",
+      "assistant:an earlier answer",
+      "user:second",
+      "assistant:a new reply",
+    ]);
+  });
+
+  it("a replay that keeps the streaming reply but delivers nothing leaves the cache alone", () => {
+    const transcript = new RelayTranscript();
+    transcript.noteUserPrompt("s1", [{ type: "text", text: "second" }]);
+    transcript.observe("s1", chunk("Sure, "));
+    transcript.replayStarted("s1", true);
+    transcript.replayEnded("s1");
+    transcript.observe("s1", chunk("adding"));
+    expect(rows(transcript)).toEqual(["user:second", "assistant:Sure, adding"]);
+  });
+
   it("starts a new reply entry after a tool call, and collects the files", () => {
     const transcript = new RelayTranscript();
     transcript.observe("s1", chunk("Let me look."));

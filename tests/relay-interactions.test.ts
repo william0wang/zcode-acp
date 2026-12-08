@@ -25,21 +25,24 @@ interface FakeClient {
   cx: ClientLike;
   signals: Array<AbortSignal | undefined>;
   asked: string[];
+  params: unknown[];
 }
 
 function fakeClient(onRequest?: (method: string) => Promise<unknown>): FakeClient {
   const signals: Array<AbortSignal | undefined> = [];
   const asked: string[] = [];
+  const params: unknown[] = [];
   const cx = {
     connectionContext: {},
     notify: () => Promise.resolve(),
-    request(method: string, _params?: unknown, options?: acp.SendRequestOptions) {
+    request(method: string, requestParams?: unknown, options?: acp.SendRequestOptions) {
       asked.push(method);
+      params.push(requestParams);
       signals.push(options?.cancellationSignal);
       return onRequest ? onRequest(method) : Promise.resolve({ outcome: { outcome: "selected" } });
     },
   } as unknown as ClientLike;
-  return { cx, signals, asked };
+  return { cx, signals, asked, params };
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -223,6 +226,117 @@ describe("RelayInteractions.forward", () => {
     expect(settled(flag)).toBe(false);
     interactions.cancelAll();
     expect(await pending).toEqual({ ok: true, result: { outcome: { outcome: "cancelled" } } });
+  });
+});
+
+describe("RelayInteractions permission detail", () => {
+  it("folds the antigravity run_command input into title and content", async () => {
+    const registry = new ClientRegistry();
+    const client = fakeClient();
+    registry.add(client.cx);
+    const interactions = new RelayInteractions(registry);
+    const request: UpstreamRequest = {
+      id: 3,
+      method: PERMISSION,
+      params: {
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "tc1",
+          title: "run_command",
+          kind: "execute",
+          rawInput: {
+            CommandLine: 'grep -rn "ChartPreview" src/\nsecond line',
+            WaitMsBeforeAsync: 5000,
+            toolSummary: "Check ChartPreview usages",
+          },
+        },
+        options: [{ optionId: "allow", name: "Allow" }],
+      },
+    };
+
+    await interactions.forward(request, 1_000);
+
+    const sent = client.params[0] as { toolCall: Record<string, unknown> };
+    // Title carries the command's head line; content carries the full command.
+    expect(sent.toolCall.title).toBe('run_command: grep -rn "ChartPreview" src/');
+    const content = sent.toolCall.content as Array<{ content: { text: string } }>;
+    expect(content[0]?.content.text).toBe('grep -rn "ChartPreview" src/\nsecond line');
+    // The upstream object stays for clients that render rawInput.
+    expect(sent.toolCall.rawInput).toEqual(
+      (request.params.toolCall as Record<string, unknown>).rawInput,
+    );
+    expect(client.asked).toEqual([PERMISSION]);
+  });
+
+  it("falls back to toolSummary when the input names no command", async () => {
+    const registry = new ClientRegistry();
+    const client = fakeClient();
+    registry.add(client.cx);
+    const interactions = new RelayInteractions(registry);
+
+    await interactions.forward(
+      {
+        id: 4,
+        method: PERMISSION,
+        params: {
+          sessionId: "s1",
+          toolCall: {
+            toolCallId: "tc2",
+            title: "run_command",
+            rawInput: { WaitMsBeforeAsync: 5000, toolSummary: "Check usages" },
+          },
+          options: [],
+        },
+      },
+      1_000,
+    );
+
+    const sent = client.params[0] as { toolCall: Record<string, unknown> };
+    expect(sent.toolCall.title).toBe("run_command: Check usages");
+    const content = sent.toolCall.content as Array<{ content: { text: string } }>;
+    expect(content[0]?.content.text).toBe("Check usages");
+  });
+
+  it("keeps an upstream content block and never double-joins the title", async () => {
+    const registry = new ClientRegistry();
+    const client = fakeClient();
+    registry.add(client.cx);
+    const interactions = new RelayInteractions(registry);
+    const content = [{ type: "content", content: { type: "text", text: "own detail" } }];
+
+    await interactions.forward(
+      {
+        id: 5,
+        method: PERMISSION,
+        params: {
+          sessionId: "s1",
+          toolCall: {
+            toolCallId: "tc3",
+            title: 'grep -rn "ChartPreview" src/',
+            rawInput: { CommandLine: 'grep -rn "ChartPreview" src/' },
+            content,
+          },
+          options: [],
+        },
+      },
+      1_000,
+    );
+
+    const sent = client.params[0] as { toolCall: Record<string, unknown> };
+    expect(sent.toolCall.title).toBe('grep -rn "ChartPreview" src/');
+    expect(sent.toolCall.content).toBe(content);
+  });
+
+  it("elicitation params are forwarded untouched", async () => {
+    const registry = new ClientRegistry();
+    const client = fakeClient();
+    registry.add(client.cx);
+    const interactions = new RelayInteractions(registry);
+    const params = { sessionId: "s1", message: "Which file?" };
+
+    await interactions.forward({ id: 6, method: ELICITATION, params }, 1_000);
+
+    expect(client.params[0]).toBe(params);
   });
 });
 

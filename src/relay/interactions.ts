@@ -44,6 +44,73 @@ function toUpstreamError(error: unknown): UpstreamError {
   return { code: -32603, message: String(error) };
 }
 
+/** First line of a command, head kept and clamped — a popup title is one line. */
+function headLine(text: string): string {
+  const line = text.split("\n", 1)[0]!.trim();
+  return line.length > 200 ? `${line.slice(0, 199)}…` : line;
+}
+
+function firstString(rec: Record<string, unknown>, keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = rec[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+/**
+ * Full-input text block so detail-capable clients show the command itself
+ * instead of a JSON dump (mirrors `inputPopupContent` in interaction/adapter.ts).
+ */
+function permissionContent(
+  command: string | undefined,
+  summary: string | undefined,
+  rec: Record<string, unknown>,
+): Array<{ type: "content"; content: { type: "text"; text: string } }> | undefined {
+  let text = command ?? summary;
+  if (text === undefined) text = JSON.stringify(rec, null, 2);
+  if (!text) return undefined;
+  if (text.length > 8000) text = `${text.slice(0, 7999)}…`;
+  return [{ type: "content", content: { type: "text", text } }];
+}
+
+/**
+ * A relay upstream's permission ask often carries no human detail: antigravity's
+ * `run_command` arrives as title "run_command" with the command buried in
+ * `rawInput.CommandLine`, and every client then renders the bare tool name over
+ * a raw JSON dump. Mirror the ZCode face's builder (`zcodePermissionToAcp`):
+ * fold the command / summary into `title` and add a `content` text block, while
+ * keeping every upstream field — rawInput included — for the object-form render.
+ */
+function withPermissionDetail(params: Params): Params {
+  const toolCall = params["toolCall"];
+  if (!toolCall || typeof toolCall !== "object") return params;
+  const tc = toolCall as Record<string, unknown>;
+  const input = tc["rawInput"];
+  if (!input || typeof input !== "object") return params;
+  const rec = input as Record<string, unknown>;
+  // The command IS the decision; `toolSummary` is the asker's own gloss of it.
+  const command = firstString(rec, ["CommandLine", "command", "cmd"]);
+  const summary = firstString(rec, ["toolSummary"]);
+  const detail = command ?? summary;
+  let title = typeof tc["title"] === "string" ? tc["title"] : "";
+  if (detail && !title.includes(detail)) {
+    title = title ? `${title}: ${headLine(detail)}` : headLine(detail);
+  }
+  const content =
+    Array.isArray(tc["content"]) && tc["content"].length > 0
+      ? undefined
+      : permissionContent(command, summary, rec);
+  return {
+    ...params,
+    toolCall: {
+      ...tc,
+      ...(title ? { title } : {}),
+      ...(content ? { content } : {}),
+    },
+  };
+}
+
 interface ActiveAsk {
   readonly id: number | string;
   readonly method: string;
@@ -119,13 +186,15 @@ export class RelayInteractions {
     }
     const sessionId = (request.params as Params | undefined)?.sessionId;
     const sid = typeof sessionId === "string" ? sessionId : undefined;
-    const ask = createAsk(request, sid);
+    const params =
+      method === PERMISSION ? withPermissionDetail(request.params as Params) : request.params;
+    const ask = createAsk({ ...request, params }, sid);
     this.active.add(ask);
     this.hooks.onOpen?.(sid);
-    armAskWatchdog(method, request.params, this.hooks.sourceLabel?.(sid));
+    armAskWatchdog(method, params, this.hooks.sourceLabel?.(sid));
 
     this.fire(ask, (options) =>
-      this.clients.broadcast().request(method, request.params, options as acp.SendRequestOptions),
+      this.clients.broadcast().request(method, params, options as acp.SendRequestOptions),
     );
 
     const racers: Promise<"cancelled">[] = [];

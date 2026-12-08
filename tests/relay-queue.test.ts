@@ -11,7 +11,7 @@ import { BridgeQueue, type BridgeQueueRunner, type PromptJob } from "../src/rela
  * A runner whose prompts finish only when the test says so. Each one "leaves
  * for the upstream" as it starts, like the relay's runner does.
  */
-function harness(run?: BridgeQueueRunner["run"]) {
+function harness(run?: BridgeQueueRunner["run"], onChange?: (sessionId: string) => void) {
   const started: string[] = [];
   const finish = new Map<string, () => void>();
   const errors: unknown[] = [];
@@ -27,7 +27,7 @@ function harness(run?: BridgeQueueRunner["run"]) {
     },
     ...(run ? { run } : {}),
   };
-  return { queue: new BridgeQueue(runner), started, finish, errors };
+  return { queue: new BridgeQueue(runner, onChange), started, finish, errors };
 }
 
 /** A runner that sends nothing until the test calls the returned function. */
@@ -215,6 +215,132 @@ describe("BridgeQueue", () => {
     queue.submit("s1", []);
     await flush();
     expect(started).toHaveLength(2);
+  });
+});
+
+describe("BridgeQueue as the clients edit it", () => {
+  it("remove drops one waiting prompt, which answers cancelled; the rest keep their order", async () => {
+    const { queue, started, finish } = harness();
+    const running = queue.submit("s1", []);
+    const a = queue.submit("s1", []);
+    const b = queue.submit("s1", []);
+    const c = queue.submit("s1", []);
+
+    expect(queue.remove("s1", "nope")).toBe(false);
+    expect(queue.remove("s1", running.messageId)).toBe(false); // the turn itself is not an item
+    expect(queue.remove("s1", b.messageId)).toBe(true);
+    await expect(b.completion).resolves.toEqual({
+      ok: true,
+      result: { stopReason: "cancelled" },
+    });
+    expect(queue.pending("s1").map((j) => j.messageId)).toEqual([a.messageId, c.messageId]);
+    expect(queue.pendingCount("s1")).toBe(2);
+
+    finish.get(running.messageId)!();
+    await flush();
+    expect(started).toEqual([running.messageId, a.messageId]);
+    finish.get(a.messageId)!();
+    await flush();
+    expect(started).toEqual([running.messageId, a.messageId, c.messageId]);
+    finish.get(c.messageId)!();
+    await flush();
+  });
+
+  it("move puts a waiting prompt before another, or at the end", () => {
+    const { queue } = harness();
+    queue.submit("s1", []);
+    const a = queue.submit("s1", []);
+    const b = queue.submit("s1", []);
+    const c = queue.submit("s1", []);
+    const order = (): string[] => queue.pending("s1").map((j) => j.messageId);
+
+    expect(queue.move("s1", c.messageId, a.messageId)).toBe(true);
+    expect(order()).toEqual([c.messageId, a.messageId, b.messageId]);
+    expect(queue.move("s1", c.messageId, null)).toBe(true);
+    expect(order()).toEqual([a.messageId, b.messageId, c.messageId]);
+    // Already where it was asked to go.
+    expect(queue.move("s1", a.messageId, b.messageId)).toBe(true);
+    expect(order()).toEqual([a.messageId, b.messageId, c.messageId]);
+    expect(queue.move("s1", a.messageId, "nope")).toBe(false);
+    expect(queue.move("s1", "nope", b.messageId)).toBe(false);
+    expect(order()).toEqual([a.messageId, b.messageId, c.messageId]);
+  });
+
+  it("with the drain off a finished turn starts nothing; back on, or sent now, a waiting prompt runs", async () => {
+    const { queue, started, finish } = harness();
+    const running = queue.submit("s1", []);
+    const a = queue.submit("s1", []);
+    const b = queue.submit("s1", []);
+
+    expect(queue.autoDrain("s1")).toBe(true);
+    queue.setAutoDrain("s1", false);
+    expect(queue.autoDrain("s1")).toBe(false);
+    // Nothing runs ahead of the running turn, drain or no drain.
+    expect(queue.sendNow("s1", a.messageId)).toBe("busy");
+
+    finish.get(running.messageId)!();
+    await flush();
+    expect(started).toEqual([running.messageId]);
+    expect(queue.isRunning("s1")).toBe(false);
+    expect(queue.queuedCount()).toBe(2); // held, and so never lost to an idle exit
+
+    // Out of turn, at once.
+    expect(queue.sendNow("s1", b.messageId)).toBe("done");
+    expect(started).toEqual([running.messageId, b.messageId]);
+    finish.get(b.messageId)!();
+    await flush();
+    expect(started).toEqual([running.messageId, b.messageId]); // still held
+
+    queue.setAutoDrain("s1", true);
+    expect(started).toEqual([running.messageId, b.messageId, a.messageId]);
+    finish.get(a.messageId)!();
+    await flush();
+    expect(queue.isRunning("s1")).toBe(false);
+    expect(queue.queuedCount()).toBe(0);
+  });
+
+  it("a session left with the drain off keeps that until it is forgotten", async () => {
+    const { queue, started, finish } = harness();
+    queue.setAutoDrain("s1", false);
+    expect(queue.autoDrain("s1")).toBe(false);
+    // A prompt sent while nothing runs is the user's own: its turn starts at once.
+    const direct = queue.submit("s1", []);
+    expect(started).toEqual([direct.messageId]);
+    finish.get(direct.messageId)!();
+    await flush();
+    expect(queue.autoDrain("s1")).toBe(false);
+
+    queue.forget("s1");
+    expect(queue.autoDrain("s1")).toBe(true);
+    expect(queue.sendNow("s1", "x")).toBe("missing");
+  });
+
+  it("reports every change, and a listener that throws wedges nothing", async () => {
+    const changed: string[] = [];
+    const { queue, started, finish } = harness(undefined, (sessionId) => {
+      changed.push(sessionId);
+      throw new Error("the listener died");
+    });
+    const running = queue.submit("s1", []);
+    const waiting = queue.submit("s1", []);
+    expect(changed).toEqual(["s1", "s1"]);
+
+    expect(queue.remove("s1", waiting.messageId)).toBe(true);
+    expect(queue.move("s1", waiting.messageId, null)).toBe(false); // gone: no change to report
+    finish.get(running.messageId)!();
+    await flush();
+    expect(changed).toEqual(["s1", "s1", "s1", "s1"]);
+    expect(started).toEqual([running.messageId]); // the chain ran on through the throws
+  });
+
+  it("every waiting prompt carries when it was taken and in what order", () => {
+    const { queue } = harness();
+    queue.submit("s1", []);
+    queue.submit("s1", []);
+    queue.submit("s1", []);
+    const [a, b] = queue.pending("s1");
+    expect(a!.admittedAt).toBeGreaterThan(0);
+    expect(b!.admissionSeq).toBeGreaterThan(a!.admissionSeq);
   });
 });
 

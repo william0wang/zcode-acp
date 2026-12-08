@@ -5,11 +5,14 @@
  * V2 answers `session/prompt` at insertion, while an ACP v1 agent accepts one
  * prompt per session at a time (a second one is an error on most agents). The
  * queue takes every input at once and runs the upstream strictly one prompt
- * at a time, in arrival order. The V1 face is answered when its turn ends,
- * so every job also carries the promise the runner settles.
+ * at a time, in arrival order — which a client may change: a queued prompt
+ * can be dropped, moved or sent next, and the drain from one turn to the next
+ * turned off. The V1 face is answered when its turn ends, so every job also
+ * carries the promise the runner settles.
  *
  * Pure scheduling: the runner owns the upstream call and every state
- * emission, so the queue is testable without a process.
+ * emission, so the queue is testable without a process. Every change is
+ * reported, for the clients that show the queue as it stands.
  */
 
 import { randomUUID } from "node:crypto";
@@ -26,6 +29,9 @@ export interface PromptJob {
    * where every holder gets the row.
    */
   readonly origin: unknown;
+  /** When the queue took the prompt, and in what order prompts reached it. */
+  readonly admittedAt: number;
+  readonly admissionSeq: number;
   /**
    * The prompt left for the upstream. The runner sets it right before the
    * send — from here on only the agent can stop the turn.
@@ -71,17 +77,36 @@ export interface CancelOutcome {
   cleared: number;
 }
 
+/** What became of a command aimed at one queued prompt. */
+export type ItemOutcome = "done" | "missing" | "busy";
+
 interface SessionQueue {
   running: PromptJob | null;
   pending: PromptJob[];
+  /**
+   * Off by hand: a finished turn then starts nothing, and the queued prompts
+   * wait until it is back on or one of them is sent now.
+   */
+  autoDrain: boolean;
 }
 
 const CANCELLED: PromptOutcome = { ok: true, result: { stopReason: "cancelled" } };
 
+/** Order in which prompts reached this queue: what a client sorts and shows them by. */
+let admissionSeq = 0;
+
 export class BridgeQueue {
   private readonly sessions = new Map<string, SessionQueue>();
 
-  constructor(private readonly runner: BridgeQueueRunner) {}
+  constructor(
+    private readonly runner: BridgeQueueRunner,
+    /**
+     * Fired after every change to a session's queue or running prompt. Never
+     * throws into the queue, and always synchronous: a listener sends the
+     * view as it stands then.
+     */
+    private readonly onChange?: (sessionId: string) => void,
+  ) {}
 
   /**
    * Take one prompt: run it now, or queue it behind the running one. Never
@@ -89,13 +114,10 @@ export class BridgeQueue {
    */
   submit(sessionId: string, prompt: unknown[], origin?: unknown): SubmitResult {
     const job = createJob(prompt, origin);
-    let queue = this.sessions.get(sessionId);
-    if (!queue) {
-      queue = { running: null, pending: [] };
-      this.sessions.set(sessionId, queue);
-    }
+    const queue = this.queueOf(sessionId);
     if (queue.running) {
       queue.pending.push(job);
+      this.changed(sessionId);
       return {
         messageId: job.messageId,
         delivery: "queued",
@@ -105,6 +127,7 @@ export class BridgeQueue {
     }
     queue.running = job;
     void this.execute(sessionId, queue, job);
+    this.changed(sessionId);
     return { messageId: job.messageId, delivery: "started", completion: job.completion };
   }
 
@@ -127,17 +150,116 @@ export class BridgeQueue {
     this.settle(sessionId, queue, job);
   }
 
-  /** The job settled: start the next one — unless the session was forgotten mid-run. */
+  /**
+   * The job settled: start the next one — unless the session was forgotten
+   * mid-run, or the drain is off.
+   */
   private settle(sessionId: string, queue: SessionQueue, job: PromptJob): void {
     if (this.sessions.get(sessionId) !== queue || queue.running !== job) return;
     queue.running = null;
+    if (queue.autoDrain) this.drain(sessionId, queue);
+    this.release(sessionId, queue);
+    this.changed(sessionId);
+  }
+
+  /** Start the head of the queue, when there is one. */
+  private drain(sessionId: string, queue: SessionQueue): void {
     const next = queue.pending.shift();
-    if (next) {
-      queue.running = next;
-      void this.execute(sessionId, queue, next);
-    } else {
+    if (!next) return;
+    queue.running = next;
+    void this.execute(sessionId, queue, next);
+  }
+
+  /** An empty queue that drains by itself is gone; a paused one keeps its setting. */
+  private release(sessionId: string, queue: SessionQueue): void {
+    if (queue.autoDrain && !queue.running && queue.pending.length === 0) {
       this.sessions.delete(sessionId);
     }
+  }
+
+  private queueOf(sessionId: string): SessionQueue {
+    let queue = this.sessions.get(sessionId);
+    if (!queue) {
+      queue = { running: null, pending: [], autoDrain: true };
+      this.sessions.set(sessionId, queue);
+    }
+    return queue;
+  }
+
+  private changed(sessionId: string): void {
+    try {
+      this.onChange?.(sessionId);
+    } catch {
+      // a listener's failure must never wedge the queue
+    }
+  }
+
+  /** The prompts waiting behind the running one, head first. */
+  pending(sessionId: string): PromptJob[] {
+    return this.sessions.get(sessionId)?.pending.slice() ?? [];
+  }
+
+  /** Whether a finished turn starts the next prompt by itself — until it is turned off. */
+  autoDrain(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.autoDrain ?? true;
+  }
+
+  /** Turn the drain from one turn to the next on or off; back on, the head starts at once. */
+  setAutoDrain(sessionId: string, autoDrain: boolean): void {
+    const current = this.sessions.get(sessionId);
+    if (current ? current.autoDrain === autoDrain : autoDrain) return;
+    const queue = this.queueOf(sessionId);
+    queue.autoDrain = autoDrain;
+    if (autoDrain && !queue.running) this.drain(sessionId, queue);
+    this.changed(sessionId);
+  }
+
+  /** Drop one queued prompt — it answers cancelled. False when none waits under the id. */
+  remove(sessionId: string, messageId: string): boolean {
+    const queue = this.sessions.get(sessionId);
+    const job = queue && takeOut(queue.pending, messageId);
+    if (!queue || !job) return false;
+    job.settle(CANCELLED);
+    this.release(sessionId, queue);
+    this.changed(sessionId);
+    return true;
+  }
+
+  /** Move one queued prompt before another (`beforeMessageId` null: to the end). */
+  move(sessionId: string, messageId: string, beforeMessageId: string | null): boolean {
+    const queue = this.sessions.get(sessionId);
+    if (!queue) return false;
+    const { pending } = queue;
+    const from = pending.findIndex((p) => p.messageId === messageId);
+    if (from < 0) return false;
+    if (beforeMessageId === null) {
+      if (from === pending.length - 1) return true;
+      const [job] = pending.splice(from, 1);
+      pending.push(job);
+    } else {
+      const to = pending.findIndex((p) => p.messageId === beforeMessageId);
+      // Already right before it: the place the command asked for.
+      if (to === from) return false;
+      if (to === from + 1) return true;
+      if (to < 0) return false;
+      const [job] = pending.splice(from, 1);
+      pending.splice(from < to ? to - 1 : to, 0, job);
+    }
+    this.changed(sessionId);
+    return true;
+  }
+
+  /** Start one queued prompt at once, out of turn — only while no prompt runs. */
+  sendNow(sessionId: string, messageId: string): ItemOutcome {
+    const queue = this.sessions.get(sessionId);
+    if (!queue) return "missing";
+    if (queue.running) return "busy";
+    const job = takeOut(queue.pending, messageId);
+    if (!job) return "missing";
+    queue.running = job;
+    void this.execute(sessionId, queue, job);
+    this.changed(sessionId);
+    return "done";
   }
 
   isRunning(sessionId: string): boolean {
@@ -179,7 +301,9 @@ export class BridgeQueue {
     if (!queue) return { running: false, cleared: 0 };
     const { running } = queue;
     if (running && !running.sent) running.cancelled = true;
-    return { running: running?.sent === true, cleared: drop(queue.pending) };
+    const cleared = drop(queue.pending);
+    if (cleared > 0) this.changed(sessionId);
+    return { running: running?.sent === true, cleared };
   }
 
   /**
@@ -191,9 +315,16 @@ export class BridgeQueue {
     if (!queue) return;
     const running = queue.running;
     if (running && !running.sent) running.cancelled = true;
-    drop(queue.pending);
+    const cleared = drop(queue.pending);
     this.sessions.delete(sessionId);
+    if (cleared > 0) this.changed(sessionId);
   }
+}
+
+/** Take the prompt waiting under `messageId` out of the list; undefined when it is not there. */
+function takeOut(pending: PromptJob[], messageId: string): PromptJob | undefined {
+  const at = pending.findIndex((p) => p.messageId === messageId);
+  return at < 0 ? undefined : pending.splice(at, 1)[0];
 }
 
 /** Drop queued prompts: each one answers `cancelled` to whoever awaits it. */
@@ -213,6 +344,8 @@ function createJob(prompt: unknown[], origin: unknown): PromptJob {
     messageId: randomUUID(),
     prompt,
     origin,
+    admittedAt: Date.now(),
+    admissionSeq: ++admissionSeq,
     sent: false,
     cancelled: false,
     completion,

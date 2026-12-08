@@ -29,6 +29,10 @@ interface SessionRecord {
    * the whole record — appending it would store every turn twice).
    */
   replayMark?: number;
+  /** The replay in flight leaves out the reply a live turn is still generating. */
+  replayKeepsReply?: boolean;
+  /** That reply's entry, set aside while the replay replaces the record. */
+  heldReply?: HandoffTranscriptEntry;
 }
 
 /** Text of a content block, an array of them, or a `{ content: [...] }` message. */
@@ -110,16 +114,31 @@ export class RelayTranscript {
     record.title = trimmed;
   }
 
-  /** A history replay began: the upstream is about to send the whole record. */
-  replayStarted(sessionId: string): void {
+  /**
+   * A history replay began: the upstream is about to send the whole record —
+   * or, with `keepsReply`, one that leaves out the reply a live turn is still
+   * generating (a store read mid-turn). Only that turn saw the reply's first
+   * part, so its entry survives the replay; the chunks to come fold into it.
+   */
+  replayStarted(sessionId: string, keepsReply = false): void {
     const record = this.record(sessionId);
     record.replayMark = record.entries.length;
+    record.replayKeepsReply = keepsReply;
   }
 
   /** The replay ended — or never came: nothing is replaced after this. */
   replayEnded(sessionId: string): void {
     const record = this.sessions.get(sessionId);
-    if (record) record.replayMark = undefined;
+    if (!record) return;
+    record.replayMark = undefined;
+    record.replayKeepsReply = undefined;
+    const held = record.heldReply;
+    record.heldReply = undefined;
+    // Nothing was replaced (the replay delivered nothing): the entry never left.
+    if (!held) return;
+    if (record.entries.length >= MAX_ENTRIES) record.entries.shift();
+    record.entries.push(held);
+    record.folding = true;
   }
 
   /** An upstream `session/update` is passing through. */
@@ -127,6 +146,10 @@ export class RelayTranscript {
     const record = this.record(sessionId);
     record.updatedAt = Date.now();
     if (record.replayMark !== undefined) {
+      const last = record.entries[record.entries.length - 1];
+      if (record.replayKeepsReply && record.folding && last?.role === "assistant") {
+        record.heldReply = last;
+      }
       // The replay's first frame: what live turns cached gives way to it.
       record.entries.splice(0, record.replayMark);
       record.replayMark = undefined;
