@@ -1086,9 +1086,10 @@ export async function readTrustedSettings(
  *     after every cold recovery — withholding on it removed the mode from
  *     every loaded session (the 0.95.0 regression). A plan-active session
  *     therefore shows its underlying mode until its first transition event or
- *     an explicit switch (the long-standing cold-resume hole, AGENTS.md
- *     "Plan mode is INVISIBLE"); the retired Plan record never answers for a
- *     rebuilt runtime.
+ *     an explicit switch — except on the V2 face, where the flight's
+ *     follow-up `seedPlanAfterFlight` reads the switch back from the v4
+ *     conversation snapshot (AGENTS.md "Plan mode is INVISIBLE"); the retired
+ *     Plan record never answers for a rebuilt runtime.
  */
 export async function resolveSessionMode(
   server: ZcodeAcpServer,
