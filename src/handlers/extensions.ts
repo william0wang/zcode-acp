@@ -324,12 +324,13 @@ async function runCompact(
   const trackingEarlierRequest = server.activeCompactions.get(zcodeSid)?.backend === backend;
   const compactionId = beginCompaction(server, acpSid);
   let resp = await backend.request(server.nextId(), "session/compact", zcParams, 30000);
-  // The backend refuses a compaction while a prompt is running. A turn the
-  // user cancelled finalises AFTER its stop, and the post-turn compaction is
-  // armed by that turn's own cleanup — so the request can land inside the
-  // unwind window. The rejection is the readiness signal, as in the send
-  // loop: wait it out briefly instead of reporting a false failure. With a
-  // bridge turn still registered the refusal is legitimate — fail as before.
+  // The backend refuses a compaction while a prompt is running. A stopped
+  // turn finalises AFTER its stop while the bridge's own turn is already
+  // gone, so a compaction requested right behind one — a manual /compact
+  // typed after a stop — can land inside the unwind window. The rejection is
+  // the readiness signal, as in the send loop: wait it out briefly instead
+  // of reporting a false failure. With a bridge turn still registered the
+  // refusal is legitimate — fail as before.
   const promptTurnRegistered = (): boolean =>
     [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid);
   for (

@@ -873,10 +873,21 @@ required for`); any other error aborts. Display side, `buildConfigOptions`
   that flag and was dropped after EVERY `end_turn` (2026-12-02 — the App's
   next-input suggestions had not appeared behind a settled turn since the V2
   face shipped). Backend-owned turns arm the compaction under the same rule
-  as `runOneTurn` (`runOrphanTurn`'s finally: end_turn or a user cancel, never
-  a stall-recovered end, only when nothing else took the session) — until
-  2026-12-02 that path armed nothing, and on the V2 face most turns are
-  backend-owned, so the threshold was never reached from there. The
+  as `runOneTurn` (`runOrphanTurn`'s finally: end_turn alone — never a user
+  stop, never a stall-recovered end — and only when nothing else took the
+  session) — until 2026-12-02 that path armed nothing, and on the V2 face
+  most turns are backend-owned, so the threshold was never reached from
+  there. **A turn the USER stopped arms NOTHING (2026-12-08; it used to arm
+  on a user cancel too)**: the compaction reads as busy for its whole run
+  (`autoCompactInFlight` → `running`; 190 s measured on a full context), so
+  every stop of a long turn left the client spinning with Cancel where Send
+  belonged, and a second stop inside the window is ignored by design (ESC
+  must not kill a compaction) — reported as "the stop integration does not
+  work" (2 of that day's 5 stops sat in exactly that window). The
+  un-compacted context rides into the next prompt, whose own natural end
+  arms the compaction; the backend's mid-turn compaction stays the backstop.
+  Do not re-add the cancel arming without first making the compaction window
+  invisible to the client phase. The
   compaction window is reported as BUSY by `compact()` itself (extensions.ts:
   broadcast `running:true` at entry — every client, every entry path — settle
   in the finally; `maybeAutoCompact` no longer raises its own indicator) —

@@ -7,9 +7,9 @@
  * as the env fallback — 0/unset = disabled. The compaction target is decided
  * by the zcode backend — we only control *when* to trigger.
  *
- * Armed by `prompt()` after a successful `end_turn` and after a turn the USER
- * cancelled (that is when a long turn leaves the context at its largest), but
- * run DETACHED via runAutoCompactDetached once the turn's cleanup has landed
+ * Armed by `prompt()` after a successful `end_turn` alone — a turn the user
+ * stopped goes idle at once and arms nothing — and run DETACHED via
+ * runAutoCompactDetached once the turn's cleanup has landed
  * (pendingTurns delete + running:false turnState): awaiting it inside the
  * turn kept the FINISHED turn registered for the whole compaction, so any
  * cancel or follow-up prompt preempted it — stopBackendTurn plus the drain
