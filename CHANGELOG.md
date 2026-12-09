@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.112.1](https://github.com/william0wang/zcode-acp/compare/v0.112.0...v0.112.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **config:** prefer the runtime provider table on a revision tie so the CLI can lock it ([#513](https://github.com/william0wang/zcode-acp/issues/513)) ([2695deb](https://github.com/william0wang/zcode-acp/commit/2695deb2aa1c117f5dc2d8a8fab53fe560d64efd))
+
 ## [0.112.0](https://github.com/william0wang/zcode-acp/compare/v0.111.0...v0.112.0) (2026-12-09)
 
 
