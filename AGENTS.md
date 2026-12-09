@@ -177,10 +177,12 @@ src/
 │       ├── adapter-main.ts  Entry the registry launches (process.execPath + this file)
 │       ├── agent.ts        ACP surface: one ACP session = one pi child, prompt queue, permission asks
 │       ├── turn.ts         pi events → ACP updates; a turn ends only at `agent_settled`
-│       ├── sessions.ts     pi's session files (its RPC has no list/delete), findExecutable
-│       ├── options.ts      model / thinking-level selects, the command list
+│       ├── sessions.ts     pi's session files (its RPC has no list/delete): listing + title, findExecutable
+│       ├── options.ts      model / pi-mode / thinking-level selects, the command list
+│       ├── mode-file.ts    The mode's hand-off to a child: one temp file per child, gone with it
 │       ├── rpc.ts          PiRpcProcess: strict-LF framing on bytes, request ids, orderly close
-│       └── bridge-extension.ts  Loaded into every pi child: MCP servers from ZCODE_ACP_PI_MCPS, tool gate
+│       └── bridge-extension.ts  Loaded into every pi child: MCP servers from ZCODE_ACP_PI_MCPS, the
+│       │                    pi modes (tool gate, plan's tool list + prompt section), title generation
 ├── relay/                The Relay Bridge (ADR-0040): every non-ZCode engine behind both faces
 │   ├── server.ts          AcpRelayServer: upstream link, Bridge Queue, state synthesis, the V1 + V2 apps
 │   ├── run.ts             `zcode-acp serve|server --backend <kind>`; relayRouter; the hosted idle exit
@@ -2289,11 +2291,12 @@ true})`). That path answers `unknown` for an untouched lazy placeholder,
   reads as `warning`. `PiRpcProcess` splits records on LF over BYTES (`Buffer`),
   never through `readline` (it also splits on U+2028/U+2029, valid inside JSON
   strings). Tool approval is the bundled extension's `tool_call` gate
-  (`bash` / `powershell` / `edit` / `write`; `ctx.ui.confirm` →
-  `extension_ui_request` → ACP `session/request_permission`), handled in the
-  SAME serialized chain as the events because `tool_execution_start` must
-  precede it for the tool name to resolve. What the pi 1.8.0 source (read, not
-  probed — `.zcode/scratch/pi-pkg-1.8.0/`) says that the adapter leans on:
+  (`bash` / `powershell` / `edit` / `write` in the default `build` mode;
+  `ctx.ui.confirm` → `extension_ui_request` → ACP `session/request_permission`),
+  handled in the SAME serialized chain as the events because
+  `tool_execution_start` must precede it for the tool name to resolve. What
+  the pi 1.8.0 source (read, not probed — `.zcode/scratch/pi-pkg-1.8.0/`) says
+  that the adapter leans on:
   - **The client's MCP servers must be known BEFORE the spawn** — pi has no
     RPC to register one later, so they ride `ZCODE_ACP_PI_MCPS` and the
     extension registers them. So the warm probe child (registered none) serves
@@ -2354,11 +2357,100 @@ true})`). That path answers `unknown` for an untouched lazy placeholder,
     a description-less pi command would silently vanish. Inline is wrong
     twice: a client still adopting the session drops an early frame, and
     inside a load's replay window the frame would be the replayer's alone.
-  - **Nothing here was verified against the real pi binary** — every test
-    runs the fake (`tests/fixtures/fake-pi/fake-pi.mjs`), which mirrors the
-    facts above on purpose (ONE `agent_settled` per run: a second one ended
-    the next prompt the moment it was registered); a live check is the first
-    step once pi is installed and a model is configured.
+  - **The pi mode is the adapter's own, and one FILE per child is the
+    whole hand-off** (options.ts `PI_MODES`, bridge-extension.ts,
+    mode-file.ts): pi has no permission mode, so `plan` / `build` / `guarded` /
+    `yolo` carry the ZCode engine's ids and display names (`modeState`, so one
+    client control serves every engine; `edit` has no pi counterpart and is
+    not offered). `build` — the default, so nothing changes for an existing
+    session — asks for every mutating tool call; `guarded` asks for a
+    recursive `rm` (any spelling), `sudo` or a chmod/chown to 777 alone (pi's
+    `permission-gate` example, `DANGEROUS_PATTERNS`); `plan` is pi's
+    `plan-mode` example: the write tools leave the model's list in
+    `before_agent_start` (`pi.setActiveTools`, the ONE hook where pi applies
+    it to the run — put back on leaving, and whatever else changed the list
+    meanwhile stands), bash is a read-only allowlist (`isSafeCommand`),
+    anything else is blocked WITH a reason and only an unknown tool asks; a
+    system prompt section (`PLAN_SECTION`, pi diffs sections by name —
+    omitted means removed) tells the model. `yolo` gates nothing. **The plan
+    allowlist is pi's plus a closure, not pi's verbatim**: pi's two lists
+    match WORDS in a command that must START with a safe program, which let
+    `curl … | sh`, `curl -o ~/.zshrc …`, `find . -delete`, `sort -o`,
+    `echo hi; sed -i …`, `env sh`, `awk 'system(…)'` and the like through
+    unasked — so each part of a pipeline is checked on its own, a chain /
+    substitution / second line is blocked (`CHAIN_PATTERNS`), and so are the
+    safe programs' own write and execute flags (`WRITE_PATTERNS`,
+    `curlWrites`); every row is pinned in `tests/pi-adapter-extension.test.ts`
+    and a new corner is a new row there. It is still an allowlist and not a
+    sandbox: `git diff --ext-diff` (a driver configured in the USER's git
+    config) and `date -s` (root) pass it. Why a file: pi's RPC has no
+    host→extension channel, and `prompt` rides a slash command that queues
+    BEHIND the running turn — so the extension reads `ZCODE_ACP_PI_MODE_FILE`
+    at every `tool_call` and `before_agent_start`, and a switch lands
+    mid-turn. Missing or invalid reads `build`. The file is born in
+    `defaultSpec` and goes in `noteChildExit` (the warm probe child's too); a
+    mode lives as long as the child — a reloaded session starts in `build`.
+    `session/set_mode` switches THIS (it used to take a thinking level, which
+    is the `thinking` option's own); `config_option_update` and
+    `current_mode_update` both come from the one value (the V2 face drops the
+    latter, as for every engine).
+  - **The context gauge is pi's number, per response, and never synthetic**
+    (turn.ts `contextTokensOf`, agent.ts): a `usage_update {used, size}`
+    follows each assistant `message_end` that carries a valid usage — pi's own
+    `getAssistantUsage` rule: an error, an aborted or an all-zero response
+    says nothing about the context — with `used` = pi's
+    `calculateContextTokens`. After a compaction it is pi's
+    `estimatedTokensAfter`, and a model switch re-shows it against the new
+    window (`usageUpdate()` re-reads both). The window is
+    `get_state.model.contextWindow`, else the model list's entry; with none
+    there is no gauge. A session with a past shows pi's own estimate
+    (`get_session_stats.contextUsage`) 100 ms after its open ANSWERED, like
+    the command list: `tokens` is null right after a compaction until a
+    response reports one — then nothing is shown; a fresh session sends none
+    (the ZCode engine's rule). A turn's `usage` on the prompt response sums
+    its own responses (`beginTurn`; retries included), a cancelled turn
+    carries none, and a turn that reported nothing has no `usage` key.
+  - **A session's title is two-step, and the listing agrees with both**
+    (agent.ts `titleFirstPrompt`, bridge-extension.ts `generateTitle`,
+    sessions.ts `readTitle`): the first non-command prompt names the session
+    provisionally (the ZCode engine's `first_input` title — first non-empty
+    line, 80 characters) and announces `session_info_update`; inside the
+    child the extension then generates one by upstream's rules (the first
+    USER prompt alone, ≥ 10 characters of input, upstream's prompt, 60 s,
+    `cleanGeneratedTitle`; a name pi already has wins) through
+    `ctx.modelRegistry.streamSimple` and `pi.setSessionName` →
+    `session_info_changed`, which the mapper forwards. A command names
+    nothing and leaves the session fresh for the prompt that is.
+    `session/list` has no live child: `readTitle` reads a 64 KiB head and a
+    64 KiB tail window and takes the LATEST `session_info` name — newest
+    first is `[...head, ...tail].reverse()`, the chronological order reversed
+    (the tail is the LATER part of the file: a tail-first concatenation
+    searches the OLDER name, and a rename or a clear at the file's end never
+    shows) — and an EMPTY name clears it (pi's rule) to the first user
+    message. A rename in the middle of a file larger than both windows is not
+    seen.
+  - **The adapter runs against the real pi 1.8.0, hermetically** (2026-12-08;
+    `.zcode/scratch/pi-live/` — a temp agent dir whose one custom provider
+    points at a fake OpenAI-compatible server in the test process: no
+    credential, no quota, nothing under the real `~/.pi`. Run with
+    `PI_LIVE=1 npx vitest run --config .zcode/scratch/pi-live/vitest.config.ts`
+    after compiling the extension into its `ext/` — the test's header has
+    both commands.) Everything above was exercised there end to end — the
+    four modes, the title's two steps, the gauge, `/compact`, a resume and a
+    cold load in new processes — and the committed tests stay on the fake,
+    which mirrors these facts on purpose (ONE `agent_settled` per run: a
+    second one ended the next prompt the moment it was registered). What only
+    the real binary showed: the default tool list is `read, bash, edit, write`
+    on macOS (no `grep` / `find` / `ls` — plan mode explores through `read`
+    and the bash allowlist); a call the gate BLOCKS ends as a failed tool
+    call whose content is the reason, and the model receives it; `/compact`
+    on a session with less text than `keepRecentTokens` (20 000) fails with
+    "Nothing to compact (session too small)" — a rejected prompt with its
+    notice, like any failed pi command; a compaction's estimate can be LARGER
+    than the usage-based gauge before it (it counts the kept text by
+    characters) and is still pi's own footer number; the file name is
+    `<timestamp>_<id>.jsonl`, the timestamp's `:` and `.` replaced by `-`, and
+    a name is `{"type":"session_info","id","parentId","timestamp","name"}`.
 
 ## Docs to read before sensitive changes
 

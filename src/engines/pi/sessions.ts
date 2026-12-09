@@ -40,7 +40,7 @@ import { warn } from "../../utils.js";
 export interface PiSessionRow {
   sessionId: string;
   cwd: string;
-  /** Latest `session_info` entry name, when the file carries one. */
+  /** The session's name when it has one (latest `session_info` entry), else its first user message. */
   title?: string;
   /** File mtime, ISO 8601. */
   updatedAt: string;
@@ -49,8 +49,12 @@ export interface PiSessionRow {
   mtimeMs: number;
 }
 
-/** How many tail bytes are scanned for the latest `session_info` entry. */
-const TITLE_TAIL_BYTES = 64 * 1024;
+/**
+ * How much of a file's head and tail is scanned for the title. A name set at
+ * the first prompt (the generated title) sits near the head, a later rename
+ * near the tail; neither read grows with the file.
+ */
+const TITLE_WINDOW_BYTES = 64 * 1024;
 /** How many head bytes are read for the session header line. */
 const HEADER_READ_BYTES = 64 * 1024;
 
@@ -328,9 +332,12 @@ function readFirstLine(file: string): string | null {
 }
 
 /**
- * The latest `session_info` entry name, scanning the file tail backwards.
- * Titles are appended by /name; a title older than the tail window is
- * dropped rather than read the whole file per row.
+ * The session's title the way pi shows one: its name when it has one — the
+ * LATEST `session_info` entry of the two windows, searching from the file's
+ * end (an empty name clears it, as in pi) — else its first user message, cut to the first
+ * non-empty line and 80 characters like the provisional title a new session
+ * is announced with. A rename that sits in the middle of a file larger than
+ * both windows is not seen: the head's name, else the first message, stands in.
  */
 function readTitle(file: string): string | null {
   let size: number;
@@ -339,34 +346,100 @@ function readTitle(file: string): string | null {
   } catch {
     return null;
   }
-  const start = Math.max(0, size - TITLE_TAIL_BYTES);
+  const window = Math.min(size, TITLE_WINDOW_BYTES);
+  const head = readRange(file, 0, window);
+  // A window cut out of a larger file starts and ends mid-line: the partial line is dropped.
+  const headLines = splitLines(head, false, size > window);
+  const tail = size > window ? readRange(file, size - window, window) : "";
+  const tailLines = splitLines(tail, true, false);
+  // Chronological order is head then tail (the tail is the LATER part of the
+  // file), so its reverse walks back from the newest entry: the latest
+  // `session_info` decides, and an empty name clears the title (pi's rule)
+  // rather than un-covering an older one.
+  for (const line of [...headLines, ...tailLines].reverse()) {
+    const name = sessionInfoName(line);
+    if (name === undefined) continue;
+    return name === "" ? firstMessageTitle(headLines) : name;
+  }
+  // No name: pi's own fallback for an unnamed session is its first message.
+  return firstMessageTitle(headLines);
+}
+
+/** The first user message of the head window as a title. */
+function firstMessageTitle(headLines: string[]): string | null {
+  for (const line of headLines) {
+    if (!line.includes('"message"') || !line.includes('"user"')) continue;
+    try {
+      const message = (JSON.parse(line) as { message?: { role?: unknown; content?: unknown } })
+        .message;
+      if (message?.role !== "user") continue;
+      const title = firstLine(message.content);
+      if (title) return title;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+/** A `session_info` line's name; undefined for any other line or an unnamed one. */
+function sessionInfoName(line: string): string | undefined {
+  if (!line.includes('"session_info"')) return undefined;
+  try {
+    const entry = JSON.parse(line) as { type?: string; name?: unknown };
+    return entry.type === "session_info" && typeof entry.name === "string" ? entry.name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A user message's text (a string or text blocks) cut to its first non-empty line, 80 characters. */
+function firstLine(content: unknown): string | null {
+  const text =
+    typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content
+            .flatMap((block) => {
+              const item = (block ?? {}) as Record<string, unknown>;
+              return item["type"] === "text" && typeof item["text"] === "string"
+                ? [item["text"]]
+                : [];
+            })
+            .join("\n")
+        : "";
+  const line = text
+    .split(/\r\n|\r|\n/)
+    .map((candidate) => candidate.trim())
+    .find((candidate) => candidate.length > 0);
+  return line ? line.slice(0, 80) : null;
+}
+
+/** `length` bytes of the file from `start`, as text. */
+function readRange(file: string, start: number, length: number): string {
   let fd: number;
   try {
     fd = openSync(file, "r");
   } catch {
-    return null;
+    return "";
   }
   try {
-    const length = size - start;
     const buffer = Buffer.alloc(length);
     readSync(fd, buffer, 0, length, start);
-    const lines = buffer.toString("utf8").split("\n");
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i]!.trim();
-      if (!line.includes('"session_info"')) continue;
-      try {
-        const entry = JSON.parse(line) as { type?: string; name?: unknown };
-        if (entry.type === "session_info" && typeof entry.name === "string") return entry.name;
-      } catch {
-        continue;
-      }
-    }
-    return null;
+    return buffer.toString("utf8");
   } catch {
-    return null;
+    return "";
   } finally {
     closeSync(fd);
   }
+}
+
+/** A window's whole lines; the cut first and last lines are dropped when told to. */
+function splitLines(text: string, dropFirst: boolean, dropLast: boolean): string[] {
+  const lines = text.split("\n");
+  if (dropLast && text.length > 0 && !text.endsWith("\n")) lines.pop();
+  if (dropFirst) lines.shift();
+  return lines.filter((line) => line.trim() !== "");
 }
 
 function expandTilde(value: string, env: NodeJS.ProcessEnv): string {

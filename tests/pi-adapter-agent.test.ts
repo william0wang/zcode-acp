@@ -191,11 +191,14 @@ describe("pi adapter lifecycle", () => {
       const response = await turn;
       expect(settled).toBe(true);
       expect(response).toEqual({ stopReason: "end_turn" });
+      // The first prompt names the session provisionally, before the turn streams.
       expect(harness.conversation(sessionId).map((entry) => entry.update.sessionUpdate)).toEqual([
+        "session_info_update",
         "agent_thought_chunk",
         "agent_message_chunk",
         "agent_message_chunk",
       ]);
+      expect(harness.conversation(sessionId)[0]?.update).toMatchObject({ title: "hi" });
     } finally {
       await harness.close();
     }
@@ -614,8 +617,13 @@ describe("pi adapter lifecycle", () => {
         },
         { timeout: 10_000 },
       );
-      // Only the debug switch survives: it opens a log and secrets nothing.
-      expect(logged?.bridge).toEqual({ ZCODE_ACP_DEBUG: "0" });
+      // Only the debug switch survives — it opens a log and secrets nothing —
+      // next to the adapter's own plumbing for pi: the MCP list and the file
+      // the session's pi mode travels through (a temp path).
+      expect(logged?.bridge).toEqual({
+        ZCODE_ACP_DEBUG: "0",
+        ZCODE_ACP_PI_MODE_FILE: expect.any(String),
+      });
       expect(JSON.stringify(logged)).not.toContain("hub-secret");
     } finally {
       await harness.close();

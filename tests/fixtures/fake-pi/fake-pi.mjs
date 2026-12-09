@@ -290,6 +290,15 @@ async function handleLine(line) {
     respond(id, type, { levels });
     return;
   }
+  if (type === "get_session_stats") {
+    // pi's own context estimate; `FAKE_PI_CONTEXT_USAGE` says what it answers
+    // (tokens may be null, right after a compaction) and nothing means it has none.
+    const contextUsage = ENV.FAKE_PI_CONTEXT_USAGE
+      ? JSON.parse(ENV.FAKE_PI_CONTEXT_USAGE)
+      : undefined;
+    respond(id, type, contextUsage ? { contextUsage } : {});
+    return;
+  }
   if (type === "get_commands") {
     respond(id, type, { commands });
     return;
