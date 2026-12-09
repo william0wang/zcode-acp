@@ -22,7 +22,15 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -282,9 +290,63 @@ describe("builtinProviderEnv — the host's refreshed runtime copy", () => {
     });
   });
 
-  it("keeps the bundle when the runtime copy carries the same release", () => {
+  it("boots on the runtime copy when it carries the same release (#509: the CLI locks the file it is given)", () => {
+    const { entry } = makeVersionedAppBundle(scratch, "3.18.2", 44);
+    const active = activeTablePath("3.18.2");
+    writeRelease(active, 44);
+
+    expect(builtinProviderEnv(entry)).toEqual({
+      [BUILTIN_PROVIDER_ENV]: active,
+      [PERSONAL_PROVIDER_ENV]: personal,
+      [APP_VERSION_ENV]: "3.18.2",
+    });
+  });
+
+  it("reads a tie by release value: a re-serialized copy is still the same release", () => {
     const { bundled, entry } = makeVersionedAppBundle(scratch, "3.18.2", 44);
-    writeRelease(activeTablePath("3.18.2"), 44);
+    // The host writes the copy through its own encoder: indented, keys reordered
+    // (the 4.2.0 bundle and its copy share revision 53 in 295 KB and 309 KB).
+    const release = JSON.parse(releaseJson(44)) as Record<string, unknown>;
+    const config = release.config as Record<string, unknown>;
+    const active = activeTablePath("3.18.2");
+    mkdirSync(path.dirname(active), { recursive: true });
+    writeFileSync(
+      active,
+      JSON.stringify(
+        {
+          config: {
+            modelConfigRules: config.modelConfigRules,
+            providerConfigRules: config.providerConfigRules,
+          },
+          revision: release.revision,
+          schemaVersion: release.schemaVersion,
+        },
+        null,
+        2,
+      ),
+    );
+    expect(readFileSync(active, "utf8")).not.toBe(readFileSync(bundled, "utf8"));
+
+    expect(builtinProviderEnv(entry)[BUILTIN_PROVIDER_ENV]).toBe(active);
+  });
+
+  it("keeps the bundle when the runtime copy carries the same release with other content", () => {
+    const { bundled, entry } = makeVersionedAppBundle(scratch, "3.18.2", 44);
+    // Upstream's `selectReleaseCandidate`: a same-revision conflict is an invalid
+    // active cache and must not displace the trusted bundle.
+    const active = activeTablePath("3.18.2");
+    mkdirSync(path.dirname(active), { recursive: true });
+    writeFileSync(
+      active,
+      JSON.stringify({
+        schemaVersion: 1,
+        revision: 44,
+        config: {
+          providerConfigRules: { templateRules: [], providerRules: [] },
+          modelConfigRules: { providerRules: [] },
+        },
+      }),
+    );
 
     expect(builtinProviderEnv(entry)[BUILTIN_PROVIDER_ENV]).toBe(bundled);
   });
