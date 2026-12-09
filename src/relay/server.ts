@@ -35,11 +35,12 @@ import {
   recordClosedSessionIds,
 } from "../closed-sessions.js";
 import { v1SessionParams } from "../config/client-mcp-servers.js";
-import { interactionTimeoutMs } from "../config/settings.js";
+import { autoCompactThreshold, interactionTimeoutMs } from "../config/settings.js";
 import { upstreamCapabilitiesOf, type UpstreamCapabilities } from "../engines/capabilities.js";
 import type { EngineHistory, HistoryRead } from "../engines/history.js";
 import { ENGINE_HANDSHAKE_TIMEOUT_MS } from "../engines/probe.js";
 import type { EngineProfile } from "../engines/registry.js";
+import { messages } from "../i18n.js";
 import {
   noteUserActivity,
   pushInteractionIfOffline,
@@ -66,8 +67,9 @@ import { projectConfigOption } from "../v2/project.js";
 import { HOST_CLIENT_NAME } from "./hosted-relay.js";
 import { RelayInteractions } from "./interactions.js";
 import { BridgeQueue, type ItemOutcome, type PromptJob } from "./queue.js";
-import { RelayState } from "./state.js";
+import { RelayState, type TurnToken } from "./state.js";
 import { RelayTranscript } from "./transcript.js";
+import { TurnClock } from "./turn-clock.js";
 import {
   describeUpstreamError,
   launchUpstream,
@@ -206,6 +208,44 @@ function promptText(content: unknown): string {
     .join("");
 }
 
+/**
+ * An `available_commands_update`'s names without their leading slash, in
+ * either face's spelling. Agents differ on the slash: the pi adapter lists
+ * `compact`, others `/compact` — and a client sends the command as the prompt
+ * text either way.
+ */
+function commandNames(update: Wire): string[] {
+  const list = update["availableCommands"] ?? update["commands"];
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((entry) => {
+    const raw = typeof entry === "string" ? entry : wire(entry)["name"];
+    return typeof raw === "string" ? [raw.replace(/^\//, "")] : [];
+  });
+}
+
+/** The relay's own prompt that compacts an agent which lists this command. */
+const COMPACT_PROMPT: unknown[] = [{ type: "text", text: "/compact" }];
+
+/** The upstream's `usage` block of a prompt answer, when it reported one. */
+function usageOf(response: Wire): Wire | undefined {
+  const usage = response["usage"];
+  return usage && typeof usage === "object" ? wire(usage) : undefined;
+}
+
+/**
+ * The upstream's prompt answer with the relay's LLM-only clock in
+ * `_meta.zcode.usage.llmMs` — the sender's copy of the tps denominator
+ * (ADR-0037); the idle snapshot carries it to everyone else.
+ */
+function withLlmClock(response: Wire, llmMs: number): Wire {
+  const meta = wire(response["_meta"]);
+  const zcode = wire(meta["zcode"]);
+  return {
+    ...response,
+    _meta: { ...meta, zcode: { ...zcode, usage: { ...wire(zcode["usage"]), llmMs } } },
+  };
+}
+
 /** One conversation of a `session/list` answer, before either face shapes it. */
 interface SessionRow {
   sessionId: string;
@@ -269,6 +309,14 @@ export class AcpRelayServer implements RemoteBridgeTarget {
    * process ends — as it does with no relay in front of it.
    */
   private readonly configOptions = new Map<string, Wire[]>();
+  /** The running turn's clock per session: set when its prompt leaves, read at its answer. */
+  private readonly clocks = new Map<string, TurnClock>();
+  /** The upstream's last context gauge per session (`usage_update.used`). */
+  private readonly usage = new Map<string, number>();
+  /** Sessions whose agent lists `/compact` — the only ones an auto-compaction can run on. */
+  private readonly compactable = new Set<string>();
+  /** The last auto-compaction's reading per session, for the re-arm band (see `autoCompactDue`). */
+  private readonly compacted = new Map<string, { threshold: number; postUsed: number }>();
   /**
    * While an upstream load replays, its frames go to the requesting client
    * only — until the upstream marks the end of its own history
@@ -302,10 +350,14 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     this.state = new RelayState((sessionId, update) => this.emitUpdate(sessionId, update));
     this.interactions = new RelayInteractions(this.clients, {
       onOpen: (sessionId) => {
-        if (sessionId) this.state.askOpened(sessionId);
+        if (!sessionId) return;
+        this.state.askOpened(sessionId);
+        this.clocks.get(sessionId)?.askOpened();
       },
       onSettle: (sessionId) => {
-        if (sessionId) this.state.askSettled(sessionId);
+        if (!sessionId) return;
+        this.state.askSettled(sessionId);
+        this.clocks.get(sessionId)?.askSettled();
       },
       sourceLabel: (sessionId) => pushSourceLabel(this, sessionId),
     });
@@ -428,6 +480,16 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     // The agent changed the session's options itself: a later attach answers with these.
     if (record["sessionUpdate"] === "config_option_update") {
       this.rememberConfigOptions(sessionId, record);
+    }
+    // What the relay measures and remembers itself: the running turn's tool
+    // windows, the session's context gauge, and whether its agent can compact.
+    this.clocks.get(sessionId)?.observe(record);
+    if (record["sessionUpdate"] === "usage_update" && typeof record["used"] === "number") {
+      this.usage.set(sessionId, record["used"]);
+    }
+    if (record["sessionUpdate"] === "available_commands_update") {
+      if (commandNames(record).includes("compact")) this.compactable.add(sessionId);
+      else this.compactable.delete(sessionId);
     }
     this.transcript.observe(sessionId, record);
     this.state.observe(sessionId, record);
@@ -644,20 +706,23 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       return;
     }
     // The row goes to everyone but the connection that sent the prompt: a V1
-    // client rendered its own message and would show it twice.
-    this.emitUpdate(
-      sessionId,
-      {
-        sessionUpdate: "user_message",
-        messageId: job.messageId,
-        content: job.prompt,
-      },
-      job.origin,
-    );
-    // The transcript's row is the one every holder was just shown: a prompt
-    // that waited in the queue enters here, in its turn's place — never ahead
-    // of the reply still streaming when it was submitted.
-    this.transcript.noteUserPrompt(sessionId, job.prompt);
+    // client rendered its own message and would show it twice. The relay's
+    // own prompt is no user's message and is never shown as one.
+    if (!job.system) {
+      this.emitUpdate(
+        sessionId,
+        {
+          sessionUpdate: "user_message",
+          messageId: job.messageId,
+          content: job.prompt,
+        },
+        job.origin,
+      );
+      // The transcript's row is the one every holder was just shown: a prompt
+      // that waited in the queue enters here, in its turn's place — never ahead
+      // of the reply still streaming when it was submitted.
+      this.transcript.noteUserPrompt(sessionId, job.prompt);
+    }
 
     const upstream = this.upstream;
     const turn = this.state.turnStarted(sessionId);
@@ -676,13 +741,26 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     // From here on the prompt is the agent's to stop: a cancel that lands
     // later reaches it after the prompt, never before.
     job.sent = true;
-    const result = await upstream.call(
-      "session/prompt",
-      { sessionId, prompt: job.prompt },
-      PROMPT_TIMEOUT_MS,
-    );
+    if (job.system) this.announceAutoCompact(sessionId);
+    const clock = new TurnClock();
+    this.clocks.set(sessionId, clock);
+    let result: UpstreamResult;
+    try {
+      result = await upstream.call(
+        "session/prompt",
+        { sessionId, prompt: job.prompt },
+        PROMPT_TIMEOUT_MS,
+      );
+    } finally {
+      this.clocks.delete(sessionId);
+    }
     if (!result.ok) {
       const detail = describeUpstreamError(result);
+      if (job.system) {
+        this.settleCompaction(sessionId, turn, detail);
+        job.settle({ ok: false, error: result.error });
+        return;
+      }
       // A failure the client can see in the transcript, not only in a state field.
       this.emitNotice(sessionId, "error", "Prompt failed", detail);
       this.state.turnFailed(turn, result.error);
@@ -692,14 +770,104 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     }
     const response = wire(result.result);
     const stopReason = readString(response, "stopReason") ?? "end_turn";
-    this.state.turnEnded(turn, stopReason, response["usage"]);
+    if (job.system) {
+      this.settleCompaction(
+        sessionId,
+        turn,
+        stopReason === "end_turn" ? undefined : `the agent ended it as "${stopReason}"`,
+      );
+      job.settle({ ok: true, result: response });
+      return;
+    }
+    const usage = usageOf(response);
+    // A rate needs output tokens: a turn without usage publishes no clocks.
+    const clocks = usage ? clock.finish() : undefined;
+    this.state.turnEnded(turn, stopReason, usage, clocks);
     this.pushTurnSettled(
       sessionId,
       stopReason === "end_turn" ? "turn completed" : `turn ended (${stopReason})`,
     );
     // The V1 face's answer: the upstream's own, once every update of the
     // turn has been queued ahead of it.
-    job.settle({ ok: true, result: response });
+    job.settle({ ok: true, result: clocks ? withLlmClock(response, clocks.llmMs) : response });
+    if (stopReason === "end_turn" && this.autoCompactDue(sessionId)) {
+      // Behind THIS turn, the queue's running prompt until the runner
+      // returns: the queue starts the compaction as the turn settles, ahead
+      // of anything a client submits from here on.
+      this.queue.submit(sessionId, COMPACT_PROMPT, undefined, { system: true });
+    }
+  }
+
+  /**
+   * Whether the turn that just ended leaves the session's context at or above
+   * the user's `autoCompact.threshold` — the ZCode engine's rule
+   * (config/auto-compact.ts) with the agent's own `/compact` in place of the
+   * backend's `session/compact`: the bridge decides WHEN, the engine HOW. An
+   * agent that lists no `/compact` is never asked, and a session with a
+   * prompt already waiting compacts after that one — its own end asks again.
+   * The band after a compaction keeps one that left the context as large (a
+   * floor above the threshold, a failure) from repeating at every turn end.
+   */
+  private autoCompactDue(sessionId: string): boolean {
+    const threshold = autoCompactThreshold();
+    const used = this.usage.get(sessionId);
+    if (threshold <= 0 || used === undefined || used < threshold) {
+      // Under the threshold the last compaction's reading constrains nothing.
+      this.compacted.delete(sessionId);
+      return false;
+    }
+    if (!this.compactable.has(sessionId) || this.queue.pendingCount(sessionId) > 0) return false;
+    const last = this.compacted.get(sessionId);
+    return (
+      last === undefined || last.threshold !== threshold || used >= last.postUsed + threshold / 2
+    );
+  }
+
+  /**
+   * The relay's compaction prompt ended. It is no user's turn: its failure is
+   * a notice, never a "turn failed" state over a turn that succeeded, and the
+   * agent's own notices and gauge reported its success — nothing of it
+   * replaces the last turn's readouts, so the idle snapshot carries none.
+   */
+  private settleCompaction(sessionId: string, turn: TurnToken, failure?: string): void {
+    // Closed while it ran: the close is what stopped it, and nobody is left to be told.
+    if (this.retired.has(sessionId)) return;
+    this.noteCompacted(sessionId);
+    if (failure) {
+      this.emitNotice(sessionId, "error", messages().autoCompactFailed(failure));
+      this.pushCompactionSettled(sessionId, "auto-compaction failed", failure);
+    } else {
+      this.pushCompactionSettled(sessionId, "auto-compaction completed");
+    }
+    this.state.turnEnded(turn, "end_turn");
+  }
+
+  /** The compaction ended (either way): its reading is where the re-arm band starts. */
+  private noteCompacted(sessionId: string): void {
+    const threshold = autoCompactThreshold();
+    const used = this.usage.get(sessionId);
+    if (threshold > 0 && used !== undefined) {
+      this.compacted.set(sessionId, { threshold, postUsed: used });
+    }
+  }
+
+  private announceAutoCompact(sessionId: string): void {
+    const m = messages();
+    const used = this.usage.get(sessionId) ?? 0;
+    this.emitNotice(
+      sessionId,
+      "info",
+      m.autoCompactStart(used.toLocaleString(), autoCompactThreshold().toLocaleString()),
+    );
+  }
+
+  private pushCompactionSettled(sessionId: string, title: string, body?: string): void {
+    pushSettled(this, {
+      kind: "compact",
+      label: pushSourceLabel(this, sessionId),
+      title,
+      ...(body ? { body } : {}),
+    });
   }
 
   private pushTurnSettled(sessionId: string, title: string, body?: string): void {
@@ -808,6 +976,9 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     recordClosedSessionIds([sessionId], this.backendKind);
     this.sessionCwds.delete(sessionId);
     this.state.forget(sessionId);
+    this.usage.delete(sessionId);
+    this.compactable.delete(sessionId);
+    this.compacted.delete(sessionId);
     log(
       `relay: session ${sessionId.slice(0, 8)} closed ` +
         `(upstream session/close${supportsClose ? " sent" : " unsupported — forgotten locally"})`,
@@ -1069,6 +1240,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       if (caps.prompt.embeddedContext) prompt.embeddedContext = {};
       if (Object.keys(prompt).length > 0) session.prompt = prompt;
       const mcp: Record<string, unknown> = {};
+      if (caps.mcp.stdio) mcp.stdio = {};
       if (caps.mcp.http) mcp.http = {};
       if (caps.mcp.sse) mcp.sse = {};
       if (caps.mcp.acp) mcp.acp = {};
@@ -1080,7 +1252,19 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     // The archive bit is the bridge's own state (it closes the session and
     // hides it from the listings); no upstream operation stands behind it.
     session.archive = {};
-    return { session } as v2.AgentCapabilities;
+    return {
+      session,
+      _meta: {
+        zcode: {
+          // The relay's own loopback /fs endpoint serves a session's files
+          // under its root on every engine (hub-proxied) — the contract the
+          // ZCode face declares, and what a product client gates its file
+          // browsing on. Nothing of it is the engine's: a relay that did not
+          // declare it hid the feature on engines that could serve it.
+          fs: true,
+        },
+      },
+    } as v2.AgentCapabilities;
   }
 
   private async newSession(
@@ -1466,6 +1650,11 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   private cancel(sessionId: string): void {
     noteUserActivity(this);
     if (!this.known.has(sessionId)) return;
+    // Only a prompt that left for the agent can be stopped there; one caught
+    // earlier is flagged and never sent. The relay's own compaction is not
+    // stopped at all: a cancelled summary is worth nothing and the next turn
+    // would only start it over — a stop inside the window is ignored, as on
+    // the ZCode face.
     const outcome = this.queue.cancel(sessionId);
     this.interactions.cancelSession(sessionId);
     if (outcome.cleared > 0) {
@@ -1477,9 +1666,9 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         `${outcome.cleared} queued prompt(s) were dropped by the cancel.`,
       );
     }
-    // Only a prompt that left for the agent can be stopped there; one caught
-    // earlier is flagged and never sent.
-    if (outcome.running) this.upstream?.notify("session/cancel", { sessionId });
+    if (outcome.running && !this.queue.isSystemRunning(sessionId)) {
+      this.upstream?.notify("session/cancel", { sessionId });
+    }
   }
 
   /**
@@ -1492,21 +1681,25 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   private queueView(sessionId: string): Wire {
     const running = this.queue.isRunning(sessionId);
     const autoDrain = this.queue.autoDrain(sessionId);
-    const items = this.queue.pending(sessionId).map((job, index) => {
-      const blocks = Array.isArray(job.prompt) ? job.prompt : [];
-      const attachments = blocks.filter(
-        (block) => !block || typeof block !== "object" || (block as Wire)["type"] !== "text",
-      );
-      return {
-        queueItemId: job.messageId,
-        kind: "sendText",
-        text: promptText(job.prompt),
-        ...(attachments.length > 0 ? { attachments } : {}),
-        dispatch: { state: "queued" },
-        order: { admissionSeq: job.admissionSeq, queuePosition: index + 1 },
-        admittedAt: job.admittedAt,
-      };
-    });
+    // The relay's own prompt is no item a client can act on.
+    const items = this.queue
+      .pending(sessionId)
+      .filter((job) => !job.system)
+      .map((job, index) => {
+        const blocks = Array.isArray(job.prompt) ? job.prompt : [];
+        const attachments = blocks.filter(
+          (block) => !block || typeof block !== "object" || (block as Wire)["type"] !== "text",
+        );
+        return {
+          queueItemId: job.messageId,
+          kind: "sendText",
+          text: promptText(job.prompt),
+          ...(attachments.length > 0 ? { attachments } : {}),
+          dispatch: { state: "queued" },
+          order: { admissionSeq: job.admissionSeq, queuePosition: index + 1 },
+          admittedAt: job.admittedAt,
+        };
+      });
     return {
       queue: {
         items,

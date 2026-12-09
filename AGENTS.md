@@ -2198,6 +2198,69 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
     not count in `hasGuestClients()`, and the relay exits by itself 10 min
     after the last guest is gone and nothing runs (`watchHostedIdle`,
     one-shot — a per-tick callback relaunched the exit on every tick).
+- **A Relay Bridge declares what IT serves and derives the rest from the
+  engine's declaration — never leave a bridge-owned surface undeclared**
+  (2026-12-09): the relay's V2 `initialize` (`v2AgentCapabilities`,
+  src/relay/server.ts) is what a product client gates its features on, and the
+  Capability Contract (src/engines/capabilities.ts) is the single gate for
+  everything the engine owns. Two surfaces are the relay's OWN and are declared
+  for every engine: `session.archive` (the archive bit is bridge state) and
+  `_meta.zcode.fs` — the loopback `/fs/list` + `/fs/file` endpoint is mounted
+  by the shared `startBridgeEndpoint` for a relay too, scoped by the relay's
+  own `sessionCwds` (written in `track()` on new / resume / fork), and the
+  hub's `/api/instances/{id}/fs/*` proxy is a byte proxy. The relay declared
+  no `fs`, so file browsing was hidden on pi, antigravity and dsh while the
+  endpoint answered all along (reported as "文件浏览不可用"). And the
+  capability table carried `mcp.{http,sse,acp}` but no `stdio`, so an engine
+  declaring `mcpCapabilities.stdio` (the pi adapter does) was never
+  re-advertised as `session.mcp.stdio` although the relay forwards its servers
+  — a table field must exist for every transport an engine may declare.
+- **A relay turn publishes ADR-0037's clocks, measured from the relay's own
+  frames** (2026-12-09, `src/relay/turn-clock.ts`): `turnMs` = answer − send,
+  `llmMs = turnMs − union(tool windows, open asks)`, published on the idle
+  `state_update` as `_meta.zcode.{turnMs,llmMs}` beside the usage and on the
+  V1 prompt result as `_meta.zcode.usage.llmMs` — only for a turn that
+  reported usage. An upstream that sends its OWN idle `state_update` keeps
+  the turn's end to itself: no second idle is synthesized for the clocks'
+  sake (a contradicting `stopReason` is the older risk), so such an engine's
+  clocks reach the prompt's sender alone — the pi adapter sends no
+  `state_update` and does not hit this. Before this, relay engines showed no
+  tps at all (the clients
+  divide output tokens by `llmMs`, else by the wall clock). Two differences
+  from the ZCode face, each deliberate: a tool window opens at `in_progress`,
+  not at the first `tool.updated` (the pi adapter emits `pending` while the
+  model still streams the call's arguments — the model's time), and an
+  upstream ask (a permission prompt, a question) is a window of its own,
+  because the pi adapter's approval runs in the `tool_call` hook BEFORE any
+  `in_progress` — without it every tool-approval wait on pi read as
+  generation time.
+- **Auto-compaction on a relay is HOST-TRIGGERED: the bridge decides when, the
+  engine how** (2026-12-09): `autoCompact.threshold` /
+  `ZCODE_ACP_AUTO_COMPACT_THRESHOLD` now apply to any relay engine whose agent
+  lists `compact` (with or without the slash — the pi adapter lists
+  `compact`; a fake upstream that only spells it `/compact` hides this) and
+  reports a context gauge (`usage_update.used`). At a user turn's `end_turn`
+  with `used >= threshold`, no prompt waiting, and outside the re-arm band
+  (`used < postUsed + threshold/2` since the last compaction — a failure or a
+  floor above the threshold must not repeat at every turn end), the relay
+  submits `/compact` through the Bridge Queue as a **system job**
+  (`PromptJob.system`): not echoed as a user row, not in the transcript, not
+  in the queue view, and its idle snapshot carries no usage or clocks (the
+  last user turn's readouts stand). Invariants:
+  - `session/cancel` during the compaction is NOT forwarded — only a forced
+    close cancels it — the ZCode face's rule ("ESC must not kill a
+    compaction"); a client prompt queued behind it is still dropped.
+  - A failed compaction, or one the agent ended as anything but `end_turn`, is
+    a notice (`messages().autoCompactFailed`) over a pure idle snapshot —
+    never a "turn failed" state over a turn that succeeded — and it enters
+    the band. A compaction interrupted by a close reports nothing.
+  - `commandNames()` reads `available_commands_update`; a list that stops
+    naming the command withdraws it.
+  - No gauge, no automatic compaction: a model whose context window pi does
+    not report gets no `usage_update` (the Context gauge is never
+    synthesized), and pi itself compacts nothing without a window — manual
+    `/compact` still works. pi's own mid-turn compaction (its `compaction.*`
+    settings) is untouched and still wins where it triggers first.
 - **The Universal Entry's engine router wraps the stdio connection ALONE
   (ADR-0041)**: `EngineRouter` (src/relay/engine-router.ts) sits between the
   byte stream and the protocol router at the parsed-message level —

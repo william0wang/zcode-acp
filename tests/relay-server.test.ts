@@ -6,8 +6,15 @@
  * rename / delete) lives in relay-sessions.test.ts.
  */
 
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { messages } from "../src/i18n.js";
+import { createFileHandler } from "../src/remote/file-endpoint.js";
 import { AcpRelayServer } from "../src/relay/server.js";
 import type { UpstreamResult } from "../src/relay/upstream.js";
 import {
@@ -25,7 +32,7 @@ import {
   V1_INITIALIZE,
   WORKSPACE,
 } from "./relay-helpers.js";
-import { V2_INITIALIZE } from "./v2-helpers.js";
+import { V2_INITIALIZE, type TestClient } from "./v2-helpers.js";
 
 const text = (value: string): Array<Record<string, unknown>> => [{ type: "text", text: value }];
 
@@ -48,8 +55,40 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** One GET through the relay's /fs handler: the status, headers and body a proxied client gets. */
+async function fsGet(handler: ReturnType<typeof createFileHandler>, url: string) {
+  const res = {
+    status: 200,
+    headers: {} as Record<string, string | number>,
+    body: "",
+    headersSent: false,
+    writableEnded: false,
+    writeHead(code: number, headers: Record<string, string | number>) {
+      this.status = code;
+      this.headers = headers;
+      this.headersSent = true;
+      return this;
+    },
+    end(body?: unknown) {
+      if (body !== undefined) this.body = String(body);
+      this.writableEnded = true;
+      return this;
+    },
+    destroy() {
+      this.writableEnded = true;
+    },
+  };
+  handler(
+    { on() {}, url, method: "GET" } as unknown as IncomingMessage,
+    res as unknown as ServerResponse,
+  );
+  await vi.waitFor(() => expect(res.writableEnded).toBe(true));
+  return res;
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe("AcpRelayServer lifecycle", () => {
@@ -68,7 +107,7 @@ describe("AcpRelayServer lifecycle", () => {
         title: true,
       },
       prompt: { image: true },
-      mcp: { http: true },
+      mcp: { stdio: true, http: true },
     });
     expect(relay.renameSession).toBeTypeOf("function");
     expect(relay.deleteSession).toBeTypeOf("function");
@@ -175,16 +214,61 @@ describe("initialize (relay face)", () => {
           delete: {},
           title: {},
           prompt: { image: {} },
-          mcp: { http: {} },
+          mcp: { stdio: {}, http: {} },
         },
+        _meta: { zcode: { fs: true } },
       },
     });
   });
 
-  it("advertises nothing an engine did not announce — archive excepted (bridge-owned)", async () => {
+  it("advertises nothing an engine did not announce — archive and file access excepted (bridge-owned)", async () => {
     const { relay } = await startRelay({ ok: true, result: BARE_CAPS });
     const response = await open(relay).request("initialize", V2_INITIALIZE);
-    expect(response.result?.capabilities).toEqual({ session: { archive: {} } });
+    expect(response.result?.capabilities).toEqual({
+      session: { archive: {} },
+      // Declared for every engine: the /fs endpoint is the relay's own and
+      // needs nothing from the engine.
+      _meta: { zcode: { fs: true } },
+    });
+  });
+
+  it("declares what serves a session's files: the endpoint is the relay's own and knows every session's root", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const root = await mkdtemp(path.join(tmpdir(), "relay-fs-"));
+    try {
+      await writeFile(path.join(root, "notes.txt"), "line one\nline two\n", "utf8");
+      answer(upstream, "session/new", { sessionId: "s1", configOptions: [] });
+      const created = await client.request("session/new", { cwd: root, mcpServers: [] });
+      expect(created.error).toBeUndefined();
+
+      const handler = createFileHandler(relay);
+      const listed = await fsGet(handler, "/fs/list?sessionId=s1");
+      expect(listed.status).toBe(200);
+      expect(JSON.parse(listed.body)).toMatchObject({
+        root: await realpath(root),
+        entries: [{ name: "notes.txt", kind: "file" }],
+      });
+      // A line window of a file under the root, the way a viewer asks for it.
+      const file = await fsGet(handler, "/fs/file?sessionId=s1&path=notes.txt&line=2&limit=5");
+      expect(file.status).toBe(200);
+      expect(file.headers["X-Zcode-First-Line"]).toBe("2");
+      expect(file.body).toBe("line two\n");
+      // The Session Root holds on this face too: a file that exists outside it is refused.
+      const outside = path.join(tmpdir(), "relay-fs-outside.txt");
+      await writeFile(outside, "secret\n");
+      try {
+        const escape = await fsGet(
+          handler,
+          `/fs/file?sessionId=s1&path=${encodeURIComponent(outside)}`,
+        );
+        expect(escape.status).toBe(403);
+      } finally {
+        await rm(outside, { force: true });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("routes each connection by its handshake: ACP v1 to the V1 face, v2 to the V2 face", async () => {
@@ -319,8 +403,60 @@ describe("session/prompt (relay face)", () => {
         state: "idle",
         stopReason: "end_turn",
         usage: { inputTokens: 5 },
+        // The relay's own turn clocks (ADR-0037): the tps denominator for a client.
+        _meta: { zcode: { turnMs: expect.any(Number), llmMs: expect.any(Number) } },
       },
     ]);
+  });
+
+  it("the time a turn waits on the user's answer is not LLM time", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "s1");
+    const releases = holdPrompts(upstream);
+    await client.request("session/prompt", { sessionId: sid, prompt: text("delete it") });
+    await until(() => expect(upstream.methods()).toContain("session/prompt"));
+
+    // The agent asks before it runs the tool, and nobody answers for a while.
+    upstream.ask(7, "session/request_permission", {
+      sessionId: sid,
+      toolCall: { title: "rm" },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow" }],
+    });
+    await until(() => expect(client.asked).toHaveLength(1));
+    await sleep(60);
+    await client.send({
+      jsonrpc: "2.0",
+      id: client.asked[0]!.id,
+      result: { outcome: { outcome: "selected", optionId: "allow" } },
+    });
+    await until(() => expect(upstream.replies()).toHaveLength(1));
+    releases[0]({ ok: true, result: { stopReason: "end_turn", usage: { outputTokens: 10 } } });
+    await until(() => expect(relay.busy()).toBe(false));
+
+    const meta = client.sessionUpdates(sid).at(-1)?.update["_meta"] as {
+      zcode: { turnMs: number; llmMs: number };
+    };
+    expect(meta.zcode.llmMs).toBeLessThan(meta.zcode.turnMs);
+    // The 60 ms the answer took is out of the LLM clock.
+    expect(meta.zcode.turnMs - meta.zcode.llmMs).toBeGreaterThanOrEqual(40);
+  });
+
+  it("a turn that reported no usage publishes no clocks", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "s1");
+    const releases = holdPrompts(upstream);
+    await client.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(upstream.methods()).toContain("session/prompt"));
+
+    releases[0]({ ok: true, result: { stopReason: "end_turn" } });
+    await until(() => expect(relay.busy()).toBe(false));
+    expect(client.sessionUpdates(sid).at(-1)?.update).toEqual({
+      sessionUpdate: "state_update",
+      state: "idle",
+      stopReason: "end_turn",
+    });
   });
 
   it("queues a second prompt behind the running one and runs it afterwards", async () => {
@@ -670,6 +806,336 @@ describe("session/set_config_option (relay face)", () => {
       value: "x",
     });
     expect(response.error).toMatchObject({ code: -32602, message: "unknown option" });
+  });
+});
+
+describe("auto-compaction (relay face)", () => {
+  const THRESHOLD = "100000";
+  // The pi adapter's own spelling of its command list (`name` without the slash).
+  const COMPACT_COMMANDS = {
+    sessionUpdate: "available_commands_update",
+    availableCommands: [
+      { name: "compact", description: "Summarize the conversation to free context" },
+    ],
+  };
+  const gauge = (used: number) => ({ sessionUpdate: "usage_update", used, size: 200_000 });
+  const promptsOf = (upstream: FakeUpstream): string[] =>
+    upstream.methods().filter((m) => m === "session/prompt");
+  const statesOf = (client: TestClient, sid: string): unknown[] =>
+    client
+      .sessionUpdates(sid)
+      .filter((p) => p.update.sessionUpdate === "state_update")
+      .map((p) => p.update.state);
+  const noticesOf = (client: TestClient, sid: string): unknown[] =>
+    client
+      .sessionUpdates(sid)
+      .filter((p) => p.update.sessionUpdate === "notice")
+      .map((p) => p.update.title);
+
+  /** A session whose agent lists `/compact`, every upstream prompt held until released. */
+  async function opened(
+    client: TestClient,
+    upstream: FakeUpstream,
+  ): Promise<{ sid: string; releases: Array<(result: UpstreamResult) => void> }> {
+    const sid = await newSession(client, upstream, "s1");
+    upstream.push(sid, COMPACT_COMMANDS);
+    return { sid, releases: holdPrompts(upstream) };
+  }
+
+  it("a turn that ends at or above the threshold compacts next, through the agent's own /compact", async () => {
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", THRESHOLD);
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const { sid, releases } = await opened(client, upstream);
+    await client.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(1));
+    // The turn's gauge frame lands before its answer.
+    upstream.push(sid, gauge(120_000));
+    releases[0]({ ok: true, result: { stopReason: "end_turn", usage: { outputTokens: 10 } } });
+
+    // The compaction follows at once: the agent's `/compact`, on the same session.
+    await until(() => expect(promptsOf(upstream)).toHaveLength(2));
+    expect(upstream.paramsOf("session/prompt", 1)).toEqual({
+      sessionId: sid,
+      prompt: text("/compact"),
+    });
+    expect(relay.busy()).toBe(true);
+    // Announced as the relay's doing, and never shown as a user's message.
+    await until(() =>
+      expect(noticesOf(client, sid)).toEqual([expect.stringMatching(/compact|压缩/u)]),
+    );
+    expect(
+      client.sessionUpdates(sid).filter((p) => p.update.sessionUpdate === "user_message"),
+    ).toHaveLength(1);
+
+    // The agent's own notices and gauge pass through; its answer ends the busy window.
+    upstream.push(sid, { sessionUpdate: "notice", severity: "info", title: "Context compacted" });
+    upstream.push(sid, gauge(30_000));
+    releases[1](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+    expect(statesOf(client, sid)).toEqual(["running", "idle", "running", "idle"]);
+    // The compaction's idle snapshot replaces no readout of the turn before it.
+    expect(client.sessionUpdates(sid).at(-1)?.update).toEqual({
+      sessionUpdate: "state_update",
+      state: "idle",
+      stopReason: "end_turn",
+    });
+    // Under the threshold now: nothing else leaves.
+    await sleep(20);
+    expect(promptsOf(upstream)).toHaveLength(2);
+  });
+
+  it("asks nothing of an agent without /compact, and nothing below the threshold", async () => {
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", THRESHOLD);
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "s1");
+    const releases = holdPrompts(upstream);
+
+    // Above the threshold, an agent that lists no /compact.
+    await client.request("session/prompt", { sessionId: sid, prompt: text("one") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(1));
+    upstream.push(sid, gauge(150_000));
+    releases[0](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+    await sleep(20);
+    expect(promptsOf(upstream)).toHaveLength(1);
+
+    // An agent that lists it, a context under the threshold.
+    upstream.push(sid, COMPACT_COMMANDS);
+    await client.request("session/prompt", { sessionId: sid, prompt: text("two") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(2));
+    upstream.push(sid, gauge(90_000));
+    releases[1](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+    await sleep(20);
+    expect(promptsOf(upstream)).toHaveLength(2);
+  });
+
+  it("without a threshold nothing is ever asked", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const { sid, releases } = await opened(client, upstream);
+    await client.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(1));
+    upstream.push(sid, gauge(190_000));
+    releases[0](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+    await sleep(20);
+    expect(promptsOf(upstream)).toHaveLength(1);
+  });
+
+  it("a prompt already waiting runs first; the compaction follows the last of them", async () => {
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", THRESHOLD);
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const { sid, releases } = await opened(client, upstream);
+    await client.request("session/prompt", { sessionId: sid, prompt: text("one") });
+    await client.request("session/prompt", { sessionId: sid, prompt: text("two") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(1));
+    upstream.push(sid, gauge(150_000));
+
+    releases[0](DONE);
+    await until(() => expect(promptsOf(upstream)).toHaveLength(2));
+    expect(upstream.paramsOf("session/prompt", 1)).toEqual({
+      sessionId: sid,
+      prompt: text("two"),
+    });
+    releases[1](DONE);
+    await until(() => expect(promptsOf(upstream)).toHaveLength(3));
+    expect(upstream.paramsOf("session/prompt", 2)).toEqual({
+      sessionId: sid,
+      prompt: text("/compact"),
+    });
+    releases[2](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+    expect(promptsOf(upstream)).toHaveLength(3);
+  });
+
+  it("a compaction that left the context as large does not repeat until usage grows by half a threshold", async () => {
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", THRESHOLD);
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const { sid, releases } = await opened(client, upstream);
+
+    // The compaction lands above the threshold: a floor of the engine's own.
+    await client.request("session/prompt", { sessionId: sid, prompt: text("one") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(1));
+    upstream.push(sid, gauge(120_000));
+    releases[0](DONE);
+    await until(() => expect(promptsOf(upstream)).toHaveLength(2));
+    upstream.push(sid, gauge(110_000));
+    releases[1](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+    await sleep(20);
+    expect(promptsOf(upstream)).toHaveLength(2);
+
+    // Still inside the band (110,000 + 50,000): the next turn ends quietly…
+    await client.request("session/prompt", { sessionId: sid, prompt: text("two") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(3));
+    upstream.push(sid, gauge(120_000));
+    releases[2](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+    await sleep(20);
+    expect(promptsOf(upstream)).toHaveLength(3);
+
+    // …and one that grew past it compacts again.
+    await client.request("session/prompt", { sessionId: sid, prompt: text("three") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(4));
+    upstream.push(sid, gauge(160_000));
+    releases[3](DONE);
+    await until(() => expect(promptsOf(upstream)).toHaveLength(5));
+    expect(upstream.paramsOf("session/prompt", 4)).toEqual({
+      sessionId: sid,
+      prompt: text("/compact"),
+    });
+    releases[4](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+  });
+
+  it("reads the command with or without its slash, in either face's spelling", async () => {
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", THRESHOLD);
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "s1");
+    const releases = holdPrompts(upstream);
+
+    // An agent that names it the way a client types it.
+    upstream.push(sid, {
+      sessionUpdate: "available_commands_update",
+      commands: ["/compact"],
+    });
+    await client.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(1));
+    upstream.push(sid, gauge(150_000));
+    releases[0](DONE);
+    await until(() => expect(promptsOf(upstream)).toHaveLength(2));
+    expect(upstream.paramsOf("session/prompt", 1)).toEqual({
+      sessionId: sid,
+      prompt: text("/compact"),
+    });
+    releases[1](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+
+    // A quiet turn under the threshold: the last compaction's band is forgotten.
+    upstream.push(sid, gauge(30_000));
+    await client.request("session/prompt", { sessionId: sid, prompt: text("two") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(3));
+    releases[2](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+
+    // A list that no longer names it withdraws the permission.
+    upstream.push(sid, { sessionUpdate: "available_commands_update", availableCommands: [] });
+    await client.request("session/prompt", { sessionId: sid, prompt: text("three") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(4));
+    upstream.push(sid, gauge(150_000));
+    releases[3](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+    await sleep(20);
+    expect(promptsOf(upstream)).toHaveLength(4);
+  });
+
+  it("a compaction the agent ends as anything but a turn's end is reported as failed, not completed", async () => {
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", THRESHOLD);
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const { sid, releases } = await opened(client, upstream);
+    await client.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(1));
+    upstream.push(sid, gauge(150_000));
+    releases[0](DONE);
+    await until(() => expect(promptsOf(upstream)).toHaveLength(2));
+    releases[1]({ ok: true, result: { stopReason: "cancelled" } });
+    await until(() => expect(relay.busy()).toBe(false));
+    await until(() =>
+      expect(noticesOf(client, sid).at(-1)).toBe(
+        messages().autoCompactFailed('the agent ended it as "cancelled"'),
+      ),
+    );
+    expect(statesOf(client, sid)).toEqual(["running", "idle", "running", "idle"]);
+  });
+
+  it("a cancel during the compaction does not stop it; the prompt queued behind it is dropped", async () => {
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", THRESHOLD);
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const { sid, releases } = await opened(client, upstream);
+    await client.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(1));
+    upstream.push(sid, gauge(150_000));
+    releases[0](DONE);
+    await until(() => expect(promptsOf(upstream)).toHaveLength(2));
+    const queued = await client.request("session/prompt", { sessionId: sid, prompt: text("next") });
+    expect(queued.result).toMatchObject({ _meta: { zcode: { delivery: "queued" } } });
+
+    client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: sid } });
+    await until(() => expect(noticesOf(client, sid)).toContain("Queued prompts discarded"));
+    // The agent is never told to stop: the summary in flight is worth finishing.
+    expect(upstream.sent.filter((f) => f.method === "session/cancel")).toHaveLength(0);
+    expect(relay.busy()).toBe(true);
+
+    releases[1](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+    expect(promptsOf(upstream)).toHaveLength(2);
+  });
+
+  it("a failed compaction is a notice over a succeeded turn, and is not retried at every turn end", async () => {
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", THRESHOLD);
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const { sid, releases } = await opened(client, upstream);
+    await client.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(1));
+    upstream.push(sid, gauge(150_000));
+    releases[0](DONE);
+    await until(() => expect(promptsOf(upstream)).toHaveLength(2));
+    releases[1]({ ok: false, error: { code: 1, message: "boom" } });
+    await until(() => expect(relay.busy()).toBe(false));
+
+    await until(() =>
+      expect(noticesOf(client, sid).at(-1)).toBe(messages().autoCompactFailed("[1] boom")),
+    );
+    // The user's turn did not fail: the idle snapshot carries no error.
+    expect(client.sessionUpdates(sid).at(-1)?.update).toEqual({
+      sessionUpdate: "state_update",
+      state: "idle",
+      stopReason: "end_turn",
+    });
+
+    // The context is unchanged, so the band holds the next turn.
+    await client.request("session/prompt", { sessionId: sid, prompt: text("again") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(3));
+    upstream.push(sid, gauge(150_000));
+    releases[2](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+    await sleep(20);
+    expect(promptsOf(upstream)).toHaveLength(3);
+  });
+
+  it("the queue a client reads never lists the relay's own prompt", async () => {
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", THRESHOLD);
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const { sid, releases } = await opened(client, upstream);
+    // Drain off: the compaction the turn arms then waits with the queue.
+    await client.request("_zcode/queue/setAutoDrain", { sessionId: sid, autoDrain: false });
+    await client.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(1));
+    upstream.push(sid, gauge(150_000));
+    releases[0](DONE);
+    await until(() => expect(relay.busy()).toBe(true));
+    const view = await client.request("_zcode/queue/get", { sessionId: sid });
+    expect(view.result).toMatchObject({ view: { queue: { items: [], autoDrain: false } } });
+
+    // Back on: the compaction is what was waiting.
+    await client.request("_zcode/queue/setAutoDrain", { sessionId: sid, autoDrain: true });
+    await until(() => expect(promptsOf(upstream)).toHaveLength(2));
+    expect(upstream.paramsOf("session/prompt", 1)).toEqual({
+      sessionId: sid,
+      prompt: text("/compact"),
+    });
+    releases[1](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
   });
 });
 

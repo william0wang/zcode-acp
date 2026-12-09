@@ -11,6 +11,8 @@
  * contradict the upstream's `stopReason`.
  */
 
+import type { TurnClocks } from "./turn-clock.js";
+
 export type RelayPhase = "idle" | "running" | "requires_action";
 
 type Emit = (sessionId: string, update: Record<string, unknown>) => void;
@@ -64,8 +66,13 @@ export class RelayState {
     }
   }
 
-  /** The upstream's `session/prompt` answered. */
-  turnEnded(token: TurnToken, stopReason: string, usage?: unknown): void {
+  /**
+   * The upstream's `session/prompt` answered. `clocks` ride the idle snapshot
+   * as `_meta.zcode` next to the usage — the tps denominator the ZCode face
+   * publishes the same way (ADR-0037); the caller passes them only for a
+   * turn that reported usage.
+   */
+  turnEnded(token: TurnToken, stopReason: string, usage?: unknown, clocks?: TurnClocks): void {
     const turn = this.current(token);
     if (!turn) return;
     this.turns.delete(token.sessionId);
@@ -77,6 +84,7 @@ export class RelayState {
       state: "idle",
       stopReason,
       ...(usage && typeof usage === "object" ? { usage } : {}),
+      ...(clocks ? { _meta: { zcode: clocks } } : {}),
     });
   }
 

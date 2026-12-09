@@ -24,7 +24,7 @@ export interface UpstreamCapabilities {
   loadSession: boolean;
   session: UpstreamSessionCapabilities;
   prompt: { image: boolean; audio: boolean; embeddedContext: boolean };
-  mcp: { http: boolean; sse: boolean; acp: boolean };
+  mcp: { stdio: boolean; http: boolean; sse: boolean; acp: boolean };
   /** Auth methods the upstream advertises; the bridge orchestrates none of them. */
   authMethods: Array<{ id: string; name: string }>;
 }
@@ -91,7 +91,12 @@ export function upstreamCapabilitiesOf(response: unknown): UpstreamCapabilities 
       audio: flag(prompt, "audio"),
       embeddedContext: flag(prompt, "embeddedContext"),
     },
-    mcp: { http: flag(mcp, "http"), sse: flag(mcp, "sse"), acp: flag(mcp, "acp") },
+    mcp: {
+      stdio: flag(mcp, "stdio"),
+      http: flag(mcp, "http"),
+      sse: flag(mcp, "sse"),
+      acp: flag(mcp, "acp"),
+    },
     authMethods,
   };
 }

@@ -121,7 +121,24 @@ describe("BridgeQueue", () => {
     const { queue } = harness();
     expect(queue.cancel("nope")).toEqual({ running: false, cleared: 0 });
     expect(queue.isRunning("nope")).toBe(false);
-    expect(queue.pendingCount("nope")).toBe(0);
+    expect(queue.isSystemRunning("nope")).toBe(false);
+  });
+
+  it("the relay's own prompt runs like any other and is told apart while it runs", async () => {
+    const { queue, started, finish } = harness();
+    const own = queue.submit("s1", [], undefined, { system: true });
+    expect(own).toMatchObject({ delivery: "started" });
+    expect(queue.isSystemRunning("s1")).toBe(true);
+
+    const client = queue.submit("s1", []);
+    expect(queue.pending("s1").map((job) => job.system)).toEqual([false]);
+    expect(queue.isSystemRunning("s1")).toBe(true); // still the relay's own
+    finish.get(own.messageId)!();
+    await flush();
+    expect(queue.isSystemRunning("s1")).toBe(false); // a client's prompt runs now
+    finish.get(client.messageId)!();
+    await flush();
+    expect(started).toEqual([own.messageId, client.messageId]);
   });
 
   it("a cancel that lands before the prompt left flags it: nothing reaches the upstream", async () => {

@@ -40,6 +40,12 @@ export interface PromptJob {
   /** Stopped before it left (a cancel or a close caught it waiting): the runner must not send it. */
   cancelled: boolean;
   /**
+   * The relay's own prompt (an auto-compaction), not a client's: it is not
+   * echoed as the user's row, not listed in the queue, and a cancel does not
+   * stop it — only a close does.
+   */
+  readonly system: boolean;
+  /**
    * Settles once the prompt is over. The runner settles a prompt it ran; a
    * prompt the queue dropped without running settles as cancelled. The V1
    * face awaits it; the V2 face, answered at insertion, never does.
@@ -110,10 +116,16 @@ export class BridgeQueue {
 
   /**
    * Take one prompt: run it now, or queue it behind the running one. Never
-   * throws. `origin` is the connection that sent it (see {@link PromptJob}).
+   * throws. `origin` is the connection that sent it (see {@link PromptJob});
+   * `options.system` marks the relay's own (see {@link PromptJob.system}).
    */
-  submit(sessionId: string, prompt: unknown[], origin?: unknown): SubmitResult {
-    const job = createJob(prompt, origin);
+  submit(
+    sessionId: string,
+    prompt: unknown[],
+    origin?: unknown,
+    options: { system?: boolean } = {},
+  ): SubmitResult {
+    const job = createJob(prompt, origin, options.system === true);
     const queue = this.queueOf(sessionId);
     if (queue.running) {
       queue.pending.push(job);
@@ -271,6 +283,11 @@ export class BridgeQueue {
     return this.sessions.get(sessionId)?.running?.sent === true;
   }
 
+  /** The prompt running on the session is the relay's own (see {@link PromptJob.system}). */
+  isSystemRunning(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.running?.system === true;
+  }
+
   /** Queued (not yet started) prompts on the session. */
   pendingCount(sessionId: string): number {
     return this.sessions.get(sessionId)?.pending.length ?? 0;
@@ -334,7 +351,7 @@ function drop(pending: PromptJob[]): number {
   return count;
 }
 
-function createJob(prompt: unknown[], origin: unknown): PromptJob {
+function createJob(prompt: unknown[], origin: unknown, system: boolean): PromptJob {
   let resolve!: (outcome: PromptOutcome) => void;
   let settled = false;
   const completion = new Promise<PromptOutcome>((res) => {
@@ -344,6 +361,7 @@ function createJob(prompt: unknown[], origin: unknown): PromptJob {
     messageId: randomUUID(),
     prompt,
     origin,
+    system,
     admittedAt: Date.now(),
     admissionSeq: ++admissionSeq,
     sent: false,

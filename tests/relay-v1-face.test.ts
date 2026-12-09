@@ -91,7 +91,8 @@ describe("the V1 face: handshake", () => {
           title: {},
         },
         promptCapabilities: { image: {} },
-        mcpCapabilities: { http: {} },
+        // The engine's own declaration, stdio transport included.
+        mcpCapabilities: { stdio: {}, http: {} },
       },
       agentInfo: {
         name: AGENT_INFO.name,
@@ -253,7 +254,12 @@ describe("the V1 face: session/prompt", () => {
     releases[0]!({ ok: true, result: { stopReason: "end_turn", usage: { inputTokens: 3 } } });
 
     const response = await pending;
-    expect(response.result).toEqual({ stopReason: "end_turn", usage: { inputTokens: 3 } });
+    // The upstream's answer, plus the relay's LLM-only clock (ADR-0037).
+    expect(response.result).toEqual({
+      stopReason: "end_turn",
+      usage: { inputTokens: 3 },
+      _meta: { zcode: { usage: { llmMs: expect.any(Number) } } },
+    });
     const at = (pred: (m: Msg) => boolean): number => client.received.findIndex(pred);
     expect(at((m) => m.id === response.id)).toBeGreaterThan(
       at(
