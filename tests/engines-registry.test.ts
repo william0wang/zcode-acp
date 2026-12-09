@@ -344,7 +344,7 @@ describe("upstreamCapabilitiesOf", () => {
         title: true,
       },
       prompt: { image: true, audio: false, embeddedContext: false },
-      mcp: { http: true, sse: false, acp: false },
+      mcp: { stdio: false, http: true, sse: false, acp: false },
       authMethods: [
         { id: "oauth", name: "OAuth" },
         { id: "apiKey", name: "apiKey" },
@@ -359,7 +359,7 @@ describe("upstreamCapabilitiesOf", () => {
       loadSession: false,
       session: NOTHING,
       prompt: { image: false, audio: false, embeddedContext: false },
-      mcp: { http: false, sse: false, acp: false },
+      mcp: { stdio: false, http: false, sse: false, acp: false },
       authMethods: [],
     };
     expect(upstreamCapabilitiesOf(undefined)).toEqual(nothing);

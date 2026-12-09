@@ -116,6 +116,35 @@ describe("RelayState (synthesized: the upstream sends no state)", () => {
   });
 });
 
+describe("RelayState (turn clocks — ADR-0037's tps denominator)", () => {
+  it("the idle snapshot carries the turn's clocks beside its usage", () => {
+    const { state, emitted } = harness();
+    const turn = state.turnStarted("s1");
+    state.turnEnded(turn, "end_turn", { outputTokens: 20 }, { turnMs: 4_000, llmMs: 1_000 });
+    expect(emitted[1]?.[1]).toEqual({
+      ...IDLE,
+      stopReason: "end_turn",
+      usage: { outputTokens: 20 },
+      _meta: { zcode: { turnMs: 4_000, llmMs: 1_000 } },
+    });
+  });
+
+  it("a failed turn publishes no clocks", () => {
+    const { state, emitted } = harness();
+    state.turnEnded(state.turnStarted("s1"), "end_turn", {}, { turnMs: 4_000, llmMs: 1_000 });
+    state.turnFailed(state.turnStarted("s1"), { message: "boom" });
+    expect(emitted.at(-1)?.[1]).not.toHaveProperty("_meta");
+  });
+
+  it("a native idle is not repeated for the clocks' sake", () => {
+    const { state, emitted } = harness();
+    const turn = state.turnStarted("s1");
+    state.observe("s1", { sessionUpdate: "state_update", state: "idle" });
+    state.turnEnded(turn, "end_turn", {}, { turnMs: 4_000, llmMs: 1_000 });
+    expect(emitted).toEqual([["s1", RUNNING]]);
+  });
+});
+
 describe("RelayState (native: the upstream sends its own state_update)", () => {
   it("a native idle ends the synthesis: no second idle with a different stopReason", () => {
     const { state, emitted } = harness();

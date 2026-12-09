@@ -282,6 +282,67 @@ ladder is unaffected; at most a model-list divergence on
 CN-unlinked-Start machines (host lists Start models the bridge's snapshot
 does not). The CLI still self-reports `0.17.1` (apps/zcode-cli/package.json).
 
+**Relay engine parity audit (2026-12-09 — pi reported without tps, automatic
+compaction or file browsing; "many features not aligned, the other engines
+probably too"; four bridge-owned gaps closed, the engine-level list below is
+open)**: two read-only inventories were joined against the relay's declared
+surface — every feature gate of BOTH product clients
+(`.zcode/scratch/relay-parity-client-gates.md`: mobile `src/`, desktop
+`src-gpui/`) and pi 1.8.0's RPC / event surface against the adapter
+(`.zcode/scratch/pi-capability-gaps.md`). The clients branch on the engine
+kind in three places only — the engine picker (a non-default engine is
+offered only on a `ready` / `warning` probe), the session operations
+(fork / rename / delete must be DECLARED by a non-zcode bridge) and the
+`backendKind` on history / create requests — everything else is gated on a
+declared capability or an HTTP route. So a relay hides a feature by not
+declaring it, never by being a relay.
+
+Closed today (bridge-owned, so on pi, antigravity and dsh alike): file
+browsing and the mobile `@` completion (gated on exactly
+`capabilities._meta.zcode.fs === true` — `appStore.ts:3011`,
+`acp_client.rs:187-192`; the requests go to `/api/instances/{id}/fs/*` by the
+CONNECTED instance and the active session, never by engine kind);
+`session.mcp.stdio` (absent from the Capability Contract); the turn clocks;
+the host-triggered auto-compaction. Open items, by user-visible impact:
+
+1. **Fork on pi is declared but unreachable** (S/M): the clients offer "fork
+   from here" only on a message that carries a `cursor_update`
+   (`replay.ts:693-710`, `ChatView.tsx:891`), and the adapter emits none; its
+   `session/fork` clones the whole session and never pi's `fork` at an entry.
+2. **An extension's `input` / `editor` dialog is cancelled with a notice, and
+   `select` is coerced into a tool permission** (M): `elicitation/create` is
+   the shape and both clients declare `elicitation.form`.
+3. **A compaction is notices only** (S): the clients render a compaction row
+   from `compaction_update` (id, status, summary — `replay.ts:734`).
+4. **A prompt during a running turn queues FIFO** (M): pi's `steer` /
+   `followUp` and `queue_update` are unused; the relay reports
+   `setFollowupMode: { allowed: false }`.
+5. **Subagents** (L) and **todo / plan** (M): the owner's `subagents` setting
+   is not a pi core setting (`settings-schema.d.ts:81-204`) but an extension's,
+   and its children show as a generic `tool_call` (`kind: "other"`) — no
+   `subagent_update`, no child transcript; `plan_update` needs the todo tool's
+   name and result shape. The installed extensions' shapes were NOT read
+   (the owner's `~/.pi` config is off limits to an audit) — both wait on that.
+6. Smaller: `summarization_retry_*` silent; `setStatus` / `setWidget`
+   dropped; model metadata (`maxTokens`, cost) dropped; skills lose their
+   `source`; image tool results dropped; `allow_always` is per-session memory
+   and there is no reject-always; pi's session tree (`get_tree`, branches) has
+   no rewind surface.
+7. Not user-visible today — the mobile client reads none of it:
+   `usage_update.cost`, embedded-context / resource blocks.
+
+ZCode-only by design and hidden fail-closed on a relay: rewind
+(`_meta.zcode.rewind`), turn file-change summaries (`_zcode/turn_summaries`),
+next-input suggestions, workflows (`/settings/all` answers 404 → hidden), the
+pending-background-work probe. App-side notes, not owed here: the diff "view
+full file" deep link does not re-check `fsCapable`; the desktop `@`-mention
+site has no capability check. **Not verified live**: none of today's relay
+changes ran against the owner's real pi — every test is against a fake
+upstream through the real SDK router. Two accepted residuals of the turn
+clocks: an agent that reports no tool `in_progress` (unmeasured for `agy
+acp`) keeps its whole wall time as `llmMs`, and an agent that sends its own
+idle `state_update` gets the clocks on the prompt result alone.
+
 **4.2.0 bundle audit + the Bun-hosted catalog probe (2026-12-09 — desktop
 `4.2.0.11320`, CLI `0.18.3`; source checkout at v4.2.0 `82a618d4`; pin added,
 probe interpreter gate fixed; bundle-audited + live probed, no protocol

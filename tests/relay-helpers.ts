@@ -36,7 +36,8 @@ export const FULL_CAPS = {
     loadSession: {},
     sessionCapabilities: { list: {}, resume: {}, close: {}, fork: {}, delete: {}, title: {} },
     promptCapabilities: { image: {} },
-    mcpCapabilities: { http: {} },
+    // The pi adapter's own declaration: stdio beside http.
+    mcpCapabilities: { stdio: {}, http: {} },
   },
 };
 
