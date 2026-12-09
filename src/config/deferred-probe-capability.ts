@@ -1,8 +1,24 @@
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
-import os from "node:os";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import path from "node:path";
-import { resolveZcodeCommand } from "../backend/resolve.js";
+import {
+  bundledZcodeCandidates,
+  bundledZcodeMachineCandidates,
+  bundledZcodeProbeCandidates,
+  bundledZcodeRegistryCandidates,
+  driveQualified,
+  isRawJsEntry,
+  isRegularFileSync,
+  resolveZcodeCommand,
+} from "../backend/resolve.js";
 import { warn } from "../utils.js";
 
 // Only these desktop bundle version/hash pairs are audited; the CLI version
@@ -12,15 +28,12 @@ import { warn } from "../utils.js";
 // packages ship a byte-identical zcode.cjs for 3.18.0, 3.18.2 and 4.0.0 (hashed
 // out of the published deb archives, 2026-11-27; 4.0.0 also matches in the
 // pacman, rpm and AppImage packages).
-const MACOS_ENTRY = "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs";
-/** Linux: the official deb/pacman/rpm packages install under /opt, Arch's
- * zcode-bin relocates the same tree to /usr/lib without the resources/
- * level. Every layout keeps app.asar at dirname(dirname(entry)). */
-const LINUX_ENTRIES = [
-  "/opt/ZCode/resources/glm/zcode.cjs",
-  "/usr/share/zcode/resources/glm/zcode.cjs",
-  "/usr/lib/zcode/glm/zcode.cjs",
-] as const;
+// TWO TIERS (proposal 0004): the version gates read whatever desktop bundle
+// ZCODE_BIN selects (validated as an entry) or one of the resolver's
+// published candidates; the deferred catalog probe executes only from the
+// PROBE-ELIGIBLE fixed layouts (bundledZcodeProbeCandidates — exactly the
+// locations main's gate already trusted) — discovery and the version gates
+// widen, the probe's execution surface does not.
 const AUDITED: Readonly<Record<string, string>> = {
   "3.18.0": "26785f28ab8fb9f8b0f3821f2bf71d294f4d0b8bf28108785292f86c7e14090d",
   "3.18.2": "08726b5ef69e1e9072828baa4656713cb3aac93bb096938681278c5600312b2c",
@@ -29,28 +42,280 @@ const AUDITED: Readonly<Record<string, string>> = {
   "4.2.0": "cef22d5b7c8fd5dcc068a6638fe1c588b07c65a1e84b75565d5b221569357c9b",
 };
 
-/** Every audited desktop-bundled zcode.cjs path for the active platform. */
-export function desktopBundleEntryPaths(): string[] {
-  if (process.platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
-    return [path.join(localAppData, "Programs", "ZCode", "resources", "glm", "zcode.cjs")];
+/** The resolver's candidate tiers, memoized per process: on win32 the REGISTRY
+ * tier consults the Registry (an execFileSync with a 3s timeout) and the gates
+ * run on every session/new flight — the candidate set cannot change
+ * mid-process (the same trade `discoverZcodeBin` makes). The entry selection
+ * below walks the tiers in scan order and consults the Registry only when
+ * neither the probe-eligible layouts nor the registry-free machine-wide
+ * additions exist, so a standard install never pays the query. Cleared by the
+ * test reset hook. */
+let bundledProbeCandidatesMemo: string[] | null = null;
+let bundledMachineCandidatesMemo: string[] | null = null;
+let bundledRegistryCandidatesMemo: string[] | null = null;
+function bundledProbeCandidates(): string[] {
+  if (!bundledProbeCandidatesMemo) {
+    bundledProbeCandidatesMemo = bundledZcodeProbeCandidates();
   }
-  if (process.platform === "linux") return [...LINUX_ENTRIES];
-  return [MACOS_ENTRY];
+  return bundledProbeCandidatesMemo;
+}
+function bundledMachineCandidates(): string[] {
+  if (!bundledMachineCandidatesMemo) {
+    bundledMachineCandidatesMemo = bundledZcodeMachineCandidates();
+  }
+  return bundledMachineCandidatesMemo;
+}
+function bundledRegistryCandidates(): string[] {
+  if (!bundledRegistryCandidatesMemo) {
+    const list = bundledZcodeRegistryCandidates();
+    // An EMPTY result is not kept: the consult is expensive, but a miss that
+    // outlives the flight would hide an install that arrives before the next
+    // bridge restart — the same miss policy `discoverZcodeBin` applies.
+    if (list.length > 0) bundledRegistryCandidatesMemo = list;
+    return list;
+  }
+  return bundledRegistryCandidatesMemo;
+}
+
+/** Every desktop-bundled zcode.cjs path for the active platform — the
+ * resolver's own published candidate list (one list instead of three: the
+ * version the gates read must be the bundle the resolver launches, including
+ * the second install locations the single-table list used to miss). A copy:
+ * callers may not reorder or extend discovery through it. Cold path — the
+ * hot gate selection walks the memoized tiers instead, so this may pay the
+ * Registry consult. */
+export function desktopBundleEntryPaths(): string[] {
+  return [...bundledZcodeCandidates()];
+}
+
+/** The entry FILE name — an override must BE this file, not any JavaScript
+ * wrapper that happens to sit in the right directory. */
+const DESKTOP_ENTRY_NAME = "zcode.cjs";
+/** The published entry directory every desktop layout places zcode.cjs in. */
+const ENTRY_DIR_NAME = "glm";
+/** Whether a name IS the published entry name/directory: folded only where
+ * the filesystem itself is case-insensitive (win32) — on a case-sensitive
+ * platform `GLM` or `ZCode.cjs` is not the documented layout and must not
+ * qualify an override, while on Windows a `ZCode.cjs` beside valid metadata
+ * IS the entry the resolver would launch (its `.cjs` resolution folds case). */
+function publishedNameIs(name: string, published: string): boolean {
+  return process.platform === "win32" ? name.toLowerCase() === published : name === published;
+}
+
+/** Validated ZCODE_BIN override verdicts, memoized per raw candidate (the
+ * validation stats a handful of paths per call and the gates run on every
+ * session/new flight; per-process staleness is the same trade the bundle-state
+ * memo makes — a desktop update is served by the next bridge restart).
+ * Cleared by the test reset hook. */
+/** The outcome of one override validation: `path` when the entry validated,
+ * else `lexical` — whether the rejection is STABLE for the process (a shape
+ * rejection: not absolute, not drive-qualified on win32, not a JS entry) or
+ * TRANSIENT (the file was absent, unreadable, or its metadata not yet
+ * complete — a later flight must re-check it, and the fallback selection it
+ * produced must not stick either). */
+interface OverrideVerdict {
+  path: string | null;
+  lexical: boolean;
+}
+
+const overrideVerdicts = new Map<string, OverrideVerdict>();
+
+/** Whether the resources level next to an entry carries the metadata the
+ * version reader consumes — the same shapes `readDesktopBundleVersion` reads,
+ * so validation and the version read never disagree about a tree. REGULAR
+ * files: a DIRECTORY named app.asar or Info.plist must not make an override
+ * win (the version read would then fail and suppress the installed-bundle
+ * fallback); an unreadable regular file still selects the override and fails
+ * closed. */
+function resourcesLevelHasMetadata(entry: string): boolean {
+  const p = process.platform === "win32" ? path.win32 : path;
+  if (process.platform === "darwin") {
+    return isRegularFileSync(p.join(p.dirname(entry), "..", "..", "Info.plist"));
+  }
+  const resourcesDir = p.dirname(p.dirname(entry));
+  return (
+    isRegularFileSync(p.join(resourcesDir, "app", "package.json")) ||
+    isRegularFileSync(p.join(resourcesDir, "app.asar"))
+  );
+}
+
+/**
+ * Validate a ZCODE_BIN candidate as a desktop bundle ENTRY (proposal 0004):
+ * an absolute regular file named `zcode.cjs` inside a `glm` directory whose
+ * sibling resources level carries the metadata the version reader consumes,
+ * answered as its CANONICAL (realpath-resolved) path. ZCODE_BIN also carries
+ * commands and wrappers (its CLI-override meaning), so a wrapper near valid
+ * metadata never validates — and a candidate that does not validate falls
+ * back to the published list below, the env var's other, older meaning
+ * (docs/TROUBLESHOOTING.md: "If not found, set: export ZCODE_BIN=…"). The
+ * raw value must also pass the SAME JS-entry classification the launcher
+ * applies (`isRawJsEntry` — case-sensitive on the raw spelling, before any
+ * symlink resolution): the gates must describe the runtime that will
+ * actually run, and a value the launcher would exec as a native command is
+ * not a desktop bundle entry.
+ * Returns the verdict (canonical path plus its stability).
+ */
+function validateOverrideEntry(raw: string): OverrideVerdict {
+  const memo = overrideVerdicts.get(raw);
+  if (memo !== undefined) return memo;
+  const p = process.platform === "win32" ? path.win32 : path;
+  // LEXICAL phase — stable for the process, cached either way: not
+  // absolute, not DRIVE-QUALIFIED on win32 (a UNC override would put the
+  // synchronous realpath/metadata reads on a network share at initialize,
+  // where nothing bounds them — the same rule the published tiers apply to
+  // their roots), or not the raw JS spelling the launcher would exec.
+  if (
+    !p.isAbsolute(raw) ||
+    (process.platform === "win32" && !driveQualified(raw)) ||
+    !isRawJsEntry(raw)
+  ) {
+    const lexical: OverrideVerdict = { path: null, lexical: true };
+    overrideVerdicts.set(raw, lexical);
+    return lexical;
+  }
+  // FS phase — only POSITIVE verdicts are memoized: an absent, unreadable
+  // or not-yet-complete bundle (metadata still arriving) is TRANSIENT, and
+  // a later flight must re-check it — a bridge may start before its custom
+  // bundle is installed.
+  try {
+    const canonical = realpathSync(raw);
+    if (
+      statSync(canonical).isFile() &&
+      publishedNameIs(p.basename(canonical), DESKTOP_ENTRY_NAME) &&
+      publishedNameIs(p.basename(p.dirname(canonical)), ENTRY_DIR_NAME) &&
+      resourcesLevelHasMetadata(canonical)
+    ) {
+      const hit: OverrideVerdict = { path: canonical, lexical: false };
+      overrideVerdicts.set(raw, hit);
+      return hit;
+    }
+  } catch {
+    // absent or unreadable — transient
+  }
+  return { path: null, lexical: false };
 }
 
 /**
  * The desktop-bundled zcode.cjs the bundle gates read, for the active platform.
- * Linux has more than one install location: an explicit ZCODE_BIN that is one
- * of them is the bundle the bridge launches, otherwise the first one on disk
- * wins; none found answers the first, whose read then fails closed.
+ * A ZCODE_BIN that validates as a desktop bundle entry wins (the bundle the
+ * bridge launches); anything else falls back to the published list and the
+ * scan starts from the FIRST candidate — a published path gets no special
+ * treatment when its override fails validation, the first one on disk wins.
+ * A made selection is kept for the process (the version and digest memos
+ * already are): without it a bundle installed mid-process could flip the
+ * gates to a bundle the launcher is not running. A MISS is NOT kept — the
+ * fallback path is a display value only (no read is made through it), and
+ * the next flight re-scans, so a bundle installed before the first backend
+ * launch is noticed; the same policy `discoverZcodeBin` applies.
  */
+interface EntrySelection {
+  entry: string;
+  /** Whether an actual bundle answered. `false` means `entry` is the
+   * display fallback (or "" on a platform with no published layout) and no
+   * version/digest read may go through it — leftover metadata beside a
+   * non-regular fallback path would otherwise answer the gates. */
+  found: boolean;
+  /** False when the answer must not be kept for the process: an explicit
+   * override was configured but its validation failed TRANSIENTLY (the file
+   * was absent or incomplete), so a later flight may see it validate — the
+   * fallback it produced meanwhile must not glue the gates to a bundle the
+   * launcher is about to stop using. */
+  sticky?: boolean;
+}
+
+let entrySelectionMemo: EntrySelection | null = null;
+
 export function desktopBundleEntryPath(): string {
-  const entries = desktopBundleEntryPaths();
-  if (entries.length === 1) return entries[0]!;
+  return selectedBundleEntry().entry;
+}
+
+function selectedBundleEntry(): EntrySelection {
+  if (entrySelectionMemo) return entrySelectionMemo;
+  const selected = selectDesktopBundleEntry();
+  // Only a made, STABLE selection is sticky: a miss re-scans on the next
+  // flight, and so does an answer produced behind a transient override.
+  if (selected.found && selected.sticky !== false) entrySelectionMemo = selected;
+  return selected;
+}
+
+function selectDesktopBundleEntry(): EntrySelection {
   const explicit = process.env.ZCODE_BIN;
-  if (explicit && entries.includes(explicit)) return explicit;
-  return entries.find((candidate) => existsSync(candidate)) ?? entries[0]!;
+  if (explicit) {
+    const verdict = validateOverrideEntry(explicit);
+    if (verdict.path) return { entry: verdict.path, found: true };
+    if (!verdict.lexical) {
+      // The override exists in name but could not be validated yet — the
+      // launcher will switch to it as soon as it validates, so the tier
+      // answer below is borrowed for THIS flight only.
+      return { ...scanPublishedTiers(), sticky: false };
+    }
+  }
+  return scanPublishedTiers();
+}
+
+function scanPublishedTiers(): EntrySelection {
+  // Walk the tiers in the resolver's scan order. The probe-eligible fixed
+  // layouts answer without the Registry consult (three synchronous queries,
+  // 3s timeout each, would sit on the first initialize otherwise); the
+  // registry-free machine-wide additions come next; the Registry tier is
+  // consulted only when neither exists. Every tier requires a REGULAR file —
+  // the same predicate the launcher's scans apply: a directory or special
+  // file named zcode.cjs must not win discovery, mask later tiers, or enable
+  // gates for an entry Node cannot launch. Past every tier the answer is a
+  // MISS: the first probe-eligible path is returned for display alone (an
+  // empty list answers "" — no published layout exists on the platform).
+  const probeEntries = bundledProbeCandidates();
+  const probeFound = probeEntries.find((candidate) => isRegularFileSync(candidate));
+  if (probeFound) return { entry: probeFound, found: true };
+  const machineEntries = bundledMachineCandidates();
+  const machineFound = machineEntries.find((candidate) => isRegularFileSync(candidate));
+  if (machineFound) return { entry: machineFound, found: true };
+  if (process.platform !== "win32") return { entry: probeEntries[0] ?? "", found: false };
+  const registryEntries = bundledRegistryCandidates();
+  const registryFound = registryEntries.find((candidate) => isRegularFileSync(candidate));
+  if (registryFound) return { entry: registryFound, found: true };
+  return { entry: probeEntries[0] ?? "", found: false };
+}
+
+/** The two-tier execution boundary, in one place: whether `entry` sits in a
+ * probe-eligible fixed-layout directory. On win32 the folded comparison is
+ * confirmed by IDENTITY (realpath) — per-directory case sensitivity could
+ * otherwise let a same-user directory that merely SPELLS like a fixed layout
+ * carry the probe, and the entry must be the published FILE's target (a
+ * case-variant file in the same `glm` directory is a different entry) at its
+ * resolved spelling, the same identity `parseEntryIndex` demands of the
+ * launch argv; on the other platforms the entry itself must be canonical, so
+ * the diagnostic cannot advertise eligibility for a path the probe would
+ * refuse. */
+function probePathEligible(entry: string): boolean {
+  try {
+    if (process.platform !== "win32" && realpathSync(entry) !== entry) return false;
+    const entryDir = path.dirname(entry);
+    return bundledProbeCandidates().some((candidate) => {
+      const dir = path.dirname(candidate);
+      if (process.platform === "win32") {
+        if (dir.toLowerCase() !== entryDir.toLowerCase()) return false;
+        try {
+          const realEntry = realpathSync(entry);
+          if (realEntry.toLowerCase() !== path.resolve(entry).toLowerCase()) return false;
+          // The RESOLVED entry's parent must BE the resolved allowlisted
+          // directory: the folded compare and the two identity checks above
+          // establish the lexical parent and the published file's target
+          // separately, not that the target sits inside that parent (with
+          // per-directory case sensitivity a wedge can be driven between the
+          // two).
+          const realDir = realpathSync(dir);
+          if (path.dirname(realEntry) !== realDir) return false;
+          return realpathSync(entryDir) === realDir && realEntry === realpathSync(candidate);
+        } catch {
+          return false;
+        }
+      }
+      return dir === entryDir;
+    });
+  } catch {
+    return false;
+  }
 }
 
 export function auditedBundleMatches(version: string, digest: string): boolean {
@@ -68,29 +333,116 @@ let bundleStateMemo: { entry: string; version?: string; digest: string } | null 
 export function resetDeferredProbeMemosForTests(): void {
   bundleStateMemo = null;
   bundleVersionMemo = null;
+  overrideVerdicts.clear();
+  bundledProbeCandidatesMemo = null;
+  bundledMachineCandidatesMemo = null;
+  bundledRegistryCandidatesMemo = null;
+  entrySelectionMemo = null;
+}
+
+/** Open a metadata path NONBLOCKING (a no-op for regular files; a FIFO swapped
+ * in for one answers at once instead of blocking the initialize-time read
+ * until a writer shows up) and hand back the descriptor plus its real
+ * identity. Only a REGULAR file within `maxBytes` proceeds. The failures are
+ * kept apart: an ABSENT path (or a non-regular one on the opened descriptor)
+ * answers null — the caller falls through to the sibling archive — while a
+ * file that exists but cannot be OPENED (EACCES above all) answers
+ * "unreadable" and a regular file over the cap answers "oversized": both mean
+ * the metadata is PRESENT but unread, which the caller treats as an UNKNOWN
+ * version — never a fallback to another bundle beside a file it could not
+ * read. */
+function openBoundedRegularFile(
+  path: string,
+  maxBytes: number,
+): { fd: number; size: number } | "oversized" | "unreadable" | null {
+  let fd: number | undefined;
+  try {
+    // O_NONBLOCK is absent on Windows (undefined at runtime — the type lies):
+    // coalesce to 0, a plain blocking open of what must be a regular file.
+    fd = openSync(
+      path,
+      fsConstants.O_RDONLY | ((fsConstants as { O_NONBLOCK?: number }).O_NONBLOCK ?? 0),
+    );
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      closeSync(fd);
+      return null;
+    }
+    if (st.size > maxBytes) {
+      closeSync(fd);
+      return "oversized";
+    }
+    return { fd, size: st.size };
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // already closed
+      }
+    }
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    // An open failure on a path that is demonstrably NOT a regular file (a
+    // Unix-domain socket answers ENXIO on Linux, a FIFO EAGAIN-shaped
+    // errors) is a miss, not an unread file: the sibling archive stays
+    // reachable. When the type cannot be determined, fail closed.
+    try {
+      if (!statSync(path).isFile()) return null;
+    } catch {
+      // fall through: unreadable
+    }
+    return "unreadable";
+  }
 }
 
 /** Read `package.json` version from an Electron app.asar header without buffering the archive. */
 export function readAsarPackageVersion(asarPath: string): string | undefined {
   let fd: number | undefined;
   try {
-    fd = openSync(asarPath, "r");
+    const opened = openBoundedRegularFile(asarPath, Number.MAX_SAFE_INTEGER);
+    if (!opened || typeof opened === "string") return undefined;
+    fd = opened.fd;
     const sizeBuf = Buffer.alloc(16);
     if (readSync(fd, sizeBuf, 0, 16, 0) !== 16) return undefined;
     const headerSize = sizeBuf.readUInt32LE(4) + 8;
     const jsonLen = sizeBuf.readUInt32LE(12);
     if (jsonLen <= 0 || jsonLen > 16 * 1024 * 1024) return undefined;
+    // Every allocation is bounded by the ARCHIVE's real size first: this
+    // reader is reachable from custom and Registry-discovered bundles now,
+    // and a damaged archive must not be able to demand memory. The declared
+    // header size must also CONTAIN the JSON — a smaller headerSize would let
+    // the package.json range below overlap the header chunk.
+    const fileSize = fstatSync(fd).size;
+    if (16 + jsonLen > fileSize || headerSize < 16 + jsonLen) return undefined;
     const headerBuf = Buffer.alloc(jsonLen);
     if (readSync(fd, headerBuf, 0, jsonLen, 16) !== jsonLen) return undefined;
     const header = JSON.parse(headerBuf.toString("utf8")) as {
       files?: Record<string, { size?: number; offset?: string }>;
     };
     const pkgNode = header.files?.["package.json"];
-    if (!pkgNode || typeof pkgNode.size !== "number" || pkgNode.offset === undefined) {
+    // An Electron asar offset is a DECIMAL STRING: `null` slips a presence
+    // check and Number(null) === 0 would read the header itself as
+    // package.json. Validate the shape — and the value as a nonnegative safe
+    // integer — BEFORE any coercion.
+    if (
+      !pkgNode ||
+      typeof pkgNode.size !== "number" ||
+      typeof pkgNode.offset !== "string" ||
+      !/^\d+$/.test(pkgNode.offset)
+    ) {
+      return undefined;
+    }
+    // package.json is small by construction; the cap mirrors the resolver's
+    // own asar parser.
+    if (pkgNode.size <= 0 || pkgNode.size > 1024 * 1024) return undefined;
+    const rawOffset = Number(pkgNode.offset);
+    if (!Number.isSafeInteger(rawOffset) || rawOffset < 0) return undefined;
+    const offset = headerSize + rawOffset;
+    if (offset + pkgNode.size > fileSize) {
       return undefined;
     }
     const pkgBuf = Buffer.alloc(pkgNode.size);
-    const offset = headerSize + Number(pkgNode.offset);
     if (readSync(fd, pkgBuf, 0, pkgNode.size, offset) !== pkgNode.size) return undefined;
     const pkg = JSON.parse(pkgBuf.toString("utf8")) as { version?: unknown };
     return typeof pkg.version === "string" ? pkg.version : undefined;
@@ -101,47 +453,160 @@ export function readAsarPackageVersion(asarPath: string): string | undefined {
   }
 }
 
+/** The metadata readers below are reachable from custom and
+ * Registry-discovered bundles now; an oversized regular file must read as an
+ * UNKNOWN version (never a full-buffer read, never a fallback to another
+ * bundle). package.json is small by construction — the cap mirrors the
+ * resolver's own asar parser. */
+const METADATA_MAX_BYTES = 1024 * 1024;
+
 function readDesktopBundleVersion(entry: string): string | undefined {
+  // An empty entry (no published layout on the platform) must fail closed
+  // BEFORE any path is derived: dirname("") is ".", and the bridge's working
+  // directory must never be able to answer the gates.
+  if (!entry) return undefined;
+  // Metadata is read beside the entry Node will actually RUN: the
+  // discovery-only tiers accept a SYMLINKED candidate, and its link-level
+  // sibling may belong to a different bundle than the target (a user-level
+  // macOS bundle whose zcode.cjs links into an older install must not
+  // advertise the link's newer Info.plist). The original spelling stays
+  // what the probe allowlist and the argv identity check see.
+  let base = entry;
+  try {
+    base = realpathSync(entry);
+  } catch {
+    // unreadable — derive from the given spelling and fail closed below
+  }
   // Windows and Linux bundles carry no Info.plist: the desktop version is the
   // package.json inside resources/app.asar (or an unpacked resources/app).
   if (process.platform !== "darwin") {
-    const resourcesDir = path.dirname(path.dirname(entry));
-    const unpackedPkg = path.join(resourcesDir, "app", "package.json");
-    if (existsSync(unpackedPkg)) {
-      const pkg = JSON.parse(readFileSync(unpackedPkg, "utf8")) as { version?: unknown };
-      return typeof pkg.version === "string" ? pkg.version : undefined;
+    const p = process.platform === "win32" ? path.win32 : path;
+    const resourcesDir = p.dirname(p.dirname(base));
+    const unpackedPkg = p.join(resourcesDir, "app", "package.json");
+    // A regular file, not merely an existing path: a DIRECTORY named
+    // package.json must not mask a valid archive beside it. A regular file
+    // that cannot be OPENED (EACCES) or parsed is an UNKNOWN version — it
+    // must not fall through to the archive beside it (an unreadable unpacked
+    // tree would then ENABLE gates its own version fails closed).
+    const opened = openBoundedRegularFile(unpackedPkg, METADATA_MAX_BYTES);
+    if (typeof opened === "string") return undefined;
+    if (opened) {
+      try {
+        const pkgBuf = Buffer.alloc(opened.size);
+        if (readSync(opened.fd, pkgBuf, 0, opened.size, 0) !== opened.size) return undefined;
+        const pkg = JSON.parse(pkgBuf.toString("utf8")) as { version?: unknown };
+        return typeof pkg.version === "string" ? pkg.version : undefined;
+      } catch {
+        return undefined;
+      } finally {
+        closeSync(opened.fd);
+      }
     }
-    return readAsarPackageVersion(path.join(resourcesDir, "app.asar"));
+    return readAsarPackageVersion(p.join(resourcesDir, "app.asar"));
   }
-  const plist = readFileSync(path.join(path.dirname(entry), "../../Info.plist"), "utf8");
-  return /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/u.exec(plist)?.[1];
+  const plistPath = path.join(path.dirname(base), "../../Info.plist");
+  const opened = openBoundedRegularFile(plistPath, METADATA_MAX_BYTES);
+  if (!opened || typeof opened === "string") return undefined;
+  try {
+    const plistBuf = Buffer.alloc(opened.size);
+    if (readSync(opened.fd, plistBuf, 0, opened.size, 0) !== opened.size) return undefined;
+    return /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/u.exec(
+      plistBuf.toString("utf8"),
+    )?.[1];
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(opened.fd);
+  }
 }
 
-function bundleState(entry = desktopBundleEntryPath()): { version?: string; digest: string } {
-  if (!bundleStateMemo || bundleStateMemo.entry !== entry) {
-    const version = readDesktopBundleVersion(entry);
-    const digest = createHash("sha256").update(readFileSync(entry)).digest("hex");
-    bundleStateMemo = { entry, version, digest };
+/** A generous ceiling for the entry digest — far above every published
+ * bundle, but a bound all the same: discovery accepts paths by existence, so
+ * an endlessly growing file swapped in for the entry must not turn the
+ * synchronous initialize-time hash into an unbounded read. Over the cap reads
+ * as an unknown state — the same fail-closed verdict an unreadable entry
+ * gets. */
+const ENTRY_HASH_MAX_BYTES = 512 * 1024 * 1024;
+
+/** sha256 of the entry, hashed in FIXED-SIZE chunks: the diagnostic reports
+ * the pin for discovery-only installs too, a huge entry must not demand its
+ * whole size in one buffer, and the open is NONBLOCKING with a regular-file
+ * check on the descriptor — a FIFO or device swapped in for the entry must
+ * not hang or feed the hash. */
+function hashEntry(entry: string): string {
+  const opened = openBoundedRegularFile(entry, ENTRY_HASH_MAX_BYTES);
+  // Unreadable, oversized or absent entry: no digest. Callers treat a throw
+  // as a failed read — the same contract the plain openSync had.
+  if (!opened || typeof opened === "string") {
+    throw new Error(`entry digest unavailable: ${entry}`);
   }
-  return bundleStateMemo;
+  const hash = createHash("sha256");
+  try {
+    const chunk = Buffer.alloc(1024 * 1024);
+    let remaining = opened.size;
+    while (remaining > 0) {
+      const n = readSync(opened.fd, chunk, 0, Math.min(chunk.length, remaining), null);
+      if (n <= 0) throw new Error(`entry ended before ${opened.size} bytes were hashed`);
+      hash.update(n === chunk.length ? chunk : chunk.subarray(0, n));
+      remaining -= n;
+    }
+    // The file must not have GROWN while it was hashed: the child re-verifies
+    // the full bytes before executing, but the parent-side verdict here is
+    // made only on what was read — an early EOF or a mid-hash replacement
+    // must not produce a digest for bytes this process never saw.
+    if (fstatSync(opened.fd).size !== opened.size) {
+      throw new Error("entry size changed while hashed");
+    }
+  } finally {
+    closeSync(opened.fd);
+  }
+  return hash.digest("hex");
+}
+
+/** Bundle state for a SELECTION the caller already made (both callers select
+ * first and reject a miss before calling). The memos are fed by STABLE
+ * selections only: a flight borrowed behind a transient override re-reads
+ * every time, so the same path — later validated as the override — cannot
+ * inherit the unknown version (or unknown state) cached while its metadata
+ * was still missing. */
+function bundleState(selection: EntrySelection): { version?: string; digest: string } {
+  // A miss answers an UNKNOWN state without reading anything: leftover
+  // metadata beside the non-regular fallback path must never answer the
+  // gates, and no digest of a path that may not exist is attempted.
+  if (!selection.found) return { version: undefined, digest: "" };
+  const entry = selection.entry;
+  const stable = selection.sticky !== false;
+  if (stable && bundleStateMemo && bundleStateMemo.entry === entry) return bundleStateMemo;
+  const version = readDesktopBundleVersion(entry);
+  const digest = hashEntry(entry);
+  const next = { entry, version, digest };
+  if (stable) bundleStateMemo = next;
+  return next;
 }
 
 /** Per-process bundle-VERSION memo (no entry hashing — capability gates that
  * only need the version must not pay the sha256 of the whole bundle). */
 let bundleVersionMemo: { entry: string; version?: string } | null = null;
 
-/** Desktop bundle version, or undefined when unreadable (non-desktop setups). */
-export function desktopBundleVersion(entry = desktopBundleEntryPath()): string | undefined {
-  if (!bundleVersionMemo || bundleVersionMemo.entry !== entry) {
-    let version: string | undefined;
-    try {
-      version = readDesktopBundleVersion(entry);
-    } catch {
-      version = undefined;
-    }
-    bundleVersionMemo = { entry, version };
+/** Desktop bundle version, or undefined when unreadable (non-desktop setups).
+ * A MISS answers undefined without a read; a STABLE selection feeds the
+ * memo, a borrowed one re-reads (see `bundleState`). */
+export function desktopBundleVersion(): string | undefined {
+  const selection = selectedBundleEntry();
+  if (!selection.found) return undefined;
+  const entry = selection.entry;
+  const stable = selection.sticky !== false;
+  if (stable && bundleVersionMemo && bundleVersionMemo.entry === entry) {
+    return bundleVersionMemo.version;
   }
-  return bundleVersionMemo.version;
+  let version: string | undefined;
+  try {
+    version = readDesktopBundleVersion(entry);
+  } catch {
+    version = undefined;
+  }
+  if (stable) bundleVersionMemo = { entry, version };
+  return version;
 }
 
 /** Numeric segment compare of dot-separated version strings. */
@@ -191,11 +656,21 @@ export function rewindBundleSupported(): boolean {
   return desktopBundleAtLeast(REWIND_BUNDLE_FLOOR);
 }
 
-/** Read-only bundle pin diagnostics; no backend or user state is opened. */
+/** Read-only bundle pin diagnostics; no backend or user state is opened. The
+ * path eligibility is reported SEPARATELY from the pin result: a published
+ * bundle unpacked at a custom path shows pin=match with the probe still
+ * disabled, so the fallback stays diagnosable. */
 export function catalogProbeDiagnostic(): string {
   try {
-    const { version, digest } = bundleState();
-    return `catalog probe: version=${version ?? "unknown"} sha256=${digest} pin=${auditedBundleMatches(version ?? "", digest) ? "match" : "mismatch"}`;
+    const selection = selectedBundleEntry();
+    if (!selection.found) return "catalog probe: desktop bundle unavailable";
+    const { version, digest } = bundleState(selection);
+    const eligible = probePathEligible(selection.entry);
+    return (
+      `catalog probe: version=${version ?? "unknown"} sha256=${digest} ` +
+      `pin=${auditedBundleMatches(version ?? "", digest) ? "match" : "mismatch"} ` +
+      `probe=${eligible ? "path-eligible" : "path-ineligible"}`
+    );
   } catch {
     return "catalog probe: desktop bundle unavailable";
   }
@@ -209,7 +684,7 @@ export function catalogProbeDiagnostic(): string {
  * candidate that passed the runtime probe (`nodeSupportsBackendRuntime`).
  * Until 2026-12-09 only the bridge's own interpreter was accepted, which
  * refused every Bun-hosted bridge (the default runtime wherever Bun >= 1.4
- * is installed) before the bundle pin was even read.
+ * is installed) before the bundle pin was even read. (#506)
  */
 function probeInterpreterTrusted(interpreter: string): boolean {
   if (interpreter === realpathSync(process.execPath)) return true;
@@ -221,7 +696,7 @@ function probeInterpreterTrusted(interpreter: string): boolean {
 /**
  * The entry's index in a launch argv, or -1 when the argv is not a plain
  * launch of `entry`. The bundle pin is judged after it; exported so the
- * interpreter rule is testable without a real bundle.
+ * interpreter rule is testable without a real bundle. (#506)
  */
 export function parseEntryIndex(argv: readonly string[] | undefined, entry: string): number {
   if (!argv || argv.length < 4) return -1;
@@ -257,10 +732,19 @@ function verifiedDigest(
   argv?: readonly string[],
 ): { entry: string; index: number; digest: string } | null {
   try {
-    const entry = desktopBundleEntryPath();
+    const selection = selectedBundleEntry();
+    if (!selection.found) return null;
+    const entry = selection.entry;
     const index = parseEntryIndex(argv, entry);
     if (index < 0) return null;
-    const { version, digest: actual } = bundleState(entry);
+    // Two-tier execution (proposal 0004): the probe runs only for entries in
+    // the probe-eligible fixed layouts. ZCODE_BIN and every discovery-only
+    // location widen the version GATES — a custom install never executes the
+    // probe, however byte-identical its entry is to a pinned release (the
+    // entry digest does not cover the dependencies the loader resolves from
+    // the entry's directory, which is why the boundary is the directory).
+    if (!probePathEligible(entry)) return null;
+    const { version, digest: actual } = bundleState(selection);
     const expected = version ? AUDITED[version] : undefined;
     if (!version || !auditedBundleMatches(version, actual)) {
       warn(`Deferred catalog probe pin mismatch: version=${version ?? "unknown"} sha256=${actual}`);
