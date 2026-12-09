@@ -37,6 +37,7 @@ import { envWithLoginShell } from "./login-shell-env.js";
 import { archiveZcodeSession, createSessionArchiveHandler } from "./session-archive-endpoint.js";
 import { createSessionCloseHandler, retireSession } from "./session-close-endpoint.js";
 import { createSessionDeleteHandler, deleteZcodeSession } from "./session-delete-endpoint.js";
+import { createOrphanArchiveHandler, inspectSessionLiveness } from "./orphan-archive-endpoint.js";
 import { createPushTestHandler } from "./push-test-endpoint.js";
 import { createSessionListHandler, listZcodeHistory } from "./session-list-endpoint.js";
 import { createSessionRenameHandler, renameZcodeSession } from "./session-rename-endpoint.js";
@@ -256,6 +257,7 @@ export function zcodeBridgeTarget(server: ZcodeAcpServer): RemoteBridgeTarget {
     listHistorySessions: (query) => listZcodeHistory(server, query),
     renameSession: (sessionId, title) => renameZcodeSession(server, sessionId, title),
     deleteSession: (sessionId, opts) => deleteZcodeSession(server, sessionId, opts.purge),
+    inspectSessions: (items) => inspectSessionLiveness(server, items),
   };
 }
 
@@ -294,6 +296,7 @@ export async function startBridgeEndpoint(
   // advertises the operation — otherwise the path falls through to 404.
   const sessionRenameHandler = target.renameSession ? createSessionRenameHandler(target) : null;
   const sessionDeleteHandler = target.deleteSession ? createSessionDeleteHandler(target) : null;
+  const orphanArchiveHandler = target.inspectSessions ? createOrphanArchiveHandler(target) : null;
   const sessionListHandler = createSessionListHandler(target);
 
   const httpServer = createServer((req, res) => {
@@ -320,6 +323,8 @@ export async function startBridgeEndpoint(
       sessionRenameHandler(req, res, renameMatch[1]!);
     } else if (deleteMatch && sessionDeleteHandler) {
       sessionDeleteHandler(req, res, deleteMatch[1]!);
+    } else if (path === "/sessions/orphan-archives" && orphanArchiveHandler) {
+      orphanArchiveHandler(req, res);
     } else if (path === "/sessions") sessionListHandler(req, res);
     else {
       res.writeHead(404, { "Content-Type": "text/plain" });

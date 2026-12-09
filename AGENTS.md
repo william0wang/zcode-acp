@@ -871,6 +871,50 @@ true }))` with a matching pin means the interpreter gate. **Every desktop
   The bridge cannot and must not work the refusal around — it is the
   provider's verdict on the content; compaction is no way out either (its
   request carries the same context).
+- **A task-index row can outlive its conversation, and the App has no way to
+  drop it — `POST /api/maintenance/orphan-archives` is the bridge's answer**
+  (2026-12-09): the desktop App's archive management deletes a session
+  through the CLI's v4 face, whose preview walks the STORE's own `session`
+  table and answers `not-found` when the row is absent
+  (`bootstrap/.../session-data/permanent-deletion.ts`, `listOwnedSessionTrees`
+  in `adapters/.../session-store/repositories/sessions.ts`) — and upstream has
+  NO "the bytes are already gone, drop the index row" path
+  (`completePermanentDeletion` runs only after a successful delete). So a CLI
+  store that was rebuilt/migrated strands `tasks-index.sqlite` rows in the
+  archive page reporting `archives.reason.not-found` forever (observed
+  2026-12-09: 279 archived rows, ALL with `cli_created_at` — Host-written —
+  and ZERO present in `~/.zcode/cli/db/db.sqlite`, whose oldest session is
+  ~3 months younger than the oldest such row). Do not chase this as a bridge
+  write-timing bug: the bridge's own `session/new` rows carry no
+  `cli_created_at`, and the desktop task query hard-filters
+  `cli_created_at IS NOT NULL` (`taskIndexRepo.ts`), so bridge rows are
+  invisible to the App and never archived. The sweep's rules, each load-
+  bearing: the VERDICT comes from the backend's v4 deletion preview alone
+  (`src/remote/orphan-archive-endpoint.ts` — `not-found` or `completed` ⇒
+  `dead`, everything else INCLUDING a preview failure ⇒ `alive`), so this
+  repo never learns the CLI schema; the HUB owns the row write
+  (`deleteTaskRows`) and only after a `dead` verdict; candidates default to
+  archived rows, `includeLive` is opt-in, and rows younger than a day stay
+  out (a session created but not yet prompted has no store row yet and
+  previews like a lost one); only index rows are removed, so the route is
+  NOT gated on `delete.purge` (no bytes are destroyed); and a bridge that
+  answers fewer ids than asked leaves the rest `skipped`, never removed.
+  **Never ask the preview per root, and never per workspace** (caught in
+  review before release): for a root that still holds artifact files the
+  preview runs upstream's artifact reference scan — 13 synchronous
+  full-table scans, 27 s for the heaviest one on the observed 7.4 GB store,
+  blocking the asked backend's event loop — so the per-root first cut burned
+  its whole 30 s timeout on every live session (62% of the observed visible
+  rows) and answered nothing. The bridge therefore pre-filters with
+  `probeGoneBackendSessions` (the #376 oracle, `session/list {sessionIds}`:
+  a session the store still LISTS is alive by construction) and sends only
+  the no-longer-listed ids to `deletionPreviewBatch` (≤ 100 per call; the
+  scan runs once per BATCH, which is why that face exists). The hub asks ONE
+  fresh ZCode serve bridge for the whole sweep (`pickSweepBridge` — the store
+  is machine-wide): the per-workspace first cut incubated a backend per
+  project (53 on the observed machine) and asked the live ones. And one
+  request covers the whole scope — a capped window starting at the first row
+  never advances past a run of rows that are all alive.
 - **Auto-compact runs DETACHED from the turn that armed it — do not re-couple
   them**: `runOneTurn` arms it on end_turn; the `finally` starts it only AFTER
   `pendingTurns` cleanup + `running:false` (`runAutoCompactDetached`). The old

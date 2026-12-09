@@ -104,8 +104,10 @@ import { queryQuota } from "../quota/index.js";
 import { queryOcUsage } from "../quota/ollama-cloud/index.js";
 import { queryGoUsage } from "../quota/opencode-go/index.js";
 import {
+  deleteTaskRows,
   isTaskDeleted,
   listKnownWorkspaces,
+  maintenanceTaskRows,
   softDeleteWorkspaceTasks,
   workspaceTaskIds,
 } from "../tasks-index.js";
@@ -1289,6 +1291,91 @@ function relaySessionPurge(
 }
 
 /**
+ * How long the sweep waits for one relayed chunk. The bridge answers a
+ * session the store still lists from one indexed query, but a chunk of
+ * no-longer-listed roots may still run upstream's artifact reference scan
+ * when one of them holds artifact files (synchronous — tens of seconds per
+ * scan on a multi-GB store), so the wait is minutes, not seconds: the sweep
+ * is an explicit maintenance action, not a page load.
+ */
+const ORPHAN_INSPECT_TIMEOUT_MS = 300_000;
+
+/**
+ * Rows per relayed chunk — upstream's per-call preview cap, so one chunk is
+ * exactly one backend batch (the reference scan runs once per batch).
+ */
+const ORPHAN_RELAY_CHUNK = 100;
+
+/**
+ * Relay the maintenance sweep's read-only liveness probe to one serve
+ * bridge's loopback route. Resolves the bridge's verdict list, or null when
+ * it did not answer a decision (unreachable / bad body) — the caller reports
+ * that chunk as skipped rather than inventing verdicts. Never rejects.
+ */
+function relayOrphanInspection(
+  port: number,
+  items: Array<{ sessionId: string; workspacePath: string }>,
+): Promise<Array<{ sessionId: string; verdict: string; reason?: string }> | null> {
+  const body = Buffer.from(JSON.stringify({ items }));
+  return new Promise((resolve) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/sessions/orphan-archives",
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": String(body.length),
+        },
+      },
+      (up) => {
+        const chunks: Buffer[] = [];
+        up.on("data", (chunk: Buffer) => chunks.push(chunk));
+        up.on("error", () => resolve(null));
+        up.on("end", () => {
+          if (up.statusCode !== 200) {
+            resolve(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+              results?: unknown;
+            };
+            const results = parsed?.results;
+            if (!Array.isArray(results)) {
+              resolve(null);
+              return;
+            }
+            const out: Array<{ sessionId: string; verdict: string; reason?: string }> = [];
+            for (const entry of results) {
+              const sessionId = (entry as { sessionId?: unknown } | null)?.sessionId;
+              const verdict = (entry as { verdict?: unknown } | null)?.verdict;
+              if (typeof sessionId !== "string" || typeof verdict !== "string") {
+                resolve(null);
+                return;
+              }
+              const reason = (entry as { reason?: unknown } | null)?.reason;
+              out.push({
+                sessionId,
+                verdict,
+                ...(typeof reason === "string" && reason ? { reason } : {}),
+              });
+            }
+            resolve(out);
+          } catch {
+            resolve(null);
+          }
+        });
+      },
+    );
+    req.setTimeout(ORPHAN_INSPECT_TIMEOUT_MS, () => req.destroy()); // 'error' resolves null
+    req.on("error", () => resolve(null));
+    req.end(body);
+  });
+}
+
+/**
  * Where /api/upgrade looks for on-disk code: root package.json + dist/.
  */
 function defaultCodePaths(): { packageJson: string; distDir: string } {
@@ -2181,6 +2268,49 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
   };
 
   /**
+   * The ONE bridge a maintenance sweep asks (POST /api/maintenance/
+   * orphan-archives). The CLI session store is machine-wide, so every ZCode
+   * serve backend reads the same rows and any of them can judge a candidate:
+   * asking each candidate's own workspace bridge would incubate one backend
+   * per project (53 on the first machine this ran on) for a verdict none of
+   * them computes locally. Fresh code only — a pre-route bridge answers 404,
+   * which the relay reports as unreachable — and an idle bridge first: a
+   * preview batch can block the asked backend's event loop for a scan. With
+   * no fresh bridge at all, incubate one for the first candidate workspace
+   * that still exists (a deleted project's rows need a bridge too; a known
+   * workspace stands in when every candidate's is gone).
+   */
+  const pickSweepBridge = async (
+    candidates: Array<{ workspacePath: string }>,
+    dbPath: string | undefined,
+  ): Promise<InstanceEntry | undefined> => {
+    const healthy = [...instances.values()].filter(
+      (e) => e.origin === "serve" && e.backendKind === ZCODE_KIND && e.unhealthySince === undefined,
+    );
+    const disk = await diskCodeNow();
+    const fresh = healthy.filter((e) => !bridgeRunsStaleCode(e, disk));
+    const found = fresh.find((e) => !e.sessions.some((s) => s.status === "running")) ?? fresh[0];
+    if (found) return found;
+    const paths = [
+      ...candidates.map((c) => c.workspacePath),
+      ...(await listKnownWorkspaces(dbPath)).map((k) => k.workspacePath),
+    ];
+    for (const workspacePath of paths) {
+      const isDirectory = await stat(workspacePath)
+        .then((s) => s.isDirectory())
+        .catch(() => false);
+      if (!isDirectory) continue;
+      try {
+        return instances.get((await joinIncubation(workspacePath, "serve")).id);
+      } catch (e) {
+        warn(`hub: orphan sweep incubation failed: ${e instanceof Error ? e.message : String(e)}`);
+        return undefined;
+      }
+    }
+    return undefined;
+  };
+
+  /**
    * Reply first, then gracefully stop (close() releases the port) and hand
    * over. `close` is declared below and hoisted — it only runs inside the
    * timer, long after this scope is fully initialised.
@@ -2772,6 +2902,90 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       await Promise.all(workers);
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify({ ok: true, deletedTasks, purged, skipped }));
+      return;
+    }
+    // POST /api/maintenance/orphan-archives — drop task-index rows whose
+    // session data the backend no longer has.
+    //
+    // Why: the desktop App's archive management can only permanently delete
+    // a session the CLI store still holds. Its preview answers `not-found`
+    // otherwise, and upstream has no "the bytes are already gone, drop the
+    // index row" path — so a store that was rebuilt or migrated leaves rows
+    // that can never be removed from the App. This route is that path.
+    //
+    // The decision is NOT made here: every candidate is relayed to ONE serve
+    // bridge (pickSweepBridge — the store is machine-wide), which asks the
+    // backend's own v4 deletion preview (`blockedReason: "not-found"` /
+    // `completed` ⇒ dead). Only a `dead` verdict removes a row, and only the
+    // INDEX row is removed — no bytes are touched, so this is not gated on
+    // `delete.purge`. `alive` and failed verdicts keep their rows and are
+    // reported back.
+    //
+    // `dryRun: true` returns the same count without deleting anything, and
+    // `includeLive: true` widens the candidate set to visible rows as well
+    // (default: archived rows, the ones the App can actually get stuck on).
+    // One request covers every candidate of the scope — there is no page or
+    // cap to re-issue, because a window that starts at the first row never
+    // advances past a run of rows that are all alive.
+    if (url.pathname === "/api/maintenance/orphan-archives" && req.method === "POST") {
+      if (!authorized(req, url, token)) {
+        res.writeHead(401, { "Content-Type": "text/plain" });
+        res.end("unauthorized");
+        return;
+      }
+      const body = (await readJson(req)) as { dryRun?: unknown; includeLive?: unknown } | null;
+      const dryRun = body?.dryRun === true;
+      const includeLive = body?.includeLive === true;
+      const rows = await maintenanceTaskRows({ includeLive }, projectsDbPath);
+      const dead: string[] = [];
+      const kept: Array<{ id: string; reason: string }> = [];
+      const skipped: Array<{ id: string; reason: string }> = [];
+      const entry = rows.length > 0 ? await pickSweepBridge(rows, projectsDbPath) : undefined;
+      if (rows.length > 0 && !entry) {
+        for (const row of rows) skipped.push({ id: row.taskId, reason: "no serve bridge" });
+      }
+      for (let at = 0; entry && at < rows.length; at += ORPHAN_RELAY_CHUNK) {
+        const chunk = rows.slice(at, at + ORPHAN_RELAY_CHUNK);
+        const asked = new Set(chunk.map((row) => row.taskId));
+        const verdicts = await relayOrphanInspection(
+          entry.port,
+          chunk.map((row) => ({
+            sessionId: row.taskId,
+            workspacePath: row.workspacePath,
+          })),
+        );
+        if (verdicts === null) {
+          for (const row of chunk) skipped.push({ id: row.taskId, reason: "bridge unreachable" });
+          continue;
+        }
+        // Verdicts are aligned with what THIS chunk asked — an id the bridge
+        // did not get from us is ignored, never acted on.
+        const seen = new Set<string>();
+        for (const verdict of verdicts) {
+          if (!asked.has(verdict.sessionId)) continue;
+          seen.add(verdict.sessionId);
+          if (verdict.verdict === "dead") dead.push(verdict.sessionId);
+          else kept.push({ id: verdict.sessionId, reason: verdict.reason ?? "alive" });
+        }
+        // A bridge that dropped candidates answered for fewer ids than asked —
+        // the missing ones were never judged, so they are skipped, not removed.
+        for (const row of chunk)
+          if (!seen.has(row.taskId)) skipped.push({ id: row.taskId, reason: "no verdict" });
+      }
+      let removed = 0;
+      for (let at = 0; !dryRun && at < dead.length; at += ORPHAN_RELAY_CHUNK)
+        removed += await deleteTaskRows(dead.slice(at, at + ORPHAN_RELAY_CHUNK), projectsDbPath);
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          dryRun,
+          checked: rows.length,
+          removed: dryRun ? dead.length : removed,
+          kept,
+          skipped,
+        }),
+      );
       return;
     }
     // GET /api/projects/sessions?workspacePath=… — the project's backend
