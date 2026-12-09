@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.110.0](https://github.com/william0wang/zcode-acp/compare/v0.109.1...v0.110.0) (2026-12-09)
+
+
+### Features
+
+* **engines:** pi modes, context gauge and generated session titles ([#504](https://github.com/william0wang/zcode-acp/issues/504)) ([33f4e13](https://github.com/william0wang/zcode-acp/commit/33f4e13b28c1cbcb9e8148a7247e337ec6904929))
+
+
+### Bug Fixes
+
+* **session:** re-seed the Plan record after a resume flight so a Plan session is not shown at its base mode ([#503](https://github.com/william0wang/zcode-acp/issues/503)) ([6b7cd93](https://github.com/william0wang/zcode-acp/commit/6b7cd93fd5af6c9cc0609a9ee69ba4f1469c2615))
+
 ## [0.109.1](https://github.com/william0wang/zcode-acp/compare/v0.109.0...v0.109.1) (2026-12-08)
 
 
