@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.111.0](https://github.com/william0wang/zcode-acp/compare/v0.110.0...v0.111.0) (2026-12-09)
+
+
+### Features
+
+* **relay:** publish turn clocks, trigger auto-compaction and declare file access on relay engines ([#508](https://github.com/william0wang/zcode-acp/issues/508)) ([e5a8ca3](https://github.com/william0wang/zcode-acp/commit/e5a8ca382754491b1f9e9cde2e8a7680ce8a0076))
+
+
+### Bug Fixes
+
+* **config:** pin the 4.2.0 desktop bundle so a Bun host runs the catalog probe ([#506](https://github.com/william0wang/zcode-acp/issues/506)) ([1d3949f](https://github.com/william0wang/zcode-acp/commit/1d3949f03a14cd1183a10a62767e4c947e80dc2d))
+
 ## [0.110.0](https://github.com/william0wang/zcode-acp/compare/v0.109.1...v0.110.0) (2026-12-09)
 
 
