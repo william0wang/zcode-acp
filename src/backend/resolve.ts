@@ -546,10 +546,12 @@ let newestTablePick: { key: string; file: string } | null = null;
  * while the CDN keeps publishing new models into the active copy (revision 47
  * added GLM-5.4 — observed 2026-11-23). Pinning the bundle alone kept every
  * bridge-spawned backend on the stale list while the desktop app, which boots
- * its agent on the active copy, listed the new model. A tie keeps the bundle
- * (same revision with different bytes is an invalid cache upstream too), an
- * invalid or missing active copy is ignored, and an unreadable bundle yields
- * to a valid active copy — the backend would otherwise fail to boot at all.
+ * its agent on the active copy, listed the new model. A tie prefers the active
+ * copy because the CLI creates a sibling `<file>.lock` directory next to the
+ * table it receives; on non-elevated Windows installs under `Program Files`,
+ * that `mkdir` fails with `EPERM` and the CLI retries it as a busy lock for
+ * ~24 s, timing out `session/create`. An invalid or missing active copy is
+ * ignored, and an unreadable bundle yields to a valid active copy.
  *
  * Memoized on both files' stat identities: `readBuiltinTable` reaches this on
  * every model request (the runtime-headers path), and the account snapshot's
@@ -565,7 +567,7 @@ function newestBuiltinTable(bundled: string, appVersion: string | null): string 
   const activeRevision = activeStamp?.revision ?? null;
   const bundledRevision = bundledStamp?.revision ?? null;
   const useActive =
-    activeRevision !== null && (bundledRevision === null || activeRevision > bundledRevision);
+    activeRevision !== null && (bundledRevision === null || activeRevision >= bundledRevision);
   const file = useActive ? active : bundled;
   newestTablePick = { key, file };
   log(

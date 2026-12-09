@@ -282,11 +282,33 @@ describe("builtinProviderEnv — the host's refreshed runtime copy", () => {
     });
   });
 
-  it("keeps the bundle when the runtime copy carries the same release", () => {
-    const { bundled, entry } = makeVersionedAppBundle(scratch, "3.18.2", 44);
-    writeRelease(activeTablePath("3.18.2"), 44);
+  it("prefers the runtime copy when it carries the same release as the bundle", () => {
+    const { entry } = makeVersionedAppBundle(scratch, "3.18.2", 44);
+    const active = activeTablePath("3.18.2");
+    writeRelease(active, 44);
 
+    expect(builtinProviderEnv(entry)[BUILTIN_PROVIDER_ENV]).toBe(active);
+  });
+
+  it("falls back to the bundle when a tied runtime copy is removed", () => {
+    const { bundled, entry } = makeVersionedAppBundle(scratch, "3.18.2", 44);
+    const active = activeTablePath("3.18.2");
+    writeRelease(active, 44);
+    expect(builtinProviderEnv(entry)[BUILTIN_PROVIDER_ENV]).toBe(active);
+
+    rmSync(active);
     expect(builtinProviderEnv(entry)[BUILTIN_PROVIDER_ENV]).toBe(bundled);
+  });
+
+  it("switches to the runtime copy once a refresh catches up to the bundle revision", () => {
+    const { bundled, entry } = makeVersionedAppBundle(scratch, "3.18.2", 50);
+    const active = activeTablePath("3.18.2");
+    writeRelease(active, 47);
+    expect(builtinProviderEnv(entry)[BUILTIN_PROVIDER_ENV]).toBe(bundled);
+
+    writeRelease(active, 50);
+    utimesSync(active, new Date("2030-01-01T00:00:01Z"), new Date("2030-01-01T00:00:01Z"));
+    expect(builtinProviderEnv(entry)[BUILTIN_PROVIDER_ENV]).toBe(active);
   });
 
   it("keeps the bundle when the runtime copy is older (a leftover before an app update)", () => {
