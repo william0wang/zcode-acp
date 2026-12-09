@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveZcodeCommand } from "../backend/resolve.js";
 import { warn } from "../utils.js";
 
 // Only these desktop bundle version/hash pairs are audited; the CLI version
@@ -25,6 +26,7 @@ const AUDITED: Readonly<Record<string, string>> = {
   "3.18.2": "08726b5ef69e1e9072828baa4656713cb3aac93bb096938681278c5600312b2c",
   "4.0.0": "0de95ddd65d7712a3beeccc8ee6de53ea0ce96338eb427e52b2717ba2f3afe19",
   "4.1.2": "4d21a0e0fce9d961c80de5f11045cf56d7ccc890aae76f513f3437901e284b1d",
+  "4.2.0": "cef22d5b7c8fd5dcc068a6638fe1c588b07c65a1e84b75565d5b221569357c9b",
 };
 
 /** Every audited desktop-bundled zcode.cjs path for the active platform. */
@@ -199,10 +201,32 @@ export function catalogProbeDiagnostic(): string {
   }
 }
 
-function parseEntryIndex(argv: readonly string[] | undefined, entry: string): number {
+/**
+ * Whether the interpreter of a probe argv (a real path) is one the bridge
+ * runs the backend under. Its own interpreter always is. A Bun host is the
+ * exception: zcode.cjs loads `node:sea`, which Bun lacks, so the backend —
+ * and with it the probe — runs under the Node the resolver picked, the first
+ * candidate that passed the runtime probe (`nodeSupportsBackendRuntime`).
+ * Until 2026-12-09 only the bridge's own interpreter was accepted, which
+ * refused every Bun-hosted bridge (the default runtime wherever Bun >= 1.4
+ * is installed) before the bundle pin was even read.
+ */
+function probeInterpreterTrusted(interpreter: string): boolean {
+  if (interpreter === realpathSync(process.execPath)) return true;
+  if (!process.versions.bun) return false;
+  const picked = resolveZcodeCommand({ catalogProbe: true })[0];
+  return picked !== undefined && interpreter === realpathSync(picked);
+}
+
+/**
+ * The entry's index in a launch argv, or -1 when the argv is not a plain
+ * launch of `entry`. The bundle pin is judged after it; exported so the
+ * interpreter rule is testable without a real bundle.
+ */
+export function parseEntryIndex(argv: readonly string[] | undefined, entry: string): number {
   if (!argv || argv.length < 4) return -1;
   // Do not trust wrappers, interpreter flags or aliases to an arbitrary CLI.
-  if (realpathSync(argv[0]!) !== realpathSync(process.execPath)) return -1;
+  if (!probeInterpreterTrusted(realpathSync(argv[0]!))) return -1;
   let index = 1;
   if (argv[index] === "--no-network-family-autoselection") index++;
   if (argv[index] === "--dns-result-order=ipv4first") index++;

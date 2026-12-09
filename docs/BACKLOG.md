@@ -282,9 +282,60 @@ ladder is unaffected; at most a model-list divergence on
 CN-unlinked-Start machines (host lists Start models the bridge's snapshot
 does not). The CLI still self-reports `0.17.1` (apps/zcode-cli/package.json).
 
+**4.2.0 bundle audit + the Bun-hosted catalog probe (2026-12-09 — desktop
+`4.2.0.11320`, CLI `0.18.3`; source checkout at v4.2.0 `82a618d4`; pin added,
+probe interpreter gate fixed; bundle-audited + live probed, no protocol
+drift)**: the machine's desktop had been 4.2.0 since 2026-12-07 16:38
+(`zcode.cjs` sha256 `cef22d5b…`, 16,107,431 bytes) with NO `AUDITED` row, so
+the deferred catalog probe was refused on every host (`pin mismatch:
+version=4.2.0`) — the symptom of #491 (a first `session/new` whose model menu
+came from the local files). On a Bun-hosted bridge — the default runtime
+wherever Bun >= 1.4 is installed — it was refused one step EARLIER:
+`parseEntryIndex` accepted only the bridge's own `process.execPath` as the
+probe's interpreter, while a Bun host runs `zcode.cjs` (which loads
+`node:sea`, absent from Bun) under the Node the resolver picked. Two fixes in
+`src/config/deferred-probe-capability.ts`: the `4.2.0` pin, and
+`probeInterpreterTrusted` — on a Bun host alone the interpreter may also be
+the one `resolveZcodeCommand({ catalogProbe: true })` picks for that very
+argv (memoized per process; the only caller passes exactly that argv), so the
+gate still trusts nothing the backend launch does not trust. Static audit
+against the installed bundle: version / build; the V3 schema file zero diff
+across `a4b44451..82a618d4`; all 114 literal names of `zcodeProtocolMethods`
+present; every 4.2-only marker present (`repetition_loop`,
+`managed-worktree`, `listSessionSubagents`, `workspace_file_change_summary`,
+`activityAvatarDismissed`, `latestFileChanges`, `v4/telemetry/turn-failure`,
+`discontinuous`, `replacementKind`, `applyResumedSubagentSpawned`); provider
+table revision 53 (sha256 `a62f7b29…`). Live, on a scratch-compiled bridge:
+the real Bun 1.4.5 host with the machine's own PATH and a closed HOME —
+`verified:true`, `bound:true`, `pin=match`, interpreter the mise Node
+22.23.5 (before the fix: `verified:false` on both hosts); then under Node,
+closed HOME, empty env — `verified/bound true`, `preloadRan:false`, a
+deferred create answered a session, the harness test's fixture tree returned
+`account:bigmodel-individual-coding-plan\GLM-5.4` (current, reasoningLevel
+max) / `GLM-5.3` / `GLM-5.3-Flash`, and a freshly compiled bridge's FIRST
+`session/new` carried the same model select; `session` / `session_entry` /
+`session_input` / `session_runtime_presence` 0 rows in `db.sqlite`, no
+keychain entry for the temporary HOME, 5.6 s in total. `GLM-5.4`'s window
+resolves to 500000 through the registry mirror (`src/config/
+registry-context-window.ts`; `GLM-5.3` 500000, `GLM-5.3-Flash` 1000000), so
+the 12-08 note below is closed. The real credential store was untouched
+before and after (fingerprint `d2ed97fa484f49d0`, mtime Dec 8 13:06:48).
+**Limits of this audit**: it did NOT run through
+`scripts/test-model-catalog-isolated.sh` — the Seatbelt harness cannot nest
+inside an already-sandboxed shell (`sandbox_apply: Operation not permitted`),
+so `.zcode/scratch/catalog-probe-420.mjs` replayed the steps of
+`tests/initial-model-catalog-real.test.ts` under a hermetic HOME with
+`env -i` instead (network not explicitly forbidden; the child ran inside the
+agent's own sandbox). The formal command remains the proof of record for a
+normal terminal — note that its profile refuses a `node` under `/Users`.
+The `fixture-provider\live-model` fixture did not appear in `available`
+(the harness test does not assert it either); not chased.
+
 **4.0.0 → 4.2.0 source sync (2026-12-08, commit `82a618d4` — checkout
-fast-forwarded to source root v4.2.0; the desktop on this machine is still
-`4.1.2.11125`, whose bundle already carries the subagent behavior of items 1–2;
+fast-forwarded to source root v4.2.0; the desktop on this machine was
+already `4.2.0.11320` (found 2026-12-09 — it had updated on 12-07; the 12-08
+note below read it as 4.1.2.11125), whose bundle carries the subagent
+behavior of items 1–2;
 V3 schema byte-identical, everything else additive; four bridge items aligned,
 one audited as pass-through)**: one sync commit, 1,315 files. The V3 schema
 (`packages/shared/src/zcode-protocol/index.ts`) has ZERO diff.
@@ -365,11 +416,14 @@ Bridge items:
    `archived=1` only (never 1 → 0), so upstream's new `unarchived_at` — written
    by the host on that transition alone — has no counterpart here.
 
-Not live until the desktop updates past 4.1.2: the repetition-loop guard
-(`repetition_loop` is absent from the 4.1.2 bundle; the bridge ignores
-`model_anomaly_warning`), and the provider table at revision 53 — re-pin
-`zcode.cjs` in `src/config/deferred-probe-capability.ts` and re-check
-`GLM-5.4`'s 500k window then. Open on the App side (zcode-acp-app):
+Not live until the desktop updates past 4.1.2 (as written on 12-08): the
+repetition-loop guard (`repetition_loop` is absent from the 4.1.2 bundle; the
+bridge ignores `model_anomaly_warning`), and the provider table at revision
+53 — re-pin `zcode.cjs` in `src/config/deferred-probe-capability.ts` and
+re-check `GLM-5.4`'s 500k window then. **Both closed on 2026-12-09** — the
+desktop was already 4.2.0; see the 4.2.0 bundle audit above. The bridge's
+handling of `model_anomaly_warning` is unchanged — it ignores it, as before.
+Open on the App side (zcode-acp-app):
 `applyBackgroundUpdate` ignores a `subagent_update` without a `stopReason` on
 a finished subagent ("Finished is final"), so a resumed run's card stays
 "ended" there until it honors `_meta.zcode.resumed`.
