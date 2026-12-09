@@ -408,7 +408,9 @@ describe("Linux desktop bundle gate", () => {
     writeFileSync(path.join(resources, "app.asar"), "not an asar");
     process.env.ZCODE_BIN = entry;
     onPlatform("linux", () => {
-      expect(desktopBundleEntryPath()).toBe(entry);
+      // The canonical (realpath-resolved) spelling, as everywhere else: a
+      // tmpdir under /var resolves to /private/var on macOS.
+      expect(desktopBundleEntryPath()).toBe(realpathSync(entry));
       // The selected entry answers unknown — never the installed bundle's
       // version beside it (the no-borrow rule for real bundle entries).
       expect(desktopBundleVersion()).toBeUndefined();
