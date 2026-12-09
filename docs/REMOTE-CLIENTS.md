@@ -60,6 +60,7 @@ ACP editor ────── stdio ──────────┘
 | `GET /api/fs/list?path=`                               | required | One directory level for the browse-and-create flow — see [Starting a session in a new directory](#starting-a-session-in-a-new-directory).                         |
 | `GET /api/projects/sessions?workspacePath=`            | required | A project's full session store incl. closed ones — see [Resuming a closed session](#resuming-a-closed-session).                                                   |
 | `POST /api/projects/delete {workspacePath}`            | required | Soft-delete a project and all its sessions (hidden from every listing) — see [Deleting a project or session](#deleting-a-project-or-session).                     |
+| `POST /api/maintenance/orphan-archives`                | required | Drop task-index rows whose session data the backend no longer has — see [Cleaning up orphaned index rows](#cleaning-up-orphaned-index-rows).                      |
 | `POST /api/instances {workspacePath[, sessionId]}`     | required | Create a bridge for one known project — a visible terminal TUI window (session-create) or one that boots into a closed session (resume, `sessionId`) — see below. |
 
 HTTP auth: `Authorization: Bearer <token>` or `?token=<token>`.
@@ -1225,6 +1226,51 @@ oracle; on backends without it, per-id `session/lifecycle/getState`). A probe
 failure never retires anything: no verdict means the old blind-revival
 behavior. Bridge-tombstoned sessions (deleted through THIS API, no upstream
 `time_deleted`) keep the full self-heal contract above.
+
+### Cleaning up orphaned index rows
+
+The desktop App's archive management can only permanently delete a session the
+CLI store still holds: its preview walks the store's own `session` table and
+answers `not-found` when the row is absent, and upstream has no "the bytes are
+already gone, drop the index row" path. A store that was rebuilt or migrated
+therefore strands task-index rows that can never be removed from the App —
+they sit in the archive page reporting "Original session data was not found"
+forever.
+
+This route is that missing path:
+
+```text
+POST {hub}/api/maintenance/orphan-archives
+     body: { "dryRun": true }    → 200 { "ok": true, "dryRun": true,
+                                          "checked": 279, "removed": 277,
+                                          "kept": [{ "id": "sess_a", "reason": "running" }],
+                                          "skipped": [] }
+     body: {}                     → same shape, rows actually removed
+     body: { "includeLive": true } → also considers visible (unarchived) rows
+```
+
+Semantics:
+
+- Candidates default to `archived=1 AND deleted=0` rows — exactly the ones the
+  App's archive page offers for deletion and the ones that can get stuck.
+  `includeLive` widens the sweep to visible rows as well (opt-in). Rows
+  younger than a day are never candidates: a session created but not yet
+  prompted has no store row yet (the CLI writes it at the first input) and
+  would preview exactly like a lost one.
+- One request covers every candidate of the scope. The decision is not made by
+  the hub: the candidates are relayed to ONE ZCode serve bridge (the CLI
+  session store is machine-wide), which asks the backend's own v4 deletion
+  preview. `blockedReason: "not-found"` (no session data) and `completed` (a
+  deletion already finished) are **dead**; every other answer — including
+  `running`, `in-use` and any preview failure — is **alive** and keeps its
+  row. A session the store still lists is alive without a preview.
+- Only the INDEX row is removed; no bytes are touched. This is therefore not
+  gated on `delete.purge`.
+- With no fresh serve bridge the hub incubates one, for the first candidate
+  workspace that still exists; with none at all every row is `skipped`
+  (`no serve bridge`) — never an invented verdict.
+- Every row the bridge did not answer for is `skipped`, so a dropped candidate
+  is never silently deleted.
 
 ## Hub self-upgrade
 

@@ -455,7 +455,85 @@ export async function softDeleteWorkspaceTasks(
 }
 
 /**
- * RETIRE tombstoned rows for sessions the backend can no longer serve
+ * One tasks row the maintenance sweep may want to inspect: its identity and
+ * the workspace attribution the backend's deletion preview needs.
+ */
+export interface MaintenanceTaskRow {
+  taskId: string;
+  workspacePath: string;
+  title: string;
+  archived: boolean;
+}
+
+/**
+ * A row younger than this is never a sweep candidate. A session the store
+ * has not persisted yet (created, first input not sent — the CLI writes the
+ * session row at first input) previews as `not-found` exactly like a lost
+ * one, while its index row is what keeps the project listed: an `includeLive`
+ * sweep run while such a draft is open must not take the row away.
+ */
+const FRESH_TASK_ROW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Candidate rows for the orphan-index sweep (see
+ * `src/remote/orphan-archive-endpoint.ts` for what makes a row an orphan).
+ *
+ * Default scope is the ARCHIVED rows that are not soft-deleted: those are
+ * exactly the rows the App's archive management offers for permanent
+ * deletion, and the ones that can get stuck at `not-found` forever. With
+ * `includeLive` the VISIBLE rows join the candidates too — useful once the
+ * sweep has proven itself, and it is opt-in because a live row can still
+ * hold a real conversation (the sweep keeps every `alive` verdict anyway).
+ * Rows younger than a day stay out of both (see `FRESH_TASK_ROW_MS`).
+ *
+ * Read-only; any failure yields an empty list rather than an error, so a
+ * broken index cannot masquerade as "nothing to clean" AND cannot fail the
+ * request either — the caller reports the count it got back.
+ */
+export async function maintenanceTaskRows(
+  opts: { includeLive?: boolean } = {},
+  dbPath: string = TASKS_INDEX_PATH,
+): Promise<MaintenanceTaskRow[]> {
+  if (!existsSync(dbPath)) return [];
+  try {
+    const rows = await withSqliteRetry(
+      (con) =>
+        con
+          .prepare(
+            "SELECT task_id AS id, workspace_path AS ws, title AS t, archived AS a " +
+              "FROM tasks WHERE deleted=0 AND coalesce(created_at,0) <= ?" +
+              " AND (archived=1" +
+              (opts.includeLive ? " OR archived=0" : "") +
+              ")",
+          )
+          .all(Date.now() - FRESH_TASK_ROW_MS) as Array<{
+          id: unknown;
+          ws: unknown;
+          t: unknown;
+          a: unknown;
+        }>,
+      dbPath,
+    );
+    const out: MaintenanceTaskRow[] = [];
+    for (const r of rows ?? []) {
+      if (typeof r.id !== "string" || !r.id) continue;
+      if (typeof r.ws !== "string" || !r.ws) continue;
+      out.push({
+        taskId: r.id,
+        workspacePath: r.ws,
+        title: typeof r.t === "string" ? r.t : "",
+        archived: r.a === 1,
+      });
+    }
+    return out;
+  } catch (e) {
+    warn(`tasks-index maintenance scan skipped: ${e instanceof Error ? e.message : String(e)}`);
+    return [];
+  }
+}
+
+/**
+ * RETIRE tombstones for sessions the backend can no longer serve
  * (physically deleted upstream via the 3.18+ v4 face, or soft-deleted —
  * upstream resume refuses both with "Session not found", so a revival could
  * only ever resurrect a zombie row whose every use fails with sessionEvicted).
@@ -549,9 +627,10 @@ export async function workspaceTaskIds(
 }
 
 /**
- * Physically remove tasks rows — ONLY for sessions whose bytes the upstream
- * v4 deletion face has already destroyed (the hard-delete success path). The
- * row would otherwise be a zombie every future reader has to filter around.
+ * Physically remove tasks rows — ONLY for sessions the upstream v4 deletion
+ * face has already destroyed (the hard-delete success path) or reports as
+ * holding no data (`not-found` / `completed`, the orphan sweep). The row
+ * would otherwise be a zombie every future reader has to filter around.
  * Not a general-purpose delete: tombstones (hide) go through softDelete*.
  */
 export async function deleteTaskRows(
