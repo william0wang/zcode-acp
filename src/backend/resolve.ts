@@ -474,11 +474,37 @@ function runtimeActiveTablePath(appVersion: string | null): string | null {
 }
 
 /**
+ * A JSON value as a string that ignores key order and whitespace, so two files
+ * holding the same release compare equal. Upstream compares releases through
+ * `serializeZCodeBuiltinRelease`, and the host re-serializes the copy it
+ * materializes (observed 2026-12-09: the 4.2.0 bundle is 295 KB, its runtime
+ * copy 309 KB — same revision, same value, other bytes).
+ */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+interface ReleaseIdentity {
+  revision: number;
+  /** sha256 of `canonicalJson(release)`. */
+  content: string;
+}
+
+/**
  * The envelope upstream's `decodeZCodeBuiltinRelease` accepts (zod, strict):
  * exactly `{schemaVersion: 1, revision, config:{providerConfigRules,
  * modelConfigRules}}`. The rules inside are left to the backend to validate.
+ * null when the file is not such an envelope.
  */
-function readReleaseRevision(file: string): number | null {
+function readRelease(file: string): ReleaseIdentity | null {
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
@@ -498,9 +524,11 @@ function readReleaseRevision(file: string): number | null {
       if (!Object.hasOwn(config, key)) return null;
     }
     const revision = release.revision;
-    return Number.isSafeInteger(revision) && (revision as number) >= 0
-      ? (revision as number)
-      : null;
+    if (!Number.isSafeInteger(revision) || (revision as number) < 0) return null;
+    return {
+      revision: revision as number,
+      content: createHash("sha256").update(canonicalJson(release)).digest("hex"),
+    };
   } catch {
     return null;
   }
@@ -513,7 +541,7 @@ interface ReleaseStamp {
   /** ino:size:mtime:ctime — the same identity `readBuiltinTable` memoizes on. */
   statKey: string;
   /** null when the file is missing or is not a valid release envelope. */
-  revision: number | null;
+  release: ReleaseIdentity | null;
 }
 
 const releaseStamps = new Map<string, ReleaseStamp>();
@@ -529,7 +557,7 @@ function releaseStamp(file: string): ReleaseStamp | null {
   const statKey = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
   const cached = releaseStamps.get(file);
   if (cached?.statKey === statKey) return cached;
-  const stamp = { statKey, revision: readReleaseRevision(file) };
+  const stamp = { statKey, release: readRelease(file) };
   releaseStamps.set(file, stamp);
   return stamp;
 }
@@ -546,10 +574,23 @@ let newestTablePick: { key: string; file: string } | null = null;
  * while the CDN keeps publishing new models into the active copy (revision 47
  * added GLM-5.4 — observed 2026-11-23). Pinning the bundle alone kept every
  * bridge-spawned backend on the stale list while the desktop app, which boots
- * its agent on the active copy, listed the new model. A tie keeps the bundle
- * (same revision with different bytes is an invalid cache upstream too), an
- * invalid or missing active copy is ignored, and an unreadable bundle yields
- * to a valid active copy — the backend would otherwise fail to boot at all.
+ * its agent on the active copy, listed the new model. An invalid or missing
+ * active copy is ignored, and an unreadable bundle yields to a valid active
+ * copy — the backend would otherwise fail to boot at all.
+ *
+ * A TIE goes to the active copy when both carry the same release (#509): both
+ * env vars name ONE file, which is the CLI's active path too, so the CLI takes
+ * its lock — `<file>.lock`, created with `mkdir` — right there. A bundle
+ * under `C:\Program Files` denies that mkdir to a regular user; the CLI reads
+ * the EPERM as a BUSY lock and keeps retrying (a 24 s boot, 2026-12-09), and
+ * `session/create` has given up at its 15 s timeout long before. The tie is
+ * the ordinary state from a desktop update until the CDN publishes a newer
+ * revision. Releases compare as JSON VALUES (`canonicalJson`). A
+ * same-revision CONFLICT keeps the bundle, as `selectReleaseCandidate` does —
+ * a copy that disagrees with the trusted bundle is an invalid cache — so only
+ * that abnormal state stays slow on Windows (the desktop rewrites the copy at
+ * its next agent spawn). NOT covered: a bundle strictly newer than the copy,
+ * or no copy for the new app version yet — the bundle is handed over there.
  *
  * Memoized on both files' stat identities: `readBuiltinTable` reaches this on
  * every model request (the runtime-headers path), and the account snapshot's
@@ -562,15 +603,23 @@ function newestBuiltinTable(bundled: string, appVersion: string | null): string 
   const activeStamp = releaseStamp(active);
   const key = `${bundled}\0${bundledStamp?.statKey}\0${active}\0${activeStamp?.statKey}`;
   if (newestTablePick?.key === key) return newestTablePick.file;
-  const activeRevision = activeStamp?.revision ?? null;
-  const bundledRevision = bundledStamp?.revision ?? null;
+  const activeRelease = activeStamp?.release ?? null;
+  const bundledRelease = bundledStamp?.release ?? null;
+  const tie =
+    activeRelease !== null &&
+    bundledRelease !== null &&
+    activeRelease.revision === bundledRelease.revision;
   const useActive =
-    activeRevision !== null && (bundledRevision === null || activeRevision > bundledRevision);
+    activeRelease !== null &&
+    (bundledRelease === null ||
+      activeRelease.revision > bundledRelease.revision ||
+      (tie && activeRelease.content === bundledRelease.content));
   const file = useActive ? active : bundled;
   newestTablePick = { key, file };
   log(
     `builtin provider table: ${useActive ? "runtime active copy" : "bundled"} ` +
-      `(active revision ${activeRevision ?? "none"} vs bundled revision ${bundledRevision ?? "none"}): ${file}`,
+      `(active revision ${activeRelease?.revision ?? "none"} vs bundled revision ${bundledRelease?.revision ?? "none"})` +
+      `${tie ? ` [tie: ${useActive ? "same" : "different"} content]` : ""}: ${file}`,
   );
   return file;
 }
@@ -585,7 +634,7 @@ function newestBuiltinTable(bundled: string, appVersion: string | null): string 
  * config anywhere (old CLIs, PATH installs) — those boot without one.
  *
  * The builtin value is the bundled file OR the host's refreshed runtime copy,
- * whichever release is newer (`newestBuiltinTable`).
+ * whichever release is newer — the runtime copy on a tie (`newestBuiltinTable`).
  *
  * BOTH vars are required: the CLI's provider bootstrap uses the injected
  * builtin path VERBATIM only when the personal var is set too — with the
