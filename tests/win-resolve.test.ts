@@ -109,8 +109,12 @@ describe("bundledZcodeCandidates", () => {
 
   it.skipIf(!isWin)("deduplicates candidates", () => {
     const cands = bundledZcodeCandidates();
-    const lower = cands.map((c) => c.toLowerCase());
-    expect(new Set(lower).size).toBe(cands.length);
+    // Exact NORMALIZED uniqueness — the aggregate dedupe no longer folds
+    // case (a folded duplicate could make the list disagree with what the
+    // tiered scans select), so case-variant Registry entries may both
+    // appear; only same-spelling duplicates may not.
+    const norm = cands.map((c) => path.normalize(c));
+    expect(new Set(norm).size).toBe(cands.length);
   });
 });
 

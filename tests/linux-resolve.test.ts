@@ -52,6 +52,19 @@ vi.mock("node:fs", async (importOriginal) => {
     },
     readFileSync: (p: unknown, ...rest: unknown[]) => real("readFileSync")(standIn(p), ...rest),
     openSync: (p: unknown, ...rest: unknown[]) => real("openSync")(standIn(p), ...rest),
+    // The bundle discovery scans stat their candidates for the REGULAR-file
+    // predicate; a virtual path stats its real stand-in, and an unseeded
+    // audited location answers ENOENT — the same host-install mask the
+    // existsSync mock applies, so a real install cannot leak into a case.
+    statSync: (p: unknown, ...rest: unknown[]) => {
+      const key = String(p);
+      if (bundled.has(key) && !fake.files.has(key)) {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, stat '${key}'`), {
+          code: "ENOENT",
+        });
+      }
+      return real("statSync")(standIn(p), ...rest);
+    },
     realpathSync: (p: unknown, ...rest: unknown[]) =>
       fake.links.get(String(p)) ??
       (fake.files.has(String(p)) ? p : real("realpathSync")(p, ...rest)),

@@ -69,13 +69,23 @@ function whichSync(bin: string): string | null {
   }
 }
 
+/** The RAW-spelling JS-entry test `resolveZcodeCommandOnce` applies to
+ * ZCODE_BIN before it decides how to launch: a value whose own name does not
+ * end in a JS extension is launched as a native command on its shebang, so
+ * the bundle gates must not validate it as the desktop entry either — the
+ * gates must describe the runtime that will actually run. (Distinct from
+ * `isJsEntry`, which additionally resolves symlinks for PATH discovery.) */
+export function isRawJsEntry(bin: string): boolean {
+  return /\.(cjs|mjs|js)$/.test(bin);
+}
+
 /** Whether a resolved bin is a JS entry — by its own name or, for a symlink
  * like npm's extension-less bin link, by its target's. Anything else is a
  * native launcher or wrapper that runs on its own shebang. */
 function isJsEntry(bin: string): boolean {
-  if (/\.(cjs|mjs|js)$/.test(bin)) return true;
+  if (isRawJsEntry(bin)) return true;
   try {
-    return /\.(cjs|mjs|js)$/.test(realpathSync(bin));
+    return isRawJsEntry(realpathSync(bin));
   } catch {
     return false;
   }
@@ -154,6 +164,7 @@ export function resetResolveMemosForTests(): void {
   newestTablePick = null;
   asarVersionMemo = null;
   discoveredBinMemo = null;
+  registryCache = null;
 }
 
 /** Exported for testing. */
@@ -180,6 +191,15 @@ export function nodeSupportsBackendRuntime(nodeBin: string, env?: NodeJS.Process
   }
 }
 
+/** Whether a Windows path is DRIVE-QUALIFIED (drive letter, then a root
+ * separator) — the only shape safe to existsSync or exec at initialize time:
+ * `path.isAbsolute` also accepts current-drive-rooted (`\Windows`) and UNC
+ * (`\\server\share`, `//server/share`) values, which would put the lookup on
+ * another drive or a network share where nothing bounds it. */
+export function driveQualified(p: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(p);
+}
+
 /**
  * Parse `reg query` output for ZCode uninstallation entries to find InstallLocation.
  * Exported for testing.
@@ -198,21 +218,49 @@ export function parseRegUninstallLocations(output: string): string[] {
   return locations;
 }
 
+/** The Registry query result, cached for a SHORT window: the gates and the
+ * launcher can each reach the tier repeatedly within one flight burst, and
+ * three 3s-capped subprocesses per call would sit on the initialize path
+ * every time. A TTL — not a process-long memo — keeps an install that
+ * arrives mid-process visible (the same miss-visibility policy the tier
+ * scans follow), while bounding the worst-case repeat cost. */
+const REGISTRY_TTL_MS = 30_000;
+let registryCache: { at: number; locations: string[] } | null = null;
+
 /**
  * Query the Windows Registry for ZCode installation locations.
  * Checks both HKCU and HKLM Uninstall keys (including 32-bit Wow6432Node).
+ * Result cached for REGISTRY_TTL_MS.
  */
 export function windowsRegistryZcodeLocations(): string[] {
   if (process.platform !== "win32") return [];
+  if (registryCache && Date.now() - registryCache.at < REGISTRY_TTL_MS) {
+    return registryCache.locations;
+  }
   const roots = [
     "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
     "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
     "HKLM\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
   ];
+  // The system reg.exe by ABSOLUTE path: a bare "reg" is resolved through the
+  // Windows subprocess search path, so a PATH-borne impostor would answer the
+  // query (the lookup now runs from the bundle gates at initialize, not only
+  // from backend resolution). SystemRoot must be present and DRIVE-QUALIFIED —
+  // `path.isAbsolute` also accepts current-drive-rooted (`\Windows`) and UNC
+  // (`\\server\share`) values, which would launch reg.exe from another drive
+  // or a network share, and when the variable is absent there is no trusted
+  // source for the Windows directory to guess from (C:\Windows is not
+  // necessarily the running installation) — skip Registry discovery entirely.
+  // (Residual, accepted: a drive-qualified SystemRoot pointing outside the
+  // real Windows directory is indistinguishable without an OS API, and this
+  // process's env is already trusted for `which`, PATH and NODE_OPTIONS.)
+  const systemRoot = process.env.SystemRoot;
+  if (systemRoot === undefined || !driveQualified(systemRoot)) return [];
+  const reg = path.join(systemRoot, "System32", "reg.exe");
   const locations: string[] = [];
   for (const root of roots) {
     try {
-      const out = execFileSync("reg", ["query", root, "/s", "/f", "ZCode", "/d"], {
+      const out = execFileSync(reg, ["query", root, "/s", "/f", "ZCode", "/d"], {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
         timeout: 3000,
@@ -223,45 +271,148 @@ export function windowsRegistryZcodeLocations(): string[] {
       // Key absent, query failed, or timed out — ignore silently.
     }
   }
+  registryCache = { at: Date.now(), locations };
   return locations;
 }
 
+/** `os.homedir()` without the throw: on Unix, no HOME and no passwd entry
+ * for the UID makes it throw — discovery must degrade to an empty tier, not
+ * fail initialization before the fixed paths are even checked. */
+function safeHomeDir(): string | null {
+  try {
+    return os.homedir() || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Well-known desktop-app bundle locations of the shipped `zcode.cjs`
- * (mirrors the per-platform table in README). The app never adds the CLI
- * itself to PATH — on Linux its packages put the DESKTOP LAUNCHER there
+ * The desktop-app bundle locations the deferred catalog probe may EXECUTE
+ * from — exactly the fixed layouts main's bundle gate already trusted
+ * (mirrors the per-platform table in README), platform-strict so the bundle
+ * gates can consume the list as-is. This is the probe's execution allow-list
+ * and the entry selection's registry-free first tier in one: everything the
+ * resolver knows BEYOND these (the machine-wide Program Files tree, the
+ * user-level macOS Applications folder, the Registry InstallLocations) is
+ * DISCOVERY-ONLY — it feeds `bundledZcodeCandidates()` and the version
+ * gates, never the probe, so this change widens what the gates READ without
+ * widening one byte what the probe RUNS. An EMPTY `LOCALAPPDATA` yields NO
+ * probe tier (main's `??` semantics): the home-relative fallback lives in
+ * the machine tier below, so a shell-exported empty variable can never make
+ * the user-writable home location probe-eligible.
+ */
+export function bundledZcodeProbeCandidates(): string[] {
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA ?? "";
+    // Drive-qualified only (see `driveQualified`): an empty or relative value
+    // would look under the bridge's working directory, a UNC value would put
+    // an existsSync to a share on the initialize-time scan — and the later
+    // realpath identity checks compare against this same configured root,
+    // which is not what establishes trust in it.
+    if (!driveQualified(localAppData)) return [];
+    return [path.join(localAppData, "Programs", "ZCode", "resources", "glm", "zcode.cjs")];
+  }
+  if (process.platform === "darwin") {
+    return ["/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"];
+  }
+  if (process.platform === "linux") {
+    // Linux, in the bundle gate's order (desktopBundleEntryPaths): the
+    // version the gates read is the bundle this resolver launches.
+    return [
+      "/opt/ZCode/resources/glm/zcode.cjs",
+      "/usr/share/zcode/resources/glm/zcode.cjs",
+      "/usr/lib/zcode/glm/zcode.cjs",
+    ];
+  }
+  // Any other platform has no published layout: the gates answer unavailable.
+  return [];
+}
+
+/**
+ * Discovery-only additions that still need no Registry consult: the
+ * machine-wide Program Files tree on Windows (a stripped env falls back to
+ * the standard root; a value that is not drive-qualified — relative, UNC —
+ * is skipped, the gate scan must never existsSync a share at initialize),
+ * the user-level Applications folder on macOS, and — when `LOCALAPPDATA` is
+ * empty or unset — the home-relative standard install location, which stays
+ * DISCOVERY-ONLY here so an exported-empty variable cannot widen the probe's
+ * execution surface (see `bundledZcodeProbeCandidates`).
+ */
+export function bundledZcodeMachineCandidates(): string[] {
+  if (process.platform === "win32") {
+    const candidates: string[] = [];
+    const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+    if (driveQualified(programFiles)) {
+      candidates.push(path.join(programFiles, "ZCode", "resources", "glm", "zcode.cjs"));
+    }
+    if (!process.env.LOCALAPPDATA) {
+      const home = safeHomeDir();
+      const localAppData = home ? path.join(home, "AppData", "Local") : "";
+      if (driveQualified(localAppData)) {
+        candidates.push(
+          path.join(localAppData, "Programs", "ZCode", "resources", "glm", "zcode.cjs"),
+        );
+      }
+    }
+    return candidates;
+  }
+  if (process.platform === "darwin") {
+    // os.homedir() can answer a RELATIVE value (HOME pointing into a
+    // workspace): the candidate would then put the entry check and the
+    // Info.plist read under the bridge's working directory, letting a
+    // workspace tree determine the advertised version. An absolute home is
+    // required — the same gate the Windows tiers apply to their roots.
+    const home = safeHomeDir();
+    if (!home || !path.isAbsolute(home)) return [];
+    return [path.join(home, "Applications/ZCode.app/Contents/Resources/glm/zcode.cjs")];
+  }
+  return [];
+}
+
+/**
+ * The Windows Registry InstallLocations, as entry paths. Local
+ * drive-qualified directories only: a UNC or drive-relative InstallLocation
+ * would put an existsSync to a network share on the initialize-time gate
+ * scan, where nothing bounds it (the 3s timeout covers reg.exe alone).
+ */
+export function bundledZcodeRegistryCandidates(): string[] {
+  if (process.platform !== "win32") return [];
+  const candidates: string[] = [];
+  for (const installLoc of windowsRegistryZcodeLocations()) {
+    if (!driveQualified(installLoc)) continue;
+    candidates.push(path.join(installLoc, "resources", "glm", "zcode.cjs"));
+  }
+  return candidates;
+}
+
+/**
+ * Well-known desktop-app bundle locations of the shipped `zcode.cjs`, in
+ * scan order: the probe-eligible fixed layouts, the registry-free
+ * discovery-only additions, then the Registry tier. The app never adds the
+ * CLI itself to PATH — on Linux its packages put the DESKTOP LAUNCHER there
  * under the same name, which `discoverZcodeBin` skips — so a bare terminal
  * launch of the REPL/editor bridge finds the CLI here.
  */
 export function bundledZcodeCandidates(): string[] {
-  const home = os.homedir();
-  if (process.platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");
-    const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
-    const candidates = [
-      path.join(localAppData, "Programs", "ZCode", "resources", "glm", "zcode.cjs"),
-      path.join(programFiles, "ZCode", "resources", "glm", "zcode.cjs"),
-    ];
-    for (const installLoc of windowsRegistryZcodeLocations()) {
-      candidates.push(path.join(installLoc, "resources", "glm", "zcode.cjs"));
-    }
-    const seen = new Set<string>();
-    return candidates.filter((c) => {
-      const norm = path.normalize(c).toLowerCase();
-      if (seen.has(norm)) return false;
-      seen.add(norm);
-      return true;
-    });
-  }
-  return [
-    "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs",
-    path.join(home, "Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"),
-    // Linux, in the bundle gate's order (desktopBundleEntryPaths): the version
-    // the gates read is the bundle this resolver launches.
-    "/opt/ZCode/resources/glm/zcode.cjs",
-    "/usr/share/zcode/resources/glm/zcode.cjs",
-    "/usr/lib/zcode/glm/zcode.cjs",
+  const candidates = [
+    ...bundledZcodeProbeCandidates(),
+    ...bundledZcodeMachineCandidates(),
+    ...bundledZcodeRegistryCandidates(),
   ];
+  // Exact NORMALIZED paths only — no case folding: the tiered scans try the
+  // original spellings, so a folded duplicate could make this list disagree
+  // with what discovery selects (a stale HKCU entry folded onto a valid HKLM
+  // one that differs only in case would drop the valid spelling from the
+  // list). On a case-sensitive platform /opt/ZCode and /opt/zcode are
+  // different directories; on Windows a case-variant duplicate is the same
+  // file, and an extra scan hit is all it costs.
+  const seen = new Set<string>();
+  return candidates.filter((c) => {
+    const norm = path.normalize(c);
+    if (seen.has(norm)) return false;
+    seen.add(norm);
+    return true;
+  });
 }
 
 /** The CLI `discoverZcodeBin` found, kept for this process (see its doc). */
@@ -299,11 +450,39 @@ function discoverZcodeBin(): string | null {
   return bin;
 }
 
+/** Whether a path names a REGULAR file — the only shape Node can launch as
+ * the bundle entry. A directory named `zcode.cjs` must not win a tier scan
+ * (its sibling metadata could enable the gates for an entry that cannot be
+ * launched, and it would mask valid candidates in later tiers). */
+export function isRegularFileSync(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function discoverZcodeBinOnce(): string | null {
   const onPath = whichSync("zcode");
   if (onPath && (process.platform !== "linux" || isJsEntry(onPath))) return onPath;
-  for (const c of bundledZcodeCandidates()) {
-    if (existsSync(c)) return c;
+  // Tiered first-match scan, mirroring the gates' selection: the fixed and
+  // machine-wide tiers answer without the Registry, so a standard install
+  // never pays the three synchronous queries; only a total miss consults
+  // the Registry tier (list callers keep the eager aggregate). Exact
+  // normalized paths are tracked across the tiers so a repeated spelling
+  // (an uninstall record naming a fixed layout) is statted once.
+  const seen = new Set<string>();
+  for (const tier of [
+    bundledZcodeProbeCandidates(),
+    bundledZcodeMachineCandidates(),
+    bundledZcodeRegistryCandidates(),
+  ]) {
+    for (const c of tier) {
+      const norm = path.normalize(c);
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      if (isRegularFileSync(c)) return c;
+    }
   }
   return onPath;
 }
@@ -659,7 +838,10 @@ function newestBuiltinTable(bundled: string, appVersion: string | null): string 
  */
 export function builtinProviderEnv(entryArg?: string): NodeJS.ProcessEnv {
   const entry = entryArg ?? process.env.ZCODE_BIN ?? discoverZcodeBin();
-  if (!entry || !/\.(cjs|mjs|js)$/.test(entry)) return {};
+  // The same raw-spelling classification the launch decision applies — one
+  // predicate, so the launcher and the provider env can never disagree about
+  // what counts as a JS entry.
+  if (!entry || !isRawJsEntry(entry)) return {};
   const abs = path.resolve(entry);
   if (!existsSync(abs)) return {};
   const dir = path.dirname(abs);
@@ -826,7 +1008,7 @@ function resolveZcodeCommandOnce(
 ): string[] {
   const zcodeBin = process.env.ZCODE_BIN ?? discoverZcodeBin() ?? "zcode";
   // Non-JS bin (e.g. a `zcode` command or wrapper) → use as-is, rely on its own shebang.
-  if (!/\.(cjs|mjs|js)$/.test(zcodeBin)) {
+  if (!isRawJsEntry(zcodeBin)) {
     return [zcodeBin, ...backendArgs()];
   }
   // JS file → launch with an explicit sqlite-capable Node to bypass the shebang.

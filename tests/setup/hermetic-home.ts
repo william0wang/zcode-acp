@@ -107,6 +107,9 @@ process.env.HOME = home;
 if (process.platform === "win32") process.env.USERPROFILE = home;
 delete process.env.ZCODE_HOME;
 delete process.env.ZCODE_DATA_BASE_DIR;
+// A developer's ZCODE_BIN must not point the bundle gates at a tree outside
+// the hermetic home (or make host-dependent cases flaky).
+delete process.env.ZCODE_BIN;
 delete process.env.ZCODE_CREDENTIALS_FILE;
 delete process.env.ZCODE_CREDENTIAL_SECRET;
 delete process.env.ZCODE_CREDENTIAL_SECRET_FILE;

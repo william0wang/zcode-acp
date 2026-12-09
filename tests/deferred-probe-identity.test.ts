@@ -4,8 +4,11 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 
-/** Counts real readFileSync calls so the bundle-state memo is observable. */
-const reads = vi.hoisted(() => ({ count: 0 }));
+/** Counts real fs calls so the bundle-state memo is observable: a cold state
+ * read opens the entry for the chunked sha256 plus one metadata read (the
+ * asar header on Windows/Linux, Info.plist on macOS — both fd-based, so no
+ * readFileSync); a memoized check opens nothing. */
+const reads = vi.hoisted(() => ({ count: 0, opens: 0 }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
@@ -13,6 +16,10 @@ vi.mock("node:fs", async (importOriginal) => {
     readFileSync: (...args: unknown[]) => {
       reads.count++;
       return (actual.readFileSync as (...a: unknown[]) => unknown)(...args);
+    },
+    openSync: (...args: unknown[]) => {
+      reads.opens++;
+      return (actual.openSync as (...a: unknown[]) => unknown)(...args);
     },
   };
 });
@@ -42,11 +49,16 @@ const installed =
   installedDigest === fourDigest ||
   installedDigest === fourOneTwoDigest ||
   installedDigest === fourTwoDigest;
+// Two-tier execution: the probe runs only from the FIXED published directories.
+// A Registry-discovered install (user-writable HKCU keys) is discovery-only —
+// the diagnostic says so, and the probe tests below read that verdict rather
+// than assuming every installed bundle is probe-eligible.
+const probeEligible = / probe=path-eligible$/.test(catalogProbeDiagnostic());
 
 describe("deferred capability identity", () => {
   it("reports bundle diagnostics without starting a backend", () => {
     expect(catalogProbeDiagnostic()).toMatch(
-      /^catalog probe: (desktop bundle unavailable|version=.* sha256=[a-f0-9]{64} pin=(match|mismatch))$/,
+      /^catalog probe: (desktop bundle unavailable|version=.* sha256=[a-f0-9]{64} pin=(match|mismatch) probe=path-(eligible|ineligible))$/,
     );
   });
   it("only trusts audited version and digest pairs", () => {
@@ -66,25 +78,40 @@ describe("deferred capability identity", () => {
   it.runIf(installed)(
     "accepts only the exact audited desktop bundle selected by the launch argv",
     () => {
-      expect(
-        deferredProbeCapabilityVerified([process.execPath, entry, "app-server", "--stdio"]),
-      ).toBe(true);
+      const argv = [process.execPath, entry, "app-server", "--stdio"];
+      expect(deferredProbeCapabilityVerified(argv)).toBe(probeEligible);
+      if (!probeEligible) {
+        // A Registry-discovered location stays discovery-only: byte-identical
+        // audited bytes from there still must not execute the probe.
+        expect(boundDeferredProbeCommand(argv)).toBeNull();
+      }
     },
   );
-  it.runIf(installed)("reads the bundle state once per process across capability checks", () => {
-    resetDeferredProbeMemosForTests();
-    reads.count = 0;
-    const argv = [process.execPath, entry, "app-server", "--stdio"];
-    expect(deferredProbeCapabilityVerified(argv)).toBe(true);
-    // The entry bytes are read once. macOS adds one readFileSync for
-    // Info.plist; Windows and Linux read the asar header through openSync.
-    const expectedReads = process.platform === "darwin" ? 2 : 1;
-    expect(reads.count).toBe(expectedReads);
-    expect(deferredProbeCapabilityVerified(argv)).toBe(true);
-    expect(boundDeferredProbeCommand(argv)).not.toBeNull();
-    expect(reads.count).toBe(expectedReads);
-    resetDeferredProbeMemosForTests();
-  });
+  it.runIf(installed && probeEligible)(
+    "reads the bundle state once per process across capability checks",
+    () => {
+      resetDeferredProbeMemosForTests();
+      reads.count = 0;
+      reads.opens = 0;
+      const argv = [process.execPath, entry, "app-server", "--stdio"];
+      expect(deferredProbeCapabilityVerified(argv)).toBe(true);
+      // The entry bytes are hashed once (one open) plus the metadata opens:
+      // the plist on macOS, the unpacked package.json OR the archive
+      // (a missing unpacked manifest costs its own open attempt) elsewhere —
+      // and no readFileSync: every metadata read is fd-based.
+      const unpackedPkg = path.join(path.dirname(path.dirname(entry)), "app", "package.json");
+      const metadataOpens = process.platform === "darwin" ? 1 : existsSync(unpackedPkg) ? 1 : 2;
+      const expectedOpens = 1 + metadataOpens;
+      const expectedReads = 0;
+      expect(reads.opens).toBe(expectedOpens);
+      expect(reads.count).toBe(expectedReads);
+      expect(deferredProbeCapabilityVerified(argv)).toBe(true);
+      expect(boundDeferredProbeCommand(argv)).not.toBeNull();
+      expect(reads.opens).toBe(expectedOpens);
+      expect(reads.count).toBe(expectedReads);
+      resetDeferredProbeMemosForTests();
+    },
+  );
   it("reads package.json version from an Electron app.asar header", () => {
     const dir = mkdtempSync(path.join(process.env.HOME!, "asar-ver-"));
     const asarPath = path.join(dir, "app.asar");
@@ -128,7 +155,7 @@ describe("deferred capability identity", () => {
     ])
       expect(deferredProbeCapabilityVerified(argv)).toBe(false);
   });
-  it.runIf(installed)(
+  it.runIf(installed && probeEligible)(
     "executes only the bytes checked in the child and preserves entry identity",
     () => {
       const dir = mkdtempSync(path.join(process.env.HOME!, "bound-loader-"));
