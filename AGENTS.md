@@ -1694,13 +1694,29 @@ permitted` (#127); the slave allow is extension-gated (`require-all` +
   `buildModes`/`buildConfigOptions`/`dispatchConfigChanged` fold the flag into
   every advertised mode; `setMode`//`/mode` mirror the runtime's own
   execution-state fold (`"plan"` enables the flag, anything else disables it —
-  resolveExecutionState) so their emissions aren't racing the event. Known
-  hole: a COLD resume of a plan-active session starts with NO Plan record
-  (`invalidatePlanState` runs on every performed resume flight; the backend
-  restores planEnabled from its store but replays no event) — the
-  display shows the underlying mode until the first transition event/setMode;
-  do NOT "fix" the fold away, and do not read the mode from settings expecting
-  "plan". **An UNKNOWN Plan switch must stay DISPLAYABLE as the base mode**
+  resolveExecutionState) so their emissions aren't racing the event. Every
+  performed resume flight retires the record (`invalidatePlanState`; the
+  backend restores planEnabled from its store but replays no event) and no
+  v3 result carries it back — until 2026-12-08 that hole advertised a
+  reloaded Plan session at its base mode in the load answer and, on an
+  eviction reload, BROADCAST the base mode to every client (observed live:
+  a session entered Plan, the hub restarted, the reconnect's reload took a
+  flight, and the desktop's mode chip showed the base mode until the session
+  left Plan). The V2 face now reads the record back from the v4 conversation
+  snapshot (`seedPlanAfterFlight`, handlers/session.ts): upstream seeds
+  `config.planEnabled` / `config.mode` from the runtime (v4-bridge
+  `getSessionConfigSeed`, source 4.2.0), so after the flight the bridge
+  replaces its subscription (`refreshV4Conversation` — a subscribe without a
+  base always answers a fresh snapshot) and awaits that frame, bounded (2s);
+  the record is written WITHOUT a mode-sequence bump so the flight's own
+  settings snapshot stays current. Two deliberate gates: a V1 load keeps the
+  v3-only path and a V1-only session is not re-announced (a subscription
+  pins the session resident upstream — `hasSubscribers` blocks
+  deactivation), and a backend without the v4 face, or a silent one, leaves
+  the switch unknown (base advertised, as before;
+  `tests/plan-resume-flight.test.ts`). do NOT "fix" the fold away, and do
+  not read the mode from settings expecting "plan".
+  **An UNKNOWN Plan switch must stay DISPLAYABLE as the base mode**
   (2026-11-27, the 0.95.0 regression): the settings schema's `mode` is
   `strict()` with `current` ALONE (`zcodeSessionSettingsStateSchema`,
   zcode-protocol/index.ts:1356-1360) — no create/resume/read result ever

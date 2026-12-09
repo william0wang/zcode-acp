@@ -182,19 +182,23 @@ export function conversationOf(zcodeSid: string): ConversationState | undefined 
   return states.get(zcodeSid);
 }
 
+/** How the last `ensureV4Conversation` call left the session's subscription. */
+export type V4SubscriptionStatus = "subscribed" | "pending" | "failed";
+
 /**
  * Subscribe to the session's v4 conversation topic once per backend
  * generation. Idempotent; failures are logged and leave the tracker without
  * state for the session (every consumer degrades: no queue snapshot, no
  * nudge, CAS commands go out without a watermark and are rejected upstream).
+ * `pending` = another caller's subscribe is still in flight for the session.
  */
 export async function ensureV4Conversation(
   server: ZcodeAcpServer,
   zcodeSid: string,
-): Promise<void> {
+): Promise<V4SubscriptionStatus> {
   const backend = await server.ensureBackend();
   const existing = subscriptions.get(zcodeSid);
-  if (existing && existing.backend === backend) return;
+  if (existing && existing.backend === backend) return "subscribed";
   if (existing && existing.backend !== backend) {
     // Previous backend generation died — drop stale control/queue snapshots
     // before re-subscribing so idle prompts never read a dead backend's phase.
@@ -202,7 +206,7 @@ export async function ensureV4Conversation(
     subscriptions.delete(zcodeSid);
     nudgeAt.delete(zcodeSid);
   }
-  if (subscribing.has(zcodeSid)) return;
+  if (subscribing.has(zcodeSid)) return "pending";
   subscribing.add(zcodeSid);
   try {
     const resp = await backend.request(
@@ -217,15 +221,54 @@ export async function ensureV4Conversation(
     );
     if (resp.error) {
       warn(`v4 conversation subscribe failed for ${zcodeSid}: ${resp.error.message ?? ""}`);
-      return;
+      return "failed";
     }
     const ack = ((resp.result ?? {}) as { ack?: { subscriptionId?: string } }).ack;
     subscriptions.set(zcodeSid, {
       subscriptionId: ack?.subscriptionId ?? "",
       backend,
     });
+    // Without an ACK there is no subscription to deliver a snapshot.
+    return ack ? "subscribed" : "failed";
   } finally {
     subscribing.delete(zcodeSid);
+  }
+}
+
+/** How long a refreshed subscription's snapshot frame is awaited. */
+const SNAPSHOT_WAIT_MS = 2_000;
+
+/**
+ * Read the session's topic anew after a resume flight rebuilt its runtime —
+ * the state held here may still describe the previous runtime. Upstream
+ * answers a subscribe that carries no base with a fresh snapshot (the same
+ * connectionId replaces the subscription it held), and that frame is awaited,
+ * bounded. Resolves with the merged state once the frame landed; undefined
+ * when the backend has no v4 face or answered nothing in time.
+ */
+export async function refreshV4Conversation(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+): Promise<ConversationState | undefined> {
+  let landed: (() => void) | undefined;
+  const snapshot = new Promise<void>((resolve) => {
+    landed = resolve;
+  });
+  const stop = onV4Frames(zcodeSid, (frame) => {
+    const kind = (frame as { frame?: { payload?: { kind?: unknown } } } | null)?.frame?.payload
+      ?.kind;
+    if (kind === "snapshot") landed?.();
+  });
+  try {
+    // Forget the remembered subscription: the next ensure really subscribes.
+    subscriptions.delete(zcodeSid);
+    if ((await ensureV4Conversation(server, zcodeSid)) === "failed") return undefined;
+    const timer = setTimeout(() => landed?.(), SNAPSHOT_WAIT_MS);
+    await snapshot;
+    clearTimeout(timer);
+    return states.get(zcodeSid);
+  } finally {
+    stop();
   }
 }
 
@@ -250,7 +293,9 @@ export async function releaseV4Conversation(
 }
 
 /** The compare-and-set watermark for revision-guarded commands on the session. */
-export function revisionSource(zcodeSid: string): () => { revision: number; logEpoch: string } | undefined {
+export function revisionSource(
+  zcodeSid: string,
+): () => { revision: number; logEpoch: string } | undefined {
   return () => {
     const state = states.get(zcodeSid);
     return state ? { revision: state.revision, logEpoch: state.logEpoch } : undefined;

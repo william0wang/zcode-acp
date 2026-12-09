@@ -147,8 +147,9 @@ import {
 } from "../v2/state.js";
 import { submitV4Prompt, type V4PromptSend } from "../v2/commands.js";
 import { isAdoptableTurnStarted, runOrphanTurn } from "../v2/orphan.js";
-import { nudgeV4QueueDrain } from "../v2/queue.js";
+import { nudgeV4QueueDrain, refreshV4Conversation } from "../v2/queue.js";
 import { offerPromptSuggestions } from "../v2/tools.js";
+import { faceOf } from "../remote/client-handle.js";
 
 /**
  * How the backend turn that just ended reads on the V2 face (ADR-0039 §4.3):
@@ -2403,6 +2404,19 @@ export async function loadSession(
     if (server.serveMode && backendWs && !sameProjectDir(backendWs, process.cwd())) {
       throw new Error("session belongs to another workspace");
     }
+    // The flight retired the Plan record; the V2 face reads it back before
+    // the answer's option list is built (a V1 load keeps its v3-only path).
+    if (faceOf(cx) === "v2") {
+      await seedPlanAfterFlight(
+        server,
+        zcodeSid,
+        baseModeFromSettings(settingsFromResult(resumeResult)),
+      ).catch((e: unknown) =>
+        log(
+          `session/load ${acpSid}: Plan seed skipped (${e instanceof Error ? e.message : String(e)})`,
+        ),
+      );
+    }
   }
   server.registerSession(acpSid, zcodeSid);
   // Same as resumeSession: backend-authoritative session root for file access.
@@ -4451,6 +4465,37 @@ async function resumeBackendSession(
 }
 
 /**
+ * Re-seed a session's Plan record after a resume flight, from the session's
+ * v4 conversation snapshot — the one read that carries the Plan switch
+ * (upstream seeds `config.planEnabled` from the runtime, v4-bridge
+ * `getSessionConfigSeed`; no v3 read has it). Without the seed a reloaded
+ * Plan session advertises — and on a reload, broadcasts — its base mode until
+ * its next mode event. The record is written WITHOUT a mode-sequence bump, so
+ * the flight's own settings snapshot stays current for the option build.
+ * A backend without the v4 face, or one that answers nothing in time, leaves
+ * the switch unknown: the base mode is advertised, as before.
+ */
+async function seedPlanAfterFlight(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+  fallbackBase: string | undefined,
+): Promise<void> {
+  const state = await refreshV4Conversation(server, zcodeSid);
+  const config = state?.config as { mode?: unknown; planEnabled?: unknown } | null | undefined;
+  if (!config) return;
+  const plan =
+    typeof config.planEnabled === "boolean"
+      ? config.planEnabled
+      : config.mode === "plan"
+        ? true
+        : undefined;
+  if (plan === undefined) return;
+  const base = baseModeFromSettings({ mode: { current: config.mode } }) ?? fallbackBase;
+  if (base === undefined) server.notePlanState(zcodeSid, plan);
+  else server.rememberModeSettings(zcodeSid, base, plan);
+}
+
+/**
  * Reload a session into the backend subprocess via `session/resume` — the
  * recovery path after the backend evicted the resident runtime (idle timeout
  * / LRU). Same param shape as session/load·resume (workspace only in serve
@@ -4481,6 +4526,17 @@ export async function reloadBackendSession(
   const outcome = await resumePreservingModel(server, zcParams);
   server.markBackendLoaded(acpSid);
   await repairUnavailableModel(server, zcodeSid);
+  // A V2 holder reads the Plan switch back before the broadcast below —
+  // without it a reloaded Plan session is announced at its base mode.
+  if (server.clients.holdersOf(server.sessionAliases(acpSid)).some((c) => faceOf(c) === "v2")) {
+    await seedPlanAfterFlight(
+      server,
+      zcodeSid,
+      baseModeFromSettings(outcome.modeSnapshot?.settings),
+    ).catch((e: unknown) =>
+      log(`reload ${acpSid}: Plan seed skipped (${e instanceof Error ? e.message : String(e)})`),
+    );
+  }
   // The rebuilt runtime owns its mode. Report confirmed changes to attached
   // clients while keeping the successful reload usable if a notification fails.
   try {
