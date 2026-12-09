@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.112.0](https://github.com/william0wang/zcode-acp/compare/v0.111.0...v0.112.0) (2026-12-09)
+
+
+### Features
+
+* **remote:** add a maintenance sweep for task-index rows whose session data is gone ([#510](https://github.com/william0wang/zcode-acp/issues/510)) ([262e3d7](https://github.com/william0wang/zcode-acp/commit/262e3d7bc909830838d0be2c48118b8316ed4377))
+
 ## [0.111.0](https://github.com/william0wang/zcode-acp/compare/v0.110.0...v0.111.0) (2026-12-09)
 
 
