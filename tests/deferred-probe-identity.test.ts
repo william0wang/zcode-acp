@@ -32,6 +32,7 @@ const oldDigest = "26785f28ab8fb9f8b0f3821f2bf71d294f4d0b8bf28108785292f86c7e140
 const newDigest = "08726b5ef69e1e9072828baa4656713cb3aac93bb096938681278c5600312b2c";
 const fourDigest = "0de95ddd65d7712a3beeccc8ee6de53ea0ce96338eb427e52b2717ba2f3afe19";
 const fourOneTwoDigest = "4d21a0e0fce9d961c80de5f11045cf56d7ccc890aae76f513f3437901e284b1d";
+const fourTwoDigest = "cef22d5b7c8fd5dcc068a6638fe1c588b07c65a1e84b75565d5b221569357c9b";
 const installedDigest = existsSync(entry)
   ? createHash("sha256").update(readFileSync(entry)).digest("hex")
   : "";
@@ -39,7 +40,8 @@ const installed =
   installedDigest === oldDigest ||
   installedDigest === newDigest ||
   installedDigest === fourDigest ||
-  installedDigest === fourOneTwoDigest;
+  installedDigest === fourOneTwoDigest ||
+  installedDigest === fourTwoDigest;
 
 describe("deferred capability identity", () => {
   it("reports bundle diagnostics without starting a backend", () => {
@@ -52,10 +54,12 @@ describe("deferred capability identity", () => {
     expect(auditedBundleMatches("3.18.2", newDigest)).toBe(true);
     expect(auditedBundleMatches("4.0.0", fourDigest)).toBe(true);
     expect(auditedBundleMatches("4.1.2", fourOneTwoDigest)).toBe(true);
+    expect(auditedBundleMatches("4.2.0", fourTwoDigest)).toBe(true);
     expect(auditedBundleMatches("3.18.2", oldDigest)).toBe(false);
     expect(auditedBundleMatches("3.18.0", newDigest)).toBe(false);
     expect(auditedBundleMatches("4.0.0", newDigest)).toBe(false);
     expect(auditedBundleMatches("4.1.2", fourDigest)).toBe(false);
+    expect(auditedBundleMatches("4.2.0", fourOneTwoDigest)).toBe(false);
     expect(auditedBundleMatches("3.18.3", newDigest)).toBe(false);
     expect(auditedBundleMatches("__proto__", newDigest)).toBe(false);
   });

@@ -22,10 +22,11 @@ ZCode went open source (Apache-2.0): a local checkout lives at
 `~/Develop/NoBackup/ZCode` (remote `github.com/zai-org/ZCode`; checkout synced
 to source root **v4.2.0** — commit `82a618d4`, one sync commit on 2026-12-07,
 audited 2026-12-08 — see docs/BACKLOG.md). The bridge runs
-desktop **4.1.2** (build `4.1.2.11125`, observed and bundle-audited 2026-12-03;
-the CLI self-reports 0.18.3; `zcode.cjs` sha256 `4d21a0e0…`, matching the
-catalog-probe pin in `src/config/deferred-probe-capability.ts`; the 4.0.0 pin
-`0de95ddd…` and 3.18.2 pin `08726b5e…` stay for rollbacks). The 3.18.x audit found the protocol surface purely additive EXCEPT
+desktop **4.2.0** (build `4.2.0.11320`, on this machine since 2026-12-07 and
+bundle-audited 2026-12-09; the CLI self-reports 0.18.3; `zcode.cjs` sha256
+`cef22d5b…`, matching the catalog-probe pin in
+`src/config/deferred-probe-capability.ts`; the 4.1.2 pin `4d21a0e0…`, the
+4.0.0 pin `0de95ddd…` and the 3.18.2 pin `08726b5e…` stay for rollbacks). The 3.18.x audit found the protocol surface purely additive EXCEPT
 that ADR-0031's "no physical delete path" premise is gone: upstream added a
 v4-only permanent-deletion face
 (`storage/sessionData/*`, `bootstrap/src/zcode-protocol/session-data/
@@ -44,7 +45,9 @@ identity split, neither touches the bridge's wires), and the 4.0.0 audit
 Agent calls always in the background, plus two new host handshakes — see the
 two 4.0 Gotchas below), and the v4.2.0 source sync (2026-12-08 — the V3
 schema byte-identical, everything else additive; four bridge items aligned —
-see the 4.2 Gotchas below); the bundle
+see the 4.2 Gotchas below), and the 4.2.0 bundle audit (2026-12-09 — no
+protocol drift; the missing pin and the Bun-host interpreter gate of the
+catalog probe, see the Gotcha after the #491 one); the bundle
 recipe in docs/BACKLOG.md "Verification method" remains the way to re-prove a
 note against the binary. The agent runtime is under `apps/zcode-cli/packages/core/`;
 `packages/zcode-server-cli` is only a thin CLI shell. **Read the source BEFORE
@@ -749,6 +752,31 @@ required for`); any other error aborts. Display side, `buildConfigOptions`
   fire-and-forget + deferred `config_option_update` shape was deleted with
   `updateInitialCatalog`; the wait is per workspace and cached, so only the
   first create of a cold bridge pays it.
+- **The catalog probe is REFUSED on a Bun host unless the interpreter gate knows
+  the resolver's Node — and refused on every host the day the desktop updates
+  past the pinned table** (2026-12-09): the probe runs the bundled `zcode.cjs`
+  as `<interpreter> … -e <loader> <entry> app-server --stdio`, and
+  `parseEntryIndex` (src/config/deferred-probe-capability.ts) judged an argv a
+  plain launch only when its interpreter was the bridge's own
+  `process.execPath`. A Bun host never meets that: `zcode.cjs` loads
+  `node:sea`, which Bun lacks, so `resolveZcodeCommand` launches the backend
+  under the first Node that passes `nodeSupportsBackendRuntime` — and the
+  probe argv, built by the same resolver, carries that Node. Two refusals
+  stacked on the observed machine (desktop 4.2.0 since 12-07 with no `AUDITED`
+  row, bridge on Bun 1.4.5 — the default runtime wherever Bun >= 1.4 is
+  installed): #491's symptom, and a SILENT one — the gate answers -1 before
+  the pin is read, so even the `pin mismatch` warning never fired there. Now
+  `probeInterpreterTrusted`: the bridge's own interpreter, or — on a Bun host
+  alone — the interpreter `resolveZcodeCommand({ catalogProbe: true })` picks,
+  which is exactly what the only caller passes (memoized per process);
+  nothing else runs, and the entry bytes stay pinned and are re-hashed inside
+  the child. A Node host still accepts its own interpreter alone. To see why a
+  probe is refused: `catalogProbeDiagnostic()` names the bundle state, and a
+  false `deferredProbeCapabilityVerified(resolveZcodeCommand({ catalogProbe:
+true }))` with a matching pin means the interpreter gate. **Every desktop
+  update needs its pin the same day** — add the row from the installed bundle
+  after the audit ("On every backend version bump" above), or the first
+  `session/new` of every cold bridge quietly falls back to the local files.
 - **Desktop 3.12+ writes user-added models to `provider_config.json` and legacy
   config.json has STOPPED syncing — the dropdown must union both, EXCEPT custom
   providers where the personal list is authoritative** (observed
@@ -930,7 +958,12 @@ required for`); any other error aborts. Display side, `buildConfigOptions`
   host's own `os.homedir()` does not answer inside the temp dir (Node follows
   the reassigned HOME at call time; Bun resolves it once at launch, so a
   `bun --bun x vitest` run must be started with `HOME="$(mktemp -d)"` — the
-  2026-12-08 rewrite of the real credential store was a Bun run without it);
+  2026-12-08 rewrite of the real credential store was a Bun run without it;
+  and because the setup then reassigns HOME to a temp dir of its own, Bun
+  keeps answering the LAUNCH dir and EVERY file is refused — observed
+  2026-12-09: no vitest file runs under Bun at all, even started safely, so a
+  Bun host is verified by a targeted probe under a closed HOME, never by the
+  suite);
   the same setup DELETES `ZCODE_ACP_REMOTE_ORIGIN` /
   `ZCODE_ACP_TUI_CLI_PID`, because a vitest run started from inside an
   incubated TUI inherits them and the session-close endpoint would signal the
