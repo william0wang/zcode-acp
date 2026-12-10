@@ -154,9 +154,6 @@ async function purgeSessionBytes(
   if (!preview || (!preview.completed && !preview.revision)) {
     return { kind: "degraded", reason: "preview returned no owned set or revision" };
   }
-  if (preview.incomplete && !preview.reportedIds.includes(sessionId)) {
-    return { kind: "blocked", reason: "receipt does not cover root" };
-  }
   // A historical receipt cannot authorize cleanup of newly observed child
   // rows. Only a fresh admitted operation captures child identities.
   const ids = preview.completed ? [sessionId] : preview.ids;

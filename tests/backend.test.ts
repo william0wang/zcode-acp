@@ -87,9 +87,22 @@ describe("ZcodeBackend reader routing (unit)", () => {
     try {
       const pending = b.request(1, "v4/storage/sessionData/deletionExecute", {}, Infinity);
       b.route({ id: 1, method: "server/ask", params: {} });
-      expect(b.pollServerRequests()).toMatchObject([{ id: 1, method: "server/ask" }]);
+      b.route({ id: 1, method: "server/ask", params: {}, result: { wrong: true } });
+      b.route({
+        id: 1,
+        method: "v4/storage/sessionData/deletionExecute",
+        params: {},
+        result: { wrong: true },
+      });
+      expect(b.pollServerRequests()).toMatchObject([
+        { id: 1, method: "server/ask" },
+        { id: 1, method: "server/ask" },
+        { id: 1, method: "v4/storage/sessionData/deletionExecute" },
+      ]);
       b.proc.stdin!.emit("error", new Error("fixture EPIPE"));
-      expect(await b.request(2, "ping")).toMatchObject({ transportError: "disconnected" });
+      expect(await b.request(2, "ping", {}, Infinity)).toMatchObject({
+        transportError: "disconnected",
+      });
       b.route({
         id: 1,
         method: "v4/storage/sessionData/deletionExecute",

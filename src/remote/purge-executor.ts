@@ -475,6 +475,9 @@ export async function executeAdmittedPurge(
   const binding = bindingFor(intent);
   const attempt = intent.active_attempt_op_id!;
   let disposition: ExecuteDisposition;
+  let returned = false;
+  let finishTracking: (() => void) | undefined;
+  let late: Promise<{ disposition: ExecuteDisposition; returned: boolean }> | undefined;
   try {
     if (generation !== server.backendGeneration || backend.isDead || server.backend !== backend) {
       disposition = { kind: "refused", reason: "backend replaced before execute" };
@@ -482,8 +485,12 @@ export async function executeAdmittedPurge(
       disposition = { kind: "refused", reason: "disarmed" };
     } else {
       const requestId = server.nextId();
-      let timedOut = false;
       pendingPurgeExecutions.set(server, (pendingPurgeExecutions.get(server) ?? 0) + 1);
+      finishTracking = () => {
+        const left = (pendingPurgeExecutions.get(server) ?? 1) - 1;
+        if (left) pendingPurgeExecutions.set(server, left);
+        else pendingPurgeExecutions.delete(server);
+      };
       const rpc = Promise.resolve()
         .then(() =>
           backend.request(
@@ -497,56 +504,26 @@ export async function executeAdmittedPurge(
             Infinity,
           ),
         )
-        .then(async (reply): Promise<ExecuteDisposition> => {
+        .then((reply) => {
           const disposition: ExecuteDisposition = reply.error
             ? { kind: "unconfirmed", reason: reply.error.message ?? "execute failed" }
             : interpretExecute(reply.result, intent);
-          // A transport deadline/closed pipe is not a reply from the handler.
-          if (!reply.transportError && reply.id === requestId) {
-            const rpcId = intent.rpc_id;
-            if (rpcId) {
-              const lateRefusal = timedOut ? disposition : undefined;
-              let finished = await purgeQueue.recordRpcFinished(
-                intent.intent_id,
-                attempt,
-                rpcId,
-                lateRefusal,
-              );
-              for (const ms of [100, 250, 500, 1000]) {
-                if (finished.kind === "ok" || finished.kind === "superseded") break;
-                await delay(ms);
-                finished = await purgeQueue.recordRpcFinished(
-                  intent.intent_id,
-                  attempt,
-                  rpcId,
-                  lateRefusal,
-                );
-              }
-              if (finished.kind === "lock_busy" || finished.kind === "store_unavailable") {
-                warn("purge: could not record definitive RPC return for " + intent.intent_id);
-              }
-            }
-          }
-          return disposition;
+          return { disposition, returned: !reply.transportError && reply.id === requestId };
         })
-        .catch((error): ExecuteDisposition => ({
-          kind: "unconfirmed",
-          reason: String(error),
-        }))
-        .finally(() => {
-          const left = (pendingPurgeExecutions.get(server) ?? 1) - 1;
-          if (left) pendingPurgeExecutions.set(server, left);
-          else pendingPurgeExecutions.delete(server);
-        });
+        .catch((error) => ({
+          disposition: { kind: "unconfirmed" as const, reason: String(error) },
+          returned: false,
+        }));
       const timer = new AbortController();
       try {
-        disposition = await Promise.race([
-          rpc,
-          delay(waitMs, undefined, { signal: timer.signal }).then(() => {
-            timedOut = true;
-            return { kind: "unconfirmed", reason: "execute still in flight" } as const;
-          }),
-        ]);
+        // Race only waiting for a wire frame, never its durable settlement.
+        const reply = await Promise.race([rpc, delay(waitMs, undefined, { signal: timer.signal })]);
+        if (reply) {
+          ({ disposition, returned } = reply);
+        } else {
+          late = rpc;
+          disposition = { kind: "unconfirmed", reason: "execute still in flight" };
+        }
       } finally {
         timer.abort();
       }
@@ -554,12 +531,41 @@ export async function executeAdmittedPurge(
   } catch (error) {
     disposition = { kind: "unconfirmed", reason: String(error) };
   }
-  let result = await purgeQueue.settleExecute(binding, attempt, disposition);
+  let result = await purgeQueue.settleExecute(binding, attempt, disposition, returned);
   for (const ms of [100, 250, 500]) {
     if (result.kind !== "lock_busy") break;
     await delay(ms);
-    result = await purgeQueue.settleExecute(binding, attempt, disposition);
+    result = await purgeQueue.settleExecute(binding, attempt, disposition, returned);
   }
+  if (returned && (result.kind === "lock_busy" || result.kind === "store_unavailable"))
+    late = Promise.resolve({ disposition, returned });
+  if (late && intent.rpc_id) {
+    const rpcId = intent.rpc_id;
+    void late
+      .then(async (reply) => {
+        if (!reply.returned) return;
+        let written = await purgeQueue.recordRpcFinished(
+          intent.intent_id,
+          attempt,
+          rpcId,
+          reply.disposition,
+        );
+        for (const ms of [100, 250, 500, 1000]) {
+          if (written.kind === "ok" || written.kind === "superseded") return;
+          await delay(ms);
+          written = await purgeQueue.recordRpcFinished(
+            intent.intent_id,
+            attempt,
+            rpcId,
+            reply.disposition,
+          );
+        }
+        if (written.kind !== "ok" && written.kind !== "superseded")
+          warn("purge: could not record definitive RPC return for " + intent.intent_id);
+      })
+      .catch((error) => warn("purge late reply settlement: " + String(error)))
+      .finally(finishTracking);
+  } else finishTracking?.();
   if (result.kind !== "ok") return result;
   if (disposition.kind === "completed") return cleanup(intent);
   if (disposition.kind === "incomplete" || disposition.kind === "unconfirmed") {
@@ -811,7 +817,10 @@ export async function purgeQueuedZcodeSession(
     return refuse("live session");
 
   try {
-    if (!intent.projection_applied) {
+    // WAL does not make commits across attached databases crash-atomic.
+    // Check the original projection before any first execute even when the
+    // sidecar's applied bit survived a lost tasks-index write.
+    if (intent.state === "claiming") {
       const projected = await purgeQueue.projectIntents([intent.intent_id], undefined, binding);
       if (projected.kind !== "ok") return projected;
       const projection = projected.value.get(intent.session_id);

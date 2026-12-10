@@ -353,12 +353,11 @@ export async function startBridgeEndpoint(
     ? createSessionDeleteHandler(
         {
           ...target,
-          deleteSession: (id, opts, check) =>
-            opts.purge
-              ? acceptingPurges
-                ? trackPurge(() => target.deleteSession!(id, opts, check))
-                : Promise.resolve({ code: 503, body: "bridge shutting down" })
-              : target.deleteSession!(id, opts, check),
+          deleteSession: async (id, opts, check) => {
+            if (!opts.purge) return target.deleteSession!(id, opts, check);
+            if (!acceptingPurges) return { code: 503, body: "bridge shutting down" };
+            return trackPurge(() => target.deleteSession!(id, opts, check));
+          },
         },
         checkPurgeLive,
       )

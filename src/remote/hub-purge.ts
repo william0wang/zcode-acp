@@ -159,7 +159,10 @@ export class HubPurge {
       }
       pending = (async () => {
         try {
-          if (intent.state === "gave_up") await purgeQueue.noteRecheckIncubation(intent.intent_id);
+          if (intent.state === "gave_up") {
+            const reserved = await purgeQueue.noteRecheckIncubation(intent.intent_id);
+            if (reserved.kind !== "ok" || !reserved.value) return undefined;
+          }
           await this.options.incubate(
             intent.workspace_path,
             () => !this.stopping && hardDeleteArmed(),

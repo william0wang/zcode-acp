@@ -67,11 +67,11 @@ export async function purgeProcessIsGone(
   boot: PurgeBoot | null,
 ): Promise<boolean> {
   if (!boot || owner.boot?.machine !== boot.machine) return false;
+  if (process.platform === "linux" && (!boot.namespace || owner.boot.namespace !== boot.namespace))
+    return false;
   if (owner.boot.id !== boot.id) return true;
   const { pid } = owner;
   if (!pid || !Number.isSafeInteger(pid) || pid < 1) return false;
-  if (process.platform === "linux" && (!boot.namespace || owner.boot.namespace !== boot.namespace))
-    return false;
   if (processIsGone(pid)) {
     if (process.platform === "win32") return true;
     // A detached backend can leave a live descendant in its process group.

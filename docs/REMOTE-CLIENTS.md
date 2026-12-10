@@ -1302,6 +1302,8 @@ that explicit recheck. The project route links the request ID to the
 unresolved intent when its root is requested and still eligible.
 `completed` requires deletion evidence covering every admitted ID and naming
 none outside the set. A root's completed preview alone may not cover it.
+Completion and absence evidence are not interchangeable. A completed root
+and an empty-tree child do not settle either outcome.
 If the original RPC can no longer take effect and the backend independently
 reports an empty deletion tree for every locked ID, the entry instead becomes
 `terminal` with `lastDisposition: "backend_absent"`. This releases the
@@ -1333,7 +1335,13 @@ the held set without another execute.
 
 An armed direct purge can continue an older incomplete receipt when the
 preview and index agree on ownership and no overlapping intent holds the
-IDs. Recovery of an already-admitted direct purge uses that admission's
+IDs. For a historical receipt, only the requested root is eligible for
+local cleanup. Incomplete-receipt children are still locked and attributed,
+but their current index rows and archive flags are not removed. A purge of
+an already-held ID can write its tombstone before returning
+`409 { purged: false, reason: "owned_set_busy" }`. Poll status for the
+read-only recheck outcome instead of repeatedly requesting deletion.
+Recovery of an already-admitted direct purge uses that admission's
 original index proof, never a new snapshot of replacement rows. A fresh
 queued project purge does not adopt someone else's receipt. Duplicate index
 spellings for the same workspace or missing timestamps

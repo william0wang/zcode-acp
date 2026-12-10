@@ -388,7 +388,12 @@ function recordProjection(
     update(db, intent, now, {
       projection_applied: 1,
       projection_identity_json: "identity" in result ? JSON.stringify(result.identity) : null,
-      projection_retired_by_purge: "retiredByPurge" in result ? Number(!!result.retiredByPurge) : 0,
+      projection_retired_by_purge:
+        "retiredByPurge" in result
+          ? Number(!!result.retiredByPurge)
+          : result.status === "already_applied"
+            ? intent.projection_retired_by_purge
+            : 0,
     });
   }
 }
@@ -662,11 +667,12 @@ export class PurgeQueue {
             intent.intent_id !== id ||
             intent.archived_at !== null ||
             !["queued", "claiming"].includes(intent.state) ||
-            intent.projection_applied ||
+            (intent.projection_applied && !binding) ||
             (binding && (intent.claim_expires_at ?? 0) <= now)
           )
             continue;
           let result: PurgeProjection;
+          db.exec("SAVEPOINT project_purge_task");
           try {
             result = projectPurgeTask(
               db,
@@ -679,8 +685,10 @@ export class PurgeQueue {
               "purge_index.tasks",
             );
           } catch {
+            db.exec("ROLLBACK TO project_purge_task");
             result = { status: "unavailable" };
           }
+          db.exec("RELEASE project_purge_task");
           recordProjection(db, intent, now, result);
           results.set(intent.session_id, result);
         }
@@ -1001,20 +1009,26 @@ export class PurgeQueue {
   noteRecheckIncubation(id: string) {
     return this.access(true, (db, now) => {
       const row = intentById(db, id);
-      if (row?.state === "gave_up" && row.last_disposition === "recheck_requested")
-        update(db, row, now, { last_disposition: "recheck_incubated" });
-      return ok(undefined);
+      if (row?.state !== "gave_up" || row.last_disposition !== "recheck_requested")
+        return ok(false);
+      update(db, row, now, { last_disposition: "recheck_incubated" });
+      return ok(true);
     });
   }
 
-  settleExecute(binding: QueuedPurgeRequest, attempt: string, disposition: ExecuteDisposition) {
+  settleExecute(
+    binding: QueuedPurgeRequest,
+    attempt: string,
+    disposition: ExecuteDisposition,
+    returned = false,
+  ) {
     return this.access(true, (db, now) => {
       const intent = withBinding(db, binding);
       if (!intent || intent.active_attempt_op_id !== attempt || intent.state !== "executing") {
         return superseded(intent?.state);
       }
       if (!ownsAdmission(db, intent)) return superseded("admission_lost");
-      if (disposition.kind !== "unconfirmed") {
+      if (returned || disposition.kind !== "unconfirmed") {
         update(db, intent, now, { rpc_finished: 1 });
       }
       if (disposition.kind === "completed") {
@@ -1268,10 +1282,14 @@ export class PurgeQueue {
           "SELECT count(*) AS n FROM purge_request_intents WHERE intent_id=?",
         );
         const held = db.prepare("SELECT 1 FROM active_purge_locks WHERE engine=? AND session_id=?");
+        let deferred = false;
         for (const id of ids) {
           const row = intentById(db, id);
           if (!row?.restore_pending) continue;
-          if (held.get(row.engine, row.session_id)) continue;
+          if (held.get(row.engine, row.session_id)) {
+            deferred = true;
+            continue;
+          }
           const identity =
             row.projection_identity_json &&
             (JSON.parse(row.projection_identity_json) as PurgeTaskIdentity);
@@ -1284,7 +1302,7 @@ export class PurgeQueue {
           }
           update(db, row, now, { restore_pending: 0 });
         }
-        return ok(undefined);
+        return ok(deferred);
       },
       true,
     );
@@ -1341,15 +1359,23 @@ export class PurgeQueue {
       );
       const restore = all<{ intent_id: string }>(
         db,
-        "SELECT intent_id FROM purge_intents WHERE restore_pending=1 LIMIT ?",
+        "SELECT i.intent_id FROM purge_intents i WHERE i.restore_pending=1 AND NOT EXISTS " +
+          "(SELECT 1 FROM active_purge_locks l WHERE l.engine=i.engine AND l.session_id=i.session_id) LIMIT ?",
         PURGE_REQUEST_CAP,
       ).map((row) => row.intent_id);
       return ok({ due, next, restore });
     });
     if (result.kind !== "ok") return result;
     const { due, next, restore } = result.value;
-    if (restore.length) await this.restoreProjections(restore);
-    return ok({ due, next: restore.length ? Math.min(next, Date.now() + 30_000) : next });
+    if (!restore.length) return ok({ due, next });
+    const restored = await this.restoreProjections(restore);
+    if (restored.kind !== "ok" || restored.value) {
+      return ok({ due, next: Math.min(next, Date.now() + 30_000) });
+    }
+    return ok({
+      due,
+      next: restore.length === PURGE_REQUEST_CAP ? Math.min(next, Date.now() + 1000) : next,
+    });
   }
 
   status(workspacePath?: string, requestId?: string, includeSettled = false) {

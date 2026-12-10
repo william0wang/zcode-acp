@@ -763,7 +763,12 @@ export function readLegacyPurgeRows(
     .map(({ meta_json, ...row }) => ({
       ...row,
       meta_digest:
-        typeof meta_json === "string" ? createHash("sha256").update(meta_json).digest("hex") : null,
+        typeof meta_json === "string" || meta_json instanceof Uint8Array
+          ? (typeof meta_json === "string" ? "text:" : "blob:") +
+            createHash("sha256").update(meta_json).digest("hex")
+          : meta_json === null
+            ? null
+            : typeof meta_json + ":" + String(meta_json),
     }));
 }
 

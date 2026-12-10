@@ -601,7 +601,7 @@ describe("queued purge bridge", () => {
   it("can adopt a wrapper-owned receipt after a proven new boot on the same machine", async () => {
     seedTask("root");
     const prior = await admitWithoutReply();
-    const old = { machine: "test-machine", id: "old" };
+    const old = { machine: "test-machine", id: "old", namespace: "test-namespace" };
     let boot = { ...old, machine: "other-machine" };
     vi.spyOn(purgeProcess, "readPurgeBoot").mockImplementation(async () => boot);
     sqlite(sidecarPath, (db) =>
@@ -799,6 +799,49 @@ describe("queued purge bridge", () => {
     await purgeQueuedZcodeSession(server, claim, workspace);
     expect(intentRow(intent.intent_id)).toMatchObject({ state: "queued", execute_attempts: 0 });
     expect(barrier(intent.intent_id)).toEqual([]);
+  });
+
+  it("decides the deadline on wire arrival, not time spent persisting a known refusal", async () => {
+    seedTask("root");
+    const prior = await admitWithoutReply();
+    const { server } = backend((method) =>
+      method === executeMethod
+        ? {
+            result: {
+              sessionId: "root",
+              sessionIds: ["root"],
+              status: "blocked",
+              reason: "SQLITE_BUSY",
+            },
+          }
+        : undefined,
+    );
+    const record = purgeQueue.recordRpcFinished.bind(purgeQueue);
+    vi.spyOn(purgeQueue, "recordRpcFinished").mockImplementation(async (...args) => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      return record(...args);
+    });
+    expect(
+      await executeAdmittedPurge(server, server.backend!, prior, server.backendGeneration, 10),
+    ).toMatchObject({ value: { disposition: "SQLITE_BUSY" } });
+    expect(intentRow(prior.intent_id)).toMatchObject({ state: "queued", execute_attempts: 0 });
+    expect(barrier(prior.intent_id)).toEqual([]);
+  });
+
+  it("repairs a lost index projection before execute even if the sidecar applied bit survived", async () => {
+    seedTask("root");
+    const { claim, intent } = await queue();
+    value(await purgeQueue.projectIntents([intent.intent_id]));
+    expect(intentRow(intent.intent_id).projection_applied).toBe(1);
+    sqlite(indexPath, (db) => db.exec("UPDATE tasks SET deleted=0, archived=0"));
+    const { server, request } = backend((method) => {
+      if (method === executeMethod)
+        expect(taskRow("root")).toMatchObject({ deleted: 1, archived: 1 });
+    });
+    expect(await purgeQueuedZcodeSession(server, claim, workspace)).toMatchObject({
+      value: { disposition: "completed" },
+    });
+    expect(request.mock.calls.filter((call) => call[1] === executeMethod)).toHaveLength(1);
   });
 
   it("does not grandfather an empty preview taken just before a definitive late return", async () => {

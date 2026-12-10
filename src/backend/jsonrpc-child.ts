@@ -35,6 +35,7 @@ import type { ZcodeEvent, ZcodeInbound, ZcodeResponse } from "./types.js";
 interface PendingRequest {
   resolve: (resp: ZcodeResponse) => void;
   timer?: ReturnType<typeof setTimeout>;
+  method: string;
 }
 
 /** Ring cap for the backend's stderr (~256KB — a crash tail always fits). */
@@ -355,12 +356,14 @@ export abstract class JsonRpcChild implements BackendAdapter {
       // the method lets our pending response win the race
       // (`responseMayCarryMethod`); every other such frame is a
       // server→client request — hook first, then queue.
+      const waiting = typeof id === "number" ? this.pending.get(id) : undefined;
+      const strict = waiting !== undefined && waiting.timer === undefined;
       if (
-        "result" in msg ||
-        "error" in msg ||
-        (this.responseMayCarryMethod &&
-          typeof id === "number" &&
-          this.pending.get(id)?.timer !== undefined)
+        strict
+          ? method === waiting.method && !Object.hasOwn(msg, "params")
+          : "result" in msg ||
+            "error" in msg ||
+            (this.responseMayCarryMethod && waiting !== undefined)
       ) {
         this.resolvePending(id as number, msg as unknown as ZcodeResponse);
       } else {
@@ -406,12 +409,17 @@ export abstract class JsonRpcChild implements BackendAdapter {
     if (p.timer === undefined) {
       const result = Object.hasOwn(resp, "result");
       const error = Object.hasOwn(resp, "error");
-      if (result === error || (error && typeof resp.error?.message !== "string")) return;
+      if (
+        Object.hasOwn(resp, "params") ||
+        result === error ||
+        (error && typeof resp.error?.message !== "string")
+      )
+        return;
     }
     clearTimeout(p.timer);
     this.pending.delete(id);
     p.resolve(resp);
-    if (this.writerError && !this.hasWireWaiter()) this.markReaderDead(this.writerError);
+    if (this.writerError && !this.pending.size) this.markReaderDead(this.writerError);
   }
 
   private hasWireWaiter(): boolean {
@@ -427,12 +435,6 @@ export abstract class JsonRpcChild implements BackendAdapter {
     // A previously sent destructive request can reply on stdout even when
     // later writes fail. Stop new requests but keep its strict wire waiter.
     this.writerError = reason;
-    for (const [id, p] of this.pending) {
-      if (p.timer === undefined) continue;
-      clearTimeout(p.timer);
-      this.pending.delete(id);
-      p.resolve({ id, error: { message: reason }, transportError: "disconnected" });
-    }
   }
 
   protected markReaderDead(reason: string): void {
@@ -445,7 +447,7 @@ export abstract class JsonRpcChild implements BackendAdapter {
       p.resolve({
         id: 0,
         error: { message: `${this.name} backend reader exited (backend dead)` },
-        transportError: "disconnected",
+        ...(p.timer === undefined && { transportError: "disconnected" }),
       });
     }
     this.pending.clear();
@@ -564,7 +566,7 @@ export abstract class JsonRpcChild implements BackendAdapter {
     if (this.readerDead || this.writerError) {
       return {
         id,
-        transportError: "disconnected",
+        ...(timeoutMs === Infinity && { transportError: "disconnected" }),
         error: {
           message: this.writerError ?? `${this.name} backend reader exited (backend dead)`,
         },
@@ -579,9 +581,10 @@ export abstract class JsonRpcChild implements BackendAdapter {
           : setTimeout(() => {
               if (this.pending.delete(id)) {
                 resolve({ id, error: { message: "timeout" }, transportError: "timeout" });
+                if (this.writerError && !this.pending.size) this.markReaderDead(this.writerError);
               }
             }, timeoutMs);
-      this.pending.set(id, { resolve, timer });
+      this.pending.set(id, { resolve, timer, method });
     });
     try {
       // Fast-fail a closed pipe BEFORE the pending wait: writeFrame only
@@ -605,7 +608,7 @@ export abstract class JsonRpcChild implements BackendAdapter {
       this.markWriterDead(`stdin write failed: ${String(e)}`);
       return {
         id,
-        transportError: "disconnected",
+        ...(timeoutMs === Infinity && { transportError: "disconnected" }),
         error: {
           message: `${this.name} backend pipe broken: ${e instanceof Error ? e.message : String(e)}`,
         },
