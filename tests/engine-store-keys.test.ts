@@ -44,8 +44,8 @@ beforeEach(() => {
 });
 
 describe("archive store, keyed by engine", () => {
-  it("archives a relay engine's session under its own key, apart from a ZCode session of the same id", () => {
-    setSessionArchived("s1", true, "antigravity");
+  it("archives a relay engine's session under its own key, apart from a ZCode session of the same id", async () => {
+    await setSessionArchived("s1", true, "antigravity");
     expect(isArchivedSession("s1", "antigravity")).toBe(true);
     expect(isArchivedSession("s1")).toBe(false); // the ZCode engine's space
     expect(isArchivedSession("s1", "custom:claude")).toBe(false);
@@ -54,8 +54,8 @@ describe("archive store, keyed by engine", () => {
     expect(readJson(archiveFile())).toEqual({ archived: ["antigravity:s1"] });
   });
 
-  it("keeps the ZCode engine's records the bare id, so an older bridge still reads them", () => {
-    setSessionArchived("s1", true);
+  it("keeps the ZCode engine's records the bare id, so an older bridge still reads them", async () => {
+    await setSessionArchived("s1", true);
     expect(readJson(archiveFile())).toEqual({ archived: ["s1"] });
     expect(isArchivedSession("s1")).toBe(true);
     expect(isArchivedSession("s1", "antigravity")).toBe(false);
@@ -68,10 +68,10 @@ describe("archive store, keyed by engine", () => {
     expect(isArchivedSession("s1", "custom:claude")).toBe(false);
   });
 
-  it("clearing one engine's spellings leaves the other engine's flag alone", () => {
-    setSessionArchived("s1", true);
-    setSessionArchived("s1", true, "antigravity");
-    clearArchivedSessions(["s1"], "antigravity");
+  it("clearing one engine's spellings leaves the other engine's flag alone", async () => {
+    await setSessionArchived("s1", true);
+    await setSessionArchived("s1", true, "antigravity");
+    await clearArchivedSessions(["s1"], "antigravity");
     expect(isArchivedSession("s1")).toBe(true);
     expect(isArchivedSession("s1", "antigravity")).toBe(false);
   });

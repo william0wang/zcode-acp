@@ -61,8 +61,8 @@ async function sleep(ms: number): Promise<void> {
 
 const CLOSED_IDS = ["old", "new", "mid", "a1", "d1"];
 
-afterEach(() => {
-  for (const sid of ["old", "new", "mid", "a1"]) setSessionArchived(sid, false, KIND);
+afterEach(async () => {
+  for (const sid of ["old", "new", "mid", "a1"]) await setSessionArchived(sid, false, KIND);
   clearClosedSessionIds(CLOSED_IDS, KIND);
   vi.restoreAllMocks();
 });
@@ -95,7 +95,7 @@ describe("session/list (relay face)", () => {
     const { relay, upstream } = await startRelay();
     const client = await connect(relay);
     answer(upstream, "session/list", { sessions: LIST });
-    setSessionArchived("old", true, KIND);
+    await setSessionArchived("old", true, KIND);
     const ids = async (archived: string): Promise<string[]> =>
       (
         (await client.request("session/list", { archived })).result.sessions as Array<{

@@ -1027,7 +1027,9 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   }
 
   async archiveSession(sessionId: string, archive: boolean): Promise<{ sessionIds: string[] }> {
-    setSessionArchived(sessionId, archive, this.backendKind);
+    if (!(await setSessionArchived(sessionId, archive, this.backendKind))) {
+      throw new Error("archive store unavailable");
+    }
     let spellings = [sessionId];
     if (archive) {
       if (this.live.has(sessionId)) {

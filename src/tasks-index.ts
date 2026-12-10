@@ -17,7 +17,9 @@
  */
 
 import { existsSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import path from "node:path";
 
 import { readCredentialConfig } from "./config/bridge-accounts.js";
@@ -47,7 +49,16 @@ async function loadSqlite(): Promise<DatabaseSyncCtor | null> {
     };
     DatabaseSync = mod.DatabaseSync;
   } catch {
-    DatabaseSync = null; // Node < 22, sqlite unavailable, or flag missing
+    try {
+      // Vite intercepts dynamic imports of this experimental Node builtin.
+      DatabaseSync = (
+        createRequire(import.meta.url)("node:sqlite") as {
+          DatabaseSync: DatabaseSyncCtor;
+        }
+      ).DatabaseSync;
+    } catch {
+      DatabaseSync = null;
+    }
   }
   return DatabaseSync;
 }
@@ -72,6 +83,265 @@ function isBusyError(e: unknown): boolean {
 /** Promise-based sleep (best-effort retry backoff). */
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+export interface PurgeTaskSnapshot {
+  taskId: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PurgeTaskIdentity {
+  sessionId: string;
+  workspacePath: string;
+  createdAt: number;
+  projectionUpdatedAt: number;
+}
+
+export interface PurgeIndexProof {
+  sessionId: string;
+  row?: PurgeTaskSnapshot;
+  requireTombstone?: "deleted" | "retired";
+}
+
+interface PurgeIndexRow extends PurgeTaskSnapshot {
+  workspacePath: string;
+  deleted: number;
+  archived: number;
+}
+
+type TaskWorkspaceCheck =
+  | ({ status: "ok" } & PurgeIndexRow)
+  | { status: "missing" | "mismatch" | "ambiguous" }
+  | { status: "unavailable"; error: string };
+
+export type PurgeProjection =
+  | { status: "committed" | "already_applied"; identity: PurgeTaskIdentity }
+  | { status: "missing" | "attribution_conflict" | "unavailable" };
+
+const PURGE_INDEX_COLUMNS =
+  "task_id AS taskId, workspace_path AS workspacePath, " +
+  "created_at AS createdAt, updated_at AS updatedAt, deleted, archived";
+
+function isPurgeIndexTimestamp(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function hasPurgeIdentity(row: PurgeTaskSnapshot): boolean {
+  return isPurgeIndexTimestamp(row.createdAt) && isPurgeIndexTimestamp(row.updatedAt);
+}
+
+async function withPurgeIndex<T>(
+  dbPath: string,
+  write: boolean,
+  fn: (db: InstanceType<DatabaseSyncCtor>) => T,
+): Promise<T> {
+  const Sqlite = await loadSqlite();
+  if (!Sqlite) throw new Error("node:sqlite unavailable");
+  for (const backoff of [20, 40, 80, 160, 0]) {
+    let db: InstanceType<DatabaseSyncCtor> | undefined;
+    try {
+      // SQLite's URI mode fails if the index disappeared before open.
+      db = new Sqlite(purgeIndexUri(dbPath, write), { readOnly: !write });
+      db.exec("PRAGMA busy_timeout=50");
+      if (write) db.exec("BEGIN IMMEDIATE");
+      const result = fn(db);
+      if (write) db.exec("COMMIT");
+      return result;
+    } catch (e) {
+      if (!backoff || !isBusyError(e)) throw e;
+    } finally {
+      db?.close(); // Rolls back a transaction that threw.
+    }
+    await sleep(backoff);
+  }
+  throw new Error("tasks index unavailable");
+}
+
+export function purgeIndexUri(dbPath: string = TASKS_INDEX_PATH, write = true): string {
+  const uri = pathToFileURL(dbPath);
+  uri.searchParams.set("mode", write ? "rw" : "ro");
+  return uri.href;
+}
+
+function taskWorkspaceCheck(
+  rows: PurgeIndexRow[],
+  workspacePath: string,
+): Exclude<TaskWorkspaceCheck, { status: "unavailable" }> {
+  if (rows.length === 0) return { status: "missing" };
+  if (rows.length !== 1) return { status: "ambiguous" };
+  const row = rows[0]!;
+  return row.workspacePath === workspacePath && hasPurgeIdentity(row)
+    ? { ...row, status: "ok" }
+    : { status: "mismatch" };
+}
+
+export async function verifyUniqueTaskWorkspace(
+  sessionId: string,
+  workspacePath: string,
+  dbPath: string = TASKS_INDEX_PATH,
+): Promise<TaskWorkspaceCheck> {
+  try {
+    return await withPurgeIndex(dbPath, false, (db) =>
+      taskWorkspaceCheck(
+        db
+          .prepare("SELECT " + PURGE_INDEX_COLUMNS + " FROM tasks WHERE task_id=?")
+          .all(sessionId) as unknown as PurgeIndexRow[],
+        workspacePath,
+      ),
+    );
+  } catch (error) {
+    return { status: "unavailable", error: String(error) };
+  }
+}
+
+export async function snapshotWorkspaceTasks(
+  workspacePath: string,
+  dbPath: string = TASKS_INDEX_PATH,
+): Promise<
+  | { status: "ok"; rows: Array<PurgeTaskSnapshot & { uniquelyOwned: boolean }> }
+  | { status: "unavailable"; error: string }
+> {
+  try {
+    const rows = await withPurgeIndex(
+      dbPath,
+      false,
+      (db) =>
+        db
+          .prepare(
+            "SELECT task_id AS taskId, created_at AS createdAt, updated_at AS updatedAt, " +
+              "(SELECT count(*) FROM tasks WHERE task_id=t.task_id)=1 AS uniquelyOwned " +
+              "FROM tasks t WHERE workspace_path=? ORDER BY updated_at DESC, task_id",
+          )
+          .all(workspacePath) as unknown as Array<PurgeTaskSnapshot & { uniquelyOwned: number }>,
+    );
+    return {
+      status: "ok",
+      rows: rows.map((row) => ({
+        ...row,
+        uniquelyOwned: row.uniquelyOwned === 1 && hasPurgeIdentity(row),
+      })),
+    };
+  } catch (error) {
+    return { status: "unavailable", error: String(error) };
+  }
+}
+
+export async function markTasksPurgeQueued(
+  targets: readonly PurgeTaskSnapshot[],
+  workspacePath: string,
+  dbPath: string = TASKS_INDEX_PATH,
+): Promise<Map<string, PurgeProjection>> {
+  if (!targets.length) return new Map();
+  try {
+    return await withPurgeIndex(dbPath, true, (db) => {
+      const read = db.prepare("SELECT " + PURGE_INDEX_COLUMNS + " FROM tasks WHERE task_id=?");
+      // Preserve updated_at so a crash between the two databases can replay
+      // the projection against the same captured incarnation.
+      const mark = db.prepare(
+        "UPDATE tasks SET deleted=1, archived=1 WHERE task_id=? AND workspace_path=?",
+      );
+      const results = new Map<string, PurgeProjection>();
+      for (const target of targets) {
+        const row = taskWorkspaceCheck(
+          read.all(target.taskId) as unknown as PurgeIndexRow[],
+          workspacePath,
+        );
+        let result: PurgeProjection;
+        if (row.status === "missing") result = { status: "missing" };
+        else if (
+          row.status !== "ok" ||
+          row.createdAt !== target.createdAt ||
+          row.updatedAt !== target.updatedAt
+        ) {
+          result = { status: "attribution_conflict" };
+        } else {
+          const alreadyApplied = row.deleted === 1 && row.archived === 1;
+          if (!alreadyApplied) mark.run(target.taskId, workspacePath);
+          result = {
+            status: alreadyApplied ? "already_applied" : "committed",
+            identity: {
+              sessionId: target.taskId,
+              workspacePath,
+              createdAt: row.createdAt,
+              projectionUpdatedAt: row.updatedAt,
+            },
+          };
+        }
+        results.set(target.taskId, result);
+      }
+      return results;
+    });
+  } catch {
+    return new Map(targets.map(({ taskId }) => [taskId, { status: "unavailable" }]));
+  }
+}
+
+export async function softDeleteSnapshotRows(
+  targets: readonly PurgeTaskSnapshot[],
+  workspacePath: string,
+  dbPath: string = TASKS_INDEX_PATH,
+): Promise<number | null> {
+  if (!targets.length) return 0;
+  try {
+    return await withPurgeIndex(dbPath, true, (db) => {
+      const mark = db.prepare(
+        "UPDATE tasks SET deleted=1 WHERE task_id=? AND workspace_path=? AND deleted=0 " +
+          "AND created_at=? AND updated_at=? " +
+          "AND (SELECT count(*) FROM tasks WHERE task_id=?)=1",
+      );
+      return targets.reduce(
+        (count, row) =>
+          count +
+          Number(
+            mark.run(row.taskId, workspacePath, row.createdAt, row.updatedAt, row.taskId).changes,
+          ),
+        0,
+      );
+    });
+  } catch {
+    return null;
+  }
+}
+
+type PurgeCleanupResult = "removed" | "already_absent" | "identity_changed";
+
+/** Called within the sidecar's claim-fenced transaction on the attached index. */
+export function deleteTaskRowsForWorkspace(
+  db: InstanceType<DatabaseSyncCtor>,
+  identities: readonly PurgeTaskIdentity[],
+  workspacePath: string,
+  legacyRoot?: string,
+): Map<string, PurgeCleanupResult> {
+  if (!identities.length) return new Map();
+  const read = db.prepare("SELECT count(*) AS count FROM purge_index.tasks WHERE task_id=?");
+  const remove = db.prepare(
+    "DELETE FROM purge_index.tasks WHERE task_id=? AND workspace_path=? " +
+      (legacyRoot ? "AND (task_id<>? OR deleted=1) " : "AND deleted=1 AND archived=1 ") +
+      "AND created_at=? AND updated_at=?",
+  );
+  return new Map(
+    identities.map((identity) => {
+      const { sessionId, createdAt, projectionUpdatedAt } = identity;
+      const count = read.get(sessionId)?.["count"];
+      if (count === 0) return [sessionId, "already_absent"];
+      if (
+        count !== 1 ||
+        identity.workspacePath !== workspacePath ||
+        !isPurgeIndexTimestamp(createdAt) ||
+        !isPurgeIndexTimestamp(projectionUpdatedAt)
+      )
+        return [sessionId, "identity_changed"];
+      const { changes } = remove.run(
+        sessionId,
+        workspacePath,
+        ...(legacyRoot ? [legacyRoot] : []),
+        createdAt,
+        projectionUpdatedAt,
+      );
+      return [sessionId, changes === 1 ? "removed" : "identity_changed"];
+    }),
+  );
 }
 
 /**
@@ -351,12 +621,13 @@ export async function updateSessionTitle(
  * minimal tombstone row first — INSERT OR IGNORE never touches an existing
  * row's title/overrides; the UPDATE then flips the flag (idempotent).
  */
-export async function softDeleteTask(opts: {
+interface SoftDeleteTaskOptions {
   taskId: string;
   workspacePath: string;
   title?: string;
-}): Promise<boolean> {
-  if (!existsSync(TASKS_INDEX_PATH)) return false;
+}
+
+function prepareTaskTombstone(opts: SoftDeleteTaskOptions) {
   const nowMs = Date.now();
   const { providerId, modelRef } = resolveProviderModel();
   const title = (opts.title ?? "").trim().slice(0, 80) || "deleted session";
@@ -374,45 +645,45 @@ export async function softDeleteTask(opts: {
     status: "completed",
     target: null,
   };
-  let metaJson: string;
-  try {
-    metaJson = JSON.stringify(meta);
-  } catch {
-    return false;
-  }
-  try {
-    const result = await withSqliteRetry((con) => {
-      // Insert ONLY when no row carries the task id anywhere: an existing row
-      // may spell its workspace_key differently (desktop-created, another
-      // bridge cwd), and a blind INSERT OR IGNORE would add a duplicate
-      // instead of ignoring. The flip below is task_id-scoped either way.
-      const existing = con.prepare("SELECT 1 FROM tasks WHERE task_id=?").get(opts.taskId);
-      if (!existing) {
-        con
-          .prepare(
-            "INSERT OR IGNORE INTO tasks " +
-              "(workspace_key, workspace_path, workspace_identity, task_id, " +
-              " title, task_status, provider, mode, model, " +
-              " created_at, updated_at, unread_at, pinned, archived, deleted, " +
-              " title_overridden, meta_json, searchable_text) " +
-              "VALUES (?, ?, NULL, ?, ?, 'completed', ?, 'build', ?, ?, ?, NULL, 0, 0, 1, 0, ?, ?)",
-          )
-          .run(
-            opts.workspacePath,
-            opts.workspacePath,
-            opts.taskId,
-            title,
-            providerId,
-            modelRef,
-            nowMs,
-            nowMs,
-            metaJson,
-            title,
-          );
-      }
+  const metaJson = JSON.stringify(meta);
+  return (con: InstanceType<DatabaseSyncCtor>, existing: boolean) => {
+    if (!existing) {
       con
-        .prepare("UPDATE tasks SET deleted=1, updated_at=? WHERE task_id=? AND deleted=0")
-        .run(nowMs, opts.taskId);
+        .prepare(
+          "INSERT OR IGNORE INTO tasks " +
+            "(workspace_key, workspace_path, workspace_identity, task_id, " +
+            " title, task_status, provider, mode, model, " +
+            " created_at, updated_at, unread_at, pinned, archived, deleted, " +
+            " title_overridden, meta_json, searchable_text) " +
+            "VALUES (?, ?, NULL, ?, ?, 'completed', ?, 'build', ?, ?, ?, NULL, 0, 0, 1, 0, ?, ?)",
+        )
+        .run(
+          opts.workspacePath,
+          opts.workspacePath,
+          opts.taskId,
+          title,
+          providerId,
+          modelRef,
+          nowMs,
+          nowMs,
+          metaJson,
+          title,
+        );
+    }
+    con
+      .prepare("UPDATE tasks SET deleted=1, updated_at=? WHERE task_id=? AND deleted=0")
+      .run(nowMs, opts.taskId);
+  };
+}
+
+export async function softDeleteTask(opts: SoftDeleteTaskOptions): Promise<boolean> {
+  if (!existsSync(TASKS_INDEX_PATH)) return false;
+  try {
+    const write = prepareTaskTombstone(opts);
+    const result = await withSqliteRetry((con) => {
+      // Insert only when this ID is absent, even if an existing row spells
+      // its workspace_key differently from this bridge.
+      write(con, !!con.prepare("SELECT 1 FROM tasks WHERE task_id=?").get(opts.taskId));
       return true;
     });
     // null = node:sqlite unavailable (withSqliteRetry ran nothing) — the
@@ -420,6 +691,51 @@ export async function softDeleteTask(opts: {
     return result ?? false;
   } catch (e) {
     warn(`tasks-index soft delete skipped: ${e instanceof Error ? e.message : String(e)}`);
+    return false;
+  }
+}
+
+/** Tombstone exactly one incarnation and capture its identity in the same write. */
+export async function capturePurgeTombstone(
+  opts: SoftDeleteTaskOptions,
+): Promise<PurgeIndexRow | null> {
+  try {
+    const write = prepareTaskTombstone(opts);
+    return await withPurgeIndex(TASKS_INDEX_PATH, true, (db) => {
+      const read = db.prepare(
+        "SELECT " + PURGE_INDEX_COLUMNS + " FROM tasks WHERE task_id=? LIMIT 2",
+      );
+      const before = read.all(opts.taskId) as unknown as PurgeIndexRow[];
+      if (before.length > 1 || (before[0] && !hasPurgeIdentity(before[0]))) return null;
+      write(db, before.length === 1);
+      const row = read.get(opts.taskId) as unknown as PurgeIndexRow | undefined;
+      return row?.deleted === 1 ? row : null;
+    });
+  } catch (error) {
+    warn("tasks-index purge tombstone skipped: " + String(error));
+    return null;
+  }
+}
+
+/** Verify the tombstone under the write lock before clearing its archive flag. */
+export async function clearPurgeTombstoneArchive(
+  root: PurgeTaskSnapshot & { workspacePath: string },
+  clear: () => boolean,
+): Promise<boolean> {
+  try {
+    return await withPurgeIndex(TASKS_INDEX_PATH, true, (db) => {
+      const rows = db
+        .prepare("SELECT " + PURGE_INDEX_COLUMNS + " FROM tasks WHERE task_id=? LIMIT 2")
+        .all(root.taskId) as unknown as PurgeIndexRow[];
+      const row = taskWorkspaceCheck(rows, root.workspacePath);
+      return row.status === "ok" &&
+        row.deleted === 1 &&
+        row.createdAt === root.createdAt &&
+        row.updatedAt === root.updatedAt
+        ? clear()
+        : true;
+    });
+  } catch {
     return false;
   }
 }

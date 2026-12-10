@@ -64,11 +64,11 @@ async function client(server: ZcodeAcpServer): Promise<TestClient> {
 }
 
 beforeEach(() => vi.stubEnv("ZCODE_ACP_LANG", "en"));
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllEnvs();
   resetV4TrackerForTests();
   resetToolsForTests();
-  clearArchivedSessions([ZSID, OTHER, "sess_fork"]);
+  await clearArchivedSessions([ZSID, OTHER, "sess_fork"]);
 });
 
 describe("v2 session/list", () => {

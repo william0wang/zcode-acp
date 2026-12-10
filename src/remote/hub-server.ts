@@ -71,6 +71,7 @@ import {
   ZCODE_KIND,
 } from "../engines/registry.js";
 import { ENGINE_HANDSHAKE_TIMEOUT_MS } from "../engines/probe.js";
+import { resolveMaterializedSessionIds } from "../lazy-sessions.js";
 import { readCodeFingerprint } from "./code-fingerprint.js";
 import {
   remoteEnabledLive,
@@ -78,7 +79,9 @@ import {
   remoteProjectRoots,
   remoteTerminalPrefs,
 } from "./config.js";
-import { takeHubHandoff, writeHubHandoff } from "./hub-handoff.js";
+import { queuedPurgeCapability, takeHubHandoff, writeHubHandoff } from "./hub-handoff.js";
+import { HubPurge } from "./hub-purge.js";
+import { isPurgeSessionId, purgeQueue } from "./purge-queue.js";
 import {
   createTerminalRelay,
   PING_INTERVAL_MS as TERMINAL_PING_INTERVAL_MS,
@@ -109,7 +112,6 @@ import {
   listKnownWorkspaces,
   maintenanceTaskRows,
   softDeleteWorkspaceTasks,
-  workspaceTaskIds,
 } from "../tasks-index.js";
 import { buildWorkflowOverview } from "./workflow-overview.js";
 import { collectSystemStats } from "./system-stats.js";
@@ -300,6 +302,22 @@ interface InstanceEntry {
    */
   version?: string;
   codeFingerprint?: string;
+  queuedPurgeVersion?: number;
+  queuedPurgeBackendGeneration?: number;
+  unsupportedQueuedPurgeGeneration?: number;
+  purgeLiveSessionIds?: string[];
+  purgeLivenessUnknown?: true;
+}
+
+function legacyPurgeLiveness(
+  backendKind: string,
+  rawIds: readonly string[] | undefined,
+  sessions: readonly SessionSummary[],
+): Pick<InstanceEntry, "purgeLiveSessionIds" | "purgeLivenessUnknown"> {
+  if (backendKind !== ZCODE_KIND || rawIds || !sessions.length) return {};
+  const ids = resolveMaterializedSessionIds(sessions.map(({ sessionId }) => sessionId));
+  // A failed alias-store read is not evidence that the legacy holders went idle.
+  return ids === null ? { purgeLivenessUnknown: true } : { purgeLiveSessionIds: ids };
 }
 
 const HEARTBEAT_TIMEOUT_MS = 30_000;
@@ -1237,7 +1255,7 @@ const SESSION_PURGE_TIMEOUT_MS = 90_000;
  * body) — the caller reports that as a skip, never a failure of the whole
  * project delete. Never rejects.
  */
-function relaySessionPurge(
+export function relaySessionPurge(
   port: number,
   sid: string,
 ): Promise<{ purged: boolean; reason?: string } | null> {
@@ -1876,6 +1894,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     tabTitle?: string,
     desktop: DesktopPresence | null = null,
     backendKind: string = ZCODE_KIND,
+    canSpawn: () => boolean = () => true,
   ): Promise<{ id: string; reused: boolean }> => {
     // Async spawn failures (ENOENT — the dir vanished between the whitelist
     // check and the spawn) arrive as an 'error' event with exitCode still
@@ -2074,6 +2093,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         // Resume shares session-create's visible-terminal surface (and its
         // detached-serve fallback for headless machines); only a background
         // listing spawns the headless form — it must never pop a window.
+        if (!canSpawn()) throw new Error("hub closing");
         const spawned = await spawnServe({
           cwd: workspacePath,
           kind: "serve",
@@ -2245,6 +2265,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     tabTitle?: string,
     desktop: DesktopPresence | null = null,
     backendKind: string = ZCODE_KIND,
+    canSpawn?: () => boolean,
   ): Promise<{ id: string; reused: boolean }> => {
     const scoped = sessionKey(backendKind, workspacePath);
     const mapKey = kind === "resume" ? `${scoped}\u0000resume\u0000${sessionId ?? ""}` : scoped;
@@ -2253,7 +2274,15 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       log(`hub: joining the incubating serve bridge for ${workspacePath}`);
       return inflight.promise;
     }
-    const promise = incubateServe(workspacePath, kind, sessionId, tabTitle, desktop, backendKind);
+    const promise = incubateServe(
+      workspacePath,
+      kind,
+      sessionId,
+      tabTitle,
+      desktop,
+      backendKind,
+      canSpawn,
+    );
     serveIncubations.set(mapKey, { kind, promise });
     // Drop the entry once settled (identity-checked — a newer incubation may
     // already have replaced it). The catch keeps the DERIVED promise handled;
@@ -2266,6 +2295,78 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       });
     return promise;
   };
+
+  const liveForPurge = (sessionId: string): boolean =>
+    [...instances.values()].some(
+      (entry) =>
+        entry.backendKind === ZCODE_KIND &&
+        Date.now() - entry.lastSeen <= heartbeatTimeoutMs &&
+        (entry.purgeLivenessUnknown ||
+          entry.purgeLiveSessionIds?.includes(sessionId) ||
+          entry.sessions.some((s) => s.sessionId === sessionId)),
+    );
+  const freshPurgeBridges = async (workspacePath: string) => {
+    const candidates = findServeInstances(workspacePath).filter(
+      (entry) =>
+        Date.now() - entry.lastSeen <= heartbeatTimeoutMs &&
+        entry.unhealthySince === undefined &&
+        (entry.queuedPurgeVersion ?? 0) >= 1,
+    );
+    if (!candidates.length) return [];
+    const disk = await diskCodeNow();
+    return candidates.filter(
+      (entry) => instances.get(entry.id) === entry && !bridgeRunsStaleCode(entry, disk),
+    );
+  };
+  const hubPurge = new HubPurge({
+    token,
+    dbPath: projectsDbPath,
+    live: liveForPurge,
+    select: async (workspacePath, state) => {
+      const candidates = await freshPurgeBridges(workspacePath);
+      return (
+        candidates.find((entry) => entry.unsupportedQueuedPurgeGeneration === undefined) ??
+        (state === "cleanup_pending" ||
+        state === "executing" ||
+        state === "reconciling" ||
+        state === "incomplete_retry"
+          ? candidates[0]
+          : undefined)
+      );
+    },
+    incubate: async (workspacePath, canSpawn) => {
+      const candidates = await freshPurgeBridges(workspacePath);
+      if (candidates.length || !canSpawn()) return;
+      await joinIncubation(
+        workspacePath,
+        "serve",
+        undefined,
+        undefined,
+        null,
+        ZCODE_KIND,
+        canSpawn,
+      );
+    },
+    markUnsupported: (bridge, generation) => {
+      const entry = instances.get(bridge.id);
+      if (
+        !entry ||
+        entry.port !== bridge.port ||
+        entry.pid !== bridge.pid ||
+        entry.startedAt !== bridge.startedAt
+      )
+        return;
+      const current = entry.queuedPurgeBackendGeneration ?? 0;
+      const failed =
+        typeof generation === "number" && Number.isSafeInteger(generation) ? generation : current;
+      if (failed >= current) {
+        entry.unsupportedQueuedPurgeGeneration = Math.max(
+          failed,
+          entry.unsupportedQueuedPurgeGeneration ?? 0,
+        );
+      }
+    },
+  });
 
   /**
    * The ONE bridge a maintenance sweep asks (POST /api/maintenance/
@@ -2799,21 +2900,8 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       );
       return;
     }
-    // POST /api/projects/delete — soft-delete a project (tombstones, not a
-    // purge): every tasks row of the workspace gets deleted=1, so the project
-    // vanishes from GET /api/projects and POST /api/instances above (unknown
-    // project), its sessions from every listing, and the desktop App's
-    // sidebar too (same index). The backend store keeps all conversation
-    // bytes; a NEW session in that project re-adds a fresh row and the
-    // project reappears — a hide, not a ban. Idempotent: 0 rows flipped is
-    // still ok (already deleted / never known).
-    //
-    // `{"purge": true}` (machine-armed via delete.purge config / env, #376):
-    // after tombstoning, physically destroy each session's bytes through a
-    // serve bridge's v4 deletion face — the same per-session handler the
-    // instance delete proxy uses. The tombstones apply first regardless, so
-    // a failed/unavailable purge degrades to the plain soft delete (reported
-    // per id in `skipped`, never as a failed request).
+    // Armed deletes persist the authorized task snapshot before projecting
+    // tombstones or sending any work to a bridge.
     if (url.pathname === "/api/projects/delete" && req.method === "POST") {
       if (!authorized(req, url, token)) {
         res.writeHead(401, { "Content-Type": "text/plain" });
@@ -2821,14 +2909,26 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         return;
       }
       const body = await readJson(req);
-      const rawPath = (body as { workspacePath?: unknown } | undefined)?.workspacePath;
+      const rawPath = body?.workspacePath;
       const workspacePath = typeof rawPath === "string" ? rawPath.trim() : "";
       if (!workspacePath) {
         res.writeHead(400, { "Content-Type": "text/plain" });
         res.end("workspacePath required");
         return;
       }
-      const purge = (body as { purge?: unknown } | undefined)?.purge === true;
+      const purge = body?.purge === true;
+      const ids = body?.ids;
+      if (
+        ids !== undefined &&
+        (!purge ||
+          !Array.isArray(ids) ||
+          ids.length === 0 ||
+          ids.some((id) => typeof id !== "string" || !isPurgeSessionId(id)))
+      ) {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("ids must be a non-empty array of valid session ids and requires purge: true");
+        return;
+      }
       if (purge && !hardDeleteArmed()) {
         res.writeHead(403, { "Content-Type": "text/plain" });
         res.end(
@@ -2836,72 +2936,70 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         );
         return;
       }
-      const deletedTasks = await softDeleteWorkspaceTasks(workspacePath, projectsDbPath);
-      // One purge request bounds its relay fan-out; ids past the cap stay
-      // tombstoned and are REPORTED as skipped — a silent truncation would
-      // read as "bytes destroyed" for sessions nobody purged.
-      const PURGE_REQUEST_CAP = 200;
-      const allIds = purge ? await workspaceTaskIds(workspacePath, projectsDbPath) : [];
-      const ids = allIds.slice(0, PURGE_REQUEST_CAP);
-      const overflowSkipped = allIds.slice(PURGE_REQUEST_CAP).map((id) => ({
-        id,
-        reason: `purge request cap (${PURGE_REQUEST_CAP}) — re-issue to continue`,
-      }));
-      if (!purge || ids.length === 0) {
-        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(
-          JSON.stringify({ ok: true, deletedTasks, ...(purge ? { purged: [], skipped: [] } : {}) }),
-        );
-        return;
-      }
-      // Same serve-bridge selection order as the history listing (fresh →
-      // incubate → any healthy): the v4 deletion face runs on the bridge's
-      // backend, and the hub is only a byte proxy with no backend of its own.
-      let entry = await pickServeForNewWork(workspacePath);
-      if (!entry) {
-        try {
-          const incubated = await joinIncubation(workspacePath, "serve");
-          entry =
-            instances.get(incubated.id) ??
-            findServeInstances(workspacePath).find((x) => x.unhealthySince === undefined);
-        } catch (e) {
-          warn(`hub: purge incubation failed: ${e instanceof Error ? e.message : String(e)}`);
-          entry = findServeInstances(workspacePath).find((x) => x.unhealthySince === undefined);
-        }
-      }
-      if (!entry) {
-        // Tombstones already applied — partial success, not a failure: the
-        // client may re-issue the purge once a serve bridge exists.
-        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            deletedTasks,
-            purged: [],
-            skipped: ids.map((id) => ({ id, reason: "no serve bridge" })),
-            warning: "tombstones applied; no serve bridge available for the purge",
-          }),
-        );
-        return;
-      }
-      const target = entry;
-      const purged: string[] = [];
-      const skipped: Array<{ id: string; reason: string }> = [...overflowSkipped];
-      let next = 0;
-      // Bounded fan-out: 4 concurrent relays is enough throughput for the
-      // per-id preview→execute round-trips without hammering one backend.
-      const workers = Array.from({ length: Math.min(4, ids.length) }, async () => {
-        while (next < ids.length) {
-          const id = ids[next++]!;
-          const out = await relaySessionPurge(target.port, id);
-          if (out === null) skipped.push({ id, reason: "bridge unreachable" });
-          else if (out.purged) purged.push(id);
-          else skipped.push({ id, reason: out.reason ?? "not purged" });
-        }
+      const result = purge
+        ? await hubPurge.request(workspacePath, ids as string[] | undefined)
+        : { ok: true, deletedTasks: await softDeleteWorkspaceTasks(workspacePath, projectsDbPath) };
+      res.writeHead(result ? 200 : 503, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        ...(!result && { "Retry-After": "1" }),
       });
-      await Promise.all(workers);
+      res.end(
+        JSON.stringify(
+          result ?? { ok: false, retryable: true, error: "purge storage unavailable" },
+        ),
+      );
+      return;
+    }
+    if (url.pathname === "/api/projects/purge-status" && req.method === "GET") {
+      if (!authorized(req, url, token)) {
+        res.writeHead(401, { "Content-Type": "text/plain" });
+        res.end("unauthorized");
+        return;
+      }
+      const result = await purgeQueue.status(
+        url.searchParams.get("workspacePath") ?? undefined,
+        url.searchParams.get("requestId") ?? undefined,
+        url.searchParams.get("includeSettled") === "1",
+      );
+      res.writeHead(result.kind === "ok" ? 200 : 503, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        ...(result.kind !== "ok" && { "Retry-After": "1" }),
+      });
+      res.end(
+        JSON.stringify(
+          result.kind === "ok"
+            ? { entries: result.value }
+            : { retryable: true, error: "purge storage unavailable" },
+        ),
+      );
+      return;
+    }
+    // The Bridge checks the preview's full owned set, including child SIDs
+    // the Hub could not know when it issued the claim.
+    if (url.pathname === "/api/projects/purge-live" && req.method === "POST") {
+      if (
+        !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "") ||
+        !authorized(req, url, token)
+      ) {
+        res.writeHead(401, { "Content-Type": "text/plain" });
+        res.end("unauthorized");
+        return;
+      }
+      const ids = (await readJson(req))?.ids;
+      if (
+        !Array.isArray(ids) ||
+        !ids.length ||
+        ids.length > 64 ||
+        ids.some((id) => typeof id !== "string" || !isPurgeSessionId(id))
+      ) {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("invalid session IDs");
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ ok: true, deletedTasks, purged, skipped }));
+      res.end(JSON.stringify({ live: ids.some(liveForPurge) }));
       return;
     }
     // POST /api/maintenance/orphan-archives — drop task-index rows whose
@@ -3761,12 +3859,23 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         const backendKind =
           typeof body.backendKind === "string" && body.backendKind ? body.backendKind : ZCODE_KIND;
         const prev = instances.get(id);
+        const capability = queuedPurgeCapability(body, backendKind);
+        const unsupported = prev?.unsupportedQueuedPurgeGeneration;
+        const pid = typeof body.pid === "number" ? body.pid : 0;
+        const reportedStart =
+          typeof body.startedAt === "number" && Number.isFinite(body.startedAt)
+            ? body.startedAt
+            : undefined;
+        const sameBridge =
+          prev?.port === bridgePort &&
+          prev?.pid === pid &&
+          (reportedStart === undefined || reportedStart === prev.startedAt);
         // A fresh entry drops any unhealthySince probe mark — a bridge alive
         // enough to heartbeat is alive, whatever its port did during a stall.
         instances.set(id, {
           id,
           port: bridgePort,
-          pid: typeof body.pid === "number" ? body.pid : 0,
+          pid,
           // The registrant's own start time when it sends one, else the hub's
           // clock. The sender knows its real boot instant; the hub's `Date.now()`
           // is skewed by however long the register took to arrive, and a bridge
@@ -3775,16 +3884,19 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           // load-bearing: it is the tie-break when two bridges advertise the
           // same session with the same updatedAt, and the winner is the one
           // clients attach to. A re-registration keeps the first value seen.
-          startedAt:
-            prev?.startedAt ??
-            (typeof body.startedAt === "number" && Number.isFinite(body.startedAt)
-              ? body.startedAt
-              : Date.now()),
+          startedAt: reportedStart ?? (sameBridge ? prev.startedAt : Date.now()),
           workspace: typeof body.workspace === "string" ? body.workspace : "",
           sessions,
           lastSeen: Date.now(),
           origin: parseOrigin(body.origin),
           backendKind,
+          ...capability,
+          ...legacyPurgeLiveness(backendKind, capability.purgeLiveSessionIds, sessions),
+          ...(unsupported !== undefined &&
+            sameBridge &&
+            (capability.queuedPurgeBackendGeneration ?? 0) <= unsupported && {
+              unsupportedQueuedPurgeGeneration: unsupported,
+            }),
           // Incubation correlation (ADR-0016/0017); absent for hand-started
           // bridges. A re-registration (heartbeat) refreshes it — a bridge's
           // nonce never changes, so this is inert in practice.
@@ -3820,6 +3932,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         instances.delete(id);
         idleSince = null; // re-arm the idle clock on membership change
       }
+      hubPurge.kick();
       // Self-upgrade: a bridge with a strictly NEWER VERSION just registered,
       // so this process is stale. Reply first (the bridge re-spawns the hub
       // from its own dist when it sees `restarting`), then exit.
@@ -3966,7 +4079,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
   // bridge re-spawns the hub on demand (see endpoint.ts).
   const idleCheck = setInterval(
     () => {
-      if (instances.size > 0 || proxyPairs.size > 0) {
+      if (instances.size > 0 || proxyPairs.size > 0 || hubPurge.hasWork) {
         idleSince = null;
         return;
       }
@@ -3988,6 +4101,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
   timers.push(idleCheck);
 
   async function close(): Promise<void> {
+    hubPurge.close();
     for (const t of timers) clearInterval(t);
     for (const { client, bridge } of proxyPairs) {
       client.terminate();
@@ -4013,7 +4127,12 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       for (const handed of takeHubHandoff(bound)) {
         const sessions = validSessions(handed.sessions);
         if (!sessions) continue;
-        instances.set(handed.id, { ...handed, sessions, lastSeen: Date.now() });
+        instances.set(handed.id, {
+          ...handed,
+          sessions,
+          lastSeen: Date.now(),
+          ...legacyPurgeLiveness(handed.backendKind, handed.purgeLiveSessionIds, sessions),
+        });
         restored++;
       }
       // warn (not log): the daemon's stderr is null in production — the
@@ -4026,6 +4145,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // 4.5 s): pay for it here, where nobody is waiting, rather than on the
       // hub's first quota request.
       void antigravityUsageStats();
+      hubPurge.kick();
       resolve({ port: bound, close });
     });
   });

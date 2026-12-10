@@ -239,6 +239,23 @@ export function lookupLazySession(acpSid: string): LazySessionRecord | undefined
   return loadRecords()[acpSid];
 }
 
+/** Read-only lookup of raw backend IDs for a legacy bridge's advertised aliases. */
+export function resolveMaterializedSessionIds(acpSids: readonly string[]): string[] | null {
+  try {
+    const table = JSON.parse(readFileSync(storePath(), "utf8")) as Record<
+      string,
+      Partial<LazySessionRecord> | null
+    > | null;
+    if (!table || typeof table !== "object" || Array.isArray(table)) return null;
+    return acpSids.flatMap((id) => {
+      const raw = Object.hasOwn(table, id) ? table[id]?.zcodeSid : undefined;
+      return typeof raw === "string" && raw ? [raw] : [];
+    });
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : null;
+  }
+}
+
 /**
  * Every attachable ACP alias indexed by backend session id (newest record
  * wins). Run-history rows carry the BACKEND id as parentSessionId; this index
