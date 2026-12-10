@@ -116,7 +116,11 @@ export async function setSessionArchived(
   try {
     return await withFileLock(storePath(), async () => {
       const key = sessionKey(backendKind, sessionId);
-      const ids = readIds(true);
+      // Best-effort like the read: an unparseable store already reads as
+      // "nothing archived" everywhere, and refusing the flip would put
+      // archive/unarchive out of reach until the file is fixed by hand. Only
+      // a purge's cleanup reads strictly (clearArchivedSessions + `verify`).
+      const ids = readIds();
       const had = ids.has(key);
       if (archived) ids.add(key);
       else ids.delete(key);
@@ -142,7 +146,9 @@ export async function clearArchivedSessions(
   try {
     return await withFileLock(storePath(), async () => {
       const clear = (eligible: Array<string | undefined>) => {
-        const ids = readIds(true);
+        // Strict only for a purge's cleanup, which acknowledges a clear it
+        // could verify; a plain clear stays best-effort (setSessionArchived).
+        const ids = readIds(verify !== undefined);
         let touched = false;
         for (const sid of eligible) {
           if (typeof sid === "string" && ids.delete(sessionKey(backendKind, sid))) touched = true;

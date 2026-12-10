@@ -75,6 +75,16 @@ describe("archive store, keyed by engine", () => {
     expect(isArchivedSession("s1")).toBe(true);
     expect(isArchivedSession("s1", "antigravity")).toBe(false);
   });
+
+  it("an unparseable store reads as empty for a flag flip and a plain clear", async () => {
+    mkdirSync(path.dirname(archiveFile()), { recursive: true });
+    writeFileSync(archiveFile(), "{ not json");
+    await expect(setSessionArchived("s2", true)).resolves.toBe(true);
+    expect(isArchivedSession("s2")).toBe(true);
+    expect(readJson(archiveFile())).toEqual({ archived: ["s2"] }); // the write replaced it
+    writeFileSync(archiveFile(), "{ not json");
+    await expect(clearArchivedSessions(["s2"])).resolves.toBe(true);
+  });
 });
 
 describe("closed-session record, keyed by engine", () => {
