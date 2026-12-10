@@ -10,9 +10,12 @@
  * The "old Node" here is the running Node with `node:sqlite`'s DatabaseSync
  * wrapped so the opened database has no `isTransaction` — the one difference
  * that matters, on a real Node process.
+ *
+ * An npm-style bin link is a JS entry too: it goes through the explicit Node
+ * like a named `.cjs`, or is refused with the same message.
  */
 
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -45,6 +48,7 @@ vi.mock("../src/remote/login-shell-env.js", () => ({
 import {
   backendRuntimeProblem,
   candidateNodeBinaries,
+  launchesThroughNode,
   nodeSupportsBackendRuntime,
   resetResolveMemosForTests,
   resolveZcodeCommand,
@@ -270,6 +274,75 @@ describe.skipIf(isWin)("resolveZcodeCommand", () => {
       expect(argv).toContain(paths.entry);
     } finally {
       vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe.skipIf(isWin)("a linked JS entry (npm's bin link)", () => {
+  /** `<tmp>/bin/zcode` → `target`, the way npm links a package's bin. */
+  function linkTo(target: string): string {
+    const link = path.join(tmp, "bin", "zcode");
+    mkdirSync(path.dirname(link), { recursive: true });
+    symlinkSync(target, link);
+    return link;
+  }
+
+  it("runs on a Node the probe accepts, not the old one its shebang would run", () => {
+    for (const nodeBin of PREFERRED_NODES) {
+      if (nodeBin !== process.execPath) refused.add(nodeBin);
+    }
+    const link = linkTo(paths.entry);
+    process.env.ZCODE_BIN = link;
+    vi.stubEnv("PATH", `${paths.shebangDir}${path.delimiter}${process.env.PATH}`);
+    try {
+      const argv = resolveZcodeCommand();
+
+      expect(argv[0]).toBe(process.execPath);
+      // The link is the entry; its target never takes its place.
+      expect(argv).toContain(link);
+      expect(argv).not.toContain(paths.entry);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("is refused with the fix when no Node on the machine can run it", async () => {
+    refused.add(process.execPath);
+    for (const nodeBin of PREFERRED_NODES) refused.add(nodeBin);
+
+    const { out: problem } = await withStderrCaptured(() =>
+      backendRuntimeProblem(linkTo(paths.entry), { PATH: paths.shebangDir }),
+    );
+
+    expect(problem!.split("\n")[0]).toBe(
+      `ZCode's CLI needs Node 22.16 or later, and no Node on this machine can run it (its shebang would run ${paths.oldNode})`,
+    );
+    expect(problem).toContain("Upgrade Node");
+  });
+
+  it("leaves a link to a native launcher on its own shebang", () => {
+    const launcher = path.join(tmp, "ZCode", "zcode");
+    mkdirSync(path.dirname(launcher), { recursive: true });
+    writeFileSync(launcher, "#!/bin/sh\nexit 0\n");
+    const link = linkTo(launcher);
+    process.env.ZCODE_BIN = link;
+
+    expect(resolveZcodeCommand().slice(0, 2)).toEqual([link, "app-server"]);
+  });
+
+  it("follows no link for a name the working directory could supply", () => {
+    // `zcode` in this directory links to the JS entry. A bare name is looked
+    // up on PATH at spawn, so it stays a bare launch whatever the directory holds.
+    symlinkSync(paths.entry, path.join(tmp, "zcode"));
+    process.env.ZCODE_BIN = "zcode";
+    const cwd = process.cwd();
+    try {
+      process.chdir(tmp);
+
+      expect(launchesThroughNode("zcode")).toBe(false);
+      expect(resolveZcodeCommand().slice(0, 2)).toEqual(["zcode", "app-server"]);
+    } finally {
+      process.chdir(cwd);
     }
   });
 });

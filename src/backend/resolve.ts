@@ -72,12 +72,12 @@ function whichSync(bin: string): string | null {
   }
 }
 
-/** The RAW-spelling JS-entry test `resolveZcodeCommandOnce` applies to
- * ZCODE_BIN before it decides how to launch: a value whose own name does not
- * end in a JS extension is launched as a native command on its shebang, so
- * the bundle gates must not validate it as the desktop entry either — the
- * gates must describe the runtime that will actually run. (Distinct from
- * `isJsEntry`, which additionally resolves symlinks for PATH discovery.) */
+/** The RAW-spelling JS-entry test: true only when the value's own name ends
+ * in a JS extension. The bundle gates and `builtinProviderEnv` apply it — the
+ * gates must describe the runtime that will actually run, and a PATH install
+ * boots on the CLI's own provider-table lookup — so neither may validate a
+ * value by what it links to. The launcher starts from it and additionally
+ * follows a link (`launchesThroughNode`). */
 export function isRawJsEntry(bin: string): boolean {
   return /\.(cjs|mjs|js)$/.test(bin);
 }
@@ -92,6 +92,16 @@ function isJsEntry(bin: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Whether `resolveZcodeCommandOnce` runs `bin` through an explicit Node: a
+ * JS entry by its own name, or by its link target's — the link is followed
+ * for an ABSOLUTE path alone. A bare or relative name would be resolved
+ * against the bridge's working directory here but against PATH at spawn, so
+ * a workspace could supply a link of its own and turn a failed `zcode`
+ * lookup into `node <workspace file>`. Exported for testing. */
+export function launchesThroughNode(bin: string): boolean {
+  return isRawJsEntry(bin) || (path.isAbsolute(bin) && isJsEntry(bin));
 }
 
 /** Glob the Zed-bundled node directories, newest version first. */
@@ -312,15 +322,15 @@ function programOnPath(program: string, env: NodeJS.ProcessEnv): string | null {
  * `resolveZcodeCommand` answers a bare JS entry only once no candidate passed
  * the runtime probe, so every Node it knows has been refused by then. What
  * happens next is the reason to raise it here instead: on POSIX the entry runs
- * on whichever program its shebang names, found on the LAUNCH env's PATH — a
- * Node the resolver's candidates never saw, and a sound one keeps this silent;
- * on Windows a JS entry cannot start by itself at all. Left alone the backend
- * dies elsewhere with a message that names neither the cause nor the fix (the
- * CLI's "SQLite migration initialization failed" on Node 22.14, #509; a spawn
- * error on Windows).
+ * on whichever program its shebang names (a link's target included), found on
+ * the LAUNCH env's PATH — a Node the resolver's candidates never saw, and a
+ * sound one keeps this silent; on Windows a JS entry cannot start by itself at
+ * all. Left alone the backend dies elsewhere with a message that names neither
+ * the cause nor the fix (the CLI's "SQLite migration initialization failed" on
+ * Node 22.14, #509; a spawn error on Windows).
  */
 export function backendRuntimeProblem(entry: string, env: NodeJS.ProcessEnv): string | null {
-  if (!isRawJsEntry(entry)) return null;
+  if (!launchesThroughNode(entry)) return null;
   const onWindows = process.platform === "win32";
   // A shebang-less file is left to the spawn error: nothing is known about
   // how it was meant to run.
@@ -998,9 +1008,9 @@ function newestBuiltinTable(bundled: string, appVersion: string | null): string 
  */
 export function builtinProviderEnv(entryArg?: string): NodeJS.ProcessEnv {
   const entry = entryArg ?? process.env.ZCODE_BIN ?? discoverZcodeBin();
-  // The same raw-spelling classification the launch decision applies — one
-  // predicate, so the launcher and the provider env can never disagree about
-  // what counts as a JS entry.
+  // The raw-spelling test ALONE, unlike the launch decision: a linked entry
+  // (npm's bin link) is not the desktop entry, and a PATH install boots on the
+  // CLI's own table lookup.
   if (!entry || !isRawJsEntry(entry)) return {};
   const abs = path.resolve(entry);
   if (!existsSync(abs)) return {};
@@ -1168,10 +1178,13 @@ function resolveZcodeCommandOnce(
 ): string[] {
   const zcodeBin = process.env.ZCODE_BIN ?? discoverZcodeBin() ?? "zcode";
   // Non-JS bin (e.g. a `zcode` command or wrapper) → use as-is, rely on its own shebang.
-  if (!isRawJsEntry(zcodeBin)) {
+  if (!launchesThroughNode(zcodeBin)) {
     return [zcodeBin, ...backendArgs()];
   }
   // JS file → launch with an explicit sqlite-capable Node to bypass the shebang.
+  // An npm-style bin link is one too: left on its shebang it ran on whatever
+  // `node` the launch PATH held, past the probe and `ZCODE_NODE` alike, and
+  // Node resolves a link for module loading exactly as the shebang did.
   const candidates =
     catalogProbe && process.release.name === "node" && !process.versions.electron
       ? [process.execPath, ...candidateNodeBinaries()]

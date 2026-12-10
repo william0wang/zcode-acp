@@ -233,8 +233,13 @@ describe("discoverZcodeBin on Linux", () => {
     fake.onPath = "/usr/local/bin/zcode";
     fake.links.set("/usr/local/bin/zcode", "/usr/local/lib/node_modules/@zcode/cli/dist/cli.js");
     onPlatform("linux", () => {
-      // Used as-is on its own shebang, not through the explicit node.
-      expect(resolveZcodeCommand()[0]).toBe("/usr/local/bin/zcode");
+      // Through the explicit node like a named JS entry, and the link itself —
+      // neither its target nor the bundle — stays the entry.
+      const argv = resolveZcodeCommand();
+      expect(argv[0]).toBe(process.execPath);
+      expect(argv).toContain("/usr/local/bin/zcode");
+      expect(argv).not.toContain("/usr/local/lib/node_modules/@zcode/cli/dist/cli.js");
+      expect(argv).not.toContain(DEB_ENTRY);
     });
   });
 
