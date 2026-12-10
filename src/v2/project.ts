@@ -79,13 +79,27 @@ function categoryFor(id: string): string | undefined {
   }
 }
 
-/** V1 `configOptions[]` entry → V2 (`id` → `configId`, plus `category`). */
+/** V1 `configOptions[]` entry → V2 (config and group IDs, plus `category`). */
 export function projectConfigOption(option: unknown): unknown {
   if (!option || typeof option !== "object") return option;
   const o = option as Record<string, unknown>;
   const id = typeof o.configId === "string" ? o.configId : (o.id as string | undefined);
   if (!id) return option;
   const { id: _id, ...rest } = o;
+  if (Array.isArray(rest.options)) {
+    rest.options = rest.options.map((item: unknown) => {
+      if (
+        !item ||
+        typeof item !== "object" ||
+        !("group" in item && "options" in item) ||
+        "groupId" in item
+      ) {
+        return item;
+      }
+      const { group, ...fields } = item;
+      return { ...fields, groupId: group };
+    });
+  }
   return { ...rest, configId: id, category: (o.category as string) ?? categoryFor(id) };
 }
 
