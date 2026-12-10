@@ -10,7 +10,9 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
+  accessSync,
   closeSync,
+  constants,
   existsSync,
   fstatSync,
   openSync,
@@ -33,11 +35,12 @@ import { log, warn, zcodeHomeDir, zcodePersonalProviderPath } from "../utils.js"
  *
  * Windows has no `which` (and GUI-launched processes have a stripped PATH):
  * scan the PATH entries ourselves, honoring PATHEXT so `zcode` finds
- * `zcode.cmd` / `zcode.exe`.
+ * `zcode.cmd` / `zcode.exe`. The env defaults to this process's own; a child's
+ * PATH is passed to answer what THAT child would run.
  */
-export function windowsPathWhich(bin: string): string | null {
-  const dirs = (process.env.PATH ?? "").split(";").filter(Boolean);
-  const exts = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+export function windowsPathWhich(bin: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  const dirs = (env.PATH ?? "").split(";").filter(Boolean);
+  const exts = (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
     .split(";")
     .map((e) => e.toLowerCase())
     .filter(Boolean);
@@ -112,19 +115,23 @@ function zedBundledNodes(): string[] {
  * Candidate Node binaries in priority order. Deduped, order-preserving.
  * Falls back to the Zed-bundled Node glob as a last resort.
  *
- * Windows: `which node` is unavailable and the POSIX hardcodes don't exist,
- * so the bridge's own executable (this bridge ships with engines >=22, and a
- * GUI-launched bridge is exactly the no-PATH case the candidates exist for;
- * skipped under Electron where execPath is the Electron binary) and the
- * standard Program Files install are prepended.
+ * The bridge's own executable is a candidate on every platform (skipped under
+ * Electron, where execPath is the Electron binary). On Windows it leads:
+ * `which node` is unavailable and the POSIX hardcodes don't exist, and a
+ * GUI-launched bridge is exactly the no-PATH case the candidates exist for.
+ * Elsewhere it follows the PATH `node`: that one can be older than the Node
+ * running this bridge (a daemon's birth PATH outliving a version switch), and
+ * the shebang fallback would then launch the CLI on exactly the Node the
+ * probe just refused.
  */
 export function candidateNodeBinaries(): string[] {
   const cands: string[] = [];
   const envNode = process.env.ZCODE_NODE;
   if (envNode) cands.push(envNode);
+  const isElectron = Boolean((process.versions as { electron?: string }).electron);
+  const ownExecutable = isElectron ? null : process.execPath;
   if (process.platform === "win32") {
-    const isElectron = Boolean((process.versions as { electron?: string }).electron);
-    if (!isElectron) cands.push(process.execPath);
+    if (ownExecutable) cands.push(ownExecutable);
     const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
     cands.push(path.join(programFiles, "nodejs", "node.exe"));
   } else {
@@ -132,6 +139,7 @@ export function candidateNodeBinaries(): string[] {
   }
   const whichNode = whichSync("node");
   if (whichNode) cands.push(whichNode);
+  if (ownExecutable && process.platform !== "win32") cands.push(ownExecutable);
   cands.push(...zedBundledNodes());
   const seen = new Set<string>();
   return cands.filter((c) => {
@@ -142,24 +150,65 @@ export function candidateNodeBinaries(): string[] {
 }
 
 /**
- * Verify a Node binary can load `node:sqlite` (ZCode depends on it; Node < 22
- * lacks the module and would crash) AND `node:sea` (the 4.0 CLI statically
- * imports it in core — apps/zcode-cli/packages/core/src/environment.ts:1 — so
- * non-Node runtimes die at module load with "No such built-in module";
- * bun 1.4.3/1.4.5 implement node:sqlite but not node:sea, observed 2026-11-24,
- * and bun's node shim sits first on PATH under mise). Uses
- * `new DatabaseSync(...)` because a bare reference would mis-detect support.
+ * Verify a Node binary can run the backend. Three things are probed:
+ *
+ * - `node:sqlite` (ZCode depends on it; Node < 22 lacks the module and would
+ *   crash). Uses `new DatabaseSync(...)` because a bare reference would
+ *   mis-detect support.
+ * - `DatabaseSync#isTransaction` on the opened database. The CLI's migration
+ *   runner reads it unconditionally (`sqlite-migrations/runner.ts`: "Migration
+ *   transaction ownership mismatch"), so a Node that merely lacks the property
+ *   passes an "opens sqlite" probe and then dies during boot ("SQLite
+ *   migration initialization failed" — Node 22.14, #509). The property is a
+ *   boolean since Node 22.16 / 24.0, which makes those the floor.
+ * - `node:sea` (the 4.0 CLI statically imports it in core —
+ *   apps/zcode-cli/packages/core/src/environment.ts:1 — so non-Node runtimes
+ *   die at module load with "No such built-in module"; bun 1.4.3/1.4.5
+ *   implement node:sqlite but not node:sea, observed 2026-11-24, and bun's
+ *   node shim sits first on PATH under mise).
+ *
  * Memoized per binary: a binary's module set cannot change within one bridge
  * process, and the catalog probe re-resolves its command on every session/new
  * flight.
  */
-const backendRuntimeSupportMemo = new Map<string, boolean>();
+export type BackendRuntimeVerdict =
+  | "ok"
+  /** No `node:sqlite`: Node < 22. */
+  | "no-sqlite"
+  /** No `DatabaseSync#isTransaction`: Node < 22.16. */
+  | "no-is-transaction"
+  /** No `node:sea`: not a Node runtime (bun's node shim). */
+  | "no-sea"
+  /** Missing, timed out, or exited without naming a reason. */
+  | "failed";
+
+/** Writes its verdict — its last line on stderr — before exiting 1, so the
+ * caller can say why. */
+const RUNTIME_PROBE_SCRIPT =
+  "let v='ok';" +
+  "try{if(typeof new (require('node:sqlite').DatabaseSync)(':memory:').isTransaction!=='boolean')" +
+  "v='no-is-transaction'}catch{v='no-sqlite'}" +
+  "if(v==='ok'){try{require('node:sea')}catch{v='no-sea'}}" +
+  "if(v!=='ok'){process.stderr.write(v+'\\n');process.exit(1)}";
+
+const RUNTIME_PROBE_REASONS = new Set(["no-sqlite", "no-is-transaction", "no-sea"]);
+
+const RUNTIME_VERDICT_EXPLAIN: Record<Exclude<BackendRuntimeVerdict, "ok">, string> = {
+  "no-sqlite": "too old (no node:sqlite)",
+  "no-is-transaction": "too old (no DatabaseSync#isTransaction, added in Node 22.16)",
+  "no-sea": "not a Node runtime (no node:sea)",
+  failed: "cannot be probed",
+};
+
+const backendRuntimeSupportMemo = new Map<string, BackendRuntimeVerdict>();
 let probeResolutionMemo: { key: string; argv: string[] } | null = null;
+let lastRuntimeWarning: string | null = null;
 
 /** Test hook — clear the per-process resolve memos between cases. */
 export function resetResolveMemosForTests(): void {
   backendRuntimeSupportMemo.clear();
   probeResolutionMemo = null;
+  lastRuntimeWarning = null;
   releaseStamps.clear();
   newestTablePick = null;
   asarVersionMemo = null;
@@ -167,28 +216,139 @@ export function resetResolveMemosForTests(): void {
   registryCache = null;
 }
 
-/** Exported for testing. */
-export function nodeSupportsBackendRuntime(nodeBin: string, env?: NodeJS.ProcessEnv): boolean {
-  if (!nodeBin || !existsSync(nodeBin)) return false;
+function probeBackendRuntime(nodeBin: string, env?: NodeJS.ProcessEnv): BackendRuntimeVerdict {
+  if (!nodeBin || !existsSync(nodeBin)) return "failed";
   const memoKey = `${nodeBin}\0${env ? "sanitized" : "inherit"}`;
   const memo = backendRuntimeSupportMemo.get(memoKey);
   if (memo !== undefined) return memo;
+  let verdict: BackendRuntimeVerdict = "ok";
   try {
-    execFileSync(
-      nodeBin,
-      ["-e", "new (require('node:sqlite').DatabaseSync)(':memory:'); require('node:sea')"],
-      {
-        stdio: ["ignore", "ignore", "ignore"],
-        timeout: 5000,
-        env,
-      },
-    );
-    backendRuntimeSupportMemo.set(memoKey, true);
-    return true;
-  } catch {
-    backendRuntimeSupportMemo.set(memoKey, false);
-    return false;
+    execFileSync(nodeBin, ["-e", RUNTIME_PROBE_SCRIPT], {
+      stdio: ["ignore", "ignore", "pipe"],
+      timeout: 5000,
+      env,
+      encoding: "utf8",
+    });
+  } catch (err) {
+    // The verdict is the script's last line: a Node may warn first (node:sqlite
+    // was experimental — and said so on load — before 22.13).
+    const said = (err as { stderr?: string }).stderr?.trim().split("\n").at(-1) ?? "";
+    verdict = RUNTIME_PROBE_REASONS.has(said) ? (said as BackendRuntimeVerdict) : "failed";
   }
+  backendRuntimeSupportMemo.set(memoKey, verdict);
+  return verdict;
+}
+
+/** Exported for testing. */
+export function nodeSupportsBackendRuntime(nodeBin: string, env?: NodeJS.ProcessEnv): boolean {
+  return probeBackendRuntime(nodeBin, env) === "ok";
+}
+
+/** `  <version>  <path> — <why>`, one line per Node that was examined. */
+function describeRuntime(nodeBin: string, verdict: Exclude<BackendRuntimeVerdict, "ok">): string {
+  let ver = "?";
+  try {
+    ver = execFileSync(nodeBin, ["--version"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000,
+    }).trim();
+  } catch {
+    // keep "?"
+  }
+  return `  ${ver.padEnd(10)}${nodeBin} — ${RUNTIME_VERDICT_EXPLAIN[verdict]}`;
+}
+
+/** The program a script's shebang hands it to: `env node` names a program
+ * resolved on PATH, an absolute path is taken as is. null when the file has no
+ * shebang of either shape — nothing is known about how it would run. */
+function shebangProgram(entry: string): string | null {
+  let first: string;
+  try {
+    const fd = openSync(entry, "r");
+    try {
+      const buf = Buffer.alloc(256);
+      first = buf
+        .subarray(0, readSync(fd, buf, 0, buf.length, 0))
+        .toString("utf8")
+        .split("\n", 1)[0]!;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+  const match = /^#!\s*(\S+)(?:\s+(.*))?$/u.exec(first);
+  if (!match) return null;
+  const [, interpreter, rest] = match;
+  if (path.basename(interpreter) !== "env") return interpreter;
+  // Skip env's own options (-i, -S): the first bare word is the program.
+  return (rest ?? "").split(/\s+/).find((word) => word && !word.startsWith("-")) ?? null;
+}
+
+/**
+ * The first executable called `program` on `env`'s PATH — what `env <program>`
+ * runs (POSIX only; Windows entries have no shebang to resolve).
+ */
+function programOnPath(program: string, env: NodeJS.ProcessEnv): string | null {
+  if (program.includes("/")) return program;
+  for (const dir of (env.PATH ?? "").split(":")) {
+    if (!dir) continue;
+    const full = path.join(dir, program);
+    try {
+      accessSync(full, constants.X_OK);
+      return full;
+    } catch {
+      // not here — next entry
+    }
+  }
+  return null;
+}
+
+/**
+ * Why the fallback for the JS `entry` cannot run the backend, or null when
+ * nothing speaks against the launch.
+ *
+ * `resolveZcodeCommand` answers a bare JS entry only once no candidate passed
+ * the runtime probe, so every Node it knows has been refused by then. What
+ * happens next is the reason to raise it here instead: on POSIX the entry runs
+ * on whichever program its shebang names, found on the LAUNCH env's PATH — a
+ * Node the resolver's candidates never saw, and a sound one keeps this silent;
+ * on Windows a JS entry cannot start by itself at all. Left alone the backend
+ * dies elsewhere with a message that names neither the cause nor the fix (the
+ * CLI's "SQLite migration initialization failed" on Node 22.14, #509; a spawn
+ * error on Windows).
+ */
+export function backendRuntimeProblem(entry: string, env: NodeJS.ProcessEnv): string | null {
+  if (!isRawJsEntry(entry)) return null;
+  const onWindows = process.platform === "win32";
+  // A shebang-less file is left to the spawn error: nothing is known about
+  // how it was meant to run.
+  const program = onWindows ? null : shebangProgram(entry);
+  if (!onWindows && program === null) return null;
+  const launcher = program ? programOnPath(program, env) : null;
+  if (launcher && probeBackendRuntime(launcher) === "ok") return null;
+  const examined = new Map<string, Exclude<BackendRuntimeVerdict, "ok">>();
+  for (const nodeBin of [...candidateNodeBinaries(), ...(launcher ? [launcher] : [])]) {
+    if (!existsSync(nodeBin)) continue;
+    const verdict = probeBackendRuntime(nodeBin);
+    if (verdict !== "ok") examined.set(nodeBin, verdict);
+  }
+  const lines = [...examined].map(([nodeBin, verdict]) => describeRuntime(nodeBin, verdict));
+  const cause = onWindows
+    ? ""
+    : launcher
+      ? ` (its shebang would run ${launcher})`
+      : ` (no ${program} on the backend's PATH)`;
+  const message = [
+    `ZCode's CLI needs Node 22.16 or later, and no Node on this machine can run it${cause}`,
+    ...(lines.length > 0 ? lines : ["  (none found on PATH)"]),
+    "Upgrade Node (https://nodejs.org — the 22 LTS line or 24), or point ZCODE_NODE at such a binary.",
+  ].join("\n");
+  // The spawn path re-resolves on every attempt: say it once per situation.
+  if (message !== lastRuntimeWarning) warn(message);
+  lastRuntimeWarning = message;
+  return message;
 }
 
 /** Whether a Windows path is DRIVE-QUALIFIED (drive letter, then a root
@@ -1034,8 +1194,8 @@ function resolveZcodeCommandOnce(
     }
   }
   log(
-    "resolve: no sqlite-capable node found; falling back to PATH-resolved zcode shebang " +
-      "(may fail under GUI launch)",
+    "resolve: no Node that can run the CLI; handing the JS entry to its own shebang " +
+      "(backendRuntimeProblem judges that launch)",
   );
   return [zcodeBin, ...backendArgs()];
 }

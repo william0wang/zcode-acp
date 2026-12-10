@@ -29,7 +29,7 @@ ACP 内嵌资源会保留传入的内容：文本直接包含在提示词中，P
 
 ## 环境要求
 
-- **Node.js ≥ 22**（桥接层用 `node:sqlite` 同步 tasks-index；ZCode CLI 运行时也要求 Node ≥ 22）
+- **Node.js ≥ 22**（桥接层用 `node:sqlite` 同步 tasks-index；ZCode CLI 运行时需要 Node ≥ 22.16——CLI 0.18.4 会读取 `DatabaseSync#isTransaction`，Node 22.15 及更早版本没有）
 - ZCode CLI：从桌面应用内置路径自动发现，或位于 `PATH` 上，或通过 `ZCODE_BIN` 指定（见下文）
 - ZCode 凭证位于 `~/.zcode/v2/config.json`（由 ZCode App 创建）
 
@@ -110,7 +110,7 @@ bridge 和 hub 默认运行在 Node 上。如果检测到 Bun **>= 1.4**（`~/.b
 "env": { "ZCODE_ACP_RUNTIME": "node" } // 写在编辑器配置中，或在 shell 中 export
 ```
 
-注意：`zcode` 后端子进程始终需要真正的 Node（它依赖 Bun 未实现的 `node:sea`）——安装 Bun 只会改变 bridge/hub 的运行时，Node >= 22 仍是必需条件。
+注意：`zcode` 后端子进程始终需要真正的 Node（它依赖 Bun 未实现的 `node:sea`）——安装 Bun 只会改变 bridge/hub 的运行时，Node >= 22.16 仍是必需条件。bridge 会自行挑选能运行 CLI 的 Node；找不到时，会话会报错并列出每个被拒绝的 Node 以及升级方法。
 
 ### 各平台的 `ZCODE_BIN` 路径
 

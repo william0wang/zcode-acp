@@ -10,6 +10,7 @@
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import {
+  backendRuntimeProblem,
   builtinProviderEnv,
   type BackendKind,
   loadZcodeCredentials,
@@ -937,6 +938,12 @@ export class ZcodeAcpServer {
       delete env.NODE_OPTIONS;
       delete env.NODE_PATH;
     }
+    // A JS entry the resolver hands back bare has no capable Node in front of
+    // it. Say why here — left to start, the backend dies during boot on the
+    // CLI's own "SQLite migration initialization failed" or on a spawn error,
+    // and neither names the cause or the fix.
+    const runtimeProblem = backendRuntimeProblem(argv[0]!, env);
+    if (runtimeProblem) throw new Error(runtimeProblem);
     // One-shot global-config settle BEFORE the arm decision: the machine-wide
     // sandbox.json is created (toolchain template + legacy per-project
     // migration) here, and a legacy `enabled: true` arms the global switch —
