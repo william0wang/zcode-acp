@@ -232,6 +232,18 @@ describe("initialize (relay face)", () => {
     });
   });
 
+  it("does not advertise MCP over ACP without mcp/message forwarding", async () => {
+    const { relay } = await startRelay({
+      ok: true,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { mcpCapabilities: { stdio: {}, http: {}, sse: {}, acp: {} } },
+      },
+    });
+    const response = await open(relay).request("initialize", V2_INITIALIZE);
+    expect(response.result?.capabilities.session.mcp).toEqual({ stdio: {}, http: {}, sse: {} });
+  });
+
   it("declares what serves a session's files: the endpoint is the relay's own and knows every session's root", async () => {
     const { relay, upstream } = await startRelay();
     const client = await connect(relay);
@@ -287,6 +299,77 @@ describe("initialize (relay face)", () => {
 });
 
 describe("session/new (relay face)", () => {
+  it("projects group IDs in config options without changing flat or V2 options", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const flat = { value: "other", name: "Other" };
+    const group = {
+      name: "Vendor",
+      options: [{ value: "fast", name: "Fast" }],
+      _meta: { vendor: "example" },
+    };
+    const alreadyV2 = { ...group, groupId: "v2" };
+    const configOptions = [
+      {
+        id: "model",
+        name: "Model",
+        type: "select",
+        currentValue: "fast",
+        options: [{ ...group, group: "v1" }, alreadyV2],
+      },
+      { id: "mode", name: "Mode", type: "select", currentValue: "other", options: [flat] },
+    ];
+    answer(upstream, "session/new", { sessionId: "s1", configOptions });
+
+    const response = await client.request("session/new", { cwd: WORKSPACE });
+    expect(response.error).toBeUndefined();
+    const grouped = response.result.configOptions[0];
+    expect(grouped).toMatchObject({ configId: "model", category: "model" });
+    expect(grouped.options).toEqual([{ ...group, groupId: "v1" }, alreadyV2]);
+    expect(response.result.configOptions[1].options).toEqual([flat]);
+  });
+
+  it("keeps each session's latest projected commands in new, resume and fork responses", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const start = { cwd: WORKSPACE };
+    const command = (name: string) => ({
+      name,
+      description: `Run ${name}`,
+      input: { hint: "argument" },
+    });
+    const projected = (name: string) => ({
+      ...command(name),
+      type: "command",
+      input: { hint: "argument", type: "text" },
+    });
+    const update = (sid: string, availableCommands: ReturnType<typeof command>[]) =>
+      upstream.push(sid, { sessionUpdate: "available_commands_update", availableCommands });
+
+    upstream.responders.set("session/new", () => {
+      update("command-source", [command("first")]);
+      return { ok: true, result: { sessionId: "command-source" } };
+    });
+    const created = await client.request("session/new", start);
+    expect(created.result.availableCommands).toEqual([projected("first")]);
+
+    update("command-source", [command("second")]);
+    const sessionId = "command-source";
+    const resume = () => client.request("session/resume", { ...start, sessionId });
+    expect((await resume()).result.availableCommands).toEqual([projected("second")]);
+
+    upstream.responders.set("session/fork", () => {
+      update("command-fork", [command("fork-only")]);
+      return { ok: true, result: { sessionId: "command-fork" } };
+    });
+    const forked = await client.request("session/fork", { ...start, sessionId, cursorId: null });
+    expect(forked.result.availableCommands).toEqual([projected("fork-only")]);
+    expect((await resume()).result.availableCommands).toEqual([projected("second")]);
+
+    update("command-source", []);
+    expect((await resume()).result.availableCommands).toEqual([]);
+  });
+
   it("creates upstream with the workspace and the client's MCP servers in v1 shape", async () => {
     const { relay, upstream } = await startRelay();
     const client = await connect(relay);
