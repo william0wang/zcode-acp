@@ -487,11 +487,15 @@ export class BackgroundTaskListener implements EventListener {
    */
   markOutstandingSubagentsTerminal(): number {
     let flipped = 0;
-    for (const task of this.tasks.values()) {
+    for (const [taskId, task] of this.tasks) {
       if (!isSubagentTask(task)) continue;
       if (v2TaskOutcome(task.rawStatus) !== undefined) continue;
       task.lastStatus = "failed";
       task.rawStatus = "failed";
+      // The V2 item ends with the tracked state: left listed, every later
+      // attach replays the dead agent as live work — a cancel button on a
+      // task the backend no longer holds — for the rest of the process.
+      void noteV2TaskTerminal(this.server, this.zcodeSid, taskId, "failed").catch(() => undefined);
       flipped++;
     }
     if (flipped > 0) {
