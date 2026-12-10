@@ -1035,6 +1035,23 @@ describe("capability-gated operations", () => {
         .map((s) => s.sessionId)
         .sort(),
     ).toEqual(["g1", "g2"]);
+
+    // v2's cursor rides along for an engine that announced fork cursors; the
+    // upstream — not the relay — says what it names (ADR-0042).
+    answer(upstream, "session/fork", { sessionId: "g3", configOptions: [] });
+    const atCursor = await client.request("session/fork", {
+      sessionId: sid,
+      cwd: WORKSPACE,
+      mcpServers: [],
+      cursorId: "after:pi-entry-1",
+    });
+    expect(atCursor.result).toMatchObject({ sessionId: "g3" });
+    expect(upstream.paramsOf("session/fork", 1)).toEqual({
+      sessionId: sid,
+      cwd: WORKSPACE,
+      mcpServers: [],
+      cursorId: "after:pi-entry-1",
+    });
   });
 
   it("answer -32601 on an engine that does not advertise them", async () => {
