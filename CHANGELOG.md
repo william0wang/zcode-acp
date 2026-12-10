@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.113.1](https://github.com/william0wang/zcode-acp/compare/v0.113.0...v0.113.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **resolve:** refuse a Node the ZCode CLI cannot run on and say how to upgrade ([#517](https://github.com/william0wang/zcode-acp/issues/517)) ([74a0403](https://github.com/william0wang/zcode-acp/commit/74a04033de9611a52eec621ca0ef5e6aecbac3aa))
+
 ## [0.113.0](https://github.com/william0wang/zcode-acp/compare/v0.112.1...v0.113.0) (2026-12-09)
 
 
