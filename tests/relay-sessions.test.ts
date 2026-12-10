@@ -137,6 +137,8 @@ describe("session/list (relay face)", () => {
     expect(past.result).toEqual({ sessions: [] });
     const bogus = await client.request("session/list", { cursor: "page_2" });
     expect(bogus.error).toMatchObject({ code: -32602 });
+    const empty = await client.request("session/list", { cursor: "" });
+    expect(empty.error).toMatchObject({ code: -32602 });
   });
 
   it("lists nothing on an engine without session/list — and never asks it", async () => {
@@ -421,13 +423,26 @@ describe("session/resume (relay face)", () => {
   it("re-opens a session this bridge closed", async () => {
     const { relay, upstream } = await startRelay();
     const client = await connect(relay);
-    answer(upstream, "session/resume", {});
     const sid = await newSession(client, upstream, "c4");
+    const commands = (name: string) => [{ name, description: name }];
+    const announce = (name: string) =>
+      upstream.push(sid, {
+        sessionUpdate: "available_commands_update",
+        availableCommands: commands(name),
+      });
+    announce("old");
     await relay.closeSession(sid, { force: true });
+    announce("late");
     expect(relay.collectSessionStatuses()).toEqual([]);
+    upstream.responders.set("session/resume", () => {
+      announce("new");
+      expect(relay.collectSessionStatuses()).toEqual([]);
+      return { ok: true, result: {} };
+    });
 
     const response = await client.request("session/resume", { sessionId: sid, cwd: WORKSPACE });
     expect(response.error).toBeUndefined();
+    expect(response.result.availableCommands).toEqual([{ ...commands("new")[0], type: "command" }]);
     expect(upstream.methods()).toEqual([
       "initialize",
       "session/new",
@@ -437,15 +452,101 @@ describe("session/resume (relay face)", () => {
     expect(relay.collectSessionStatuses().map((s) => s.sessionId)).toEqual([sid]);
   });
 
-  it("falls back to session/load for a plain attach on an engine without resume", async () => {
+  it.each([undefined, null])("loads silently for state-only attach (%s)", async (replayFrom) => {
     const { relay, upstream } = await startRelay({
       ok: true,
       result: { protocolVersion: 1, agentCapabilities: { loadSession: {} } },
     });
     const client = await connect(relay);
-    const response = await client.request("session/resume", { sessionId: "s9", cwd: WORKSPACE });
+    const other = await connect(relay);
+    upstream.responders.set("session/load", () => {
+      upstream.push("s9", {
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: "earlier question" },
+      });
+      upstream.push("s9", chunk("earlier answer"));
+      upstream.push("s9", { sessionUpdate: "state_update", state: "requires_action" });
+      upstream.push("s9", { sessionUpdate: "session_info_update", title: "Stored title" });
+      if (replayFrom === null) {
+        upstream.push("s9", { sessionUpdate: "replay_complete" });
+        upstream.push("s9", chunk("live after replay"));
+      }
+      return { ok: true, result: {} };
+    });
+    const response = await client.request("session/resume", {
+      sessionId: "s9",
+      cwd: WORKSPACE,
+      replayFrom,
+    });
     expect(response.error).toBeUndefined();
     expect(upstream.methods()).toEqual(["initialize", "session/load"]);
+    const live = replayFrom === null ? [chunk("live after replay")] : [];
+    expect(client.sessionUpdates("s9").map((entry) => entry.update)).toEqual([
+      { sessionUpdate: "session_info_update", title: "Stored title" },
+      ...live,
+      { sessionUpdate: "state_update", state: "requires_action" },
+    ]);
+    expect(other.sessionUpdates("s9").map((entry) => entry.update)).toEqual(live);
+    expect((await relay.exportTranscript("s9"))?.entries.slice(0, 2)).toMatchObject([
+      { role: "user", text: "earlier question" },
+      { role: "assistant", text: expect.stringMatching(/^earlier answer/) },
+    ]);
+  });
+
+  it("does not publish captured metadata or staged live updates on a refused state-only load", async () => {
+    const { relay, upstream } = await startRelay({
+      ok: true,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: {} } },
+    });
+    const client = await connect(relay);
+    const other = await connect(relay);
+    const releases = holdLoads(upstream);
+    const pending = client.request("session/resume", { sessionId: "s9", cwd: WORKSPACE });
+    await until(() => expect(releases).toHaveLength(1));
+    const live = chunk("live after replay");
+    upstream.push("s9", { sessionUpdate: "session_info_update", title: "Unconfirmed title" });
+    upstream.push("s9", { sessionUpdate: "replay_complete" });
+    upstream.push("s9", live);
+    await until(() =>
+      expect(other.sessionUpdates("s9").map((entry) => entry.update)).toEqual([live]),
+    );
+    releases[0]({ ok: false, error: { code: -32000, message: "load refused" } });
+    expect((await pending).error).toMatchObject({ code: -32000 });
+    expect(client.updateKinds("s9")).toEqual([]);
+  });
+
+  it.each([{ type: "after", cursorId: "earlier" }, { type: "bogus" }])(
+    "rejects unsupported replay cursors (%j) before opening a session",
+    async (replayFrom) => {
+      const { relay, upstream } = await startRelay();
+      const client = await connect(relay);
+      const response = await client.request("session/resume", {
+        sessionId: "s9",
+        cwd: WORKSPACE,
+        replayFrom,
+      });
+      expect(response.error).toMatchObject({ code: -32602 });
+      expect(upstream.methods()).toEqual(["initialize"]);
+      expect(relay.collectSessionStatuses()).toEqual([]);
+    },
+  );
+
+  it("refuses explicit replay without a history source on a resume-only engine", async () => {
+    const { relay, upstream } = await startRelay({
+      ok: true,
+      result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } },
+    });
+    const client = await connect(relay);
+    const params = { sessionId: "s9", cwd: WORKSPACE };
+    const response = await client.request("session/resume", {
+      ...params,
+      replayFrom: { type: "start" },
+    });
+    expect(response.error).toMatchObject({ code: -32601 });
+    expect(upstream.methods()).toEqual(["initialize"]);
+    expect(client.updateKinds("s9")).toEqual([]);
+    expect((await client.request("session/resume", params)).error).toBeUndefined();
+    expect(upstream.methods()).toEqual(["initialize", "session/resume"]);
   });
 
   it("refuses with -32601 on an engine that can neither resume nor load", async () => {
@@ -516,6 +617,24 @@ describe("session/resume (relay face)", () => {
     const closed = await a.request("session/close", { sessionId: sid });
     expect(closed.result).toMatchObject({ _meta: { zcode: { retired: true } } });
     expect(relay.collectSessionStatuses()).toEqual([]);
+  });
+
+  it("returns a refused idle replay when no store can supply it and restores the view", async () => {
+    const { relay, upstream } = await startRelay();
+    const owner = await connect(relay);
+    const joiner = await connect(relay);
+    const sessionId = await newSession(owner, upstream, "s-refused-idle");
+    const error = { code: -32000, message: "session already active" };
+    refuse(upstream, "session/load", error);
+    const response = await joiner.request("session/resume", {
+      sessionId,
+      cwd: WORKSPACE,
+      replayFrom: { type: "start" },
+    });
+    expect(response.error).toMatchObject(error);
+    expect(joiner.updateKinds(sessionId)).toEqual([]);
+    const closed = await owner.request("session/close", { sessionId });
+    expect(closed.result).toMatchObject({ _meta: { zcode: { retired: true } } });
   });
 
   it("never opens over a running prompt: the client attaches to the live view and is told why", async () => {
@@ -694,6 +813,44 @@ describe("session/resume (relay face)", () => {
       "replay_complete",
       "state_update",
     ]);
+  });
+
+  it("rejects a timed-out waiter without replacing the in-flight replay", async () => {
+    const { relay, upstream } = await startRelay();
+    const owner = await connect(relay);
+    const waiter = await connect(relay);
+    const releases = holdLoads(upstream);
+    const params = { sessionId: "new", cwd: WORKSPACE, replayFrom: { type: "start" } };
+    const ownerId = 100;
+    await owner.send({ jsonrpc: "2.0", id: ownerId, method: "session/resume", params });
+    await until(() => expect(releases).toHaveLength(1));
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    try {
+      const pendingWaiter = waiter.request("session/resume", params);
+      await until(() => expect(now).toHaveBeenCalled());
+      now.mockReturnValue(64_000);
+      const refused = await pendingWaiter;
+      expect(refused.error).toMatchObject({
+        code: -32603,
+        message: expect.stringContaining("timed out"),
+      });
+      expect(releases).toHaveLength(1);
+      upstream.push("new", chunk("history still belongs to the owner"));
+    } finally {
+      now.mockRestore();
+      for (const release of releases) release({ ok: true, result: {} });
+    }
+    await until(() =>
+      expect(owner.received.find((message) => message.id === ownerId)).toMatchObject({
+        result: {},
+      }),
+    );
+    expect(owner.updateKinds("new")).toEqual([
+      "agent_message_chunk",
+      "replay_complete",
+      "state_update",
+    ]);
+    expect(waiter.updateKinds("new")).toEqual([]);
   });
 
   it("the upstream's own replay_complete ends the capture: what follows it is live", async () => {
@@ -1008,6 +1165,11 @@ describe("capability-gated operations", () => {
       title: "New title",
     });
     expect(relay.sessionTitles.get(sid)).toBe("New title");
+    answer(upstream, "session/set_title", { title: "Canonical title" });
+    expect(
+      (await client.request("session/set_title", { sessionId: sid, title: "Other title" })).result,
+    ).toEqual({ title: "Canonical title" });
+    expect(relay.sessionTitles.get(sid)).toBe("Canonical title");
 
     answer(upstream, "session/delete", {});
     const gone = await client.request("session/delete", { sessionId: "g-gone" });
@@ -1015,7 +1177,7 @@ describe("capability-gated operations", () => {
     expect(upstream.paramsOf("session/delete")).toEqual({ sessionId: "g-gone" });
     // A live session is never deleted out from under a running conversation.
     const live = await client.request("session/delete", { sessionId: sid });
-    expect(live.error).toMatchObject({ code: 409 });
+    expect(live.error).toMatchObject({ code: -32602 });
 
     answer(upstream, "session/fork", { sessionId: "g2", configOptions: [] });
     const forked = await client.request("session/fork", {
@@ -1035,6 +1197,51 @@ describe("capability-gated operations", () => {
         .map((s) => s.sessionId)
         .sort(),
     ).toEqual(["g1", "g2"]);
+  });
+
+  it.each(["earlier", ""])(
+    "refuses a fork cursor (%j) instead of forking at the tip",
+    async (cursorId) => {
+      const { relay, upstream } = await startRelay();
+      const client = await connect(relay);
+      const response = await client.request("session/fork", {
+        sessionId: "g1",
+        cwd: WORKSPACE,
+        cursorId,
+      });
+      expect(response.error).toMatchObject({ code: -32602 });
+      expect(upstream.methods()).toEqual(["initialize"]);
+    },
+  );
+
+  it("keeps title and delete RPC failures separate from their HTTP statuses", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "g1");
+    const rename = (sessionId: string) =>
+      client.request("session/set_title", { sessionId, title: "T" });
+    const remove = () => client.request("session/delete", { sessionId: "g-gone" });
+
+    expect((await rename("unknown")).error).toMatchObject({
+      code: -32002,
+      data: { sessionId: "unknown" },
+    });
+    expect(upstream.methods()).not.toContain("session/set_title");
+    const denied = { code: -32000, message: "Title is locked", data: { locked: true } };
+    refuse(upstream, "session/set_title", denied);
+    expect((await rename(sid)).error).toEqual(denied);
+
+    const missing = { code: -32002, message: "Session not found", data: { sessionId: "g-gone" } };
+    refuse(upstream, "session/delete", missing);
+    expect((await remove()).error).toEqual(missing);
+
+    for (const method of ["session/set_title", "session/delete"]) {
+      upstream.responders.set(method, () => {
+        throw new Error("transport closed");
+      });
+    }
+    expect((await rename(sid)).error).toEqual({ code: -32603, message: "transport closed" });
+    expect((await remove()).error).toEqual({ code: -32603, message: "transport closed" });
   });
 
   it("answer -32601 on an engine that does not advertise them", async () => {

@@ -20,9 +20,11 @@ import type { UpstreamResult } from "../src/relay/upstream.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  answer,
   connect,
   connectV1,
   type FakeUpstream,
+  hold,
   newSession,
   newSessionV1,
   refuse,
@@ -532,6 +534,88 @@ const V2_TURN_KINDS = [...V1_TURN_KINDS.slice(0, 3), "tool_call_update"];
 const END_TURN = { ok: true, result: { stopReason: "end_turn" } } satisfies UpstreamResult;
 
 describe("the relay serves the store's history", () => {
+  it("V2: a resume-only engine serves explicit replay from its store", async () => {
+    const { relay, upstream } = await startRelay({
+      ok: true,
+      result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } },
+    });
+    relay.history = history();
+    twoTurns(new Store(dir, "s-resume-only"));
+    const client = await connect(relay);
+    const resume = (sessionId: string) =>
+      client.request("session/resume", {
+        sessionId,
+        cwd: WORKSPACE,
+        replayFrom: { type: "start" },
+      });
+
+    expect((await resume("s-resume-only")).error).toBeUndefined();
+    expect(upstream.methods()).toEqual(["initialize", "session/resume"]);
+    await until(() =>
+      expect(client.updateKinds("s-resume-only")).toEqual([
+        "user_message_chunk",
+        "agent_thought_chunk",
+        "agent_message_chunk",
+        "tool_call_update",
+        "tool_call_update",
+        "agent_message_chunk",
+        "replay_complete",
+        "state_update",
+      ]),
+    );
+    expect((await resume("s-missing")).error).toMatchObject({ code: -32602 });
+    expect(client.updateKinds("s-missing")).toEqual([]);
+    expect(upstream.methods()).toEqual(["initialize", "session/resume"]);
+  });
+
+  it("V2: a cold store replay finishes before a queued prompt starts upstream", async () => {
+    const { relay, upstream } = await startRelay({
+      ok: true,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } },
+      },
+    });
+    relay.history = history();
+    const sessionId = "s-cold-replay";
+    const store = new Store(dir, sessionId);
+    store.put({ idx: 0, type: USER_INPUT, status: DONE, payload: userInput("earlier") });
+    const replayer = await connect(relay);
+    const driver = await connect(relay);
+    answer(upstream, "session/list", { sessions: [{ sessionId, cwd: WORKSPACE }] });
+    await driver.request("session/list", {});
+    const releaseResume = hold(upstream, "session/resume");
+    const pending = replayer.request("session/resume", {
+      sessionId,
+      cwd: WORKSPACE,
+      replayFrom: { type: "start" },
+    });
+    await until(() => expect(upstream.methods()).toContain("session/resume"));
+    const releases = holdPrompts(upstream);
+    upstream.push(sessionId, { sessionUpdate: "session_info_update", title: "Opened title" });
+    await until(() => expect(driver.updateKinds(sessionId)).toEqual(["session_info_update"]));
+    try {
+      await driver.request("session/prompt", { sessionId, prompt: text("next") });
+      expect(upstream.methods()).not.toContain("session/prompt");
+      expect(replayer.updateKinds(sessionId)).toEqual([]);
+    } finally {
+      releaseResume({ ok: true, result: {} });
+    }
+    expect((await pending).error).toBeUndefined();
+    await until(() => expect(releases).toHaveLength(1));
+    await until(() =>
+      expect(replayer.updateKinds(sessionId)).toEqual([
+        "user_message_chunk",
+        "replay_complete",
+        "session_info_update",
+        "state_update",
+        "user_message",
+        "state_update",
+      ]),
+    );
+    releases[0](END_TURN);
+  });
+
   it("V2: a client attaching while a turn runs gets the history, closed by replay_complete", async () => {
     const { relay, upstream } = await startRelay();
     relay.history = history();
