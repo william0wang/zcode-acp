@@ -82,6 +82,25 @@ function makeRoutingSubject(): ZcodeBackend & { route(msg: ZcodeInbound): void }
 }
 
 describe("ZcodeBackend reader routing (unit)", () => {
+  it("keeps an untimed destructive waiter through colliding server requests and a write failure", async () => {
+    const b = makeRoutingSubject();
+    try {
+      const pending = b.request(1, "v4/storage/sessionData/deletionExecute", {}, Infinity);
+      b.route({ id: 1, method: "server/ask", params: {} });
+      expect(b.pollServerRequests()).toMatchObject([{ id: 1, method: "server/ask" }]);
+      b.proc.stdin!.emit("error", new Error("fixture EPIPE"));
+      expect(await b.request(2, "ping")).toMatchObject({ transportError: "disconnected" });
+      b.route({
+        id: 1,
+        method: "v4/storage/sessionData/deletionExecute",
+        result: { status: "deleted" },
+      });
+      await expect(pending).resolves.toMatchObject({ id: 1, result: { status: "deleted" } });
+    } finally {
+      await b.close();
+    }
+  });
+
   it("correlates a response by id to its pending request", async () => {
     const b = makeRoutingSubject();
     const pending = b.request(1, "ping", {}, 5000);

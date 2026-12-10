@@ -397,4 +397,23 @@ describe("durable purge queue", () => {
     expect(barrier(done.id)).toEqual([]);
     expect(taskRow("gone")).toMatchObject({ archived: 1, deleted: 1 });
   });
+
+  it("does not un-retire an expired child while a different root still holds its SID", async () => {
+    const root = await setup("root");
+    const child = await setup("child");
+    const admitted = await admit(root.id, ["root", "child"]);
+    sqlite(sidecarPath, (db) =>
+      db.prepare("UPDATE purge_intents SET expires_at=0 WHERE intent_id=?").run(child.id),
+    );
+    value(await purgeQueue.schedule());
+    expect(taskRow("child")).toMatchObject({ deleted: 1, archived: 1 });
+    value(
+      await purgeQueue.settleExecute(admitted.claim, admitted.attempt, {
+        kind: "refused",
+        reason: "busy",
+      }),
+    );
+    value(await purgeQueue.schedule());
+    expect(taskRow("child")).toMatchObject({ deleted: 1, archived: 0 });
+  });
 });

@@ -5,7 +5,6 @@ import { deferredProbeCapabilityVerified } from "../config/deferred-probe-capabi
 import { hardDeleteArmed } from "../config/user-config.js";
 import type { ZcodeAcpServer } from "../server.js";
 import {
-  markTasksPurgeQueued,
   type PurgeIndexProof,
   type PurgeTaskIdentity,
   type PurgeTaskSnapshot,
@@ -16,7 +15,7 @@ import {
   purgeProcessIsGone,
   type PurgeProcess,
   readProcessBirth,
-  readPurgeBootTime,
+  readPurgeBoot,
 } from "./purge-process.js";
 import {
   type ExecuteDisposition,
@@ -53,9 +52,13 @@ export async function capturePurgeRpcProcess(backend: Backend): Promise<PurgePro
     // also introduces a wrapper. A reaped wrapper is not a reaped handler.
     // Reuse the audited plain Node + desktop entry attestation before treating
     // the spawned PID as the process that executes permanent-deletion.ts.
-    owner = deferredProbeCapabilityVerified(backend.proc.spawnargs)
-      ? readProcessBirth(pid).then((birth) => ({ pid, birth }))
-      : Promise.resolve(undefined);
+    owner = (async () => {
+      const boot = await readPurgeBoot();
+      if (!boot) return undefined;
+      return deferredProbeCapabilityVerified(backend.proc.spawnargs)
+        ? { boot, pid, birth: await readProcessBirth(pid) }
+        : { boot };
+    })();
     backendOwners.set(backend, owner);
   }
   return owner;
@@ -77,6 +80,7 @@ class ClaimUnavailable extends Error {
 
 export interface PurgePreview {
   ids: string[];
+  reportedIds: string[];
   revision?: string;
   blockedReason?: string;
   completed: boolean;
@@ -112,11 +116,13 @@ export function readPurgePreview(value: unknown, root: string): PurgePreview | u
     (blockedReason !== undefined && typeof blockedReason !== "string") ||
     (completed !== undefined && typeof completed !== "boolean") ||
     (incomplete !== undefined && typeof incomplete !== "boolean") ||
+    ((completed === true || incomplete === true) && !sessionIds.includes(root)) ||
     (completed === true && (incomplete === true || blockedReason !== undefined))
   )
     return undefined;
   return {
     ids: [...new Set([root, ...sessionIds])],
+    reportedIds: [...new Set(sessionIds)],
     revision,
     blockedReason,
     completed: completed === true,
@@ -426,12 +432,20 @@ async function cleanup(intent: PurgeIntent): Promise<QueuedPurgeResponse> {
   let retry = false;
   const warnings: string[] = [];
   const indexed = new Set(identities.map(({ sessionId }) => sessionId));
+  const legacyProof = JSON.parse(intent.legacy_proof_json ?? "[]") as PurgeIndexProof[];
+  const skip = new Set(
+    legacyProof
+      .filter((proof) => proof.cleanupAllowed === false || proof.dirtyRows)
+      .map(({ sessionId }) => sessionId),
+  );
   // Preview-owned IDs can lack a tasks row but still have an archive flag.
   // The store rechecks absence under its index lock before clearing it.
-  const eligible = ownedIds(intent).filter((id) => !indexed.has(id));
+  const eligible = ownedIds(intent).filter((id) => !indexed.has(id) && !skip.has(id));
   for (const [id, outcome] of rows.value) {
     if (outcome === "identity_changed") warnings.push("identity_changed: " + id);
-    else eligible.push(id);
+    else if (outcome === "retired_dirty")
+      warnings.push("retired without removing dirty index rows: " + id);
+    else if (!skip.has(id)) eligible.push(id);
   }
   const archiveCleared = await clearArchivedSessions(eligible, "zcode", async (clear) => {
     const result = await purgeQueue.clearCleanupArchives(binding, eligible, clear);
@@ -468,6 +482,7 @@ export async function executeAdmittedPurge(
       disposition = { kind: "refused", reason: "disarmed" };
     } else {
       const requestId = server.nextId();
+      let timedOut = false;
       pendingPurgeExecutions.set(server, (pendingPurgeExecutions.get(server) ?? 0) + 1);
       const rpc = Promise.resolve()
         .then(() =>
@@ -483,19 +498,36 @@ export async function executeAdmittedPurge(
           ),
         )
         .then(async (reply): Promise<ExecuteDisposition> => {
+          const disposition: ExecuteDisposition = reply.error
+            ? { kind: "unconfirmed", reason: reply.error.message ?? "execute failed" }
+            : interpretExecute(reply.result, intent);
           // A transport deadline/closed pipe is not a reply from the handler.
-          if (!backend.isDead && !reply.transportError && reply.id === requestId) {
+          if (!reply.transportError && reply.id === requestId) {
             const rpcId = intent.rpc_id;
             if (rpcId) {
-              const finished = await purgeQueue.recordRpcFinished(intent.intent_id, attempt, rpcId);
+              const lateRefusal = timedOut ? disposition : undefined;
+              let finished = await purgeQueue.recordRpcFinished(
+                intent.intent_id,
+                attempt,
+                rpcId,
+                lateRefusal,
+              );
+              for (const ms of [100, 250, 500, 1000]) {
+                if (finished.kind === "ok" || finished.kind === "superseded") break;
+                await delay(ms);
+                finished = await purgeQueue.recordRpcFinished(
+                  intent.intent_id,
+                  attempt,
+                  rpcId,
+                  lateRefusal,
+                );
+              }
               if (finished.kind === "lock_busy" || finished.kind === "store_unavailable") {
                 warn("purge: could not record definitive RPC return for " + intent.intent_id);
               }
             }
           }
-          return reply.error
-            ? { kind: "unconfirmed", reason: reply.error.message ?? "execute failed" }
-            : interpretExecute(reply.result, intent);
+          return disposition;
         })
         .catch((error): ExecuteDisposition => ({
           kind: "unconfirmed",
@@ -510,8 +542,9 @@ export async function executeAdmittedPurge(
       try {
         disposition = await Promise.race([
           rpc,
-          delay(waitMs, { kind: "unconfirmed", reason: "execute still in flight" } as const, {
-            signal: timer.signal,
+          delay(waitMs, undefined, { signal: timer.signal }).then(() => {
+            timedOut = true;
+            return { kind: "unconfirmed", reason: "execute still in flight" } as const;
           }),
         ]);
       } finally {
@@ -543,23 +576,16 @@ export async function executeAdmittedPurge(
 async function originalPurgeFinished(intent: PurgeIntent): Promise<boolean> {
   if (intent.rpc_finished === 1) return true;
   if (
-    !intent.rpc_id &&
-    intent.state === "incomplete_retry" &&
-    intent.last_disposition === "incomplete" &&
-    intent.receipt_json &&
-    intent.last_error !== "resumable receipt"
-  )
-    return true;
-  if (
     intent.rpc_process_json &&
-    (await purgeProcessIsGone(JSON.parse(intent.rpc_process_json) as PurgeProcess))
+    (await purgeProcessIsGone(
+      JSON.parse(intent.rpc_process_json) as PurgeProcess,
+      await readPurgeBoot(),
+    ))
   )
     return true;
-  // A migrated v1 row does not name its subprocess. Even a missing bridge
-  // PID cannot prove that its backend/watchdog has exited on this boot.
-  if (!intent.claimed_at) return false;
-  const boot = await readPurgeBootTime();
-  return boot !== null && boot > intent.claimed_at;
+  // v1 recorded neither a backend process nor the boot identity. A missing
+  // bridge PID or a wall-clock comparison is not proof of backend exit.
+  return false;
 }
 
 async function guardRecoveryPreview(
@@ -588,20 +614,22 @@ async function reconcile(
   intent: PurgeIntent,
   preview: PurgePreview | undefined,
   error: string,
+  finished: boolean,
 ): Promise<QueuedPurgeResponse> {
   const { server, backend, generation, checkLive } = context;
   const binding = bindingFor(intent);
   const attempt = intent.active_attempt_op_id!;
   const locked = ownedIds(intent);
-  const finished = await originalPurgeFinished(intent);
   const covered = new Set<string>();
   const absent = !!preview?.emptyTree;
   if (
-    (preview?.completed && preview.ids.every((id) => locked.includes(id))) ||
+    (preview?.completed &&
+      preview.reportedIds.includes(intent.session_id) &&
+      preview.reportedIds.every((id) => locked.includes(id))) ||
     (preview?.emptyTree && finished)
   ) {
     if (preview.completed && preview.ids.every((id) => locked.includes(id))) {
-      for (const id of preview.ids) covered.add(id);
+      for (const id of preview.reportedIds) covered.add(id);
     } else if (preview.emptyTree) {
       covered.add(intent.session_id);
     }
@@ -613,9 +641,10 @@ async function reconcile(
       } else if (
         !absent &&
         child.preview?.completed &&
-        child.preview.ids.every((sid) => locked.includes(sid))
+        child.preview.reportedIds.includes(id) &&
+        child.preview.reportedIds.every((sid) => locked.includes(sid))
       ) {
-        for (const sid of child.preview.ids) covered.add(sid);
+        for (const sid of child.preview.reportedIds) covered.add(sid);
       } else {
         break;
       }
@@ -661,8 +690,8 @@ async function reconcile(
   if (intent.state !== "gave_up" && preview?.revision && !preview.blockedReason && finished) {
     if (
       preview.incomplete &&
-      locked.length === preview.ids.length &&
-      locked.every((id) => preview.ids.includes(id)) &&
+      locked.length === preview.reportedIds.length &&
+      locked.every((id) => preview.reportedIds.includes(id)) &&
       generation === server.backendGeneration
     ) {
       return status(
@@ -682,6 +711,8 @@ async function reconcile(
       !intent.replayed_attempt &&
       intent.execute_attempts < PURGE_EXECUTE_CAP &&
       preview.revision === intent.revision &&
+      locked.length === preview.reportedIds.length &&
+      locked.every((id) => preview.reportedIds.includes(id)) &&
       hardDeleteArmed()
     ) {
       const checked = await guardRecoveryPreview(context, intent, preview);
@@ -775,28 +806,17 @@ export async function purgeQueuedZcodeSession(
     outcome: "defer" | "blocked" | "terminal" = "defer",
   ) => status(await purgeQueue.defer(binding, reason, outcome, disposition), disposition);
   if (intent.state === "claiming" && !hardDeleteArmed())
-    return refuse("disarmed", "terminal", "terminal");
+    return status(await purgeQueue.cancelDisarmed(binding, hardDeleteArmed), "terminal");
   if (intent.state === "claiming" && localLive(server, ownedIds(intent)))
     return refuse("live session");
 
   try {
     if (!intent.projection_applied) {
-      const rows = await markTasksPurgeQueued(
-        [
-          {
-            taskId: intent.session_id,
-            createdAt: intent.snapshot_created_at,
-            updatedAt: intent.snapshot_updated_at!,
-          },
-        ],
-        intent.workspace_path,
-      );
-      const projection = rows.get(intent.session_id)!;
-      if (projection.status === "unavailable") return refuse("projection unavailable");
-      const projected = await purgeQueue.recordProjections([
-        { intentId: intent.intent_id, result: projection },
-      ]);
+      const projected = await purgeQueue.projectIntents([intent.intent_id], undefined, binding);
       if (projected.kind !== "ok") return projected;
+      const projection = projected.value.get(intent.session_id);
+      if (!projection || projection.status === "unavailable")
+        return refuse("projection unavailable");
       if (projection.status === "attribution_conflict") return status(projected, "terminal");
       intent.projection_identity_json =
         "identity" in projection ? JSON.stringify(projection.identity) : null;
@@ -813,6 +833,7 @@ export async function purgeQueuedZcodeSession(
         if (result.kind !== "ok") throw new ClaimUnavailable(result);
       },
     };
+    const finished = intent.state !== "claiming" && (await originalPurgeFinished(intent));
     await context.renew();
     const { preview, error } = await previewSession(
       server,
@@ -826,12 +847,12 @@ export async function purgeQueuedZcodeSession(
       (intent.state === "incomplete_retry" &&
         (preview?.completed || preview?.blockedReason === "not-found"))
     ) {
-      return await reconcile(context, intent, preview, error ?? "inconclusive preview");
+      return await reconcile(context, intent, preview, error ?? "inconclusive preview", finished);
     }
     if (intent.state === "incomplete_retry" && !hardDeleteArmed()) {
       return refuse("disarmed");
     }
-    if (intent.state === "incomplete_retry" && !(await originalPurgeFinished(intent))) {
+    if (intent.state === "incomplete_retry" && !finished) {
       return refuse("original execute may still be in flight", "unconfirmed");
     }
     if (!preview) {
@@ -852,6 +873,13 @@ export async function purgeQueuedZcodeSession(
       );
     }
     if (!preview.completed && !preview.revision) return refuse("preview returned no revision");
+    if (
+      preview.incomplete &&
+      (preview.reportedIds.length !== ownedIds(intent).length ||
+        ownedIds(intent).some((id) => !preview.reportedIds.includes(id)))
+    ) {
+      return refuse(SCOPE_REASON, "blocked", "blocked");
+    }
     // An incomplete receipt without a prior admission is not authorization to
     // take over another caller's deletion.
     if (!preview.completed && preview.incomplete && !intent.receipt_json) {

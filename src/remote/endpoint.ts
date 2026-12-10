@@ -94,6 +94,7 @@ export interface RemoteEndpointHandle {
   /** Actual loopback port the endpoint bound (may differ from config). */
   port: number;
   purgePending?(): boolean;
+  stopPurgeAdmission?(): void;
   /** Stop the endpoint and unregister from the hub (best-effort). */
   stop(): Promise<void>;
 }
@@ -339,6 +340,7 @@ export async function startBridgeEndpoint(
     return false;
   };
   let purgeRelays = 0;
+  let acceptingPurges = true;
   async function trackPurge<T>(run: () => Promise<T>): Promise<T> {
     purgeRelays++;
     try {
@@ -353,7 +355,9 @@ export async function startBridgeEndpoint(
           ...target,
           deleteSession: (id, opts, check) =>
             opts.purge
-              ? trackPurge(() => target.deleteSession!(id, opts, check))
+              ? acceptingPurges
+                ? trackPurge(() => target.deleteSession!(id, opts, check))
+                : Promise.resolve({ code: 503, body: "bridge shutting down" })
               : target.deleteSession!(id, opts, check),
         },
         checkPurgeLive,
@@ -361,7 +365,10 @@ export async function startBridgeEndpoint(
     : null;
   const queuedPurgeHandler = target.purgeQueuedSession
     ? createQueuedPurgeHandler(
-        (request) => trackPurge(() => target.purgeQueuedSession!(request, checkPurgeLive)),
+        (request) =>
+          acceptingPurges
+            ? trackPurge(() => target.purgeQueuedSession!(request, checkPurgeLive))
+            : Promise.resolve({ kind: "store_unavailable", error: "bridge shutting down" }),
         config.token,
       )
     : null;
@@ -683,7 +690,11 @@ export async function startBridgeEndpoint(
   return {
     port,
     purgePending: () => purgeRelays > 0,
+    stopPurgeAdmission: () => {
+      acceptingPurges = false;
+    },
     async stop(): Promise<void> {
+      acceptingPurges = false;
       stopped = true;
       clearInterval(heartbeat);
       try {

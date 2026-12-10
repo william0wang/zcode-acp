@@ -96,7 +96,7 @@ async function readOptionalJson(
 type PurgeOutcome =
   | { kind: "purged" }
   | { kind: "degraded"; reason: string; cleanupOwned?: true }
-  | { kind: "blocked"; reason: string };
+  | { kind: "blocked"; reason: string; cleanupOwned?: true };
 
 async function purgeSessionBytes(
   server: ZcodeAcpServer,
@@ -106,6 +106,10 @@ async function purgeSessionBytes(
   checkLive?: CheckPurgeLiveness,
 ): Promise<PurgeOutcome> {
   const { taskId: sessionId, workspacePath } = root;
+  const existing = await purgeQueue.requestDirectRecheck(workspacePath, sessionId);
+  if (existing.kind !== "ok")
+    return { kind: "degraded", reason: existing.kind, cleanupOwned: true };
+  if (existing.value) return { kind: "blocked", reason: "owned_set_busy", cleanupOwned: true };
   let backend;
   try {
     backend = await server.ensureBackend();
@@ -150,6 +154,9 @@ async function purgeSessionBytes(
   if (!preview || (!preview.completed && !preview.revision)) {
     return { kind: "degraded", reason: "preview returned no owned set or revision" };
   }
+  if (preview.incomplete && !preview.reportedIds.includes(sessionId)) {
+    return { kind: "blocked", reason: "receipt does not cover root" };
+  }
   // A historical receipt cannot authorize cleanup of newly observed child
   // rows. Only a fresh admitted operation captures child identities.
   const ids = preview.completed ? [sessionId] : preview.ids;
@@ -161,13 +168,14 @@ async function purgeSessionBytes(
   ];
   for (const id of ids.filter((id) => id !== sessionId)) {
     const row = await verifyUniqueTaskWorkspace(id, workspacePath);
+    const childCleanup = preview.incomplete ? { cleanupAllowed: false as const } : {};
     if (row.status === "ok") {
-      snapshots.push(row);
-      indexProof.push({ sessionId: id, row });
+      if (!preview.incomplete) snapshots.push(row);
+      indexProof.push({ sessionId: id, row, ...childCleanup });
     } else if (row.status === "unavailable") {
       return { kind: "degraded", reason: "tasks index unavailable" };
     } else if (row.status === "missing") {
-      indexProof.push({ sessionId: id });
+      indexProof.push({ sessionId: id, ...childCleanup });
     } else {
       return { kind: "blocked", reason: "attribution_conflict" };
     }
@@ -206,7 +214,11 @@ async function purgeSessionBytes(
   );
   if (reserved.kind !== "ok") {
     return reserved.kind === "superseded"
-      ? { kind: "blocked", reason: reserved.currentState ?? "purge lock unavailable" }
+      ? {
+          kind: "blocked",
+          reason: reserved.currentState ?? "purge lock unavailable",
+          ...(reserved.currentState === "owned_set_busy" && { cleanupOwned: true }),
+        }
       : { kind: "degraded", reason: reserved.kind };
   }
   const result = await executeAdmittedPurge(server, backend, reserved.value, generation);
@@ -267,7 +279,7 @@ export async function deleteZcodeSession(
   }
   // A direct request that did not finish still follows the reversible
   // soft-delete contract, but must not clear a replacement's archive flag.
-  if (!("dirtyRows" in root) && (outcome.kind !== "degraded" || !outcome.cleanupOwned)) {
+  if (!("dirtyRows" in root) && !outcome.cleanupOwned) {
     await clearArchivedSessions([sessionId], "zcode", (clear) =>
       clearPurgeTombstoneArchive(root, () => clear([sessionId])),
     );

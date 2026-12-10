@@ -1295,33 +1295,48 @@ Each entry in `{ entries: [...] }` includes its `intentId`, `requestIds`,
 `sessionId`, `workspacePath`, `state`, last disposition and error, cleanup
 warning, attempt counts, and timestamps. An unresolved `gave_up` entry shows
 `hasActiveBarrier: true` and `retryableViaDelete: false`. Do not automatically
-issue another destructive attempt. A matching explicit delete can request
-a read-only recheck. If purge is armed, the Hub can start a bridge for that
-explicit recheck. The project route also
-links the request ID to the unresolved intent if the root is still eligible.
-`completed` requires a confirmed deletion across the entire admitted set.
+issue another destructive attempt. An explicit purge for a locked ID in the
+same workspace can request a read-only recheck, even if the ID belongs to a
+child rather than the root. If purge is armed, the Hub can start a bridge for
+that explicit recheck. The project route links the request ID to the
+unresolved intent when its root is requested and still eligible.
+`completed` requires deletion evidence covering every admitted ID and naming
+none outside the set. A root's completed preview alone may not cover it.
 If the original RPC can no longer take effect and the backend independently
 reports an empty deletion tree for every locked ID, the entry instead becomes
 `terminal` with `lastDisposition: "backend_absent"`. This releases the
 barrier without reporting the session as purged or cleaning up local index,
 archive, or files. Partial evidence keeps the barrier. Once it is released,
-a later eligible delete can create a fresh intent.
+a later eligible delete can create a fresh intent. Poll with the original
+project `requestId` or `includeSettled=1` to see this result. The default
+listing omits the terminal entry, which is not evidence that a purge succeeded.
 
 An HTTP or RPC wait expiring is not proof that upstream stopped. The bridge
 keeps listening for a definite reply and does not issue a concurrent execute.
-It can resume an upstream incomplete receipt for the same admitted owned set
-after the first execution can no longer take effect. Past the intent time
+Once the original execution can no longer take effect, recovery can replay an
+unconfirmed attempt at most once with the same operation ID, revision and
+owned set. Resuming a confirmed incomplete receipt is a separate continuation
+with a fresh preview of the same held set. Both require purge to remain armed.
+Disarming does not cancel an execute already sent, and read-only recovery can
+still settle on an existing bridge. Past the intent time
 limit, unresolved executions or receipts permit only read-only recovery, and
 confirmed deletions with unfinished local cleanup can settle with a warning.
 The Hub does not continuously start bridges for exhausted barriers and does
 not start purge-only bridges while purge is disarmed. A launcher PID is not
 the PID of the deletion handler. Without a confirmed reply or an identified
-backend, including for old queue records, another execute needs separate
-evidence that the previous one cannot still run, such as a later host boot.
+backend, another execute or empty-tree release needs separate evidence that
+the previous execute cannot still run, such as a changed boot identity on
+the same machine. Old records did not capture that identity. A wall-clock
+comparison or loss of their recorded bridge PID does not establish that the
+backend or its watchdog exited. Complete deletion evidence can still settle
+the held set without another execute.
 
-An armed direct purge can also continue an older incomplete receipt when the
+An armed direct purge can continue an older incomplete receipt when the
 preview and index agree on ownership and no overlapping intent holds the
-IDs. Duplicate index spellings for the same workspace or missing timestamps
+IDs. Recovery of an already-admitted direct purge uses that admission's
+original index proof, never a new snapshot of replacement rows. A fresh
+queued project purge does not adopt someone else's receipt. Duplicate index
+spellings for the same workspace or missing timestamps
 do not on their own prevent end-to-end deletion. Dirty index rows remain
 tombstoned instead of being physically cleaned up without an incarnation
 proof. Duplicates across different workspaces still block the direct path.

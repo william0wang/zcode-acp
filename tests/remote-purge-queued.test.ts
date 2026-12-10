@@ -551,11 +551,13 @@ describe("queued purge bridge", () => {
     seedTask("root");
     const prior = await admitWithoutReply();
     expect(await readProcessBirth(process.pid)).toBeTruthy();
+    const boot = { machine: "test-machine", id: "test-boot", namespace: "test-namespace" };
+    vi.spyOn(purgeProcess, "readPurgeBoot").mockResolvedValue(boot);
     sqlite(sidecarPath, (db) =>
       db
         .prepare("UPDATE purge_intents SET rpc_process_json=? WHERE intent_id=?")
         .run(
-          JSON.stringify({ pid: process.pid, birth: "different prior process" }),
+          JSON.stringify({ boot, pid: process.pid, birth: "different prior process" }),
           prior.intent_id,
         ),
     );
@@ -596,15 +598,16 @@ describe("queued purge bridge", () => {
     expect(barrier(prior.intent_id)).toEqual([]);
   });
 
-  it("can adopt an unknown v1 receipt after a proven newer host boot, not just a reused bridge PID", async () => {
+  it("can adopt a wrapper-owned receipt after a proven new boot on the same machine", async () => {
     seedTask("root");
     const prior = await admitWithoutReply();
-    let boot = prior.claimed_at! - 1000;
-    vi.spyOn(purgeProcess, "readPurgeBootTime").mockImplementation(async () => boot);
+    const old = { machine: "test-machine", id: "old" };
+    let boot = { ...old, machine: "other-machine" };
+    vi.spyOn(purgeProcess, "readPurgeBoot").mockImplementation(async () => boot);
     sqlite(sidecarPath, (db) =>
       db
-        .prepare("UPDATE purge_intents SET rpc_id=NULL, rpc_process_json=NULL WHERE intent_id=?")
-        .run(prior.intent_id),
+        .prepare("UPDATE purge_intents SET rpc_process_json=? WHERE intent_id=?")
+        .run(JSON.stringify({ boot: old }), prior.intent_id),
     );
     const { server, request } = backend((method) =>
       method === previewMethod
@@ -624,14 +627,13 @@ describe("queued purge bridge", () => {
         .prepare("UPDATE purge_intents SET claimed_at=? WHERE intent_id=?")
         .run(Date.now() - 120_000, prior.intent_id),
     );
-    boot = Date.now() - 180_000;
     await purgeQueuedZcodeSession(
       server,
       value(await purgeQueue.claim(prior.intent_id)),
       workspace,
     );
     expect(intentRow(prior.intent_id)).toMatchObject({ state: "reconciling", receipt_json: null });
-    boot = Date.now() - 60_000;
+    boot = { ...old, id: "new" };
     sqlite(sidecarPath, (db) =>
       db
         .prepare("UPDATE purge_intents SET next_eligible_at=0 WHERE intent_id=?")
@@ -695,7 +697,7 @@ describe("queued purge bridge", () => {
     async (v1) => {
       seedTask("root");
       const { claim, intent } = await queue();
-      vi.spyOn(purgeProcess, "readPurgeBootTime").mockResolvedValue(null);
+      vi.spyOn(purgeProcess, "readPurgeBoot").mockResolvedValue(null);
       let release!: (reply: unknown) => void;
       const pending = new Promise((resolve) => {
         release = resolve;
@@ -768,13 +770,15 @@ describe("queued purge bridge", () => {
 
   it("does not treat a launcher PID as execution ownership evidence", async () => {
     const { server } = backend();
+    const boot = { machine: "fixture-machine", id: "fixture-boot" };
+    vi.spyOn(purgeProcess, "readPurgeBoot").mockResolvedValue(boot);
     Object.assign(server.backend!, {
       proc: {
         pid: process.pid,
         spawnargs: ["cmd.exe", "/c", "zcode-wrapper.cmd", "app-server", "--stdio"],
       },
     });
-    expect(await capturePurgeRpcProcess(server.backend!)).toBeUndefined();
+    expect(await capturePurgeRpcProcess(server.backend!)).toEqual({ boot });
   });
 
   it("refunds an unlisted but definitive pre-admission blocked response", async () => {
@@ -795,6 +799,56 @@ describe("queued purge bridge", () => {
     await purgeQueuedZcodeSession(server, claim, workspace);
     expect(intentRow(intent.intent_id)).toMatchObject({ state: "queued", execute_attempts: 0 });
     expect(barrier(intent.intent_id)).toEqual([]);
+  });
+
+  it("does not grandfather an empty preview taken just before a definitive late return", async () => {
+    seedTask("root");
+    const prior = await admitWithoutReply();
+    makeDue(prior.intent_id);
+    const { server } = backend(async (method) => {
+      if (method !== previewMethod) return;
+      await purgeQueue.recordRpcFinished(
+        prior.intent_id,
+        prior.active_attempt_op_id!,
+        prior.rpc_id!,
+      );
+      return emptyTree("root");
+    });
+    await purgeQueuedZcodeSession(
+      server,
+      value(await purgeQueue.claim(prior.intent_id)),
+      workspace,
+    );
+    expect(barrier(prior.intent_id)).toHaveLength(1);
+    makeDue(prior.intent_id);
+    await purgeQueuedZcodeSession(
+      server,
+      value(await purgeQueue.claim(prior.intent_id)),
+      workspace,
+    );
+    expect(intentRow(prior.intent_id)).toMatchObject({
+      state: "terminal",
+      last_disposition: "backend_absent",
+    });
+    expect(barrier(prior.intent_id)).toEqual([]);
+  });
+
+  it("does not count a root omitted from a historical completion report as covered", async () => {
+    seedTask("root");
+    const prior = await admitWithoutReply();
+    makeDue(prior.intent_id);
+    const { server } = backend((method) =>
+      method === previewMethod
+        ? { result: { sessionId: "root", sessionIds: [], completed: true } }
+        : undefined,
+    );
+    await purgeQueuedZcodeSession(
+      server,
+      value(await purgeQueue.claim(prior.intent_id)),
+      workspace,
+    );
+    expect(barrier(prior.intent_id)).toHaveLength(1);
+    expect(taskRow("root")).toMatchObject({ deleted: 1, archived: 1 });
   });
 
   it("rechecks an existing gave_up barrier, preserving it on partial evidence and releasing it on a full empty tree", async () => {
@@ -1145,6 +1199,36 @@ describe("queued purge bridge", () => {
       body: { purged: true },
     });
     expect(request.mock.calls.map((call) => call[1])).toEqual([previewMethod, executeMethod]);
+  });
+
+  it("locks a historical receipt child without deleting today's index incarnation or archive", async () => {
+    seedTask("root");
+    seedTask("child", workspace, { createdAt: 999 });
+    await setSessionArchived("child", true);
+    const { server } = backend((method) => {
+      if (method === previewMethod)
+        return {
+          result: {
+            sessionId: "root",
+            sessionIds: ["root", "child"],
+            incomplete: true,
+            revision: "prior-receipt",
+          },
+        };
+      if (method === executeMethod)
+        return {
+          result: {
+            sessionId: "root",
+            sessionIds: ["root", "child"],
+            status: "deleted",
+          },
+        };
+    });
+    expect(await deleteZcodeSession(server, "root", true, async () => false)).toMatchObject({
+      body: { purged: true },
+    });
+    expect(taskRow("child")).toMatchObject({ deleted: 0, created_at: 999 });
+    expect(isArchivedSession("child")).toBe(true);
   });
 
   it("keeps workspace revival independent from a corrupt purge sidecar", async () => {

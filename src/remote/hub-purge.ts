@@ -2,7 +2,6 @@ import { setImmediate as yieldToLoop } from "node:timers/promises";
 
 import { hardDeleteArmed } from "../config/user-config.js";
 import {
-  markTasksPurgeQueued,
   type PurgeTaskSnapshot,
   snapshotWorkspaceTasks,
   softDeleteSnapshotRows,
@@ -146,8 +145,7 @@ export class HubPurge {
       this.stopping ||
       !allowIncubation ||
       !hardDeleteArmed() ||
-      (intent.state === "gave_up" && intent.last_disposition !== "recheck_requested") ||
-      intent.state === "cleanup_pending"
+      (intent.state === "gave_up" && intent.last_disposition !== "recheck_requested")
     )
       return undefined;
     const key = intent.workspace_key;
@@ -161,6 +159,7 @@ export class HubPurge {
       }
       pending = (async () => {
         try {
+          if (intent.state === "gave_up") await purgeQueue.noteRecheckIncubation(intent.intent_id);
           await this.options.incubate(
             intent.workspace_path,
             () => !this.stopping && hardDeleteArmed(),
@@ -204,13 +203,7 @@ export class HubPurge {
           () => this.stopping,
         );
         if (claimed.kind !== "ok") return false;
-        const disarmed = !hardDeleteArmed();
-        const stopped = await purgeQueue.defer(
-          claimed.value,
-          disarmed ? "disarmed" : "arming changed",
-          disarmed ? "terminal" : "defer",
-          disarmed ? "terminal" : "unavailable",
-        );
+        const stopped = await purgeQueue.cancelDisarmed(claimed.value, hardDeleteArmed);
         deferred = stopped.kind === "ok";
         return deferred;
       }
@@ -219,20 +212,11 @@ export class HubPurge {
         !intent.projection_applied &&
         (intent.state === "queued" || intent.state === "claiming")
       ) {
-        const projected = await markTasksPurgeQueued(
-          [
-            {
-              taskId: intent.session_id,
-              createdAt: intent.snapshot_created_at,
-              updatedAt: intent.snapshot_updated_at!,
-            },
-          ],
-          intent.workspace_path,
-          this.options.dbPath,
-        );
-        const result = projected.get(intent.session_id)!;
-        const recorded = await purgeQueue.recordProjections([{ intentId: id, result }]);
-        if (result.status === "attribution_conflict" && recorded.kind === "ok") {
+        const projected = await purgeQueue.projectIntents([id], this.options.dbPath);
+        if (
+          projected.kind === "ok" &&
+          projected.value.get(intent.session_id)?.status === "attribution_conflict"
+        ) {
           deferred = true;
           return true;
         }
@@ -331,26 +315,18 @@ export class HubPurge {
       const pending = intents.filter(
         (row) => !row.projection_applied && ["queued", "claiming"].includes(row.state),
       );
-      const projected = await markTasksPurgeQueued(
-        pending.map((row) => ({
-          taskId: row.session_id,
-          createdAt: row.snapshot_created_at,
-          updatedAt: row.snapshot_updated_at!,
-        })),
-        workspacePath,
-        this.options.dbPath,
-      );
-      const results = pending.map((intent) => ({
-        intentId: intent.intent_id,
-        result: projected.get(intent.session_id)!,
-      }));
-      for (const [id, result] of projected) {
-        if (result.status === "committed") deletedTasks++;
-        else if (result.status === "unavailable") projectionDeferred = true;
-        else if (result.status === "attribution_conflict") skipped.set(id, result.status);
-      }
-      if (results.length && (await purgeQueue.recordProjections(results)).kind !== "ok") {
-        projectionDeferred = true;
+      if (pending.length) {
+        const projected = await purgeQueue.projectIntents(
+          pending.map((row) => row.intent_id),
+          this.options.dbPath,
+        );
+        if (projected.kind !== "ok") projectionDeferred = true;
+        else
+          for (const [id, result] of projected.value) {
+            if (result.status === "committed") deletedTasks++;
+            else if (result.status === "unavailable") projectionDeferred = true;
+            else if (result.status === "attribution_conflict") skipped.set(id, result.status);
+          }
       }
       for (let at = 0; at < wholeWorkspaceOverflow.length; at += PURGE_REQUEST_CAP) {
         const count = await softDeleteSnapshotRows(

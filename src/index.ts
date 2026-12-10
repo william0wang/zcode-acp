@@ -147,6 +147,7 @@ export async function main(): Promise<void> {
   const shutdown = async (reason: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    remoteHandle?.stopPurgeAdmission?.();
     log(`shutting down (${reason})`);
     // Terminal records for in-flight background tasks BEFORE the remote
     // endpoint closes — afterwards the WS/stdio clients are gone and the
@@ -465,6 +466,7 @@ export async function runHeadless(): Promise<void> {
   const shutdown = async (reason: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    remoteHandle?.stopPurgeAdmission?.();
     log(`serve: shutting down (${reason})`);
     // Records first, endpoint second — remote-only clients ride the WS link
     // that remoteHandle.stop() tears down (#194).
