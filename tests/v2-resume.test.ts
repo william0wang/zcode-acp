@@ -173,6 +173,8 @@ describe("v2 session/resume", () => {
     expect(replayed).toHaveLength(4);
     const completeAt = kinds.indexOf("replay_complete");
     expect(kinds.slice(0, completeAt)).toEqual([
+      // The attach's own loading snapshot, then the history.
+      "state_update",
       "user_message_chunk",
       "cursor_update",
       "agent_message_chunk",
@@ -223,6 +225,7 @@ describe("v2 session/resume", () => {
     });
     expect(response.error).toBeUndefined();
     expect(client.updateKinds(SESSION)).toEqual([
+      "state_update",
       "user_message_chunk",
       "cursor_update",
       "agent_message_chunk",
@@ -295,7 +298,14 @@ describe("v2 session/resume", () => {
       expect(server.clients.holdersOf([SESSION, alias])).toEqual(held ? [handle] : []);
       expect(handle.attached).toEqual(new Set(held ? [SESSION] : []));
       expect(handle.closed).toEqual(new Set(held ? [alias] : [SESSION, alias]));
-      expect(client.updateKinds(SESSION)).toEqual([]);
+      // The attach's loading snapshot went out first. A requester that keeps
+      // its view of the conversation gets the live state back — for a replay
+      // behind the failure's answer, like every update the failed replay held.
+      if (held) {
+        await vi.waitFor(() => expect(client.updateKinds(SESSION)).toEqual(["state_update", "state_update"]));
+      } else {
+        expect(client.updateKinds(SESSION)).toEqual(["state_update"]);
+      }
     },
   );
 
@@ -359,7 +369,8 @@ describe("v2 session/resume", () => {
         cwd: process.cwd(),
       });
       expect(overlap.error).toMatchObject({ code: -32000 });
-      expect(client.updateKinds()).toEqual([]);
+      // Only the first resume's own loading snapshot reached the connection.
+      await vi.waitFor(() => expect(client.updateKinds()).toEqual(["state_update"]));
     } finally {
       unblock();
     }
@@ -419,10 +430,24 @@ describe("v2 session/resume", () => {
       expect(client.updateKinds(SESSION)).not.toContain("replay_complete");
       expect(observer.updateKinds(SESSION)).toEqual(["session_info_update"]);
       if (alreadyHeld) {
+        // The attach's own loading snapshot first; behind the failure's answer
+        // follow the held live frame and the live state put back for a view
+        // the requester keeps.
         await vi.waitFor(() =>
-          expect(client.updateKinds(SESSION)).toEqual(["session_info_update"]),
+          expect(client.updateKinds(SESSION)).toEqual([
+            "state_update",
+            "session_info_update",
+            "state_update",
+          ]),
         );
-        const liveFrame = client.notifications("session/update")[0]!;
+        const liveFrame = client
+          .notifications("session/update")
+          .find(
+            (m) =>
+              (m.params as { sessionId?: string }).sessionId === SESSION &&
+              (m.params as { update?: { sessionUpdate?: string } }).update?.sessionUpdate ===
+                "session_info_update",
+          )!;
         expect(client.received.indexOf(liveFrame)).toBeGreaterThan(
           client.received.indexOf(response),
         );
@@ -458,7 +483,8 @@ describe("v2 session/resume", () => {
       expect(response.error).toMatchObject({
         message: expect.stringContaining("Unable to read session history"),
       });
-      expect(client.updateKinds(SESSION)).toEqual([]);
+      // The attach's loading snapshot, then the failure: nothing is replayed.
+      expect(client.updateKinds(SESSION)).toEqual(["state_update"]);
       expect(server.clients.holdersOf([SESSION])).toEqual([]);
     },
   );
@@ -474,13 +500,14 @@ describe("v2 session/resume", () => {
 
     expect(response.error).toBeUndefined();
     expect(client.updateKinds(SESSION)).toEqual([
+      "state_update",
       "replay_complete",
       "plan_removed",
       "usage_update",
       "state_update",
       "available_commands_update",
     ]);
-    expect(client.sessionUpdates(SESSION)[0]?.update).toMatchObject({
+    expect(client.sessionUpdates(SESSION)[1]?.update).toMatchObject({
       _meta: {
         zcode: { replayMeta: { replayedMessages: 0, totalMessages: 0, lastMessageId: null } },
       },
@@ -553,7 +580,9 @@ describe("v2 session/resume", () => {
       await vi.waitFor(() => expect(resolving).toHaveBeenCalledWith(SESSION));
       await emitV2(server, SESSION, { sessionUpdate: "state_update", state: "running" });
       expect(observer.updateKinds(SESSION)).toEqual(["state_update"]);
-      expect(client.updateKinds()).toEqual([]);
+      // The requester has the attach's loading snapshot; the broadcast running
+      // snapshot is held behind the replay.
+      await vi.waitFor(() => expect(client.updateKinds()).toEqual(["state_update"]));
 
       const overlap = await client.request("session/resume", {
         sessionId: ZSID, // raw backend ID, not registered as an ACP alias
@@ -573,14 +602,14 @@ describe("v2 session/resume", () => {
       });
       await client.request("_zcode/ping", {});
       expect(client.asked).toEqual([]);
-      expect(client.updateKinds()).toEqual([]);
+      expect(client.updateKinds()).toEqual(["state_update"]);
     } finally {
       server.notifyTurnActiveSince.delete(ZSID);
     }
     expect((await resume).error).toBeUndefined();
     const updates = client.sessionUpdates(SESSION).map((p) => p.update);
-    expect(updates[6]?.sessionUpdate).toBe("replay_complete");
-    expect(updates[7]).toMatchObject({ sessionUpdate: "state_update", state: "running" });
+    expect(updates[7]?.sessionUpdate).toBe("replay_complete");
+    expect(updates[8]).toMatchObject({ sessionUpdate: "state_update", state: "running" });
     expect(client.updateKinds(alias)).toEqual(["state_update", "plan_removed", "usage_update"]);
     const marker = client
       .notifications("session/update")
@@ -627,7 +656,8 @@ describe("v2 session/resume", () => {
     }
     expect((await resume).error).toBeUndefined();
     const updates = client.sessionUpdates(SESSION).map((p) => p.update);
-    expect(updates.slice(0, 4)).toMatchObject([
+    expect(updates.slice(0, 5)).toMatchObject([
+      { sessionUpdate: "state_update", state: "_zcode_loading" },
       { sessionUpdate: "agent_message_chunk", content: { text: "already seen" } },
       { sessionUpdate: "replay_complete" },
       { sessionUpdate: "agent_message_chunk", content: { text: " seen" } },
@@ -658,8 +688,8 @@ describe("v2 session/resume", () => {
 
     expect(response.error).toBeUndefined();
     const updates = client.sessionUpdates(SESSION).map((p) => p.update);
-    expect(updates[0]?.sessionUpdate).toBe("replay_complete");
-    expect(updates[1]).toMatchObject({
+    expect(updates[1]?.sessionUpdate).toBe("replay_complete");
+    expect(updates[2]).toMatchObject({
       sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: expect.stringContaining("/auto resume") },
     });
@@ -811,7 +841,7 @@ describe("v2 compaction lifecycle", () => {
       )?._meta?.zcode?.replayMeta;
       expect(replayMeta?.turnActive).toBe(true);
       if (replay) {
-        expect(client.sessionUpdates(SESSION)[0]?.update).toMatchObject({
+        expect(client.sessionUpdates(SESSION)[1]?.update).toMatchObject({
           sessionUpdate: "replay_complete",
           _meta: { zcode: { replayMeta } },
         });
@@ -845,7 +875,7 @@ describe("v2 compaction lifecycle", () => {
       replayFrom: { type: "start" },
     });
     expect(result.error).toBeUndefined();
-    expect(client.sessionUpdates(SESSION)[0]?.update).toMatchObject({
+    expect(client.sessionUpdates(SESSION)[1]?.update).toMatchObject({
       sessionUpdate: "replay_complete",
       _meta: { zcode: { replayMeta: { turnActive: true } } },
     });
@@ -853,7 +883,7 @@ describe("v2 compaction lifecycle", () => {
       client
         .sessionUpdates(SESSION)
         .map(({ update }) => update)
-        .find((u) => u.sessionUpdate === "state_update"),
+        .find((u) => u.sessionUpdate === "state_update" && u.state !== "_zcode_loading"),
     ).toMatchObject({ state: "idle" });
     expect(result.result).toMatchObject({
       _meta: { zcode: { replayMeta: { turnActive: false } } },
@@ -891,9 +921,11 @@ describe("v2 loading progress", () => {
       });
       expect(response.error).toBeUndefined();
       const updates = client.sessionUpdates(SESSION).map((p) => p.update);
+      // Every attach opens with the loading snapshot. The backend's own startup
+      // progress rides only a state-only attach, which has nothing else to show.
       expect(updates.filter((u) => u.state === "_zcode_loading")).toEqual(
         replay
-          ? []
+          ? [expect.objectContaining({ loading: { stage: "resume" } })]
           : [
               expect.objectContaining({ loading: { stage: "resume" } }),
               expect.objectContaining({

@@ -28,7 +28,7 @@ import { runningZcodeSids } from "../remote/status-endpoint.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { asClientContext, type CommandList } from "./app.js";
 import { parentOfChild, replayBackground } from "./background.js";
-import { projectCommand, projectConfigOption } from "./project.js";
+import { projectCommand, projectConfigOption, type WireUpdate } from "./project.js";
 import { emitV2To, markV2Resuming } from "./state.js";
 import { attachV4Conversation, checkMcpAuthorization } from "./tools.js";
 
@@ -103,19 +103,25 @@ export async function resumeSessionV2(
   });
   if (!view) throw new RequestError(-32000, `session resume already pending: ${acpSid}`);
 
+  // Every attach opens with the loading snapshot, to the requester alone
+  // (ADR-0039 B4): a client tells the idle snapshot that CLOSES an attach from
+  // a turn's end by what came first (zcode-acp-app appStore.ts, `attachLoading`).
+  // A replay's copy writes on the load's own channel — through the gate it
+  // would wait for the history to be done, which the snapshot exists to precede.
+  const loading: WireUpdate = {
+    sessionUpdate: "state_update",
+    state: "_zcode_loading",
+    loading: { stage: "resume" },
+  };
   let stopProgress: (() => void) | undefined;
   let loaded = false;
   try {
-    if (replay.kind === "none") {
-      // Loading stays visible during a cold state-only attach (ADR-0039 B4).
-      const loading = emitV2To(handle, acpSid, {
-        sessionUpdate: "state_update",
-        state: "_zcode_loading",
-        loading: { stage: "resume" },
-      });
-      stopProgress = markV2Resuming(server, handle, acpSid);
-      await loading;
-    }
+    await (replay.kind === "none"
+      ? emitV2To(handle, acpSid, loading)
+      : view.client.notify("session/update", { sessionId: acpSid, update: loading }));
+    // The backend's startup progress is shown while a cold state-only attach
+    // has nothing else to show; a replay shows its history.
+    if (replay.kind === "none") stopProgress = markV2Resuming(server, handle, acpSid);
     const result = await loadSession(
       server,
       v1Params,
@@ -169,7 +175,7 @@ export async function resumeSessionV2(
     };
   } catch (error) {
     stopProgress?.();
-    if (!loaded && view.rollback() && replay.kind === "none") {
+    if (!loaded && view.rollback()) {
       await emitV2To(handle, acpSid, server.v2.snapshot(server, acpSid));
     }
     throw error;
