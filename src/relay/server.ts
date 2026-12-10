@@ -2071,9 +2071,6 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     params: v2.ForkSessionRequest,
     handle: ClientHandle,
   ): Promise<v2.ForkSessionResponse> {
-    if (params.cursorId !== null && params.cursorId !== undefined) {
-      throw new RequestError(-32602, "relay session/fork only supports forking at the session tip");
-    }
     const source = params.sessionId;
     // Without a cursor ACP v1's fork takes the target `cwd` and nothing of
     // v2's position: the engine forges from where the conversation stands. A

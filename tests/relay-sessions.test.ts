@@ -1216,20 +1216,21 @@ describe("capability-gated operations", () => {
     });
   });
 
-  it.each(["earlier", ""])(
-    "refuses a fork cursor (%j) instead of forking at the tip",
-    async (cursorId) => {
-      const { relay, upstream } = await startRelay();
-      const client = await connect(relay);
-      const response = await client.request("session/fork", {
-        sessionId: "g1",
-        cwd: WORKSPACE,
-        cursorId,
-      });
-      expect(response.error).toMatchObject({ code: -32602 });
-      expect(upstream.methods()).toEqual(["initialize"]);
-    },
-  );
+  // An empty cursor names nothing: the fork happens at the tip, and the
+  // upstream is not asked what it means (a real one rides along, above).
+  it("reads an empty fork cursor as none and forks at the tip", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "g1");
+    answer(upstream, "session/fork", { sessionId: "g2", configOptions: [] });
+    const forked = await client.request("session/fork", {
+      sessionId: sid,
+      cwd: WORKSPACE,
+      cursorId: "",
+    });
+    expect(forked.result).toMatchObject({ sessionId: "g2" });
+    expect(upstream.paramsOf("session/fork")).not.toHaveProperty("cursorId");
+  });
 
   it("keeps title and delete RPC failures separate from their HTTP statuses", async () => {
     const { relay, upstream } = await startRelay();
