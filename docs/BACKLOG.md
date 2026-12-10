@@ -303,17 +303,35 @@ browsing and the mobile `@` completion (gated on exactly
 `acp_client.rs:187-192`; the requests go to `/api/instances/{id}/fs/*` by the
 CONNECTED instance and the active session, never by engine kind);
 `session.mcp.stdio` (absent from the Capability Contract); the turn clocks;
-the host-triggered auto-compaction. Open items, by user-visible impact:
+the host-triggered auto-compaction. Open items, by user-visible impact
+(items 1–3 were closed in a second batch the same day — ADR-0042 and ADR-0040,
+amendments of 2026-12-09; their entries stay as the record of what was
+missing):
 
-1. **Fork on pi is declared but unreachable** (S/M): the clients offer "fork
-   from here" only on a message that carries a `cursor_update`
-   (`replay.ts:693-710`, `ChatView.tsx:891`), and the adapter emits none; its
+1. **Fork on pi is declared but unreachable** (S/M) — CLOSED: the clients
+   offer "fork from here" only on a message that carries a `cursor_update`
+   (`replay.ts:693-710`, `ChatView.tsx:891`), and the adapter emitted none; its
    `session/fork` clones the whole session and never pi's `fork` at an entry.
+   Now a cursor (`after:<pi entry id>`) follows every user row, replayed and
+   live, for a connection that declared `session.cursors`, and `session/fork`
+   with a cursor is pi's `fork {entryId}` ("after row k" is before row k+1 —
+   pi's wire `fork` has that one position; the last row is `clone`). The
+   relay passes its own row id down in the prompt's `_meta.zcode.messageId`
+   and forwards the `cursorId`.
 2. **An extension's `input` / `editor` dialog is cancelled with a notice, and
-   `select` is coerced into a tool permission** (M): `elicitation/create` is
-   the shape and both clients declare `elicitation.form`.
-3. **A compaction is notices only** (S): the clients render a compaction row
-   from `compaction_update` (id, status, summary — `replay.ts:734`).
+   `select` is coerced into a tool permission** (M) — CLOSED:
+   `elicitation/create` is the shape and both clients declare
+   `elicitation.form`; all three dialogs go out as forms now (the ZCode
+   engine's `q_<i>` / `q_<i>_other` spelling, the only one the clients
+   render). A form every client refused falls back to the old paths (a relay
+   with only editors attached). Known limit: an `editor`'s prefill is shown
+   read-only under the question — no client has a field a form can prefill.
+3. **A compaction is notices only** (S) — CLOSED: `compaction_update` rows
+   (id, `in_progress` → `completed` with the summary / `failed` /
+   `cancelled` — `replay.ts:734`) for a connection that declared
+   `session.compaction`; pi's own mid-turn compaction included. A client that
+   cannot take the row still gets one line of text (the relay's
+   `compactionNotice` behind a relay, the adapter's notice otherwise).
 4. **A prompt during a running turn queues FIFO** (M): pi's `steer` /
    `followUp` and `queue_update` are unused; the relay reports
    `setFollowupMode: { allowed: false }`.
@@ -321,8 +339,13 @@ the host-triggered auto-compaction. Open items, by user-visible impact:
    is not a pi core setting (`settings-schema.d.ts:81-204`) but an extension's,
    and its children show as a generic `tool_call` (`kind: "other"`) — no
    `subagent_update`, no child transcript; `plan_update` needs the todo tool's
-   name and result shape. The installed extensions' shapes were NOT read
-   (the owner's `~/.pi` config is off limits to an audit) — both wait on that.
+   name and result shape. Partly read since (owner's approval, 2026-12-09 —
+   three non-secret keys of `~/.pi/agent/settings.json`, nothing else):
+   packages `pi-subagents`, `pi-mcp-adapter`, `pi-cache-optimizer`;
+   extensions `+builtin:mcp`, `+builtin:tool-search`; `subagents:
+{ disableBuiltins: true }` — so subagents ARE `pi-subagents`, with pi's
+   builtins off. The packages' own shapes (tool names, results, events) were
+   not read: both items still wait on that.
 6. Smaller: `summarization_retry_*` silent; `setStatus` / `setWidget`
    dropped; model metadata (`maxTokens`, cost) dropped; skills lose their
    `source`; image tool results dropped; `allow_always` is per-session memory

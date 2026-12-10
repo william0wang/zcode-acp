@@ -11,7 +11,7 @@
  *     root nests one `--<cwd>--` directory per cwd;
  *   - `fork` needs a USER entry, `clone` copies the branch up to the leaf;
  *   - `get_messages` is the working context (after the last compaction),
- *     `get_entries` every entry;
+ *     `get_entries` every entry, or the ones after a `since` entry id;
  *   - with no model pi exits 1 on stderr before answering anything;
  *   - an extension command answers `handled` and may start a run.
  * Scenarios are chosen with env vars (FAKE_PI_*). Session files are written
@@ -390,7 +390,17 @@ async function handleLine(line) {
     return;
   }
   if (type === "get_entries") {
-    respond(id, type, { entries: active.entries, leafId: leafId() });
+    // `since` is a durable cursor: the entries after it alone, or an error.
+    let entries = active.entries;
+    if (command.since !== undefined) {
+      const sinceIndex = entries.findIndex((entry) => entry.id === command.since);
+      if (sinceIndex === -1) {
+        fail(id, type, `Entry not found: ${command.since}`);
+        return;
+      }
+      entries = entries.slice(sinceIndex + 1);
+    }
+    respond(id, type, { entries, leafId: leafId() });
     return;
   }
   if (type === "clone") {
@@ -437,7 +447,7 @@ async function handleLine(line) {
     );
     running = true;
     respond(id, type, { disposition: "started" });
-    void runScenario(command);
+    void runScenario(command, true);
     return;
   }
   if (type === "extension_ui_response") {
@@ -482,13 +492,70 @@ async function handleHandledCommand(id, command) {
 
 const uiWaiters = new Map();
 
-async function runScenario() {
+/**
+ * pi's dialog methods as rpc-mode.js resolves them: a cancelled dialog is
+ * `undefined`, any other answer is the record's `value`.
+ */
+function dialogValue(record) {
+  return record && !record.cancelled && "value" in record ? record.value : undefined;
+}
+
+/**
+ * The scripted run of one prompt. With `ownMessage` the run opens with the
+ * prompt's own user message events, where pi emits them (agent-loop.js:
+ * `agent_start`, `turn_start`, then each input message) — the moment an
+ * adapter that keys on a user row is waiting for.
+ */
+async function runScenario(command, ownMessage) {
   // Tool calls streamed via message_update are folded into the next
   // assistant message_end entry, the way pi persists them.
   const seenToolCalls = [];
   try {
+    if (ownMessage) {
+      const message = { role: "user", content: command.message ?? "", timestamp: Date.now() };
+      emit({ type: "message_start", message });
+      emit({ type: "message_end", message });
+    }
     for (const item of scripted) {
       if (item && typeof item === "object" && !Array.isArray(item)) {
+        const dialog = [
+          ["$uiSelect", "select"],
+          ["$uiInput", "input"],
+          ["$uiEditor", "editor"],
+        ].find(([key]) => key in item);
+        if (dialog) {
+          const [key, method] = dialog;
+          const spec = item[key] ?? {};
+          const uiId = `ui-${++requestSeq}`;
+          const record = await new Promise((resolve) => {
+            uiWaiters.set(uiId, resolve);
+            emit({
+              type: "extension_ui_request",
+              id: uiId,
+              method,
+              title: spec.title ?? `${method}?`,
+              ...(method === "select" ? { options: spec.options ?? [] } : {}),
+              ...(method === "input" && spec.placeholder !== undefined
+                ? { placeholder: spec.placeholder }
+                : {}),
+              ...(method === "editor" && spec.prefill !== undefined
+                ? { prefill: spec.prefill }
+                : {}),
+              ...(spec.timeout ? { timeout: spec.timeout } : {}),
+            });
+          });
+          // What the extension's `await ctx.ui.<method>()` got, as the reply's text.
+          emit({
+            type: "message_update",
+            usage: {},
+            assistantMessageEvent: {
+              type: "text_delta",
+              contentIndex: 0,
+              delta: `ui:${method}=${JSON.stringify(dialogValue(record))}`,
+            },
+          });
+          continue;
+        }
         if (item["$writeFile"]) {
           const target = item["$writeFile"];
           const filePath = path.isAbsolute(target.path)
@@ -557,7 +624,8 @@ async function runScenario() {
           message.content = [...(message.content ?? []), ...seenToolCalls];
           seenToolCalls.length = 0;
         }
-        appendEntry(makeEntry({ type: "message", message }));
+        // The prompt already persisted its own user entry (handleLine).
+        if (message.role !== "user") appendEntry(makeEntry({ type: "message", message }));
       }
       if (item.type === "tool_execution_end") {
         appendEntry(

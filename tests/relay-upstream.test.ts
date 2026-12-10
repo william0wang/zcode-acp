@@ -178,6 +178,34 @@ describe("AcpUpstream over a real stdio agent", () => {
     expect(h.upstream.isDead).toBe(false);
   });
 
+  it("declares to its upstream what it forwards to its V2 clients: a form elicitation, the compaction lifecycle and fork cursors", async () => {
+    // An agent that answers the handshake with what it was just declared.
+    const agent = `
+const readline = require("node:readline");
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, declared: msg.params.clientCapabilities } }) + "\\n");
+  }
+});`;
+    const upstream = await launchUpstream(profile(process.execPath, ["-e", agent]), {
+      env: { PATH: process.env.PATH },
+    });
+    closable.push(upstream);
+    expect(await upstream.initialize(10_000)).toEqual({
+      ok: true,
+      result: {
+        protocolVersion: 1,
+        declared: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          elicitation: { form: {} },
+          session: { compaction: {}, cursors: {} },
+        },
+      },
+    });
+  });
+
   it("maps an error with its code and its data", async () => {
     const h = await start();
     const failed = await h.upstream.call("fail");

@@ -284,6 +284,12 @@ export interface Messages {
   /** Goal-loop wait note: a compaction holds the lock, the round resumes by
    * itself once it settles (no user action needed). */
   autoCompactGoalWait: string;
+  /** A relay engine's compaction lifecycle (`compaction_update`), said as text
+   *  to a V1 client that cannot take the row. */
+  compactionStarted: string;
+  compactionDone: string;
+  compactionCancelled: string;
+  compactionFailed: (err: string) => string;
   /** Pre-popup tool_call titles for interactive requests. */
   popupTitleExitPlan: string;
   popupTitleToolPermission: (tool: string) => string;
@@ -468,6 +474,10 @@ const zh: Messages = {
   autoCompactBusy: "🔄 压缩进行中，这条消息未发送；压缩完成后请重新发送。",
   autoCompactHeld: "🔄 会话仍在处理当前工作，这条消息已排队，完成后会自动发送。",
   autoCompactGoalWait: "⏳ 压缩进行中，auto 任务将在压缩结束后自动继续…",
+  compactionStarted: "🔄 正在压缩上下文…",
+  compactionDone: "✓ 上下文已压缩",
+  compactionCancelled: "⚠ 压缩已取消",
+  compactionFailed: (err) => `⚠ 压缩失败：${err}`,
   popupTitleExitPlan: "可以开始编码了吗？",
   popupTitleToolPermission: (tool) => `工具权限 (${tool})`,
   popupTitleInteraction: "交互",
@@ -662,6 +672,10 @@ const en: Messages = {
     "🔄 the session is still finishing its current work — this message is queued and will be sent automatically once it finishes.",
   autoCompactGoalWait:
     "⏳ compaction in progress — the auto run continues automatically once it finishes…",
+  compactionStarted: "🔄 compacting context…",
+  compactionDone: "✓ context compacted",
+  compactionCancelled: "⚠ compaction cancelled",
+  compactionFailed: (err) => `⚠ compaction failed: ${err}`,
   popupTitleExitPlan: "Ready to code?",
   popupTitleToolPermission: (tool) => `tool permission (${tool})`,
   popupTitleInteraction: "interaction",

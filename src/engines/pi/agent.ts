@@ -36,6 +36,7 @@ import process from "node:process";
 
 import * as acp from "@agentclientprotocol/sdk/unstable";
 
+import { messages } from "../../i18n.js";
 import { clientConnectionRoot, log, warn, withoutBridgePlumbing } from "../../utils.js";
 import {
   DEFAULT_PI_MODE,
@@ -54,12 +55,14 @@ import { MODE_FILE_ENV, createModeFile, removeModeFile, writeMode } from "./mode
 import { PiRpcProcess, type PiLaunchSpec, type PiRecord } from "./rpc.js";
 import { deleteSessionFile, findExecutable, findSessionRow, listSessions } from "./sessions.js";
 import {
-  branchMessages,
+  branchEntries,
   modelsOf,
   replayMessages,
   toolKind,
   TurnMapper,
+  userMessageCursor,
   type AcpUpdate,
+  type BranchEntry,
 } from "./turn.js";
 
 /** pi not found on PATH — the message is the install instruction. */
@@ -124,6 +127,10 @@ const NO_MODELS_EXIT_PATTERN = /No models available|No model selected|No API key
 interface Holder {
   connection: acp.AgentConnection;
   sessions: Set<string>;
+  /** What the connection's `initialize` declared (false when it declared nothing). */
+  form: boolean;
+  compaction: boolean;
+  cursors: boolean;
 }
 
 interface QueuedPrompt {
@@ -133,6 +140,10 @@ interface QueuedPrompt {
   settled: boolean;
   /** `session/cancel` came for this prompt: what fails from here on ends `cancelled`. */
   cancelled?: boolean;
+  /** The id a relay reports this prompt's row under (`_meta.zcode.messageId`). */
+  messageId?: string;
+  /** The fork cursor behind the prompt's row went out: a run's FIRST user message is the prompt's own. */
+  cursorAnnounced?: boolean;
 }
 
 interface PiSession {
@@ -151,6 +162,8 @@ interface PiSession {
   /** Serialized event handling so async mapping (file diffs) keeps order. */
   eventChain: Promise<void>;
   closed: boolean;
+  /** The leaf of the last `get_entries` read: the next one asks for the entries after it alone. */
+  entriesAfter?: string;
   allowedTools: Set<string>;
   models: Array<{ id: string; provider: string; name?: string; contextWindow?: number }>;
   levels: string[];
@@ -217,7 +230,7 @@ export class PiAgent {
   buildApp(): acp.AgentApp {
     const app = acp.agent({ name: "zcode-acp-pi-adapter" });
     app.onConnect((connection) => this.trackConnection(connection));
-    app.onRequest("initialize", () => this.handleInitialize());
+    app.onRequest("initialize", (ctx) => this.handleInitialize(ctx.client, ctx.params));
     // Sign-in is `pi auth login` in a terminal: a success here would only send
     // the client into the same refusal again.
     app.onRequest("authenticate", () => {
@@ -253,7 +266,13 @@ export class PiAgent {
 
   private trackConnection(connection: acp.AgentConnection): void {
     const root = clientConnectionRoot(connection.client);
-    const holder: Holder = { connection, sessions: new Set() };
+    const holder: Holder = {
+      connection,
+      sessions: new Set(),
+      form: false,
+      compaction: false,
+      cursors: false,
+    };
     this.holders.set(root, holder);
     void connection.closed.then(() => {
       this.holders.delete(root);
@@ -265,6 +284,15 @@ export class PiAgent {
     return this.holders.get(clientConnectionRoot(client));
   }
 
+  /**
+   * Whether every holder of the session declared a client capability — what
+   * an update kind that needs one (`elicitation.form`, `session.compaction`,
+   * `session.cursors`) may be sent under. No holder, nothing to send under.
+   */
+  private holdersDeclare(session: PiSession, flag: "form" | "compaction" | "cursors"): boolean {
+    return session.holders.size > 0 && [...session.holders].every((holder) => holder[flag]);
+  }
+
   // ---------- initialize / authenticate ----------
 
   /**
@@ -272,9 +300,16 @@ export class PiAgent {
    * engine probe expects (-32603 missing binary / timeout, -32000 no
    * credentials). The probe child is kept warm for the first session/new in
    * the same cwd. No banner text and no version probe may reach a
-   * conversation: this talks to the probe child only.
+   * conversation: this talks to the probe child only. The connection's own
+   * declaration is kept: it says which of the adapter's update kinds may be
+   * sent to it.
    */
-  private async handleInitialize(): Promise<acp.InitializeResponse> {
+  private async handleInitialize(
+    client: unknown,
+    params: acp.InitializeRequest,
+  ): Promise<acp.InitializeResponse> {
+    const holder = this.holderFor(client);
+    if (holder) Object.assign(holder, declaredCapabilities(params));
     await this.ensureAvailable();
     return {
       protocolVersion: 1,
@@ -556,7 +591,14 @@ export class PiAgent {
     const holder = this.holderFor(client);
     if (!holder) return;
     const entries = await session.child.request({ type: "get_entries" }, COMMAND_TIMEOUT_MS);
-    await this.emitReplay(holder, session.id, replayMessages(branchMessages(entries)));
+    noteEntriesLeaf(session, entries);
+    // A user row goes out under its entry id, so the fork cursor behind it
+    // names a row the client holds — but only for a connection that reads cursors.
+    await this.emitReplay(
+      holder,
+      session.id,
+      replayMessages(branchEntries(entries), { cursors: holder.cursors }),
+    );
   }
 
   /**
@@ -617,6 +659,7 @@ export class PiAgent {
         configOptions: () => this.currentConfigOptions(session),
         cwd,
         contextWindow: () => session.contextWindow,
+        compactionRows: () => this.holdersDeclare(session, "compaction"),
       });
       session.commands = commands;
       session.holders = new Set();
@@ -703,8 +746,10 @@ export class PiAgent {
       throw new acp.RequestError(-32602, `unknown session: ${params.sessionId}`);
     }
     const cwd = params.cwd ? requireAbsoluteCwd(params.cwd) : row.cwd;
-    // A dedicated child on the SOURCE session; the clone command switches it
-    // to the freshly created copy, which becomes this ACP session.
+    const cursor =
+      typeof params.cursorId === "string" && params.cursorId ? params.cursorId : undefined;
+    // A dedicated child on the SOURCE session; the fork or clone command switches
+    // it to the freshly created copy, which becomes this ACP session.
     const spawned = this.spawnChild({
       cwd,
       sessionFile: row.file,
@@ -712,16 +757,20 @@ export class PiAgent {
     });
     try {
       const entries = await spawned.child.request({ type: "get_entries" }, COMMAND_TIMEOUT_MS);
-      const leafId = entries["leafId"];
-      if (typeof leafId !== "string" || !leafId) {
-        throw new acp.RequestError(-32602, "session has nothing to fork yet");
-      }
-      // `clone`, never `fork`: pi forks BEFORE a user entry and refuses any
-      // other kind, so a conversation that ran a turn could not be forked at
-      // all — and one whose leaf is a user entry lost that entry.
-      const cloned = await spawned.child.request({ type: "clone" }, COMMAND_TIMEOUT_MS);
-      if (cloned["cancelled"] === true) {
-        throw new acp.RequestError(-32603, "pi canceled the fork");
+      if (cursor) {
+        await forkAtCursor(spawned.child, entries, cursor);
+      } else {
+        const leafId = entries["leafId"];
+        if (typeof leafId !== "string" || !leafId) {
+          throw new acp.RequestError(-32602, "session has nothing to fork yet");
+        }
+        // `clone`, never `fork`: pi forks BEFORE a user entry and refuses any
+        // other kind, so a conversation that ran a turn could not be forked
+        // at all — and one whose leaf is a user entry lost that entry.
+        const cloned = await spawned.child.request({ type: "clone" }, COMMAND_TIMEOUT_MS);
+        if (cloned["cancelled"] === true) {
+          throw new acp.RequestError(-32603, "pi canceled the fork");
+        }
       }
       const session = await this.setupSession(spawned, cwd, client);
       log(`pi agent: session ${params.sessionId} forked into ${session.id}`);
@@ -890,12 +939,15 @@ export class PiAgent {
 
   private handlePrompt(params: acp.PromptRequest): Promise<acp.PromptResponse> {
     const session = this.liveSession(params.sessionId);
+    const meta = params._meta as { zcode?: { messageId?: unknown } } | undefined;
+    const messageId = meta?.zcode?.messageId;
     return new Promise<acp.PromptResponse>((resolve, reject) => {
       session.queue.push({
         blocks: params.prompt as Array<Record<string, unknown>>,
         resolve,
         reject,
         settled: false,
+        ...(typeof messageId === "string" && messageId ? { messageId } : {}),
       });
       this.pump(session);
     });
@@ -1096,6 +1148,10 @@ export class PiAgent {
   }
 
   private async handleSessionEvent(session: PiSession, event: PiRecord): Promise<void> {
+    // Before the mapper's updates of the run: the cursor belongs right behind the row.
+    if (event["type"] === "message_end" && userMessage(event)) {
+      await this.announcePromptCursor(session);
+    }
     // Keep the selection cache fresh BEFORE the mapper rebuilds options.
     if (event["type"] === "agent_start") session.runs += 1;
     if (event["type"] === "thinking_level_changed" && typeof event["level"] === "string") {
@@ -1111,6 +1167,50 @@ export class PiAgent {
     if (event["type"] === "agent_settled") {
       await this.settleTurn(session, event);
     }
+  }
+
+  /**
+   * The fork cursor behind the running prompt's user row. A relay reports the
+   * row under the id it answers the prompt with and hands that id down here;
+   * pi has persisted the entry by the time the row's own `message_end` is out
+   * (persistence follows the public emit in the same turn of its handler), so
+   * the last user entry of the active branch is this prompt's. Only the run's
+   * FIRST user message is the prompt's own — an extension may send others —
+   * and a prompt the client knows no id for gets none: there is no row to anchor.
+   */
+  private async announcePromptCursor(session: PiSession): Promise<void> {
+    const entry = session.current;
+    if (!entry?.messageId || entry.cursorAnnounced) return;
+    entry.cursorAnnounced = true;
+    if (!this.holdersDeclare(session, "cursors")) return;
+    const last = await this.lastUserEntryOf(session);
+    if (last) await this.emitUpdate(session, userMessageCursor(entry.messageId, last.id));
+  }
+
+  /**
+   * The last user message of the active branch. `get_entries` answers the
+   * whole append-only tree, so with the leaf of the last read in hand only
+   * the entries after it are asked for (pi 1.8.0: `since` is a durable
+   * cursor) — a long session is not re-read on every prompt. A tail that
+   * holds no user message — an unknown cursor, a branch that moved — has the
+   * whole tree read instead: the cursor names the row exactly, or not go out.
+   */
+  private async lastUserEntryOf(session: PiSession): Promise<BranchEntry | undefined> {
+    const read = (params: PiRecord): Promise<PiRecord | undefined> =>
+      session.child
+        .request({ type: "get_entries", ...params }, COMMAND_TIMEOUT_MS)
+        .catch(() => undefined);
+    if (session.entriesAfter) {
+      const tail = await read({ since: session.entriesAfter });
+      const found = tail ? lastUserEntry(branchEntries(tail)) : undefined;
+      if (found && tail) {
+        noteEntriesLeaf(session, tail);
+        return found;
+      }
+    }
+    const full = await read({});
+    noteEntriesLeaf(session, full);
+    return lastUserEntry(full ? branchEntries(full) : []);
   }
 
   // ---------- extension UI ----------
@@ -1138,24 +1238,58 @@ export class PiAgent {
 
   private async handleExtensionUi(session: PiSession, request: PiRecord): Promise<void> {
     const id = String(request["id"] ?? "");
+    const forms = this.holdersDeclare(session, "form");
     switch (request["method"]) {
       case "confirm":
         await this.handleConfirm(session, id, request);
         return;
-      case "select":
+      case "select": {
+        const options = selectOptions(request);
+        if (forms) {
+          // Nothing to choose from: a form needs at least one variant, and the
+          // answer is pi's cancel either way — never leave it waiting.
+          if (options.length === 0) {
+            session.child.write({ type: "extension_ui_response", id, cancelled: true });
+            return;
+          }
+          await this.askForm(
+            session,
+            request,
+            selectForm(session.id, String(request["title"] ?? "pi asked"), options),
+            (content) =>
+              typeof content["q_0"] === "string" && options.includes(content["q_0"])
+                ? { value: content["q_0"] }
+                : undefined,
+            // A relay declares the form for its V2 holders and has only editors
+            // attached: the choice still reaches them as a permission ask.
+            () => this.handleSelect(session, id, request),
+          );
+          return;
+        }
         await this.handleSelect(session, id, request);
         return;
+      }
       case "input":
       case "editor": {
-        await this.emitUpdate(
-          session,
-          noticeUpdate(
-            "info",
-            String(request["title"] ?? "pi asked a question"),
-            "This question cannot be asked over ACP; it was cancelled.",
-          ),
-        );
-        session.child.write({ type: "extension_ui_response", id, cancelled: true });
+        if (forms) {
+          await this.askForm(
+            session,
+            request,
+            textForm(
+              session.id,
+              String(request["title"] ?? "pi asked"),
+              typeof request["placeholder"] === "string" ? request["placeholder"] : undefined,
+              typeof request["prefill"] === "string" ? request["prefill"] : undefined,
+            ),
+            (content) =>
+              typeof content["q_0_other"] === "string"
+                ? { value: content["q_0_other"] }
+                : undefined,
+            () => this.cancelDialog(session, id, request),
+          );
+          return;
+        }
+        await this.cancelDialog(session, id, request);
         return;
       }
       case "notify": {
@@ -1269,6 +1403,77 @@ export class PiAgent {
       if (session.permissionAbort === abort) session.permissionAbort = null;
       session.dialogs -= 1;
     }
+  }
+
+  /**
+   * A dialog no client can take: said in a notice, answered cancelled.
+   * `request` carries the title.
+   */
+  private async cancelDialog(session: PiSession, id: string, request: PiRecord): Promise<void> {
+    await this.emitUpdate(
+      session,
+      noticeUpdate(
+        "info",
+        String(request["title"] ?? "pi asked a question"),
+        "This question cannot be asked over ACP; it was cancelled.",
+      ),
+    );
+    session.child.write({ type: "extension_ui_response", id, cancelled: true });
+  }
+
+  /**
+   * One extension dialog as an `elicitation/create` form: every holder is
+   * asked, the first answer wins. `reply` turns an ACCEPTED form into pi's
+   * response, or undefined for none; a declined form, nobody able to answer,
+   * a cancel and pi's own deadline all end the dialog cancelled — pi must
+   * never wait on an answer that cannot come. `fallback` runs instead when
+   * every holder REFUSED the form (nobody could render it), with the form's
+   * state released: a relay declares the form for clients that may not be
+   * attached.
+   */
+  private async askForm(
+    session: PiSession,
+    request: PiRecord,
+    form: ElicitationForm,
+    reply: (content: Record<string, unknown>) => PiRecord | undefined,
+    fallback?: () => Promise<void>,
+  ): Promise<void> {
+    const id = String(request["id"] ?? "");
+    const holders = [...session.holders];
+    if (holders.length === 0) {
+      session.child.write({ type: "extension_ui_response", id, cancelled: true });
+      return;
+    }
+    const abort = new AbortController();
+    session.permissionAbort = abort;
+    session.dialogs += 1;
+    // pi gives a dialog a deadline of its own and resolves it unanswered when
+    // it passes: the client's copy must not outlive the question.
+    const deadline = request["timeout"];
+    const timer =
+      typeof deadline === "number" && Number.isFinite(deadline) && deadline > 0
+        ? setTimeout(() => abort.abort(), deadline)
+        : undefined;
+    timer?.unref?.();
+    let refused = false;
+    try {
+      const answer = await askElicitation(holders, { ...form }, abort.signal);
+      const response = answer?.action === "accept" ? reply(answer.content ?? {}) : undefined;
+      session.child.write({
+        type: "extension_ui_response",
+        id,
+        ...(response ?? { cancelled: true }),
+      });
+    } catch (e) {
+      if (e instanceof FormRefused) refused = true;
+      else session.child.write({ type: "extension_ui_response", id, cancelled: true });
+    } finally {
+      if (timer) clearTimeout(timer);
+      abort.abort();
+      if (session.permissionAbort === abort) session.permissionAbort = null;
+      session.dialogs -= 1;
+    }
+    if (refused) await fallback?.();
   }
 
   // ---------- emission ----------
@@ -1604,6 +1809,200 @@ function askPermission(
     }
     if (cancel?.aborted) onCancel();
   });
+}
+
+/**
+ * Ask every holder one `elicitation/create` form; the FIRST answer wins, the
+ * losers are cancelled through their `cancellationSignal`, as
+ * {@link askPermission} races permissions. Resolves the answer, or undefined
+ * when the ask was cancelled; rejects with {@link FormRefused} when every
+ * holder refused the request itself.
+ */
+function askElicitation(
+  holders: Holder[],
+  params: Record<string, unknown>,
+  cancel?: AbortSignal,
+): Promise<{ action: string; content?: Record<string, unknown> } | undefined> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let waiting = holders.length;
+    const controllers: AbortController[] = [];
+    type Answer = { action: string; content?: Record<string, unknown> };
+    const done = (value: Answer | undefined) => {
+      if (settled) return;
+      settled = true;
+      cancel?.removeEventListener("abort", onCancel);
+      for (const controller of controllers) controller.abort();
+      resolve(value);
+    };
+    const onCancel = () => done(undefined);
+    cancel?.addEventListener("abort", onCancel, { once: true });
+    for (const holder of holders) {
+      const controller = new AbortController();
+      controllers.push(controller);
+      holder.connection.client
+        .request("elicitation/create", params, {
+          cancellationSignal: controller.signal,
+          stopWaitingOnCancel: true,
+        })
+        .then((response) => {
+          const answer = (response ?? {}) as Partial<Answer>;
+          done(typeof answer.action === "string" ? (answer as Answer) : undefined);
+        })
+        .catch(() => {
+          // A cancelled loser is routine; the LAST refusal is nobody able to
+          // render the form — told apart from a cancel, which resolved already.
+          waiting--;
+          if (waiting === 0 && !settled) reject(new FormRefused());
+        });
+    }
+    if (cancel?.aborted) onCancel();
+  });
+}
+
+/** Every holder refused the form request itself: none could take it. */
+class FormRefused extends Error {}
+
+/** An `elicitation/create` form in the question shape both product clients render. */
+interface ElicitationForm {
+  mode: "form";
+  sessionId: string;
+  message: string;
+  requestedSchema: {
+    type: "object";
+    properties: Record<string, unknown>;
+    required: string[];
+  };
+}
+
+/** The form's banner: the question is each field's own title, said once. */
+const ASK_MESSAGE = "Please answer the question.";
+
+/**
+ * pi's `select`: one single-select question whose options are pi's own. The
+ * product clients render ONLY this question shape (`oneOf` variants) — a
+ * plain string field is declined unseen (zcode-acp-app `parseElicitationForm`
+ * and `parse_elicitation`).
+ */
+function selectForm(sessionId: string, title: string, options: string[]): ElicitationForm {
+  return {
+    mode: "form",
+    sessionId,
+    message: ASK_MESSAGE,
+    requestedSchema: {
+      type: "object",
+      properties: {
+        q_0: {
+          type: "string",
+          title,
+          oneOf: options.map((option) => ({ const: option, title: option })),
+        },
+      },
+      required: [],
+    },
+  };
+}
+
+/**
+ * pi's `input` / `editor`: free text, in the ZCode face's two-field spelling
+ * (interaction/adapter.ts). The question field carries the skip sentinel
+ * alone — that is what makes it render — and the answer is its free-text
+ * companion. A placeholder, or the editor's prefill (read-only, in a fence:
+ * the clients have no field a form can prefill), rides under the question. A
+ * form submitted with nothing typed is a decline.
+ */
+function textForm(
+  sessionId: string,
+  title: string,
+  placeholder: string | undefined,
+  prefill: string | undefined,
+): ElicitationForm {
+  const hint = prefill !== undefined ? `The text to edit:\n\n${fenced(prefill)}` : placeholder;
+  return {
+    mode: "form",
+    sessionId,
+    message: ASK_MESSAGE,
+    requestedSchema: {
+      type: "object",
+      properties: {
+        q_0: {
+          type: "string",
+          title,
+          ...(hint ? { description: hint } : {}),
+          oneOf: [{ const: "__skip__", title: messages().askSkipQuestionTitle }],
+        },
+        q_0_other: { type: "string", title: "↳    type your answer" },
+      },
+      required: [],
+    },
+  };
+}
+
+/** `text` inside a Markdown fence no backtick run of its own can close. */
+function fenced(text: string): string {
+  const longest = (text.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 0);
+  const ticks = "`".repeat(Math.max(3, longest + 1));
+  return `${ticks}\n${text}\n${ticks}`;
+}
+
+/** pi's `select` options, each once: a repeated label picks the same string. */
+function selectOptions(request: PiRecord): string[] {
+  const options = Array.isArray(request["options"]) ? request["options"] : [];
+  return [...new Set(options.flatMap((option) => (typeof option === "string" ? [option] : [])))];
+}
+
+/** The client capabilities this adapter sends update kinds under, off an `initialize`. */
+function declaredCapabilities(
+  params: acp.InitializeRequest,
+): Pick<Holder, "form" | "compaction" | "cursors"> {
+  const capabilities = (params.clientCapabilities ?? {}) as unknown as Record<string, unknown>;
+  const elicitation = (capabilities["elicitation"] ?? {}) as Record<string, unknown>;
+  const session = (capabilities["session"] ?? {}) as Record<string, unknown>;
+  const declared = (record: Record<string, unknown>, key: string): boolean => record[key] != null;
+  return {
+    form: declared(elicitation, "form"),
+    compaction: declared(session, "compaction"),
+    cursors: declared(session, "cursors"),
+  };
+}
+
+/** Whether a pi event carries a USER message (its `message_start` / `message_end`). */
+function userMessage(event: PiRecord): boolean {
+  const message = event["message"];
+  return !!message && typeof message === "object" && (message as PiRecord)["role"] === "user";
+}
+
+/** The last user message of a branch, root to leaf. */
+function lastUserEntry(entries: BranchEntry[]): BranchEntry | undefined {
+  return entries.filter((entry) => entry.message["role"] === "user").at(-1);
+}
+
+/** Where a session's entries ended at a `get_entries` read: the next one starts after it. */
+function noteEntriesLeaf(session: PiSession, reply: PiRecord | undefined): void {
+  const leaf = reply?.["leafId"];
+  if (typeof leaf === "string" && leaf) session.entriesAfter = leaf;
+}
+
+/**
+ * Fork at `after:<entry id>`: the source's history through that user message
+ * and its reply. pi forks BEFORE a user entry and refuses any other kind, so
+ * the cut is the NEXT user message on the branch — and when the cursor's is
+ * the last, the whole branch is the fork (pi's `clone`, its fork "at" the
+ * leaf). A cursor that is not one of the branch's user messages is refused,
+ * never read as something else.
+ */
+async function forkAtCursor(child: PiRpcProcess, entries: PiRecord, cursor: string): Promise<void> {
+  const match = /^after:(.+)$/.exec(cursor);
+  const branch = branchEntries(entries);
+  const at = match
+    ? branch.findIndex((entry) => entry.id === match[1] && entry.message["role"] === "user")
+    : -1;
+  if (at < 0) throw new acp.RequestError(-32602, `unknown cursor: ${cursor}`);
+  const nextUser = branch.slice(at + 1).find((entry) => entry.message["role"] === "user");
+  const forked = nextUser
+    ? await child.request({ type: "fork", entryId: nextUser.id }, COMMAND_TIMEOUT_MS)
+    : await child.request({ type: "clone" }, COMMAND_TIMEOUT_MS);
+  if (forked["cancelled"] === true) throw new acp.RequestError(-32603, "pi canceled the fork");
 }
 
 function errorText(err: unknown): string {

@@ -35,6 +35,14 @@ export interface PermissionAsk {
   cancelled: boolean;
 }
 
+export interface ElicitationAsk {
+  params: Record<string, unknown>;
+  /** The form's content the fake client accepted (null = declined; undefined = still open). */
+  answered: Record<string, unknown> | null | undefined;
+  /** The agent cancelled the ask (`$/cancel_request` reached the client). */
+  cancelled: boolean;
+}
+
 export interface AdapterHarness {
   agent: PiAgent;
   /** The client context for agent-side requests. */
@@ -42,6 +50,8 @@ export interface AdapterHarness {
   /** Every `session/update` payload, in arrival order. */
   updates: Array<{ sessionId: string; update: Record<string, unknown> }>;
   permissionAsks: PermissionAsk[];
+  /** Every `elicitation/create` the agent sent, in arrival order. */
+  elicitations: ElicitationAsk[];
   /** The cwd sessions are created in. */
   workDir: string;
   /** pi's session dir (PI_CODING_AGENT_SESSION_DIR). */
@@ -69,6 +79,16 @@ export interface HarnessOptions {
    * that never resolves is a user still thinking.
    */
   permission?: (params: acp.RequestPermissionRequest) => string | null | Promise<string | null>;
+  /**
+   * Answer `elicitation/create` forms with the content to accept; default: an
+   * empty accept. null declines; a promise that never resolves is a user
+   * still reading.
+   */
+  elicitation?: (
+    params: Record<string, unknown>,
+  ) => Record<string, unknown> | null | Promise<Record<string, unknown> | null>;
+  /** Extra `clientCapabilities` for the handshake (`elicitation.form`, `session.compaction`, …). */
+  clientCapabilities?: Record<string, unknown>;
   /** Also install a fake `trash` on PATH (delete tests). Returns the trash bin dir. */
   fakeTrashInto?: string;
   /**
@@ -144,9 +164,24 @@ export async function startAdapter(options: HarnessOptions = {}): Promise<Adapte
 
   const updates: Array<{ sessionId: string; update: Record<string, unknown> }> = [];
   const permissionAsks: PermissionAsk[] = [];
+  const elicitations: ElicitationAsk[] = [];
   const client = acp.client({ name: "pi-adapter-test" });
   client.onNotification("session/update", (ctx) => {
     updates.push(ctx.params as unknown as { sessionId: string; update: Record<string, unknown> });
+  });
+  client.onRequest("elicitation/create", async (ctx) => {
+    const ask: ElicitationAsk = {
+      params: ctx.params as unknown as Record<string, unknown>,
+      answered: undefined,
+      cancelled: false,
+    };
+    elicitations.push(ask);
+    ctx.signal.addEventListener("abort", () => {
+      ask.cancelled = true;
+    });
+    const content = await (options.elicitation ? options.elicitation(ask.params) : {});
+    ask.answered = content;
+    return content ? { action: "accept", content } : { action: "decline" };
   });
   client.onRequest("session/request_permission", async (ctx) => {
     const ask: PermissionAsk = { params: ctx.params, answered: null, cancelled: false };
@@ -170,7 +205,11 @@ export async function startAdapter(options: HarnessOptions = {}): Promise<Adapte
   if (!options.skipHandshake) {
     const handshake = await call.request("initialize", {
       protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        ...options.clientCapabilities,
+      },
       clientInfo: { name: "pi-adapter-test", version: "0.0.0" },
     });
     expect(handshake.protocolVersion).toBe(1);
@@ -181,6 +220,7 @@ export async function startAdapter(options: HarnessOptions = {}): Promise<Adapte
     call,
     updates,
     permissionAsks,
+    elicitations,
     workDir,
     sessionDir: realSessionDir,
     envLog,
@@ -226,15 +266,17 @@ export async function newSession(harness: AdapterHarness, cwd = harness.workDir)
   return (response as { sessionId: string }).sessionId;
 }
 
-/** Run one prompt turn and resolve with its response. */
+/** Run one prompt turn and resolve with its response; `meta` rides as the request's `_meta`. */
 export async function prompt(
   harness: AdapterHarness,
   sessionId: string,
   text: string,
+  meta?: Record<string, unknown>,
 ): Promise<{ stopReason?: string }> {
   return (await harness.call.request("session/prompt", {
     sessionId,
     prompt: [{ type: "text", text }],
+    ...(meta ? { _meta: meta } : {}),
   })) as { stopReason?: string };
 }
 

@@ -31,7 +31,10 @@ function fakeBackend(opts: { list?: unknown[]; forkError?: boolean } = {}) {
     isDead: false,
     request: async (_id: number, method: string, params: Record<string, unknown> = {}) => {
       calls.push({ method, params });
-      if (method === "session/list") return { result: { sessions: opts.list ?? [] } };
+      if (method === "session/list") {
+        const limit = typeof params.limit === "number" ? params.limit : 50;
+        return { result: { sessions: (opts.list ?? []).slice(0, limit) } };
+      }
       if (method === "session/fork") {
         return opts.forkError
           ? { error: { code: -32004, message: "Session not found" } }
@@ -72,11 +75,98 @@ afterEach(() => {
 });
 
 describe("v2 session/list", () => {
+  function sessionRows(count: number) {
+    return Array.from({ length: count }, (_, i) => ({
+      sessionId: `sess_${String(i).padStart(3, "0")}`,
+      updatedAt: 1000,
+    }));
+  }
+
+  async function readPage(c: TestClient, params: Record<string, unknown>) {
+    const response = await c.request("session/list", params);
+    expect(response.error).toBeUndefined();
+    return response.result as { sessions: Array<{ sessionId: string }>; nextCursor?: string };
+  }
+
+  it("preserves the backend's default limit on the V1 face", async () => {
+    const { backend, calls } = fakeBackend({ list: sessionRows(51) });
+    const c = connect(faces(setup(backend)));
+    const init = await c.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    expect(init.result).toMatchObject({ protocolVersion: 1 });
+    expect((await readPage(c, {})).sessions).toHaveLength(50);
+    expect(calls.find((call) => call.method === "session/list")?.params).toEqual({});
+  });
+
+  it("follows both cursors in newest-first order, breaking timestamp ties by session id", async () => {
+    const rows = sessionRows(102);
+    const newest = { sessionId: "sess_newest", updatedAt: 2000 };
+    const list = [...rows].reverse().concat(newest);
+    const c = await client(setup(fakeBackend({ list }).backend));
+    const first = await readPage(c, { cursor: null });
+    expect(first.nextCursor).toBe("offset_50");
+    expect(first.sessions).toHaveLength(50);
+    list.reverse();
+    const second = await readPage(c, { cursor: first.nextCursor });
+    expect(second.nextCursor).toBe("offset_100");
+    expect(second.sessions).toHaveLength(50);
+    const last = await readPage(c, { cursor: second.nextCursor });
+    expect(last).not.toHaveProperty("nextCursor");
+    expect(
+      [...first.sessions, ...second.sessions, ...last.sessions].map((s) => s.sessionId),
+    ).toEqual([newest, ...rows].map((s) => s.sessionId));
+  });
+
+  it.each([50, 100])("omits the cursor on a full final page of %i sessions", async (count) => {
+    const rows = sessionRows(count);
+    const c = await client(setup(fakeBackend({ list: rows }).backend));
+    const last = await readPage(c, { cursor: `offset_${count - 50}` });
+    expect(last.sessions.map((s) => s.sessionId)).toEqual(rows.slice(-50).map((s) => s.sessionId));
+    expect(last).not.toHaveProperty("nextCursor");
+  });
+
+  it.each(["offset_1", "offset_200", "offset_9007199254740991"])(
+    "returns an empty page at or beyond the end for %s",
+    async (cursor) => {
+      const c = await client(setup(fakeBackend({ list: sessionRows(1) }).backend));
+      expect(await readPage(c, { cursor })).toEqual({ sessions: [] });
+    },
+  );
+
+  it.each(
+    [
+      "",
+      "bogus",
+      "offset_-1",
+      "offset_abc",
+      "offset_1.5",
+      "offset_50_extra",
+      "offset_9007199254740992",
+      ["offset_1"],
+    ].map((cursor) => ({ cursor })),
+  )("rejects invalid cursor $cursor", async ({ cursor }) => {
+    const { backend, calls } = fakeBackend();
+    const c = await client(setup(backend));
+    expect((await c.request("session/list", { cursor })).error).toMatchObject({ code: -32602 });
+    expect(calls.some((call) => call.method === "session/list")).toBe(false);
+  });
+
+  it("applies the cursor within the selected archive filter", async () => {
+    const rows = sessionRows(51);
+    const list = [{ sessionId: OTHER, updatedAt: 2000 }, ...rows];
+    const c = await client(setup(fakeBackend({ list }).backend));
+    expect((await c.request("session/archive", { sessionId: OTHER })).error).toBeUndefined();
+    const included = await readPage(c, { archived: "include", cursor: "offset_50" });
+    expect(included.sessions.map((s) => s.sessionId)).toEqual(["sess_049", "sess_050"]);
+    const excluded = await readPage(c, { archived: "exclude", cursor: "offset_50" });
+    expect(excluded.sessions.map((s) => s.sessionId)).toEqual(["sess_050"]);
+    expect(await readPage(c, { archived: "only", cursor: "offset_1" })).toEqual({ sessions: [] });
+  });
+
   it("filters on the archive flag and marks rows", async () => {
     const { backend } = fakeBackend({
       list: [
-        { sessionId: ZSID, title: "one", updatedAt: "2026-11-30T00:00:00Z" },
-        { sessionId: OTHER, title: "two", updatedAt: "2026-11-29T00:00:00Z" },
+        { sessionId: ZSID, title: "one", updatedAt: Date.UTC(2026, 10, 30) },
+        { sessionId: OTHER, title: "two", updatedAt: Date.UTC(2026, 10, 29) },
       ],
     });
     const server = setup(backend);
