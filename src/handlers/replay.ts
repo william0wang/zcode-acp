@@ -17,6 +17,7 @@ import type { ZcodeMessage, ZcodeMessagesResult } from "../backend/types.js";
 // Aliased: this module's own helpers take a `messages: ZcodeMessage[]`
 // parameter that would shadow the plain import name.
 import { messages as i18nMessages } from "../i18n.js";
+import { handleOf } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { renderToolOutput, TOOL_STATUS_MAP, validToolName } from "../translators/tool-helpers.js";
 import { log, warn } from "../utils.js";
@@ -339,6 +340,15 @@ export const REPLY_READ_LIMIT = 60;
  */
 export const GOAL_TAIL_READ_LIMIT = 200;
 
+// Legacy readers still receive an empty array for an exhausted RPC failure.
+// Keep its provenance through the shared resume flight so a required V2
+// replay does not announce a successful empty batch on a failed read.
+const failedHistoryReads = new WeakSet<ZcodeMessage[]>();
+
+export function historyReadFailed(messages: ZcodeMessage[]): boolean {
+  return failedHistoryReads.has(messages);
+}
+
 /**
  * Fetch session/messages from zcode (the bridge's only history source).
  *
@@ -381,7 +391,11 @@ export async function fetchMessages(
     // failure, and conflating them with an empty store blanked the replay.
     result = await read();
   }
-  if (result === null) return [];
+  if (result === null) {
+    const unavailable: ZcodeMessage[] = [];
+    failedHistoryReads.add(unavailable);
+    return unavailable;
+  }
   return dedupeMessages(normalizeWireMessages(result.messages ?? []));
 }
 
@@ -763,11 +777,18 @@ export async function loadEarlier(
   }
   if (!params.before) return throwError(-32602, "before (cursor) required");
 
-  const messages = await fetchMessages(server, zcodeSid);
-  const slice = sliceBefore(messages, params.before, params.limit ?? DEFAULT_EARLIER_LIMIT);
-  await withReplayBatch(acpSid, () =>
-    replayMessages(cx, acpSid, slice.batch, { earlierPage: true }),
-  );
-  log(`session/load_earlier: ${slice.meta.replayedMessages} messages before cursor`);
-  return { replayMeta: slice.meta };
+  const handle = handleOf(cx);
+  const finish = handle ? server.clients.beginV2ReplayPage(handle, acpSid) : undefined;
+  if (finish === null) return throwError(-32000, "session replay already pending");
+  try {
+    const messages = await fetchMessages(server, zcodeSid);
+    const slice = sliceBefore(messages, params.before, params.limit ?? DEFAULT_EARLIER_LIMIT);
+    await withReplayBatch(acpSid, () =>
+      replayMessages(cx, acpSid, slice.batch, { earlierPage: true }),
+    );
+    log(`session/load_earlier: ${slice.meta.replayedMessages} messages before cursor`);
+    return { replayMeta: slice.meta };
+  } finally {
+    finish?.();
+  }
 }

@@ -117,11 +117,12 @@ import {
   sendTextChunk,
   withReplayBatch,
 } from "./io.js";
-import type { FetchMessagesOptions, ReplaySlice } from "./replay.js";
+import type { FetchMessagesOptions, ReplayMeta, ReplaySlice } from "./replay.js";
 import {
   fetchMessages,
   fetchMessagesSinceAnchor,
   fullSlice,
+  historyReadFailed,
   readLoadIntent,
   readTailLimit,
   REPLY_READ_LIMIT,
@@ -2301,8 +2302,12 @@ export async function loadSession(
   server: ZcodeAcpServer,
   params: acp.LoadSessionRequest,
   cx: acp.AgentContext,
-  opts: { replayHistory?: boolean } = {},
-): Promise<acp.LoadSessionResponse> {
+  opts: {
+    replayHistory?: boolean;
+    /** Runs inside the replay batch. Send directly, never enqueue on its FIFO. */
+    onReplayComplete?: (meta: ReplayMeta) => Promise<void>;
+  } = {},
+): Promise<acp.LoadSessionResponse & { replayMeta: ReplayMeta }> {
   const acpSid = params.sessionId;
   if (!acpSid) throw new Error("sessionId required");
   const mcpServers = toWireMcpServers(params.mcpServers);
@@ -2426,6 +2431,7 @@ export async function loadSession(
   log(`session/load → ${zcodeSid}`);
   await server.ensureBackgroundListener(zcodeSid, { subscribe: true });
   await adoptStoredTitle(server, acpSid, zcodeSid);
+  const { onReplayComplete } = opts;
 
   // Goal-loop restart recovery (ADR-0022 §6): surface a recovery hint at most
   // once per bridge process per session — never auto-resume a spend-incurring
@@ -2433,7 +2439,7 @@ export async function loadSession(
   // attached mid-loop: no hint at all. Only a persisted "running" status
   // (running without a driver = the bridge died mid-loop) gets the
   // interrupted wording; user-visible paused states get a neutral line.
-  {
+  const sendGoalLoopLoadHint = async (): Promise<void> => {
     const { GoalLoopDriver, readGoalState } = await goalLoopModules();
     if (!GoalLoopDriver.live(server, zcodeSid) && !server.goalLoopLoadHints.has(zcodeSid)) {
       const prior = readGoalState(cwd, zcodeSid);
@@ -2448,7 +2454,18 @@ export async function loadSession(
         ).catch(() => undefined);
       }
     }
-  }
+  };
+  if (!onReplayComplete) await sendGoalLoopLoadHint();
+
+  // Include editor turns, backend-owned turns, and compaction in the state
+  // a re-attaching client restores. V1 still samples at response time.
+  const describeReplay = (slice: ReplaySlice): ReplayMeta => ({
+    ...slice.meta,
+    turnActive:
+      [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
+      server.foreignActiveTurns.has(zcodeSid) ||
+      server.autoCompactInFlight.has(zcodeSid),
+  });
 
   // Named `history` — a local `messages` would shadow the i18n `messages()`
   // helper (TDZ crash from a catch block). A resume flight's SETTLED snapshot
@@ -2483,6 +2500,9 @@ export async function loadSession(
     // the batch, not dispatch above the replayed history.
     slice = await withReplayBatch(acpSid, async () => {
       const history = settledHistory ?? (await replayHistoryFor());
+      if (onReplayComplete && historyReadFailed(history)) {
+        throw new RequestError(-32603, "Unable to read session history for replay");
+      }
       replayedHistory = history;
       if (history.length > 0 && !retiredForAuto) server.markSessionActive(acpSid);
       const batchSlice = limit === null ? fullSlice(history) : sliceTail(history, limit);
@@ -2493,8 +2513,18 @@ export async function loadSession(
         `session/load: replayed ${batchSlice.meta.replayedMessages} messages` +
           ` (total ${batchSlice.meta.totalMessages}${limit === null ? "" : `, tail limit ${limit}`})`,
       );
+      if (onReplayComplete) await onReplayComplete(describeReplay(batchSlice));
       return batchSlice;
     });
+  }
+
+  // This is a live notice, not a historical message from the replay.
+  if (onReplayComplete) {
+    await sendGoalLoopLoadHint().catch((e: unknown) =>
+      log(
+        `session/load: goal recovery hint skipped (${e instanceof Error ? e.message : String(e)})`,
+      ),
+    );
   }
 
   // Replay the existing todo list as an initial plan so a loaded session shows
@@ -2524,19 +2554,10 @@ export async function loadSession(
   await emitInitialUsage(server, cx, acpSid, zcodeSid, getOrCreateDiffer(server, zcodeSid));
 
   const sessionOptions = await resumedSessionOptions(server, cx, acpSid, zcodeSid, modeSnapshot);
-  // A turn from a prior client may still be in flight (the bridge runs it to
-  // completion regardless of who prompted); flag it so re-attaching clients
-  // restore their running state. Editor-initiated turns land here too — as do
-  // foreign turns the BACKEND started on its own (background-subagent wake,
-  // subagent_message; tracked by the background listener).
-  const turnActive =
-    [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
-    server.foreignActiveTurns.has(zcodeSid) ||
-    server.autoCompactInFlight.has(zcodeSid);
   const result = {
     ...sessionOptions,
     // Additive replay metadata — the anchor for load_earlier pagination.
-    replayMeta: { ...slice.meta, turnActive },
+    replayMeta: describeReplay(slice),
     // The auto-load retirement disclosure (see retiredForAuto above): tells
     // the reconnecting client the conversation was closed remotely so it can
     // retire the tab instead of re-attaching next wake.
@@ -2553,7 +2574,7 @@ export async function loadSession(
       );
     });
   }
-  return result as acp.LoadSessionResponse;
+  return result;
 }
 
 /**
@@ -4857,6 +4878,10 @@ export async function fetchMessagesSettled(
   for (;;) {
     await new Promise((r) => setTimeout(r, RESUME_SETTLE_GAP_MS));
     const next = await fetchMessages(server, zcodeSid);
+    // Equal empty snapshots differ in provenance: retain a real empty read
+    // rather than the placeholder array returned for a failed RPC.
+    if (next.length === 0 && historyReadFailed(messages) && !historyReadFailed(next))
+      messages = next;
     // Shrinking should not happen; never trade down either way.
     if (next.length <= messages.length) {
       // A failed read comes back EMPTY (fetchMessages swallows errors) — never
