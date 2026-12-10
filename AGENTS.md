@@ -799,9 +799,18 @@ true }))` with a matching pin means the interpreter gate. **Every desktop
   `mergeEnvWithCreds` re-spreads `process.env`; Windows: it cannot start at
   all), so the request fails with "ZCode's CLI needs Node 22.16 or later
   …", one line per refused Node, and the upgrade hint — warned once per
-  situation. Only a RAW-spelling JS entry is judged: a native launcher, an
-  explicit Node first on the argv, and a symlinked JS entry (npm's bin link,
-  launched on its own shebang whatever the candidates say) are not.
+  situation. An npm-style bin link counts as a JS entry too
+  (`launchesThroughNode`, follow-up of 2026-12-10): it used to be launched on
+  its own shebang — on whatever `node` the launch PATH held, past the probe
+  and `ZCODE_NODE` alike — and now goes through the same candidates as a
+  named `.cjs` (the link, not its target, stays the entry; Node resolves it
+  for module loading exactly as the shebang did). The link is followed for an
+  ABSOLUTE path alone: a bare or relative name resolves against the bridge's
+  working directory here but against PATH at spawn, so a workspace could
+  supply a link of its own. Not judged: a native launcher (or a link to one),
+  and an explicit Node first on the argv. `builtinProviderEnv` and the bundle
+  gates keep the raw test — a PATH install boots on the CLI's own table
+  lookup, as before.
 - **Desktop 3.12+ writes user-added models to `provider_config.json` and legacy
   config.json has STOPPED syncing — the dropdown must union both, EXCEPT custom
   providers where the personal list is authoritative** (observed
