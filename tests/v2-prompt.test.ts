@@ -1300,6 +1300,87 @@ describe("v2 backend-owned turns", () => {
       ).toBe(true),
     );
   });
+
+  it("a background_task turn that armed forwarding during the completion diff is not rendered twice by the hand-off", async () => {
+    // Same window as above, but the chained turn is a finished subagent's
+    // notification turn: with no held prompt the BackgroundTaskListener arms
+    // its text forwarding at that turn.started and forwards every delta. The
+    // orphan loop the finally hands the turn to must not dispatch them again
+    // — live clients saw each chunk twice (text stuttering mid-sentence).
+    let releaseDiffRead!: () => void;
+    const diffGate = new Promise<void>((resolve) => {
+      releaseDiffRead = resolve;
+    });
+    let diffBlocked = false;
+    const fake = fakeBackend();
+    const origReq = fake.backend.request.bind(fake.backend);
+    fake.backend.request = (async (id, method, params, timeoutMs) => {
+      if (method === "session/messages" && diffBlocked) {
+        diffBlocked = false;
+        await diffGate;
+      }
+      return origReq(id, method, params, timeoutMs);
+    }) as typeof fake.backend.request;
+
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+
+    const promptDone = client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    await vi.waitFor(() => expect(fake.calls).toContain("session/send"));
+    diffBlocked = true;
+    fake.push([
+      fake.ev("turn.started", "T1", { messageId: "m_u1", input: "first" }),
+      fake.ev("model.streaming", "T1", {
+        kind: "text_delta",
+        delta: "first reply",
+        assistantMessageId: "m_a1",
+      }),
+      fake.ev("turn.completed", "T1", { resultType: "success" }),
+    ]);
+    await promptDone;
+    await vi.waitFor(() => expect(diffBlocked).toBe(false));
+
+    // The notification turn starts while the loop is still inside its
+    // completion diff, and streams while the hand-off is being decided.
+    const chunksOf = (text: string) =>
+      client
+        .sessionUpdates(SESSION)
+        .filter(
+          (p) =>
+            p.update.sessionUpdate === "agent_message_chunk" &&
+            (p.update.content as { text?: string } | undefined)?.text === text,
+        ).length;
+    fake.push([
+      fake.ev("turn.started", "T2", { inputSource: "background_task" }),
+      fake.ev("model.streaming", "T2", {
+        kind: "text_delta",
+        delta: "bg part 1 ",
+        assistantMessageId: "m_a2",
+      }),
+    ]);
+    releaseDiffRead();
+    // Let the prompt's finally decide the hand-off before the turn goes on.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    fake.push([
+      fake.ev("model.streaming", "T2", {
+        kind: "text_delta",
+        delta: "part 2",
+        assistantMessageId: "m_a2",
+      }),
+      fake.ev("turn.completed", "T2", { resultType: "success" }),
+    ]);
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(chunksOf("bg part 1 ")).toBe(1);
+    expect(chunksOf("part 2")).toBe(1);
+  });
 });
 
 describe("v2 session/close", () => {

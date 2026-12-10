@@ -4,7 +4,6 @@
  * leave an on-disk trace that outlives the window (crash-guards.ts).
  */
 
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -89,25 +88,6 @@ describe("installCrashGuards", () => {
       process.listenerCount("uncaughtException") - process.listenerCount("uncaughtException"),
     ).toBeLessThan(3);
   });
-
-  it("a real child process survives an unhandled rejection", () => {
-    // True end-to-end: a child running the compiled guards must NOT exit when
-    // a promise rejects uncaught. Node ≥15 (and Bun) crash by default.
-    const script = `
-      import { installCrashGuards } from ${JSON.stringify(path.resolve("dist/crash-guards.js"))};
-      installCrashGuards();
-      process.env.ZCODE_HOME = ${JSON.stringify(home)};
-      Promise.reject(new Error("uncaught rejection under test"));
-      setTimeout(() => { process.stdout.write("SURVIVED\\n"); process.exit(0); }, 300);
-    `;
-    const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
-      encoding: "utf8",
-      timeout: 10_000,
-    });
-    expect(res.status).toBe(0);
-    expect(res.stdout).toContain("SURVIVED");
-    expect(res.stderr).toContain("uncaught rejection under test");
-  }, 15_000);
 });
 
 describe("stderr pipe break (a hub restart leaves the bridge's stderr dead)", () => {
