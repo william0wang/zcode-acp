@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.114.1](https://github.com/william0wang/zcode-acp/compare/v0.114.0...v0.114.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **relay:** align ACP v2 replay, capabilities and session responses ([#523](https://github.com/william0wang/zcode-acp/issues/523)) ([fc20297](https://github.com/william0wang/zcode-acp/commit/fc202973373b4fb20747af4d3ab4b68415a1b3e8))
+* **v2:** consume session/list pagination cursor ([#521](https://github.com/william0wang/zcode-acp/issues/521)) ([ad4be25](https://github.com/william0wang/zcode-acp/commit/ad4be25dd99ba1553fd5623c96ddcab5e60868e4))
+* **v2:** keep session resume replay scoped to the requesting client ([#522](https://github.com/william0wang/zcode-acp/issues/522)) ([8365f3a](https://github.com/william0wang/zcode-acp/commit/8365f3aa1d84056172d778ba6ccffa6fc5118b55))
+
 ## [0.114.0](https://github.com/william0wang/zcode-acp/compare/v0.113.2...v0.114.0) (2026-12-10)
 
 
