@@ -331,12 +331,106 @@ describe("RelayInteractions permission detail", () => {
     const registry = new ClientRegistry();
     const client = fakeClient();
     registry.add(client.cx);
+    // Asked because it declared the form (see "forms" below).
+    registry.recordFormCapability(client.cx, true);
     const interactions = new RelayInteractions(registry);
     const params = { sessionId: "s1", message: "Which file?" };
 
     await interactions.forward({ id: 6, method: ELICITATION, params }, 1_000);
 
     expect(client.params[0]).toBe(params);
+  });
+});
+
+function elicitation(sessionId = "s1"): UpstreamRequest {
+  return { id: 2, method: ELICITATION, params: { sessionId, message: "Which file?" } };
+}
+
+describe("RelayInteractions forms", () => {
+  it("asks the connections that declared the form alone, and answers with one of them", async () => {
+    const registry = new ClientRegistry();
+    const plain = fakeClient();
+    const declared = fakeClient(() =>
+      sleep(10).then(() => ({ action: "accept", content: { q_0: "a" } })),
+    );
+    registry.add(plain.cx);
+    registry.add(declared.cx);
+    registry.recordFormCapability(declared.cx, true);
+    const events: string[] = [];
+    const interactions = new RelayInteractions(registry, {
+      onOpen: () => events.push("open"),
+      onSettle: () => events.push("settle"),
+    });
+
+    const outcome = await interactions.forward(elicitation(), 1_000);
+    expect(outcome).toEqual({ ok: true, result: { action: "accept", content: { q_0: "a" } } });
+    // An editor that declared nothing is never sent what it cannot take.
+    expect(plain.asked).toEqual([]);
+    expect(declared.asked).toEqual([ELICITATION]);
+    expect(events).toEqual(["open", "settle"]);
+  });
+
+  it("attached and none able to take a form: fails at once, nobody asked", async () => {
+    const registry = new ClientRegistry();
+    const client = fakeClient();
+    registry.add(client.cx);
+    const events: string[] = [];
+    const interactions = new RelayInteractions(registry, {
+      onOpen: () => events.push("open"),
+    });
+
+    // Timeout 0 is "forever": the answer must not wait for it.
+    const outcome = await interactions.forward(elicitation(), 0);
+    expect(outcome).toEqual({
+      ok: false,
+      error: { code: -32601, message: "no attached client can answer an elicitation" },
+    });
+    expect(client.asked).toEqual([]);
+    expect(interactions.openCount()).toBe(0);
+    expect(events).toEqual([]);
+  });
+
+  it("with nobody attached the form holds like a permission; a client that cannot take it ends the wait unasked", async () => {
+    vi.useFakeTimers();
+    const registry = new ClientRegistry();
+    const interactions = new RelayInteractions(registry);
+    const flag = { done: false };
+    const pending = interactions.forward(elicitation(), 0).then((outcome) => {
+      flag.done = true;
+      return outcome;
+    });
+    await flush();
+    expect(flag.done).toBe(false);
+    expect(interactions.openCount()).toBe(1);
+
+    const editor = fakeClient();
+    registry.add(editor.cx);
+    interactions.resendPending(editor.cx as unknown as ClientHandle, "s1");
+    await flush();
+    expect(editor.asked).toEqual([]);
+    // The cancel a timeout would have given — now, since there is no timeout.
+    expect(await pending).toEqual({ ok: true, result: { action: "cancel" } });
+    expect(interactions.openCount()).toBe(0);
+  });
+
+  it("a client that declared the form re-attaching to the held ask is asked, and answers it", async () => {
+    vi.useFakeTimers();
+    const registry = new ClientRegistry();
+    const interactions = new RelayInteractions(registry);
+    const pending = interactions.forward(elicitation(), 0);
+    await flush();
+    expect(interactions.openCount()).toBe(1);
+
+    const phone = fakeClient(() => Promise.resolve({ action: "accept", content: { q_0: "a" } }));
+    registry.add(phone.cx);
+    registry.recordFormCapability(phone.cx, true);
+    interactions.resendPending(phone.cx as unknown as ClientHandle, "s1");
+    await vi.advanceTimersByTimeAsync(301);
+    expect(phone.asked).toEqual([ELICITATION]);
+    expect(await pending).toEqual({
+      ok: true,
+      result: { action: "accept", content: { q_0: "a" } },
+    });
   });
 });
 

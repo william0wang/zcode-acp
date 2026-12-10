@@ -1516,9 +1516,11 @@ export async function ensureRealSession(
 export async function listSessions(
   server: ZcodeAcpServer,
   params: acp.ListSessionsRequest,
+  backendLimit?: number,
 ): Promise<acp.ListSessionsResponse> {
   const backend = await server.ensureBackend();
   const zcParams: Record<string, unknown> = {};
+  if (backendLimit !== undefined) zcParams.limit = backendLimit;
   // Serve mode (ADR-0014) pins the workspace: a remote client must not use a
   // client-supplied cwd to enumerate the machine's sessions in OTHER projects
   // (the backend scopes the listing to the workspace it is given).
