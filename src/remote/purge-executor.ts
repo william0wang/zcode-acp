@@ -182,13 +182,17 @@ async function readSessionTimes(context: DispatchContext, ids: readonly string[]
     if (
       !result ||
       !Array.isArray(result["sessions"]) ||
-      result["sessions"].length !== chunk.length ||
       (result["nextCursor"] !== undefined && result["nextCursor"] !== null) ||
       (result["hasMore"] !== undefined && result["hasMore"] !== false) ||
       (result["truncated"] !== undefined && result["truncated"] !== false)
     ) {
       return { kind: "unavailable" } as const;
     }
+    // Upstream answers fewer sessions than asked for one whose soft delete it
+    // persisted (`time.deleted`, the desktop App's delete) although the
+    // deletion preview still owns it. Such an id carries no backend times
+    // and is authorized by its index row alone (guardPreview); the direct
+    // purge path reads no listing at all.
     for (const value of result["sessions"]) {
       const session = object(value);
       const id = session?.["sessionId"];

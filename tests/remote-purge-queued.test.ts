@@ -212,7 +212,6 @@ describe("queued purge bridge", () => {
 
   it.each([
     [{ result: { sessions: [{ sessionId: "root", updatedAt: "100" }] } }, "unavailable"],
-    [{ result: { sessions: [] } }, "unavailable"],
     [
       { result: { sessions: [{ sessionId: "root", updatedAt: 100, workspace: [] }] } },
       "unavailable",
@@ -237,6 +236,45 @@ describe("queued purge bridge", () => {
       execute_attempts: 0,
       defer_count: 1,
     });
+  });
+
+  it("purges a session the listing omits: upstream drops a soft-deleted session the preview still owns", async () => {
+    seedTask("root");
+    const { claim } = await queue();
+    const { server, request } = backend((method) =>
+      method === "session/list" ? { result: { sessions: [] } } : undefined,
+    );
+    expect(await purgeQueuedZcodeSession(server, claim, workspace)).toMatchObject({
+      value: { disposition: "completed" },
+    });
+    expect(request.mock.calls.map((call) => call[1])).toEqual([
+      previewMethod,
+      "session/list",
+      executeMethod,
+    ]);
+    expect(taskRow("root")).toBeUndefined();
+  });
+
+  it("still refuses an unindexed child the listing omits: nothing proves it predates the request", async () => {
+    seedTask("root");
+    const { claim, intent } = await queue();
+    const { server, request } = backend((method) => {
+      if (method === previewMethod)
+        return { result: { sessionId: "root", sessionIds: ["root", "child"], revision: "r" } };
+      if (method === "session/list")
+        return { result: { sessions: [{ sessionId: "root", createdAt: 10, updatedAt: 100 }] } };
+      return undefined;
+    });
+    expect(await purgeQueuedZcodeSession(server, claim, workspace)).toMatchObject({
+      value: { disposition: "blocked" },
+    });
+    expect(request.mock.calls.map((call) => call[1])).toEqual([previewMethod, "session/list"]);
+    expect(intentRow(intent.intent_id)).toMatchObject({
+      state: "blocked",
+      execute_attempts: 0,
+      last_error: expect.stringContaining("preview includes unauthorized"),
+    });
+    expect(taskRow("root")).toMatchObject({ deleted: 1, archived: 1 });
   });
 
   it("batches the post-preview timestamp guard and validates every owned SID", async () => {
