@@ -359,6 +359,13 @@ export abstract class JsonRpcChild implements BackendAdapter {
       const waiting = typeof id === "number" ? this.pending.get(id) : undefined;
       const strict = waiting !== undefined && waiting.timer === undefined;
       if (
+        strict &&
+        method !== waiting.method &&
+        !Object.hasOwn(msg, "params") &&
+        ("result" in msg || "error" in msg)
+      )
+        return;
+      if (
         strict
           ? method === waiting.method && !Object.hasOwn(msg, "params")
           : "result" in msg ||
@@ -435,6 +442,12 @@ export abstract class JsonRpcChild implements BackendAdapter {
     // A previously sent destructive request can reply on stdout even when
     // later writes fail. Stop new requests but keep its strict wire waiter.
     this.writerError = reason;
+    for (const [id, p] of this.pending) {
+      if (p.timer === undefined) continue;
+      clearTimeout(p.timer);
+      this.pending.delete(id);
+      p.resolve({ id: 0, error: { message: `${this.name} backend reader exited (backend dead)` } });
+    }
   }
 
   protected markReaderDead(reason: string): void {

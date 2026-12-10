@@ -133,7 +133,7 @@ async function bridge(
   const request = vi.fn(async (_id: number, method: string, params: Record<string, unknown>) => {
     if (method.endsWith("Execute")) execute(params);
     const override = await options.intercept?.(method, params);
-    if (override !== undefined) return override;
+    if (override !== undefined) return { id: _id, ...(override as object) };
     const id = params["sessionId"];
     if (method === "session/list")
       return {
@@ -146,6 +146,7 @@ async function bridge(
         },
       };
     return {
+      id: _id,
       result: {
         sessionId: id,
         sessionIds: [id],

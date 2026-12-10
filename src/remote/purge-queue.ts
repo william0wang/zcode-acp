@@ -385,15 +385,13 @@ function recordProjection(
   if (result.status === "attribution_conflict") {
     stop(db, intent, now, "terminal", "attribution_conflict", false);
   } else if (result.status !== "unavailable") {
+    let retired = 0;
+    if ("retiredByPurge" in result) retired = Number(!!result.retiredByPurge);
+    else if (result.status === "already_applied") retired = intent.projection_retired_by_purge;
     update(db, intent, now, {
       projection_applied: 1,
       projection_identity_json: "identity" in result ? JSON.stringify(result.identity) : null,
-      projection_retired_by_purge:
-        "retiredByPurge" in result
-          ? Number(!!result.retiredByPurge)
-          : result.status === "already_applied"
-            ? intent.projection_retired_by_purge
-            : 0,
+      projection_retired_by_purge: retired,
     });
   }
 }

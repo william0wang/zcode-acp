@@ -828,6 +828,31 @@ describe("queued purge bridge", () => {
     expect(barrier(prior.intent_id)).toEqual([]);
   });
 
+  it("records a genuine reply for the same nonce after a recovery claim replaces the original claim", async () => {
+    seedTask("root");
+    const prior = await admitWithoutReply();
+    let complete!: (reply: unknown) => void;
+    const pending = new Promise((resolve) => {
+      complete = resolve;
+    });
+    const { server, request } = backend((method) =>
+      method === executeMethod ? pending : undefined,
+    );
+    const sent = executeAdmittedPurge(server, server.backend!, prior, server.backendGeneration);
+    try {
+      await vi.waitFor(() =>
+        expect(request.mock.calls.some((call) => call[1] === executeMethod)).toBe(true),
+      );
+      makeDue(prior.intent_id);
+      value(await purgeQueue.claim(prior.intent_id));
+    } finally {
+      complete({ error: { message: "handler returned" } });
+    }
+    expect(await sent).toMatchObject({ kind: "superseded" });
+    await vi.waitFor(() => expect(intentRow(prior.intent_id).rpc_finished).toBe(1));
+    expect(barrier(prior.intent_id)).toHaveLength(1);
+  });
+
   it("repairs a lost index projection before execute even if the sidecar applied bit survived", async () => {
     seedTask("root");
     const { claim, intent } = await queue();

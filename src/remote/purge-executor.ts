@@ -505,10 +505,12 @@ export async function executeAdmittedPurge(
           ),
         )
         .then((reply) => {
-          const disposition: ExecuteDisposition = reply.error
-            ? { kind: "unconfirmed", reason: reply.error.message ?? "execute failed" }
-            : interpretExecute(reply.result, intent);
-          return { disposition, returned: !reply.transportError && reply.id === requestId };
+          const returned = !reply.transportError && reply.id === requestId;
+          const disposition: ExecuteDisposition =
+            !returned || reply.error
+              ? { kind: "unconfirmed", reason: reply.error?.message ?? "execute reply unavailable" }
+              : interpretExecute(reply.result, intent);
+          return { disposition, returned };
         })
         .catch((error) => ({
           disposition: { kind: "unconfirmed" as const, reason: String(error) },
@@ -531,14 +533,18 @@ export async function executeAdmittedPurge(
   } catch (error) {
     disposition = { kind: "unconfirmed", reason: String(error) };
   }
-  let result = await purgeQueue.settleExecute(binding, attempt, disposition, returned);
-  for (const ms of [100, 250, 500]) {
-    if (result.kind !== "lock_busy") break;
-    await delay(ms);
+  let result: StoreMutationResult<void>;
+  try {
     result = await purgeQueue.settleExecute(binding, attempt, disposition, returned);
+    for (const ms of [100, 250, 500]) {
+      if (result.kind !== "lock_busy") break;
+      await delay(ms);
+      result = await purgeQueue.settleExecute(binding, attempt, disposition, returned);
+    }
+  } catch (error) {
+    result = { kind: "store_unavailable", error: String(error) };
   }
-  if (returned && (result.kind === "lock_busy" || result.kind === "store_unavailable"))
-    late = Promise.resolve({ disposition, returned });
+  if (returned && result.kind !== "ok") late = Promise.resolve({ disposition, returned });
   if (late && intent.rpc_id) {
     const rpcId = intent.rpc_id;
     void late

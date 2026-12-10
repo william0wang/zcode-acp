@@ -747,6 +747,14 @@ export async function capturePurgeTombstone(
 }
 
 /** Raw legacy index facts. Nullable timestamps are evidence for attribution, not for cleanup. */
+function legacyMetaDigest(value: unknown): string | null {
+  if (typeof value === "string") return "text:" + createHash("sha256").update(value).digest("hex");
+  if (value instanceof Uint8Array)
+    return "blob:" + createHash("sha256").update(value).digest("hex");
+  if (value === null) return null;
+  return typeof value + ":" + String(value);
+}
+
 export function readLegacyPurgeRows(
   db: InstanceType<DatabaseSyncCtor>,
   table: "tasks" | "purge_index.tasks",
@@ -762,13 +770,7 @@ export function readLegacyPurgeRows(
     .all(taskId)
     .map(({ meta_json, ...row }) => ({
       ...row,
-      meta_digest:
-        typeof meta_json === "string" || meta_json instanceof Uint8Array
-          ? (typeof meta_json === "string" ? "text:" : "blob:") +
-            createHash("sha256").update(meta_json).digest("hex")
-          : meta_json === null
-            ? null
-            : typeof meta_json + ":" + String(meta_json),
+      meta_digest: legacyMetaDigest(meta_json),
     }));
 }
 

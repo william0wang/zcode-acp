@@ -195,8 +195,9 @@ function deletionBackend(script: {
         if (method === "v4/storage/sessionData/deletionExecute") {
           if (!script.execute) throw new Error("unexpected execute call");
           return "error" in script.execute
-            ? { error: { message: script.execute.error } }
+            ? { id: _id, error: { message: script.execute.error } }
             : {
+                id: _id,
                 result: {
                   sessionId: params.sessionId,
                   sessionIds: [params.sessionId],
