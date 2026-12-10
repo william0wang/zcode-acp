@@ -133,6 +133,7 @@ describe("serveIdleDecision", () => {
     const now = 1_000_000;
     expect(serveIdleDecision(1, 0, 0, now, IDLE)).toBe(false);
     expect(serveIdleDecision(0, 1, 0, now, IDLE)).toBe(false);
+    expect(serveIdleDecision(0, 0, 0, now, IDLE, true)).toBe(false);
     expect(serveIdleDecision(2, 3, now - 2 * IDLE, now, IDLE)).toBe(false);
   });
 

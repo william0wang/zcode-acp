@@ -12,7 +12,7 @@ import { type HubHandle, startHub } from "../src/remote/hub-server.js";
 import { purgeQueue } from "../src/remote/purge-queue.js";
 import { createQueuedPurgeHandler } from "../src/remote/session-delete-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
-import { reviveTombstonesOnActivity } from "../src/tasks-index.js";
+import { markTasksPurgeQueued, reviveTombstonesOnActivity } from "../src/tasks-index.js";
 import {
   barrier,
   enqueue,
@@ -435,6 +435,30 @@ describe("project purge API with durable storage", () => {
 });
 
 describe("durable purge dispatch", () => {
+  it("un-retires an unadmitted offline request without incubating when purge is disarmed", async () => {
+    seedTask("root");
+    const {
+      intents: [intent],
+    } = await enqueue(["root"]);
+    const projection = (
+      await markTasksPurgeQueued([{ taskId: "root", createdAt: 10, updatedAt: 100 }], workspace)
+    ).get("root")!;
+    value(
+      await purgeQueue.recordProjections([{ intentId: intent!.intent_id, result: projection }]),
+    );
+    vi.stubEnv("ZCODE_ACP_DELETE_PURGE", "0");
+    const spawnServe = vi.fn(() => null);
+    await boot({ spawnServe });
+    await vi.waitFor(() => {
+      expect(intentRow(intent!.intent_id)).toMatchObject({
+        state: "terminal",
+        last_error: "disarmed",
+      });
+      expect(taskRow("root")).toMatchObject({ deleted: 1, archived: 0 });
+    });
+    expect(spawnServe).not.toHaveBeenCalled();
+  });
+
   it("skips mixed-version and stale-code bridges without using legacy delete; raw holders veto", async () => {
     seedTask("root");
     const current = await bridge();
@@ -673,7 +697,12 @@ describe("durable purge dispatch", () => {
     await register(hub, current.port);
     await vi.waitFor(async () =>
       expect((await status(hub, requestId)).entries).toMatchObject([
-        { state: "reconciling", reconAttempts: 1, hasActiveBarrier: true },
+        {
+          state: "reconciling",
+          reconAttempts: 0,
+          hasActiveBarrier: true,
+          lastError: "original execute may still be in flight",
+        },
       ]),
     );
     expect(current.execute).not.toHaveBeenCalled();

@@ -29,6 +29,7 @@ import { clearArchivedSessions } from "../archive-store.js";
 import { hardDeleteArmed } from "../config/user-config.js";
 import type { ZcodeAcpServer } from "../server.js";
 import {
+  captureDirtyPurgeTombstone,
   capturePurgeTombstone,
   clearPurgeTombstoneArchive,
   markTasksPurgeQueued,
@@ -40,11 +41,12 @@ import {
 import { log } from "../utils.js";
 import type { BridgeDeleteOutcome, RemoteBridgeTarget } from "./bridge-target.js";
 import {
+  capturePurgeRpcProcess,
   type CheckPurgeLiveness,
   executeAdmittedPurge,
   readPurgePreview,
 } from "./purge-executor.js";
-import { isPurgeSessionId, purgeQueue, SESSION_ID_RE } from "./purge-queue.js";
+import { isPurgeSessionId, purgeQueue, purgeWorkspaceKey, SESSION_ID_RE } from "./purge-queue.js";
 import { liveZcodeSids } from "./session-list-endpoint.js";
 
 /** The v4 deletion face moves files — give preview and execute room. */
@@ -98,7 +100,9 @@ type PurgeOutcome =
 
 async function purgeSessionBytes(
   server: ZcodeAcpServer,
-  root: PurgeTaskSnapshot & { workspacePath: string },
+  root:
+    | (PurgeTaskSnapshot & { workspacePath: string })
+    | NonNullable<Awaited<ReturnType<typeof captureDirtyPurgeTombstone>>>,
   checkLive?: CheckPurgeLiveness,
 ): Promise<PurgeOutcome> {
   const { taskId: sessionId, workspacePath } = root;
@@ -138,7 +142,7 @@ async function purgeSessionBytes(
     if (preview.blockedReason === "not-found") {
       // Physically gone or soft-deleted upstream — resume refuses both, so
       // the row RETIRES (never revivable) instead of holding a zombie tombstone.
-      await markTasksPurgeQueued([root], workspacePath);
+      if (!("dirtyRows" in root)) await markTasksPurgeQueued([root], workspacePath);
       return { kind: "degraded", reason: "not-found" };
     }
     return { kind: "blocked", reason: preview.blockedReason };
@@ -146,12 +150,15 @@ async function purgeSessionBytes(
   if (!preview || (!preview.completed && !preview.revision)) {
     return { kind: "degraded", reason: "preview returned no owned set or revision" };
   }
-  if (preview.incomplete) return { kind: "blocked", reason: "unowned deletion receipt" };
   // A historical receipt cannot authorize cleanup of newly observed child
   // rows. Only a fresh admitted operation captures child identities.
   const ids = preview.completed ? [sessionId] : preview.ids;
-  const snapshots: PurgeTaskSnapshot[] = [root];
-  const indexProof: PurgeIndexProof[] = [{ sessionId, row: root, requireTombstone: "deleted" }];
+  const snapshots: PurgeTaskSnapshot[] = "dirtyRows" in root ? [] : [root];
+  const indexProof: PurgeIndexProof[] = [
+    "dirtyRows" in root
+      ? { sessionId, dirtyRows: root.dirtyRows }
+      : { sessionId, row: root, requireTombstone: "deleted" },
+  ];
   for (const id of ids.filter((id) => id !== sessionId)) {
     const row = await verifyUniqueTaskWorkspace(id, workspacePath);
     if (row.status === "ok") {
@@ -180,6 +187,8 @@ async function purgeSessionBytes(
       ids,
       revision: preview.revision ?? "",
       completed: preview.completed,
+      rpcProcess: preview.completed ? undefined : await capturePurgeRpcProcess(backend),
+      ...(preview.incomplete && { resumesReceipt: true }),
       identities: snapshots.map((row) => ({
         sessionId: row.taskId,
         workspacePath,
@@ -247,7 +256,9 @@ export async function deleteZcodeSession(
     log(`remote: session ${sessionId.slice(0, 8)} soft-deleted (tombstone)`);
     return { code: 200, body: { ok: true, deleted: true } };
   }
-  const root = await capturePurgeTombstone(target);
+  const root =
+    (await capturePurgeTombstone(target)) ??
+    (await captureDirtyPurgeTombstone(sessionId, purgeWorkspaceKey));
   if (!root) return { code: 503, body: "tasks index unavailable" };
   const outcome = await purgeSessionBytes(server, root, checkLive);
   if (outcome.kind === "purged") {
@@ -256,7 +267,7 @@ export async function deleteZcodeSession(
   }
   // A direct request that did not finish still follows the reversible
   // soft-delete contract, but must not clear a replacement's archive flag.
-  if (outcome.kind !== "degraded" || !outcome.cleanupOwned) {
+  if (!("dirtyRows" in root) && (outcome.kind !== "degraded" || !outcome.cleanupOwned)) {
     await clearArchivedSessions([sessionId], "zcode", (clear) =>
       clearPurgeTombstoneArchive(root, () => clear([sessionId])),
     );

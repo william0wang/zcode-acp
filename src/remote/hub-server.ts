@@ -2327,6 +2327,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       return (
         candidates.find((entry) => entry.unsupportedQueuedPurgeGeneration === undefined) ??
         (state === "cleanup_pending" ||
+        state === "gave_up" ||
         state === "executing" ||
         state === "reconciling" ||
         state === "incomplete_retry"

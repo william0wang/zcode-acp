@@ -1,5 +1,6 @@
 import { setImmediate as yieldToLoop } from "node:timers/promises";
 
+import { hardDeleteArmed } from "../config/user-config.js";
 import {
   markTasksPurgeQueued,
   type PurgeTaskSnapshot,
@@ -141,7 +142,14 @@ export class HubPurge {
       this.incubationRetryAt.delete(intent.workspace_key);
       return existing;
     }
-    if (this.stopping || !allowIncubation) return undefined;
+    if (
+      this.stopping ||
+      !allowIncubation ||
+      !hardDeleteArmed() ||
+      (intent.state === "gave_up" && intent.last_disposition !== "recheck_requested") ||
+      intent.state === "cleanup_pending"
+    )
+      return undefined;
     const key = intent.workspace_key;
     let pending = this.incubations.get(key);
     if (!pending) {
@@ -153,7 +161,10 @@ export class HubPurge {
       }
       pending = (async () => {
         try {
-          await this.options.incubate(intent.workspace_path, () => !this.stopping);
+          await this.options.incubate(
+            intent.workspace_path,
+            () => !this.stopping && hardDeleteArmed(),
+          );
           return await this.options.select(intent.workspace_path, intent.state);
         } catch (error) {
           warn("hub: purge incubation failed: " + String(error));
@@ -185,6 +196,24 @@ export class HubPurge {
     try {
       await yieldToLoop();
       if (this.stopping) return false;
+      if (!hardDeleteArmed() && (intent.state === "queued" || intent.state === "claiming")) {
+        // No backend is needed to cancel authority that was never admitted.
+        const claimed = await purgeQueue.claim(
+          id,
+          () => true,
+          () => this.stopping,
+        );
+        if (claimed.kind !== "ok") return false;
+        const disarmed = !hardDeleteArmed();
+        const stopped = await purgeQueue.defer(
+          claimed.value,
+          disarmed ? "disarmed" : "arming changed",
+          disarmed ? "terminal" : "defer",
+          disarmed ? "terminal" : "unavailable",
+        );
+        deferred = stopped.kind === "ok";
+        return deferred;
+      }
       if (
         allowIncubation &&
         !intent.projection_applied &&

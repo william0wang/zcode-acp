@@ -34,7 +34,7 @@ import type { ZcodeEvent, ZcodeInbound, ZcodeResponse } from "./types.js";
 /** Pending request resolver. Stored under the request id. */
 interface PendingRequest {
   resolve: (resp: ZcodeResponse) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 /** Ring cap for the backend's stderr (~256KB — a crash tail always fits). */
@@ -536,11 +536,16 @@ export abstract class JsonRpcChild implements BackendAdapter {
       return { id, error: { message: `${this.name} backend reader exited (backend dead)` } };
     }
     const promise = new Promise<ZcodeResponse>((resolve) => {
-      const timer = setTimeout(() => {
-        if (this.pending.delete(id)) {
-          resolve({ id, error: { message: "timeout" }, transportError: "timeout" });
-        }
-      }, timeoutMs);
+      // A destructive caller may time out its own wait while still needing
+      // the definitive wire reply. A local deadline cannot cancel the RPC.
+      const timer =
+        timeoutMs === Infinity
+          ? undefined
+          : setTimeout(() => {
+              if (this.pending.delete(id)) {
+                resolve({ id, error: { message: "timeout" }, transportError: "timeout" });
+              }
+            }, timeoutMs);
       this.pending.set(id, { resolve, timer });
     });
     try {

@@ -1265,6 +1265,13 @@ and their archive flags survive.
   does not undo a projected `deleted=1, archived=1` tombstone. It does not
   imply that a missing or replaced index row was hidden. An attribution
   conflict during initial projection is classified as `terminal`.
+- Disarming or reaching the enqueue time limit can make a never-admitted
+  tombstone revivable again. The bridge clears only the retirement flag it
+  can attribute to that request and only while the index incarnation still
+  matches. It leaves `deleted=1` in place for normal workspace activity
+  to revive. A row already archived before the request, replaced since, or
+  covered by another delete is not restored. This does not undo
+  `blocked` on subsequent session activity.
 
 #### Project purge status
 
@@ -1287,12 +1294,37 @@ unavailable, retry this GET after its `503` with `Retry-After: 1` and
 Each entry in `{ entries: [...] }` includes its `intentId`, `requestIds`,
 `sessionId`, `workspacePath`, `state`, last disposition and error, cleanup
 warning, attempt counts, and timestamps. An unresolved `gave_up` entry shows
-`hasActiveBarrier: true` and `retryableViaDelete: false`. Suppress automated
-retries and the Retry Delete action for that entry. Reissuing the project delete
-for that root links the new request ID to the unresolved intent if the root
-still passes selection and ownership checks. The barrier persists in either
-case. Direct and queued purges share the same barrier across all previewed IDs.
-An overlapping purge with a different root waits for the barrier.
+`hasActiveBarrier: true` and `retryableViaDelete: false`. Do not automatically
+issue another destructive attempt. A matching explicit delete can request
+a read-only recheck. If purge is armed, the Hub can start a bridge for that
+explicit recheck. The project route also
+links the request ID to the unresolved intent if the root is still eligible.
+`completed` requires a confirmed deletion across the entire admitted set.
+If the original RPC can no longer take effect and the backend independently
+reports an empty deletion tree for every locked ID, the entry instead becomes
+`terminal` with `lastDisposition: "backend_absent"`. This releases the
+barrier without reporting the session as purged or cleaning up local index,
+archive, or files. Partial evidence keeps the barrier. Once it is released,
+a later eligible delete can create a fresh intent.
+
+An HTTP or RPC wait expiring is not proof that upstream stopped. The bridge
+keeps listening for a definite reply and does not issue a concurrent execute.
+It can resume an upstream incomplete receipt for the same admitted owned set
+after the first execution can no longer take effect. Past the intent time
+limit, unresolved executions or receipts permit only read-only recovery, and
+confirmed deletions with unfinished local cleanup can settle with a warning.
+The Hub does not continuously start bridges for exhausted barriers and does
+not start purge-only bridges while purge is disarmed. A launcher PID is not
+the PID of the deletion handler. Without a confirmed reply or an identified
+backend, including for old queue records, another execute needs separate
+evidence that the previous one cannot still run, such as a later host boot.
+
+An armed direct purge can also continue an older incomplete receipt when the
+preview and index agree on ownership and no overlapping intent holds the
+IDs. Duplicate index spellings for the same workspace or missing timestamps
+do not on their own prevent end-to-end deletion. Dirty index rows remain
+tombstoned instead of being physically cleaned up without an incarnation
+proof. Duplicates across different workspaces still block the direct path.
 
 ### Tombstone retirement (sessions whose bytes are gone)
 

@@ -62,6 +62,7 @@ import {
   zcodeBridgeTarget,
   type RemoteEndpointHandle,
 } from "./remote/endpoint.js";
+import { hasPendingPurgeExecution } from "./remote/purge-executor.js";
 import { EngineRouter } from "./relay/engine-router.js";
 import { runRelay } from "./relay/run.js";
 import { reexecToBunIfEligible } from "./runtime.js";
@@ -424,8 +425,9 @@ export function serveIdleDecision(
   lastBusy: number,
   now: number,
   idleMs: number,
+  purgePending = false,
 ): boolean {
-  if (clients > 0 || pendingTurns > 0) return false;
+  if (clients > 0 || pendingTurns > 0 || purgePending) return false;
   return now - lastBusy >= idleMs;
 }
 
@@ -514,9 +516,11 @@ export async function runHeadless(): Promise<void> {
     // background subagent work counts too: after the user stopped waiting or
     // closed the app, this serve bridge is the only actor able to push the
     // completion turn.
+    const purgePending = hasPendingPurgeExecution(server) || remoteHandle?.purgePending?.();
     if (
       server.clients.size > 0 ||
       server.pendingTurns.size > 0 ||
+      purgePending ||
       (server.goalLoops?.size ?? 0) > 0 ||
       [...server.backgroundListeners.values()].some((l) => l.subagentWorkOutstanding())
     ) {
@@ -537,6 +541,7 @@ export async function runHeadless(): Promise<void> {
         lastBusy,
         Date.now(),
         SERVE_IDLE_MS,
+        purgePending,
       )
     ) {
       void shutdown("idle — no clients attached and no turn running");

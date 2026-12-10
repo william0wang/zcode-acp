@@ -12,8 +12,11 @@ import {
   type PurgeProjection,
   type PurgeTaskIdentity,
   type PurgeTaskSnapshot,
+  readLegacyPurgeRows,
+  unretirePurgeProjection,
 } from "../tasks-index.js";
 import { zcodeHomeDir } from "../utils.js";
+import { processIsGone, type PurgeProcess } from "./purge-process.js";
 
 export const SESSION_ID_RE = /^[\w.:-]+$/;
 export function isPurgeSessionId(id: string): boolean {
@@ -76,8 +79,14 @@ export interface PurgeIntent {
   charged_attempt_op_id: string | null;
   revision: string | null;
   owner_pid: number | null;
+  rpc_id: string | null;
+  rpc_finished: number;
+  rpc_process_json: string | null;
+  legacy_proof_json: string | null;
   claimed_at: number | null;
   projection_applied: number;
+  projection_retired_by_purge: number;
+  restore_pending: number;
   projection_identity_json: string | null;
   owned_session_ids_json: string | null;
   confirmed_owned_identities_json: string | null;
@@ -110,7 +119,21 @@ interface Admission {
   revision: string;
   completed?: boolean;
   replay?: boolean;
+  /** Captured outside the transaction. Rechecked against the same persisted RPC. */
+  finishedRpcId?: string | null;
+  rpcProcess?: PurgeProcess;
+  resumesReceipt?: boolean;
 }
+
+const MIGRATE_RECOVERY = [
+  "ALTER TABLE purge_intents ADD COLUMN rpc_id TEXT;",
+  "ALTER TABLE purge_intents ADD COLUMN rpc_finished INTEGER NOT NULL DEFAULT 0;",
+  "ALTER TABLE purge_intents ADD COLUMN rpc_process_json TEXT;",
+  "ALTER TABLE purge_intents ADD COLUMN legacy_proof_json TEXT;",
+  "ALTER TABLE purge_intents ADD COLUMN projection_retired_by_purge INTEGER NOT NULL DEFAULT 0;",
+  "ALTER TABLE purge_intents ADD COLUMN restore_pending INTEGER NOT NULL DEFAULT 0;",
+  "PRAGMA user_version=2;",
+].join("\n");
 
 const SCHEMA = [
   "CREATE TABLE purge_intents (",
@@ -158,6 +181,7 @@ const CLAIMABLE_STATES: ReadonlySet<PurgeState> = new Set([
   "reconciling",
   "incomplete_retry",
   "cleanup_pending",
+  "gave_up",
 ]);
 type SqlRow = Record<string, SQLInputValue>;
 type SettleFields = Partial<Record<keyof PurgeIntent, SQLInputValue>>;
@@ -211,6 +235,33 @@ function ownsCleanup(db: DatabaseSync, intent: PurgeIntent, now: number): boolea
   );
 }
 
+function ownsAdmission(db: DatabaseSync, intent: PurgeIntent): boolean {
+  if (!intent.active_attempt_op_id || !intent.owned_session_ids_json) return false;
+  const rows = all<{
+    session_id: string;
+    workspace_key: string;
+    revision: string;
+    operation_id: string;
+  }>(
+    db,
+    "SELECT session_id,workspace_key,revision,operation_id FROM active_purge_locks WHERE engine=? AND intent_id=?",
+    intent.engine,
+    intent.intent_id,
+  );
+  const ids = ownedIds(intent);
+  return (
+    ids.length > 0 &&
+    rows.length === ids.length &&
+    rows.every(
+      (row) =>
+        ids.includes(row.session_id) &&
+        row.workspace_key === intent.workspace_key &&
+        row.revision === intent.revision &&
+        row.operation_id === intent.active_attempt_op_id,
+    )
+  );
+}
+
 function bindings(intent: PurgeIntent): QueuedPurgeRequest {
   return {
     sessionId: intent.session_id,
@@ -241,7 +292,13 @@ function attributionStillMatches(
     "SELECT workspace_path AS workspacePath, created_at AS createdAt, " +
       "updated_at AS updatedAt, deleted, archived FROM purge_index.tasks WHERE task_id=? LIMIT 2",
   );
-  return proofs.every(({ sessionId, row, requireTombstone }) => {
+  return proofs.every(({ sessionId, row, requireTombstone, dirtyRows }) => {
+    if (dirtyRows) {
+      return (
+        JSON.stringify(readLegacyPurgeRows(db, "purge_index.tasks", sessionId)) ===
+        JSON.stringify(dirtyRows)
+      );
+    }
     const found = query.all(sessionId);
     if (!row) return found.length === 0;
     return (
@@ -266,6 +323,19 @@ function releaseBarrier(db: DatabaseSync, intent: PurgeIntent): void {
   db.prepare("DELETE FROM active_purge_locks WHERE intent_id=?").run(intent.intent_id);
 }
 
+function requestBarrierRecheck(
+  db: DatabaseSync,
+  workspaceKey: string,
+  ids: readonly string[],
+  now: number,
+): void {
+  const wake = db.prepare(
+    "UPDATE purge_intents SET next_eligible_at=?, last_disposition='recheck_requested' WHERE state='gave_up' AND workspace_key=? " +
+      "AND intent_id IN (SELECT intent_id FROM active_purge_locks WHERE engine='zcode' AND session_id=?)",
+  );
+  for (const id of ids) wake.run(now, workspaceKey, id);
+}
+
 function setBarrierPhase(db: DatabaseSync, intent: PurgeIntent, phase: string, now: number): void {
   db.prepare("UPDATE active_purge_locks SET lock_phase=?, updated_at=? WHERE intent_id=?").run(
     phase,
@@ -285,6 +355,12 @@ function stop(
 ): void {
   if (preserveBarrier) setBarrierPhase(db, intent, "unresolved_receipt", now);
   else releaseBarrier(db, intent);
+  const restore =
+    !preserveBarrier &&
+    !intent.active_attempt_op_id &&
+    (intent.state === "queued" || intent.state === "claiming") &&
+    (reason === "disarmed" || reason === "expired_ttl") &&
+    intent.projection_retired_by_purge === 1;
   update(db, intent, now, {
     ...changes,
     state,
@@ -293,6 +369,7 @@ function stop(
     settled_at: now,
     claim_token: null,
     claim_expires_at: null,
+    ...(restore && { restore_pending: 1 }),
   });
 }
 
@@ -312,20 +389,14 @@ function postpone(
     last_disposition: disposition,
     last_error: reason,
     defer_count: deferCount,
-    next_eligible_at: now + backoff(deferCount),
+    next_eligible_at: changes.next_eligible_at ?? now + backoff(deferCount),
     claim_token: null,
     claim_expires_at: null,
   });
 }
 
 export function ownerIsDead(pid: number | null): boolean {
-  if (!pid || pid < 1) return false;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH";
-  }
+  return processIsGone(pid);
 }
 
 export function purgeWorkspaceKey(workspacePath: string): string {
@@ -402,6 +473,14 @@ function admit(
   update(db, intent, now, {
     state: "executing",
     owner_pid: process.pid,
+    rpc_id: input.completed ? null : randomUUID(),
+    rpc_finished: Number(!!input.completed),
+    rpc_process_json: input.rpcProcess ? JSON.stringify(input.rpcProcess) : null,
+    last_disposition: "executing",
+    last_error: null,
+    ...(input.resumesReceipt && {
+      receipt_json: intent.receipt_json ?? JSON.stringify({ source: "owned upstream preview" }),
+    }),
     claimed_at: now,
     revision: input.revision,
     active_attempt_op_id: attempt,
@@ -445,7 +524,12 @@ export class PurgeQueue {
           if (version() === 0) db.exec(SCHEMA);
           db.exec("COMMIT");
         }
-        if (version() !== 1) throw new Error("unsupported purge queue schema");
+        if (version() === 1) {
+          db.exec("BEGIN IMMEDIATE");
+          if (version() === 1) db.exec(MIGRATE_RECOVERY);
+          db.exec("COMMIT");
+        }
+        if (version() !== 2) throw new Error("unsupported purge queue schema");
         // BEGIN IMMEDIATE takes both writer locks for a short local check.
         // This connection only reads the index. Both locks end before RPC.
         if (lockTasksIndex) db.prepare("ATTACH DATABASE ? AS purge_index").run(purgeIndexUri());
@@ -492,6 +576,7 @@ export class PurgeQueue {
       );
       const map = db.prepare("INSERT INTO purge_request_intents VALUES (?,?,?)");
       for (const row of rows) {
+        requestBarrierRecheck(db, key, [row.taskId], now);
         let intent = (find.get(key, row.taskId) ?? findLegacy.get(key, row.taskId)) as unknown as
           PurgeIntent | undefined;
         if (intent && SETTLED_STATES.has(intent.state) && !hasBarrier(db, intent.intent_id)) {
@@ -542,6 +627,8 @@ export class PurgeQueue {
           update(db, current, now, {
             projection_applied: 1,
             projection_identity_json: "identity" in result ? JSON.stringify(result.identity) : null,
+            projection_retired_by_purge:
+              "retiredByPurge" in result ? Number(!!result.retiredByPurge) : 0,
           });
         }
       }
@@ -561,6 +648,7 @@ export class PurgeQueue {
         !intent ||
         (intent.archived_at !== null && !intent.intent_id.startsWith("legacy:")) ||
         !CLAIMABLE_STATES.has(intent.state) ||
+        (intent.state === "gave_up" && !ownsAdmission(db, intent)) ||
         deadline(intent, now) > now
       )
         return superseded(intent?.state);
@@ -616,7 +704,7 @@ export class PurgeQueue {
         !intent ||
         !intent.dispatch_started ||
         (intent.claim_expires_at ?? 0) <= now ||
-        !["claiming", "reconciling", "incomplete_retry"].includes(intent.state)
+        !["claiming", "reconciling", "incomplete_retry", "gave_up"].includes(intent.state)
       ) {
         return superseded(intent?.state);
       }
@@ -711,10 +799,18 @@ export class PurgeQueue {
           !intent.replayed_attempt &&
           input.revision === intent.revision &&
           intent.execute_attempts < PURGE_EXECUTE_CAP &&
-          ownerIsDead(intent.owner_pid) &&
+          (intent.rpc_finished === 1 || input.finishedRpcId === intent.rpc_id) &&
           !!expectedAttempt;
         if (!replay && intent.state !== "claiming" && intent.state !== "incomplete_retry") {
           return superseded(intent.state);
+        }
+        if (
+          !input.completed &&
+          intent.state === "incomplete_retry" &&
+          intent.rpc_finished !== 1 &&
+          input.finishedRpcId !== intent.rpc_id
+        ) {
+          return superseded("execution_not_confirmed");
         }
         if (expiredBeforeAdmission(db, intent, now)) {
           stop(db, intent, now, "gave_up", "expired_ttl", false);
@@ -722,6 +818,11 @@ export class PurgeQueue {
         }
         const barrier = hasBarrier(db, intent.intent_id);
         if (barrier) {
+          if (!ownsAdmission(db, intent)) return superseded("admission_lost");
+          if (!input.completed && now >= intent.expires_at) {
+            stop(db, intent, now, "gave_up", "expired_admission", true);
+            return superseded("gave_up");
+          }
           const existing = ownedIds(intent);
           if (
             input.ids.length !== existing.length ||
@@ -782,7 +883,10 @@ export class PurgeQueue {
       true,
       (db, now) => {
         if (!armed()) return superseded("disarmed");
-        if (live(input.ids) || conflicts(db, input.ids, id)) return superseded("owned_set_busy");
+        if (live(input.ids) || conflicts(db, input.ids, id)) {
+          requestBarrierRecheck(db, key, input.ids, now);
+          return superseded("owned_set_busy");
+        }
         if (!attributionStillMatches(db, workspacePath, input.indexProof)) {
           return superseded("attribution_conflict");
         }
@@ -809,7 +913,9 @@ export class PurgeQueue {
           now,
           now,
         );
-        return admit(db, intentById(db, id)!, now, input);
+        const intent = intentById(db, id)!;
+        update(db, intent, now, { legacy_proof_json: JSON.stringify(input.indexProof) });
+        return admit(db, intent, now, input);
       },
       true,
     );
@@ -820,6 +926,10 @@ export class PurgeQueue {
       const intent = withBinding(db, binding);
       if (!intent || intent.active_attempt_op_id !== attempt || intent.state !== "executing") {
         return superseded(intent?.state);
+      }
+      if (!ownsAdmission(db, intent)) return superseded("admission_lost");
+      if (disposition.kind !== "unconfirmed") {
+        update(db, intent, now, { rpc_finished: 1 });
       }
       if (disposition.kind === "completed") {
         enterCleanup(db, intent, now);
@@ -870,30 +980,72 @@ export class PurgeQueue {
     });
   }
 
+  recordRpcFinished(id: string, attempt: string, rpcId: string) {
+    return this.access(true, (db, now) => {
+      const intent = intentById(db, id);
+      if (
+        !intent ||
+        intent.active_attempt_op_id !== attempt ||
+        intent.rpc_id !== rpcId ||
+        !["executing", "reconciling", "gave_up"].includes(intent.state) ||
+        !ownsAdmission(db, intent)
+      ) {
+        return superseded(intent?.state);
+      }
+      update(db, intent, now, {
+        rpc_finished: 1,
+        ...(intent.state !== "executing" && {
+          next_eligible_at: now,
+        }),
+      });
+      return ok(undefined);
+    });
+  }
+
   settleRecovery(
     binding: QueuedPurgeRequest,
     attempt: string,
-    outcome: "completed" | "incomplete" | "inconclusive",
+    outcome: "completed" | "absent" | "incomplete" | "inconclusive",
     reason: string,
+    finishedRpcId?: string | null,
   ) {
     return this.access(true, (db, now) => {
       const intent = withBinding(db, binding);
       const receiptChecked = intent?.state === "incomplete_retry" && outcome !== "incomplete";
       if (
         !intent ||
-        (intent.state !== "reconciling" && !receiptChecked) ||
-        intent.active_attempt_op_id !== attempt
+        (intent.state !== "reconciling" && intent.state !== "gave_up" && !receiptChecked) ||
+        intent.active_attempt_op_id !== attempt ||
+        !intent.dispatch_started ||
+        (intent.claim_expires_at ?? 0) <= now ||
+        !ownsAdmission(db, intent)
       ) {
         return superseded(intent?.state);
       }
       if (outcome === "completed") enterCleanup(db, intent, now);
-      else if (
+      else if (outcome === "absent") {
+        if (!intent.rpc_finished && finishedRpcId !== intent.rpc_id)
+          return superseded(intent.state);
+        stop(db, intent, now, "terminal", reason, false, { receipt_json: null });
+        update(db, intent, now, { last_disposition: "backend_absent" });
+      } else if (intent.state === "gave_up") {
+        update(db, intent, now, {
+          // A new matching Delete wakes this read-only check; no endless spawn.
+          next_eligible_at: Number.MAX_SAFE_INTEGER,
+          last_error: reason,
+          claim_token: null,
+          claim_expires_at: null,
+        });
+      } else if (
         outcome === "incomplete" &&
-        intent.receipt_json &&
+        (intent.rpc_finished === 1 || finishedRpcId === intent.rpc_id) &&
         intent.execute_attempts < PURGE_EXECUTE_CAP
       ) {
         setBarrierPhase(db, intent, "unresolved_receipt", now);
-        postpone(db, intent, now, "incomplete_retry", "incomplete", reason);
+        postpone(db, intent, now, "incomplete_retry", "incomplete", reason, {
+          receipt_json: intent.receipt_json ?? JSON.stringify({ source: "owned upstream preview" }),
+          rpc_finished: 1,
+        });
       } else {
         setBarrierPhase(db, intent, "reconciling", now);
         const changes = { recon_attempts: intent.recon_attempts + 1 };
@@ -958,7 +1110,7 @@ export class PurgeQueue {
     return this.access(true, (db, now) => {
       const intent = withBinding(db, binding);
       if (!intent || intent.state !== "cleanup_pending") return superseded(intent?.state);
-      if (retry)
+      if (retry && now < intent.expires_at)
         postpone(db, intent, now, "cleanup_pending", "completed", "cleanup pending", {
           cleanup_warning: warning ?? intent.cleanup_warning,
         });
@@ -977,25 +1129,74 @@ export class PurgeQueue {
     });
   }
 
-  schedule() {
-    return this.access(true, (db, now) => {
+  private restoreProjections(ids: readonly string[]) {
+    return this.access(
+      true,
+      (db, now) => {
+        const newer = db.prepare(
+          "SELECT 1 FROM purge_intents WHERE engine=? AND session_id=? AND intent_id<>? AND created_at>=? LIMIT 1",
+        );
+        const requests = db.prepare(
+          "SELECT count(*) AS n FROM purge_request_intents WHERE intent_id=?",
+        );
+        for (const id of ids) {
+          const row = intentById(db, id);
+          if (!row?.restore_pending) continue;
+          const identity =
+            row.projection_identity_json &&
+            (JSON.parse(row.projection_identity_json) as PurgeTaskIdentity);
+          if (
+            identity &&
+            !hasBarrier(db, id) &&
+            !newer.get(row.engine, row.session_id, id, row.created_at) &&
+            requests.get(id)?.["n"] === 1
+          ) {
+            unretirePurgeProjection(db, identity);
+          }
+          update(db, row, now, { restore_pending: 0 });
+        }
+        return ok(undefined);
+      },
+      true,
+    );
+  }
+
+  async schedule() {
+    const result = await this.access(true, (db, now) => {
       const rows = all<PurgeIntent>(
         db,
-        "SELECT * FROM purge_intents WHERE state IN ('queued','claiming','executing','reconciling','incomplete_retry','cleanup_pending')",
+        "SELECT * FROM purge_intents WHERE state IN ('queued','claiming','executing','reconciling','incomplete_retry','cleanup_pending')" +
+          " OR (state='gave_up' AND EXISTS (SELECT 1 FROM active_purge_locks l WHERE l.intent_id=purge_intents.intent_id))",
       );
       const due: PurgeIntent[] = [];
       let next = Infinity;
       for (const row of rows) {
         const at = deadline(row, now);
+        if (row.state === "gave_up" && at === Number.MAX_SAFE_INTEGER) continue;
         if (at <= now) {
           if (expiredBeforeAdmission(db, row, now)) {
             stop(db, row, now, "gave_up", "expired_ttl", false);
+          } else if (
+            row.expires_at <= now &&
+            ["incomplete_retry", "reconciling"].includes(row.state) &&
+            hasBarrier(db, row.intent_id)
+          ) {
+            stop(db, row, now, "gave_up", "expired_admission", true);
+          } else if (row.expires_at <= now && row.state === "cleanup_pending") {
+            update(db, row, now, {
+              state: "completed",
+              claim_token: null,
+              claim_expires_at: null,
+              receipt_json: null,
+              cleanup_warning: row.cleanup_warning ?? "cleanup time limit reached",
+            });
+            releaseBarrier(db, row);
           } else due.push(row);
         } else next = Math.min(next, at);
       }
       // Never prune unsettled history or an unresolved owned-set barrier.
       const safeHistory =
-        "state IN ('completed','blocked','terminal','gave_up') AND receipt_json IS NULL " +
+        "state IN ('completed','blocked','terminal','gave_up') AND receipt_json IS NULL AND restore_pending=0 " +
         "AND NOT EXISTS (SELECT 1 FROM active_purge_locks l WHERE l.intent_id=purge_intents.intent_id)";
       db.prepare(
         "DELETE FROM purge_intents WHERE " +
@@ -1009,8 +1210,17 @@ export class PurgeQueue {
         "DELETE FROM purge_request_intents WHERE NOT EXISTS " +
           "(SELECT 1 FROM purge_intents i WHERE i.intent_id=purge_request_intents.intent_id)",
       );
-      return ok({ due, next });
+      const restore = all<{ intent_id: string }>(
+        db,
+        "SELECT intent_id FROM purge_intents WHERE restore_pending=1 LIMIT ?",
+        PURGE_REQUEST_CAP,
+      ).map((row) => row.intent_id);
+      return ok({ due, next, restore });
     });
+    if (result.kind !== "ok") return result;
+    const { due, next, restore } = result.value;
+    if (restore.length) await this.restoreProjections(restore);
+    return ok({ due, next });
   }
 
   status(workspacePath?: string, requestId?: string, includeSettled = false) {

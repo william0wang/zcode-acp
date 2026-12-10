@@ -5,11 +5,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { isArchivedSession, setSessionArchived } from "../src/archive-store.js";
 import { startBridgeEndpoint, zcodeBridgeTarget } from "../src/remote/endpoint.js";
-import { purgeQueuedZcodeSession } from "../src/remote/purge-executor.js";
+import {
+  capturePurgeRpcProcess,
+  executeAdmittedPurge,
+  hasPendingPurgeExecution,
+  purgeQueuedZcodeSession,
+} from "../src/remote/purge-executor.js";
+import { readProcessBirth } from "../src/remote/purge-process.js";
+import * as purgeProcess from "../src/remote/purge-process.js";
 import { purgeQueue } from "../src/remote/purge-queue.js";
 import { deleteZcodeSession } from "../src/remote/session-delete-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
-import { reviveTombstonesOnActivity } from "../src/tasks-index.js";
+import { markTasksPurgeQueued, reviveTombstonesOnActivity } from "../src/tasks-index.js";
 import {
   barrier,
   enqueue,
@@ -47,17 +54,55 @@ async function queue(id = "root", ids = [id]) {
   return { ...recorded, intent, claim };
 }
 
+async function admitWithoutReply(ids = ["root"]) {
+  const { intent, claim } = await queue();
+  const projected = (
+    await markTasksPurgeQueued([{ taskId: "root", createdAt: 10, updatedAt: 100 }], workspace)
+  ).get("root")!;
+  value(await purgeQueue.recordProjections([{ intentId: intent.intent_id, result: projected }]));
+  value(await purgeQueue.beginDispatch(workspace, claim));
+  return value(
+    await purgeQueue.admitExecute(
+      claim,
+      null,
+      {
+        ids,
+        revision: "rev1",
+        identities: "identity" in projected ? [projected.identity] : [],
+      },
+      () => true,
+      () => false,
+    ),
+  );
+}
+
+function emptyTree(id: string) {
+  return {
+    result: {
+      sessionId: id,
+      sessionIds: [],
+      revision: "a".repeat(64),
+      blockedReason: "not-found",
+      completed: false,
+      incomplete: false,
+      deletedFiles: 0,
+      forks: [],
+      retainedArtifacts: [],
+    },
+  };
+}
+
 type Rpc = (method: string, params: Record<string, unknown>) => unknown;
 function backend(overrides?: Rpc) {
   const server = new ZcodeAcpServer();
   const request = vi.fn(async (_id: number, method: string, params: Record<string, unknown>) => {
     const overridden = await overrides?.(method, params);
-    if (overridden !== undefined) return overridden;
+    if (overridden !== undefined) return { id: _id, ...(overridden as object) };
     const id = params["sessionId"];
     if (method === previewMethod)
-      return { result: { sessionId: id, sessionIds: [id], revision: "rev1" } };
+      return { id: _id, result: { sessionId: id, sessionIds: [id], revision: "rev1" } };
     if (method === executeMethod)
-      return { result: { sessionId: id, sessionIds: [id], status: "deleted" } };
+      return { id: _id, result: { sessionId: id, sessionIds: [id], status: "deleted" } };
     if (method === "session/list")
       return {
         result: {
@@ -471,12 +516,13 @@ describe("queued purge bridge", () => {
     expect(barrier(intent.intent_id)).toHaveLength(1);
   });
 
-  it("keeps ambiguous receipt previews in reconciliation and retains the barrier", async () => {
+  it("retains an incomplete receipt when the original RPC might still land", async () => {
     seedTask("root");
     const { claim, intent } = await queue();
     let previews = 0;
     const { server, request } = backend((method) => {
-      if (method === executeMethod) return { error: { message: "reply lost" } };
+      if (method === executeMethod)
+        return { error: { message: "timeout" }, transportError: "timeout" };
       if (method === previewMethod)
         return {
           result: {
@@ -494,11 +540,345 @@ describe("queued purge bridge", () => {
     expect(intentRow(intent.intent_id)).toMatchObject({
       state: "reconciling",
       receipt_json: null,
-      recon_attempts: 1,
+      recon_attempts: 0,
       execute_attempts: 1,
     });
     expect(request.mock.calls.filter((call) => call[1] === executeMethod)).toHaveLength(1);
     expect(barrier(intent.intent_id)).toHaveLength(1);
+  });
+
+  it("adopts a bare persisted receipt after backend PID reuse without widening its owned set", async () => {
+    seedTask("root");
+    const prior = await admitWithoutReply();
+    expect(await readProcessBirth(process.pid)).toBeTruthy();
+    sqlite(sidecarPath, (db) =>
+      db
+        .prepare("UPDATE purge_intents SET rpc_process_json=? WHERE intent_id=?")
+        .run(
+          JSON.stringify({ pid: process.pid, birth: "different prior process" }),
+          prior.intent_id,
+        ),
+    );
+    const { server, request } = backend((method) =>
+      method === previewMethod
+        ? {
+            result: {
+              sessionId: "root",
+              sessionIds: ["root"],
+              revision: "receipt-rev",
+              incomplete: true,
+            },
+          }
+        : undefined,
+    );
+    makeDue(prior.intent_id);
+    expect(
+      await purgeQueuedZcodeSession(
+        server,
+        value(await purgeQueue.claim(prior.intent_id)),
+        workspace,
+      ),
+    ).toMatchObject({ value: { disposition: "incomplete" } });
+    expect(intentRow(prior.intent_id)).toMatchObject({
+      operation_id: prior.operation_id,
+      active_attempt_op_id: prior.active_attempt_op_id,
+      state: "incomplete_retry",
+      execute_attempts: 1,
+    });
+    makeDue(prior.intent_id);
+    await purgeQueuedZcodeSession(
+      server,
+      value(await purgeQueue.claim(prior.intent_id)),
+      workspace,
+    );
+    expect(request.mock.calls.filter((call) => call[1] === executeMethod)).toHaveLength(1);
+    expect(intentRow(prior.intent_id)).toMatchObject({ state: "completed", execute_attempts: 2 });
+    expect(barrier(prior.intent_id)).toEqual([]);
+  });
+
+  it("can adopt an unknown v1 receipt after a proven newer host boot, not just a reused bridge PID", async () => {
+    seedTask("root");
+    const prior = await admitWithoutReply();
+    let boot = prior.claimed_at! - 1000;
+    vi.spyOn(purgeProcess, "readPurgeBootTime").mockImplementation(async () => boot);
+    sqlite(sidecarPath, (db) =>
+      db
+        .prepare("UPDATE purge_intents SET rpc_id=NULL, rpc_process_json=NULL WHERE intent_id=?")
+        .run(prior.intent_id),
+    );
+    const { server, request } = backend((method) =>
+      method === previewMethod
+        ? {
+            result: {
+              sessionId: "root",
+              sessionIds: ["root"],
+              incomplete: true,
+              revision: "receipt-rev",
+            },
+          }
+        : undefined,
+    );
+    makeDue(prior.intent_id);
+    sqlite(sidecarPath, (db) =>
+      db
+        .prepare("UPDATE purge_intents SET claimed_at=? WHERE intent_id=?")
+        .run(Date.now() - 120_000, prior.intent_id),
+    );
+    boot = Date.now() - 180_000;
+    await purgeQueuedZcodeSession(
+      server,
+      value(await purgeQueue.claim(prior.intent_id)),
+      workspace,
+    );
+    expect(intentRow(prior.intent_id)).toMatchObject({ state: "reconciling", receipt_json: null });
+    boot = Date.now() - 60_000;
+    sqlite(sidecarPath, (db) =>
+      db
+        .prepare("UPDATE purge_intents SET next_eligible_at=0 WHERE intent_id=?")
+        .run(prior.intent_id),
+    );
+    await purgeQueuedZcodeSession(
+      server,
+      value(await purgeQueue.claim(prior.intent_id)),
+      workspace,
+    );
+    expect(intentRow(prior.intent_id)).toMatchObject({
+      state: "incomplete_retry",
+      active_attempt_op_id: prior.active_attempt_op_id,
+    });
+    expect(request.mock.calls.filter((call) => call[1] === executeMethod)).toHaveLength(0);
+  });
+
+  it("does not replay on local timeout but does after a definitive late reply from the live backend", async () => {
+    seedTask("root");
+    const prior = await admitWithoutReply();
+    let finish!: (reply: unknown) => void;
+    const pending = new Promise((resolve) => {
+      finish = resolve;
+    });
+    let executes = 0;
+    const { server, request } = backend((method) =>
+      method === executeMethod && ++executes === 1 ? pending : undefined,
+    );
+    expect(
+      await executeAdmittedPurge(server, server.backend!, prior, server.backendGeneration, 10),
+    ).toMatchObject({ value: { disposition: "unconfirmed" } });
+    expect(hasPendingPurgeExecution(server)).toBe(true);
+    makeDue(prior.intent_id);
+    await purgeQueuedZcodeSession(
+      server,
+      value(await purgeQueue.claim(prior.intent_id)),
+      workspace,
+    );
+    expect(executes).toBe(1);
+    expect(barrier(prior.intent_id)).toHaveLength(1);
+    finish({ error: { message: "handler error after local timeout" } });
+    await vi.waitFor(() => {
+      expect(hasPendingPurgeExecution(server)).toBe(false);
+      expect(intentRow(prior.intent_id).rpc_finished).toBe(1);
+    });
+    await purgeQueuedZcodeSession(
+      server,
+      value(await purgeQueue.claim(prior.intent_id)),
+      workspace,
+    );
+    expect(
+      request.mock.calls
+        .filter((call) => call[1] === executeMethod)
+        .map((call) => call[2]["operationId"]),
+    ).toEqual([prior.active_attempt_op_id, prior.active_attempt_op_id]);
+    expect(barrier(prior.intent_id)).toEqual([]);
+  });
+
+  it.each([false, true])(
+    "does not use an earlier receipt as proof the second execute ended (v1: %s)",
+    async (v1) => {
+      seedTask("root");
+      const { claim, intent } = await queue();
+      vi.spyOn(purgeProcess, "readPurgeBootTime").mockResolvedValue(null);
+      let release!: (reply: unknown) => void;
+      const pending = new Promise((resolve) => {
+        release = resolve;
+      });
+      let executes = 0;
+      const { server } = backend((method) => {
+        if (method === executeMethod) {
+          if (++executes === 1)
+            return {
+              result: {
+                sessionId: "root",
+                sessionIds: ["root"],
+                status: "incomplete",
+                reason: "IO",
+              },
+            };
+          return pending;
+        }
+        if (method === previewMethod && executes)
+          return {
+            result: {
+              sessionId: "root",
+              sessionIds: ["root"],
+              incomplete: true,
+              revision: "receipt-rev",
+            },
+          };
+      });
+      await purgeQueuedZcodeSession(server, claim, workspace);
+      const first = intentRow(intent.intent_id);
+      expect(first).toMatchObject({ state: "incomplete_retry", rpc_finished: 1 });
+      makeDue(intent.intent_id);
+      const second = purgeQueuedZcodeSession(
+        server,
+        value(await purgeQueue.claim(intent.intent_id)),
+        workspace,
+      );
+      try {
+        await vi.waitFor(() => expect(executes).toBe(2));
+        const running = intentRow(intent.intent_id);
+        expect(running).toMatchObject({ state: "executing", rpc_finished: 0, execute_attempts: 2 });
+        expect(running.rpc_id).not.toBe(first.rpc_id);
+        // v1 retained this metadata. Also put it back on a v2 fixture to prove
+        // that its nonce and finished bit take precedence even if it reappears.
+        sqlite(sidecarPath, (db) =>
+          db
+            .prepare(
+              "UPDATE purge_intents SET last_disposition='incomplete', rpc_id=? WHERE intent_id=?",
+            )
+            .run(v1 ? null : running.rpc_id, intent.intent_id),
+        );
+        makeDue(intent.intent_id);
+        await purgeQueuedZcodeSession(
+          server,
+          value(await purgeQueue.claim(intent.intent_id)),
+          workspace,
+        );
+        expect(intentRow(intent.intent_id)).toMatchObject({
+          state: "reconciling",
+          execute_attempts: 2,
+        });
+        expect(executes).toBe(2);
+        expect(barrier(intent.intent_id)).toHaveLength(1);
+      } finally {
+        release({ error: { message: "settled fixture" } });
+        await second;
+      }
+    },
+  );
+
+  it("does not treat a launcher PID as execution ownership evidence", async () => {
+    const { server } = backend();
+    Object.assign(server.backend!, {
+      proc: {
+        pid: process.pid,
+        spawnargs: ["cmd.exe", "/c", "zcode-wrapper.cmd", "app-server", "--stdio"],
+      },
+    });
+    expect(await capturePurgeRpcProcess(server.backend!)).toBeUndefined();
+  });
+
+  it("refunds an unlisted but definitive pre-admission blocked response", async () => {
+    seedTask("root");
+    const { claim, intent } = await queue();
+    const { server } = backend((method) =>
+      method === executeMethod
+        ? {
+            result: {
+              sessionId: "root",
+              sessionIds: ["root"],
+              status: "blocked",
+              reason: "SQLITE_BUSY",
+            },
+          }
+        : undefined,
+    );
+    await purgeQueuedZcodeSession(server, claim, workspace);
+    expect(intentRow(intent.intent_id)).toMatchObject({ state: "queued", execute_attempts: 0 });
+    expect(barrier(intent.intent_id)).toEqual([]);
+  });
+
+  it("rechecks an existing gave_up barrier, preserving it on partial evidence and releasing it on a full empty tree", async () => {
+    seedTask("root");
+    seedTask("child");
+    await setSessionArchived("root", true);
+    const prior = await admitWithoutReply(["root", "child"]);
+    sqlite(sidecarPath, (db) =>
+      db
+        .prepare(
+          "UPDATE purge_intents SET state='gave_up', rpc_finished=1, claim_token=NULL, claim_expires_at=NULL WHERE intent_id=?",
+        )
+        .run(prior.intent_id),
+    );
+    let complete = false;
+    const { server, request } = backend((method, args) =>
+      method === previewMethod && (args.sessionId === "root" || complete)
+        ? emptyTree(String(args.sessionId))
+        : undefined,
+    );
+    for (const round of [false, true]) {
+      complete = round;
+      await enqueue(["root"]);
+      await purgeQueuedZcodeSession(
+        server,
+        value(await purgeQueue.claim(prior.intent_id)),
+        workspace,
+      );
+      expect(barrier(prior.intent_id)).toHaveLength(round ? 0 : 2);
+    }
+    expect(intentRow(prior.intent_id)).toMatchObject({
+      state: "terminal",
+      last_disposition: "backend_absent",
+    });
+    expect(taskRow("root")).toMatchObject({ deleted: 1, archived: 1 });
+    expect(isArchivedSession("root")).toBe(true);
+    expect(request.mock.calls.filter((call) => call[1] === executeMethod)).toHaveLength(0);
+    const next = await enqueue(["root"]);
+    expect(next.intents[0]!.intent_id).not.toBe(prior.intent_id);
+    expect(await purgeQueue.claim(next.intents[0]!.intent_id)).toMatchObject({ kind: "ok" });
+  });
+
+  it("does not let an expired recovery claim clear a fully verified absence", async () => {
+    seedTask("root");
+    const prior = await admitWithoutReply();
+    value(
+      await purgeQueue.recordRpcFinished(
+        prior.intent_id,
+        prior.active_attempt_op_id!,
+        prior.rpc_id!,
+      ),
+    );
+    makeDue(prior.intent_id);
+    const recovery = value(await purgeQueue.claim(prior.intent_id));
+    const { server } = backend((method) => {
+      if (method === previewMethod) {
+        makeDue(prior.intent_id);
+        return emptyTree("root");
+      }
+    });
+    expect(await purgeQueuedZcodeSession(server, recovery, workspace)).toMatchObject({
+      kind: "superseded",
+    });
+    expect(barrier(prior.intent_id)).toHaveLength(1);
+  });
+
+  it("retains dirty same-workspace tombstones but physically purges after backend attribution", async () => {
+    seedTask("root");
+    seedTask("root", workspace, { key: "older-workspace-spelling" });
+    sqlite(indexPath, (db) => db.exec("UPDATE tasks SET updated_at=NULL"));
+    const { server, request } = backend();
+    expect(await deleteZcodeSession(server, "root", true, async () => false)).toMatchObject({
+      code: 200,
+      body: { purged: true },
+    });
+    expect(request.mock.calls.filter((call) => call[1] === executeMethod)).toHaveLength(1);
+    expect(
+      sqlite(indexPath, (db) =>
+        db.prepare("SELECT deleted,updated_at FROM tasks ORDER BY workspace_key").all(),
+      ),
+    ).toEqual([
+      { deleted: 1, updated_at: null },
+      { deleted: 1, updated_at: null },
+    ]);
   });
 
   it("moves a receipt continuation that sees not-found into bounded reconciliation", async () => {
@@ -747,7 +1127,7 @@ describe("queued purge bridge", () => {
     expect(isArchivedSession("child")).toBe(false);
   });
 
-  it("leaves an ambiguous legacy task and an unowned upstream receipt untouched", async () => {
+  it("refuses a cross-workspace duplicate but continues a direct pre-existing receipt", async () => {
     seedTask("ambiguous");
     seedTask("ambiguous", workspace + "-foreign");
     seedTask("root");
@@ -760,11 +1140,11 @@ describe("queued purge bridge", () => {
     );
     expect(await deleteZcodeSession(server, "ambiguous", true)).toMatchObject({ code: 503 });
     expect(taskRow("ambiguous")).toMatchObject({ deleted: 0, archived: 0 });
-    expect(await deleteZcodeSession(server, "root", true)).toMatchObject({
-      code: 409,
-      body: { reason: "unowned deletion receipt" },
+    expect(await deleteZcodeSession(server, "root", true, async () => false)).toMatchObject({
+      code: 200,
+      body: { purged: true },
     });
-    expect(request.mock.calls.map((call) => call[1])).toEqual([previewMethod]);
+    expect(request.mock.calls.map((call) => call[1])).toEqual([previewMethod, executeMethod]);
   });
 
   it("keeps workspace revival independent from a corrupt purge sidecar", async () => {

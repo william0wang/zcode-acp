@@ -60,11 +60,11 @@ async function admit(id: string, ids = ["root"], binding?: QueuedPurgeRequest) {
 }
 
 describe("durable purge queue", () => {
-  it("installs only the three queue tables with WAL and schema version 1", async () => {
+  it("installs only the three queue tables with WAL and schema version 2", async () => {
     await setup();
     sqlite(sidecarPath, (db) => {
       expect(db.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
-      expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+      expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
       expect(
         db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all(),
       ).toEqual(
@@ -259,6 +259,7 @@ describe("durable purge queue", () => {
       expect(await purgeQueue.settleExecute(claim, attempt, { kind: "completed" })).toMatchObject({
         kind: "superseded",
       });
+      value(await purgeQueue.beginDispatch(workspace, recovery));
       value(await purgeQueue.settleRecovery(recovery, attempt, "inconclusive", "not-found"));
       expect(barrier(id)).toHaveLength(2);
     }
@@ -269,7 +270,7 @@ describe("durable purge queue", () => {
     });
   });
 
-  it("schedules claim expiry and stale executing, and expires only pre-admission rows", async () => {
+  it("schedules claim expiry and stale executing without discarding an admitted attempt", async () => {
     const { id } = await setup();
     const { id: expiring } = await setup("expired");
     sqlite(sidecarPath, (db) =>
@@ -292,6 +293,108 @@ describe("durable purge queue", () => {
     });
     makeDue(id);
     expect(value(await purgeQueue.schedule()).due.map((row) => row.intent_id)).toEqual([id]);
-    expect(taskRow("expired")).toMatchObject({ deleted: 1, archived: 1 });
+    expect(taskRow("expired")).toMatchObject({ deleted: 1, archived: 0 });
+  });
+
+  it("un-retires only the eligible incarnation changed by a never-admitted request", async () => {
+    const first = await setup("restore");
+    const rebuilt = await setup("rebuilt");
+    const repeated = await setup("repeated");
+    seedTask("archived");
+    sqlite(indexPath, (db) => db.exec("UPDATE tasks SET archived=1 WHERE task_id='archived'"));
+    const archived = await enqueue(["archived"]);
+    const original = archived.intents[0]!;
+    const rows = await markTasksPurgeQueued(
+      [{ taskId: "archived", createdAt: 10, updatedAt: 100 }],
+      workspace,
+    );
+    value(
+      await purgeQueue.recordProjections([
+        { intentId: original.intent_id, result: rows.get("archived")! },
+      ]),
+    );
+    await enqueue(["repeated"]);
+    sqlite(indexPath, (db) => db.exec("UPDATE tasks SET updated_at=101 WHERE task_id='rebuilt'"));
+    sqlite(sidecarPath, (db) => {
+      const expire = db.prepare("UPDATE purge_intents SET expires_at=0 WHERE intent_id=?");
+      for (const id of [first.id, rebuilt.id, repeated.id, original.intent_id]) expire.run(id);
+    });
+    value(await purgeQueue.schedule());
+    expect(taskRow("restore")).toMatchObject({ deleted: 1, archived: 0 });
+    for (const id of ["rebuilt", "repeated", "archived"]) {
+      expect(taskRow(id)).toMatchObject({ deleted: 1, archived: 1 });
+    }
+  });
+
+  it("migrates existing v1 executing records without claiming their RPC returned", async () => {
+    const { id } = await setup();
+    const { attempt } = await admit(id);
+    sqlite(sidecarPath, (db) => {
+      for (const name of [
+        "rpc_id",
+        "rpc_finished",
+        "rpc_process_json",
+        "legacy_proof_json",
+        "projection_retired_by_purge",
+        "restore_pending",
+      ]) {
+        db.exec("ALTER TABLE purge_intents DROP COLUMN " + name);
+      }
+      db.exec("PRAGMA user_version=1");
+    });
+    makeDue(id);
+    const claim = value(await purgeQueue.claim(id));
+    const row = value(await purgeQueue.beginDispatch(workspace, claim));
+    expect(row).toMatchObject({
+      state: "reconciling",
+      rpc_id: null,
+      rpc_finished: 0,
+      active_attempt_op_id: attempt,
+    });
+    expect(
+      await purgeQueue.admitExecute(
+        claim,
+        attempt,
+        {
+          ids: ["root"],
+          identities: [],
+          revision: "r1",
+          replay: true,
+        },
+        () => true,
+        () => false,
+      ),
+    ).toMatchObject({ kind: "superseded" });
+    expect(barrier(id)).toHaveLength(1);
+  });
+
+  it("stops overdue receipt retries and releases overdue index cleanup only after proven deletion", async () => {
+    const incomplete = await setup("incomplete");
+    const done = await setup("gone");
+    const a = await admit(incomplete.id, ["incomplete"]);
+    const b = await admit(done.id, ["gone"]);
+    value(
+      await purgeQueue.settleExecute(a.claim, a.attempt, {
+        kind: "incomplete",
+        reason: "files remain",
+        receipt: { sessionId: "incomplete" },
+      }),
+    );
+    value(await purgeQueue.settleExecute(b.claim, b.attempt, { kind: "completed" }));
+    sqlite(sidecarPath, (db) =>
+      db.exec("UPDATE purge_intents SET expires_at=0, next_eligible_at=0, claim_expires_at=0"),
+    );
+    value(await purgeQueue.schedule());
+    expect(intentRow(incomplete.id)).toMatchObject({
+      state: "gave_up",
+      last_error: "expired_admission",
+    });
+    expect(barrier(incomplete.id)).toHaveLength(1);
+    expect(intentRow(done.id)).toMatchObject({
+      state: "completed",
+      cleanup_warning: "cleanup time limit reached",
+    });
+    expect(barrier(done.id)).toEqual([]);
+    expect(taskRow("gone")).toMatchObject({ archived: 1, deleted: 1 });
   });
 });

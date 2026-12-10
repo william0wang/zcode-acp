@@ -102,6 +102,7 @@ export interface PurgeIndexProof {
   sessionId: string;
   row?: PurgeTaskSnapshot;
   requireTombstone?: "deleted" | "retired";
+  dirtyRows?: ReturnType<typeof readLegacyPurgeRows>;
 }
 
 interface PurgeIndexRow extends PurgeTaskSnapshot {
@@ -116,7 +117,7 @@ type TaskWorkspaceCheck =
   | { status: "unavailable"; error: string };
 
 export type PurgeProjection =
-  | { status: "committed" | "already_applied"; identity: PurgeTaskIdentity }
+  | { status: "committed" | "already_applied"; identity: PurgeTaskIdentity; retiredByPurge?: true }
   | { status: "missing" | "attribution_conflict" | "unavailable" };
 
 const PURGE_INDEX_COLUMNS =
@@ -260,6 +261,7 @@ export async function markTasksPurgeQueued(
           if (!alreadyApplied) mark.run(target.taskId, workspacePath);
           result = {
             status: alreadyApplied ? "already_applied" : "committed",
+            ...(row.archived === 0 && { retiredByPurge: true }),
             identity: {
               sessionId: target.taskId,
               workspacePath,
@@ -275,6 +277,22 @@ export async function markTasksPurgeQueued(
   } catch {
     return new Map(targets.map(({ taskId }) => [taskId, { status: "unavailable" }]));
   }
+}
+
+/** Restore only the same projection, under the sidecar and attached index locks. */
+export function unretirePurgeProjection(
+  db: InstanceType<DatabaseSyncCtor>,
+  identity: PurgeTaskIdentity,
+): boolean {
+  const { sessionId, workspacePath, createdAt, projectionUpdatedAt } = identity;
+  return (
+    db
+      .prepare(
+        "UPDATE purge_index.tasks SET archived=0 WHERE task_id=? AND workspace_path=? AND deleted=1 AND archived=1 " +
+          "AND created_at=? AND updated_at=? AND (SELECT count(*) FROM purge_index.tasks WHERE task_id=?)=1",
+      )
+      .run(sessionId, workspacePath, createdAt, projectionUpdatedAt, sessionId).changes === 1
+  );
 }
 
 export async function softDeleteSnapshotRows(
@@ -713,6 +731,63 @@ export async function capturePurgeTombstone(
     });
   } catch (error) {
     warn("tasks-index purge tombstone skipped: " + String(error));
+    return null;
+  }
+}
+
+/** Raw legacy index facts. Nullable timestamps are evidence for attribution, not for cleanup. */
+export function readLegacyPurgeRows(
+  db: InstanceType<DatabaseSyncCtor>,
+  table: "tasks" | "purge_index.tasks",
+  taskId: string,
+) {
+  return db
+    .prepare(
+      "SELECT workspace_key, workspace_path, created_at, updated_at, deleted, archived " +
+        "FROM " +
+        table +
+        " WHERE task_id=? ORDER BY workspace_key",
+    )
+    .all(taskId);
+}
+
+export async function captureDirtyPurgeTombstone(
+  taskId: string,
+  workspaceKey: (path: string) => string,
+): Promise<{
+  taskId: string;
+  workspacePath: string;
+  dirtyRows: ReturnType<typeof readLegacyPurgeRows>;
+} | null> {
+  try {
+    return await withPurgeIndex(TASKS_INDEX_PATH, true, (db) => {
+      const rows = readLegacyPurgeRows(db, "tasks", taskId);
+      const workspacePath = rows[0]?.["workspace_path"];
+      if (
+        typeof workspacePath !== "string" ||
+        !workspacePath ||
+        (rows.length === 1 &&
+          typeof rows[0]?.["created_at"] === "number" &&
+          typeof rows[0]?.["updated_at"] === "number" &&
+          isPurgeIndexTimestamp(rows[0]["created_at"]) &&
+          isPurgeIndexTimestamp(rows[0]["updated_at"]))
+      ) {
+        return null;
+      }
+      const key = workspaceKey(workspacePath);
+      if (
+        rows.some(
+          (row) =>
+            typeof row["workspace_path"] !== "string" ||
+            !row["workspace_path"] ||
+            workspaceKey(row["workspace_path"]) !== key,
+        )
+      )
+        return null;
+      db.prepare("UPDATE tasks SET deleted=1 WHERE task_id=? AND deleted=0").run(taskId);
+      return { taskId, workspacePath, dirtyRows: readLegacyPurgeRows(db, "tasks", taskId) };
+    });
+  } catch {
     return null;
   }
 }

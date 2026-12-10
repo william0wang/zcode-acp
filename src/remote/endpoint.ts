@@ -93,6 +93,7 @@ const MAX_PORT_PROBES = 100;
 export interface RemoteEndpointHandle {
   /** Actual loopback port the endpoint bound (may differ from config). */
   port: number;
+  purgePending?(): boolean;
   /** Stop the endpoint and unregister from the hub (best-effort). */
   stop(): Promise<void>;
 }
@@ -337,12 +338,30 @@ export async function startBridgeEndpoint(
     }
     return false;
   };
+  let purgeRelays = 0;
+  async function trackPurge<T>(run: () => Promise<T>): Promise<T> {
+    purgeRelays++;
+    try {
+      return await run();
+    } finally {
+      purgeRelays--;
+    }
+  }
   const sessionDeleteHandler = target.deleteSession
-    ? createSessionDeleteHandler(target, checkPurgeLive)
+    ? createSessionDeleteHandler(
+        {
+          ...target,
+          deleteSession: (id, opts, check) =>
+            opts.purge
+              ? trackPurge(() => target.deleteSession!(id, opts, check))
+              : target.deleteSession!(id, opts, check),
+        },
+        checkPurgeLive,
+      )
     : null;
   const queuedPurgeHandler = target.purgeQueuedSession
     ? createQueuedPurgeHandler(
-        (request) => target.purgeQueuedSession!(request, checkPurgeLive),
+        (request) => trackPurge(() => target.purgeQueuedSession!(request, checkPurgeLive)),
         config.token,
       )
     : null;
@@ -663,6 +682,7 @@ export async function startBridgeEndpoint(
 
   return {
     port,
+    purgePending: () => purgeRelays > 0,
     async stop(): Promise<void> {
       stopped = true;
       clearInterval(heartbeat);
