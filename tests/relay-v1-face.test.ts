@@ -7,6 +7,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { messages } from "../src/i18n.js";
 import { watchHostedIdle } from "../src/relay/run.js";
 import { HOST_CLIENT_NAME } from "../src/relay/hosted-relay.js";
 import type { UpstreamResult } from "../src/relay/upstream.js";
@@ -248,7 +249,10 @@ describe("the V1 face: session/prompt", () => {
       prompt: text("hello"),
     });
     await until(() => expect(releases).toHaveLength(1));
-    expect(upstream.paramsOf("session/prompt")).toEqual({ sessionId: sid, prompt: text("hello") });
+    expect(upstream.paramsOf("session/prompt")).toMatchObject({
+      sessionId: sid,
+      prompt: text("hello"),
+    });
     upstream.push(sid, chunk("Hel"));
     upstream.push(sid, chunk("lo"));
     releases[0]!({ ok: true, result: { stopReason: "end_turn", usage: { inputTokens: 3 } } });
@@ -454,6 +458,77 @@ describe("the V1 face: session/prompt", () => {
         result: { outcome: { outcome: "selected", optionId: "allow" } },
       }),
     );
+    releases[0]!(DONE);
+    await pending;
+  });
+
+  const form = (sessionId: string): Record<string, unknown> => ({
+    sessionId,
+    mode: "form",
+    message: "Which?",
+    requestedSchema: {
+      type: "object",
+      properties: { q_0: { type: "string", title: "Which?", oneOf: [{ const: "a", title: "a" }] } },
+      required: [],
+    },
+  });
+
+  it("an upstream's form reaches the V2 app and an editor only on its own word", async () => {
+    const { relay, upstream } = await startRelay();
+    const app = await connect(relay);
+    const plain = await connectV1(relay);
+    const declared = await connectV1(relay, {
+      ...V1_INITIALIZE,
+      clientCapabilities: { fs: {}, terminal: false, elicitation: { form: {} } },
+    });
+    plain.autoAnswer = () => ({ action: "cancel" });
+    declared.autoAnswer = () => ({ action: "accept", content: { q_0: "a" } });
+    const releases = holdPrompts(upstream);
+    const sid = await newSessionV1(plain, upstream, "s1");
+
+    const pending = slowRequest(plain, "session/prompt", {
+      sessionId: sid,
+      prompt: text("hello"),
+    });
+    await until(() => expect(releases).toHaveLength(1));
+    const ask = form(sid);
+    upstream.ask(8, "elicitation/create", ask);
+    await until(() =>
+      expect(upstream.replies()).toContainEqual({
+        id: 8,
+        result: { action: "accept", content: { q_0: "a" } },
+      }),
+    );
+    expect(declared.asked.map((a) => [a.method, a.params])).toEqual([["elicitation/create", ask]]);
+    // A V2 holder declares the form and needs no word for it.
+    expect(app.asked.map((a) => [a.method, a.params])).toEqual([["elicitation/create", ask]]);
+    // An editor that declared nothing is never sent what it cannot take.
+    expect(plain.asked).toEqual([]);
+    releases[0]!(DONE);
+    await pending;
+  });
+
+  it("an upstream's form with nobody able to take it fails at once, and nobody is asked", async () => {
+    const { relay, upstream } = await startRelay();
+    const plain = await connectV1(relay);
+    const releases = holdPrompts(upstream);
+    const sid = await newSessionV1(plain, upstream, "s1");
+
+    const pending = slowRequest(plain, "session/prompt", {
+      sessionId: sid,
+      prompt: text("hello"),
+    });
+    await until(() => expect(releases).toHaveLength(1));
+    upstream.ask(9, "elicitation/create", form(sid));
+    // Not held for a client that can answer: none is coming (the default
+    // timeout is "forever").
+    await until(() =>
+      expect(upstream.replies()).toContainEqual({
+        id: 9,
+        error: { code: -32601, message: "no attached client can answer an elicitation" },
+      }),
+    );
+    expect(plain.asked).toEqual([]);
     releases[0]!(DONE);
     await pending;
   });
@@ -724,6 +799,168 @@ describe("two faces on one relay", () => {
     expect(app.sessionUpdates(sid).some((p) => p.update.sessionUpdate === "replay_complete")).toBe(
       false,
     );
+  });
+
+  it("a compaction row and a fork cursor reach a V1 editor only on its own word; the V2 app needs none", async () => {
+    const { relay, upstream } = await startRelay();
+    const app = await connect(relay);
+    const plain = await connectV1(relay);
+    const declared = await connectV1(relay, {
+      ...V1_INITIALIZE,
+      clientCapabilities: { session: { compaction: {}, cursors: {} } },
+    });
+    const releases = holdPrompts(upstream);
+    const sid = await newSession(app, upstream, "s1");
+
+    await app.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(releases).toHaveLength(1));
+    const compaction = {
+      sessionUpdate: "compaction_update",
+      compactionId: "compact_1",
+      status: "in_progress",
+    };
+    const cursor = {
+      sessionUpdate: "cursor_update",
+      cursorId: "after:pi-entry-1",
+      anchor: { type: "user_message", messageId: "m1", position: "after" },
+      capabilities: { fork: {} },
+    };
+    // A live user row is the relay's own report (dropped when the upstream
+    // echoes it); a replayed one is history and keeps the id its cursor names.
+    upstream.push(sid, compaction);
+    upstream.push(sid, cursor);
+    await until(() =>
+      expect(declared.updateKinds(sid)).toEqual([
+        "user_message_chunk",
+        "compaction_update",
+        "cursor_update",
+      ]),
+    );
+    // V2 holders need no capability: the app got both, as they came.
+    expect(app.sessionUpdates(sid).map((p) => p.update)).toContainEqual(compaction);
+    expect(app.sessionUpdates(sid).map((p) => p.update)).toContainEqual(cursor);
+    expect(declared.sessionUpdates(sid).map((p) => p.update)).toContainEqual(cursor);
+    // An editor that declared neither is never sent what it cannot take: the
+    // cursor is dropped, and the compaction still reaches it, as text.
+    await until(() =>
+      expect(plain.updateKinds(sid)).toEqual(["user_message_chunk", "agent_message_chunk"]),
+    );
+    expect(plain.sessionUpdates(sid)[1]!.update).toEqual(chunk(messages().compactionStarted));
+    releases[0]!(DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+  });
+
+  it("a compaction a V1 editor cannot take as a row reaches it as text, each status its own line", async () => {
+    const { relay, upstream } = await startRelay();
+    const app = await connect(relay);
+    const plain = await connectV1(relay);
+    const told = await connectV1(relay, {
+      ...V1_INITIALIZE,
+      clientCapabilities: { session: { notices: {} } },
+    });
+    const releases = holdPrompts(upstream);
+    const sid = await newSession(app, upstream, "s1");
+
+    await app.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(releases).toHaveLength(1));
+    const row = (status: string, more: Msg = {}): Msg => ({
+      sessionUpdate: "compaction_update",
+      compactionId: "compact_1",
+      status,
+      ...more,
+    });
+    const rows = [
+      row("in_progress"),
+      row("completed", { summary: [{ type: "text", text: "what was said before" }] }),
+      row("failed", { error: "disk full" }),
+      row("cancelled"),
+    ];
+    for (const update of rows) upstream.push(sid, update);
+    await until(() => expect(told.updateKinds(sid)).toHaveLength(5));
+    await until(() => expect(plain.updateKinds(sid)).toHaveLength(5));
+    await until(() =>
+      expect(
+        app.sessionUpdates(sid).filter((p) => p.update["sessionUpdate"] === "compaction_update"),
+      ).toHaveLength(4),
+    );
+    const compactions = (client: TestClient): Msg[] =>
+      client
+        .sessionUpdates(sid)
+        .slice(1)
+        .map((p) => p.update);
+    // As an agent message: a notice may go only to a client that asked for one.
+    expect(compactions(plain)).toEqual([
+      chunk(messages().compactionStarted),
+      chunk(messages().compactionDone),
+      chunk(messages().compactionFailed("disk full")),
+      chunk(messages().compactionCancelled),
+    ]);
+    // A `session.notices` advertiser gets the notice itself. The summary stays
+    // with the row: it is a card's, not a transcript's.
+    expect(compactions(told)).toEqual([
+      { sessionUpdate: "notice", severity: "info", title: messages().compactionStarted },
+      { sessionUpdate: "notice", severity: "info", title: messages().compactionDone },
+      {
+        sessionUpdate: "notice",
+        severity: "error",
+        title: messages().compactionFailed("disk full"),
+      },
+      { sessionUpdate: "notice", severity: "warning", title: messages().compactionCancelled },
+    ]);
+    // The app needs no word for it: the rows as they came.
+    expect(
+      app
+        .sessionUpdates(sid)
+        .filter((p) => p.update["sessionUpdate"] === "compaction_update")
+        .map((p) => p.update),
+    ).toEqual(rows);
+    releases[0]!(DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+  });
+
+  it("a replayed user row keeps the id its fork cursor hangs on, on both faces", async () => {
+    const { relay, upstream } = await startRelay();
+    const app = await connect(relay);
+    const editor = await connectV1(relay, {
+      ...V1_INITIALIZE,
+      clientCapabilities: { fs: {}, terminal: false, session: { cursors: {} } },
+    });
+    // An engine's replay: each user row under its own id, its cursor behind it.
+    const row = {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: "earlier" },
+      messageId: "pi-entry-1",
+    };
+    const cursor = {
+      sessionUpdate: "cursor_update",
+      cursorId: "after:pi-entry-1",
+      anchor: { type: "user_message", messageId: "pi-entry-1", position: "after" },
+      capabilities: { fork: {} },
+    };
+    upstream.responders.set("session/load", () => {
+      upstream.push("s1", row);
+      upstream.push("s1", cursor);
+      return { ok: true, result: { configOptions: [] } };
+    });
+
+    const loaded = await editor.request("session/load", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      mcpServers: [],
+    });
+    expect(loaded.result).toEqual({ configOptions: [] });
+    expect(editor.sessionUpdates("s1").map((p) => p.update)).toEqual([row, cursor]);
+
+    const resumed = await app.request("session/resume", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      replayFrom: { type: "start" },
+    });
+    expect(resumed.error).toBeUndefined();
+    await until(() => expect(app.updateKinds("s1")).toContain("replay_complete"));
+    // Or the cursor has no message to hang on.
+    expect(app.sessionUpdates("s1").map((p) => p.update)).toContainEqual(row);
+    expect(app.sessionUpdates("s1").map((p) => p.update)).toContainEqual(cursor);
   });
 
   it("a V2 app's prompt reaches the V1 editor as chunks alone", async () => {

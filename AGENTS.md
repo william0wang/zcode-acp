@@ -2339,6 +2339,40 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
     synthesized), and pi itself compacts nothing without a window — manual
     `/compact` still works. pi's own mid-turn compaction (its `compaction.*`
     settings) is untouched and still wins where it triggers first.
+- **A relay's ONE declaration to its upstream stands for every connection it
+  will ever hold — what the upstream sends on that word is served PER
+  CONNECTION, never broadcast** (2026-12-09, ADR-0040's amendment). The
+  relay's `initialize` (src/relay/upstream.ts) declares `elicitation: {form:
+{}}` and `session: {compaction: {}, cursors: {}}` beside the `fs` /
+  `terminal` refusals, because an engine that honours the declaration gates on
+  it: the pi adapter sends a form, a compaction row and a cursor only to a
+  client that said it may, so — undeclared — the feature was missing on every
+  client however capable. Three rules keep that one declaration safe for every
+  engine:
+  - A `compaction_update` / `cursor_update` reaches a V1 connection only on
+    its own word (`shapedFor`, as a `notice` already did); V2 gets both as
+    they came. A compaction a V1 connection cannot take as a row is NOT
+    dropped: it reaches it as one line of text (`compactionNotice` — the
+    notice itself to a `session.notices` advertiser, an agent message to
+    anyone else, no summary). An engine that reports rows sends no notice, so
+    dropped, the compaction went by silently on every editor (martty, Zed)
+    where the pi adapter's notices had shown it — the first cut's test pinned
+    "the editor heard nothing". A cursor has no text to give and is dropped.
+  - An upstream's `elicitation/create` is asked of the connections that
+    declared `elicitation.form` alone (`RelayInteractions`; a V1 connection's
+    word is recorded at its `initialize`). Clients attached and none able: the
+    ask FAILS at once (-32601) — the interaction timeout is "forever" unless
+    configured, so a hold would never end. Nobody attached: it HOLDS like a
+    permission; a client that can take a form is asked when it re-attaches,
+    one that cannot is not sent it and ends the wait with the cancel a
+    timeout would have given. The old broadcast was harmless only while a
+    compliant upstream was told nothing and never asked.
+  - A relay mints the id it reports a prompt's row under (`job.messageId`),
+    and that id rides the upstream `session/prompt` as
+    `_meta.zcode.messageId` for an engine that anchors fork cursors on it —
+    the client hangs the cursor on the row it was reported. A system job (the
+    host-triggered compaction) reports no row and carries none. `session/fork`
+    forwards a V2 `cursorId` to the upstream verbatim.
 - **The Universal Entry's engine router wraps the stdio connection ALONE
   (ADR-0041)**: `EngineRouter` (src/relay/engine-router.ts) sits between the
   byte stream and the protocol router at the parsed-message level —
@@ -2514,12 +2548,50 @@ true})`). That path answers `unknown` for an untouched lazy placeholder,
     consults the LIVE child first (`heldSession`), and the adapter must never
     create that file itself.
   - **`session/load` replays the active branch of `get_entries`**
-    (`branchMessages`, to the requesting connection only): `get_messages` is
+    (`branchEntries`, to the requesting connection only): `get_messages` is
     pi's working context, truncated at the last compaction. **`session/fork`
-    is pi's `clone`**: `fork` defaults to position "before" and needs a USER
-    entry, so it refused every finished conversation and dropped a pending
-    one. `set_thinking_level` is clamped by pi — the reported level is read
+    is pi's `clone`, or pi's `fork` at a cursor** (below): `fork` cuts BEFORE
+    a user entry — the wire RPC takes an `entryId` alone and no `position`
+    (only `clone` forks "at", at the leaf) — so a cursor-less fork refused
+    every finished conversation and dropped a pending one.
+    `set_thinking_level` is clamped by pi — the reported level is read
     back (`refreshSelection`), never the one asked for.
+  - **What the CLIENT declared gates three kinds — and behind a relay the
+    declarer is the RELAY, not the product client** (2026-12-09;
+    `holdersDeclare`, agent.ts; the relay declares all three, see the relay
+    Gotcha above). A connection that declared nothing loses nothing it had:
+    - _Fork cursors (`session.cursors`)_: every user row is reported under an
+      id — on a replay the pi entry id, live the `_meta.zcode.messageId` the
+      prompt carried (the relay's own row id; no id, no cursor) — and a
+      `cursor_update {cursorId: "after:<pi entry id>"}` follows it. The entry
+      id is read by `get_entries` AT the user `message_end`: pi persists the
+      entry in the same synchronous segment that emits the event, so the
+      branch is complete at the answer. `after:<id>` is pi
+      `fork {entryId: <the NEXT user entry>}` — the conversation through that
+      row's answer, since the wire `fork` has that one position — the last
+      row is `clone`, and an id naming no user entry of the active branch
+      answers -32602. Do not fork at the row's own entry: that drops the row
+      the user pointed at.
+    - _Dialog forms (`elicitation.form`)_: `select` is one `oneOf` field;
+      `input` / `editor` are the ZCode engine's skip-sentinel field plus its
+      `q_0_other` free text — the only shape the product clients render (a
+      plain string field is declined unseen). pi's `timeout` (ms) and
+      `session/cancel` abort the ask. **A form every holder REFUSED
+      (`FormRefused`) is NOT a cancel**: the relay declares the form for its
+      V2 holders, and with only editors attached it answers -32601 — the
+      dialog then takes the undeclared path (`select` as a permission ask,
+      `input` / `editor` cancelled with a notice). An `editor`'s `prefill` is
+      read-only in the field's description; no client has a field a form can
+      prefill.
+    - _Compaction rows (`session.compaction`)_: one id per compaction —
+      `in_progress` at `compaction_start`, then `completed` with pi's
+      summary, `failed` with pi's message, or `cancelled` — and the
+      `usage_update` with the smaller context after it; pi's own mid-turn
+      compaction the same way. In rows the "tokens A → ~B" notice is not
+      sent: the row has no field for it. A connection that cannot take the
+      row gets a line of text instead — the adapter's notice when it is
+      attached directly, the relay's wording (`compactionNotice`, no counts)
+      behind one.
   - **The command list travels as `available_commands_update`, timed AFTER
     the response** (50/300/1000 ms, `scheduleCommands`): pi sends no
     commands-changed event on its RPC stream (1.8.0 docs), the list is read

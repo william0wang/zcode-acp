@@ -270,7 +270,7 @@ export class ClientRegistry {
    * never through the V1 fan-out, and the status-line notice is picked per
    * face in `dispatchTurnInfo` (handlers/dispatch.ts).
    */
-  advertisesSession(cx: ClientLike, kind: "notices" | "compaction"): boolean {
+  advertisesSession(cx: ClientLike, kind: "notices" | "compaction" | "cursors"): boolean {
     if (faceOf(cx) === "v2") return false;
     const root = clientConnectionRoot(cx);
     if (typeof root !== "object" || root === null) return false;

@@ -123,6 +123,32 @@ function readString(record: Wire, key: string): string | undefined {
   return typeof value === "string" && value ? value : undefined;
 }
 
+/**
+ * A `compaction_update` as the notice a client that cannot take the row
+ * reads. An engine that reports rows sends no notice of its own, so the relay
+ * says it — without the row's summary, which is for a card, not a transcript.
+ * A status the relay does not know says nothing.
+ */
+function compactionNotice(update: Wire): Wire | null {
+  const m = messages();
+  switch (update["status"]) {
+    case "in_progress":
+      return { sessionUpdate: "notice", severity: "info", title: m.compactionStarted };
+    case "completed":
+      return { sessionUpdate: "notice", severity: "info", title: m.compactionDone };
+    case "cancelled":
+      return { sessionUpdate: "notice", severity: "warning", title: m.compactionCancelled };
+    case "failed":
+      return {
+        sessionUpdate: "notice",
+        severity: "error",
+        title: m.compactionFailed(readString(update, "error") ?? ""),
+      };
+    default:
+      return null;
+  }
+}
+
 /** A failed upstream call as the client's own error, code and data kept. */
 function toRequestError(error: unknown): RequestError {
   const record = wire(error);
@@ -529,11 +555,12 @@ export class AcpRelayServer implements RemoteBridgeTarget {
    * replay marker), a full `user_message` row becomes a chunk, and a
    * `notice` reaches only a connection that advertised `session.notices`
    * (every other one gets its text as an agent chunk, or it would never
-   * learn why a turn failed).
+   * learn why a turn failed). A compaction row goes the same way.
    */
   private shapedFor(cx: AnyClientContext, update: Wire): Wire | null {
     if (faceOf(cx) === "v2") return update;
-    switch (update["sessionUpdate"]) {
+    const kind = update["sessionUpdate"];
+    switch (kind) {
       case "state_update":
       case "replay_complete":
         return null;
@@ -542,18 +569,38 @@ export class AcpRelayServer implements RemoteBridgeTarget {
           sessionUpdate: "user_message_chunk",
           content: { type: "text", text: promptText(update["content"]) },
         };
-      case "notice": {
-        if (this.clients.advertisesSession(cx, "notices")) return update;
-        const title = readString(update, "title") ?? "";
-        const description = readString(update, "description");
-        return {
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: description ? `${title}\n${description}` : title },
-        };
+      case "notice":
+        return this.noticeFor(cx, update);
+      case "compaction_update": {
+        // The spec lets an agent send the row only to a client that declared
+        // `session.compaction`. The relay declared it to its upstream for the
+        // sake of its V2 holders, who need none (answered above); a V1
+        // connection that said so gets the row, any other one its text —
+        // dropped, a compaction would go by silently where it used to show.
+        if (this.clients.advertisesSession(cx, "compaction")) return update;
+        return this.noticeFor(cx, compactionNotice(update));
       }
+      case "cursor_update":
+        // The same rule, and nothing to say as text: only on its own word.
+        return this.clients.advertisesSession(cx, "cursors") ? update : null;
       default:
         return update;
     }
+  }
+
+  /**
+   * A notice as one V1 connection reads it: itself to a `session.notices`
+   * advertiser, its text as an agent chunk to anyone else.
+   */
+  private noticeFor(cx: AnyClientContext, notice: Wire | null): Wire | null {
+    if (!notice) return null;
+    if (this.clients.advertisesSession(cx, "notices")) return notice;
+    const title = readString(notice, "title") ?? "";
+    const description = readString(notice, "description");
+    return {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: description ? `${title}\n${description}` : title },
+    };
   }
 
   /** Keep a send on the chain; the sender already logged its own failure. */
@@ -748,7 +795,13 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     try {
       result = await upstream.call(
         "session/prompt",
-        { sessionId, prompt: job.prompt },
+        {
+          sessionId,
+          prompt: job.prompt,
+          // The id the clients hold the prompt's row under: an upstream that
+          // announces fork cursors anchors them on it (ADR-0042).
+          ...(job.system ? {} : { _meta: { zcode: { messageId: job.messageId } } }),
+        },
         PROMPT_TIMEOUT_MS,
       );
     } finally {
@@ -1884,12 +1937,17 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     handle: ClientHandle,
   ): Promise<v2.ForkSessionResponse> {
     const source = params.sessionId;
-    // ACP v1's fork takes the target `cwd` and nothing of v2's cursor: the
-    // engine forges from where the conversation stands.
+    // Without a cursor ACP v1's fork takes the target `cwd` and nothing of
+    // v2's position: the engine forges from where the conversation stands. A
+    // `cursorId` is v1 unstable's own field too and rides along — the client
+    // sends one only of the cursors the upstream announced, and the upstream
+    // refuses any other (-32602).
+    const cursorId = typeof params.cursorId === "string" ? params.cursorId : undefined;
     const result = await this.requireUpstream().call("session/fork", {
       sessionId: source,
       ...(params.cwd ? { cwd: params.cwd } : {}),
       mcpServers: toUpstreamMcpServers(params.mcpServers),
+      ...(cursorId ? { cursorId } : {}),
     });
     if (!result.ok) throw toRequestError(result.error);
     const response = wire(result.result);
@@ -2011,6 +2069,12 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   ): acp.InitializeResponse {
     this.clients.nameConnection(client, params.clientInfo?.name ?? "");
     this.clients.recordSessionCapabilities(client, params.clientCapabilities?.session ?? undefined);
+    // Read per connection when an upstream's form is forwarded (RelayInteractions).
+    this.clients.recordFormCapability(
+      client,
+      (params.clientCapabilities?.elicitation as { form?: unknown } | null | undefined)?.form !=
+        null,
+    );
     const root = clientConnectionRoot(client);
     if (params.clientInfo?.name === HOST_CLIENT_NAME && typeof root === "object" && root) {
       this.hostRoots.add(root);

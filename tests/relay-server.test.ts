@@ -369,6 +369,9 @@ describe("session/prompt (relay face)", () => {
     expect(upstream.paramsOf("session/prompt")).toEqual({
       sessionId: sid,
       prompt: text("hello"),
+      // The id the row was reported under: an upstream that announces fork
+      // cursors anchors them on it (ADR-0042).
+      _meta: { zcode: { messageId } },
     });
     expect(relay.busy()).toBe(true);
 
@@ -459,6 +462,30 @@ describe("session/prompt (relay face)", () => {
     });
   });
 
+  it("an upstream's fork cursor reaches every holder as it came, the sender included", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "s1");
+    const releases = holdPrompts(upstream);
+
+    await client.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(upstream.methods()).toContain("session/prompt"));
+    const messageId = (
+      upstream.paramsOf("session/prompt")["_meta"] as { zcode: { messageId: string } }
+    ).zcode.messageId;
+    const cursor = {
+      sessionUpdate: "cursor_update",
+      cursorId: "after:pi-entry-1",
+      anchor: { type: "user_message", messageId, position: "after" },
+      capabilities: { fork: {} },
+    };
+    upstream.push(sid, cursor);
+    await until(() => expect(client.updateKinds(sid)).toContain("cursor_update"));
+    expect(client.sessionUpdates(sid).map((p) => p.update)).toContainEqual(cursor);
+    releases[0](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+  });
+
   it("queues a second prompt behind the running one and runs it afterwards", async () => {
     const { relay, upstream } = await startRelay();
     const client = await connect(relay);
@@ -487,6 +514,8 @@ describe("session/prompt (relay face)", () => {
     expect(upstream.paramsOf("session/prompt", 1)).toEqual({
       sessionId: sid,
       prompt: text("two"),
+      // The row's id again: an upstream that announces fork cursors anchors on it.
+      _meta: { zcode: { messageId: (second.result as { messageId: string }).messageId } },
     });
     // One `running` per turn started, one `idle` per turn ended.
     const states = (): string[] =>
@@ -937,10 +966,11 @@ describe("auto-compaction (relay face)", () => {
 
     releases[0](DONE);
     await until(() => expect(promptsOf(upstream)).toHaveLength(2));
-    expect(upstream.paramsOf("session/prompt", 1)).toEqual({
+    expect(upstream.paramsOf("session/prompt", 1)).toMatchObject({
       sessionId: sid,
       prompt: text("two"),
     });
+    // The compaction is the relay's own input: no user row reports it.
     releases[1](DONE);
     await until(() => expect(promptsOf(upstream)).toHaveLength(3));
     expect(upstream.paramsOf("session/prompt", 2)).toEqual({
