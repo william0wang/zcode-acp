@@ -5893,11 +5893,15 @@ export async function runEventTurn(
     }
     for (const iev of internalEvents) {
       if (iev.kind === "TextDelta" || iev.kind === "ReasoningDelta") emittedText = true;
+      // A text delta the session's BackgroundTaskListener already forwarded
+      // reached the clients from there, and sits on the differ's live ledger
+      // (forwardText noted it): dispatching it here too renders it twice.
+      const forwarded = iev.kind === "TextDelta" && bgTasks?.forwardedDelta(ev) === true;
       // Track live-delivered content per kind so the turn-completion replay
       // can content-suppress a journal copy even when the two id systems
       // failed to meet (see the completion loop below).
       if (iev.kind === "TextDelta") {
-        differ.noteLiveTextDelta("text", iev.text, iev.messageId);
+        if (!forwarded) differ.noteLiveTextDelta("text", iev.text, iev.messageId);
       } else if (iev.kind === "ReasoningDelta") {
         differ.noteLiveTextDelta("reasoning", iev.text, iev.messageId);
       }
@@ -5906,6 +5910,7 @@ export async function runEventTurn(
       // UsageDelta for the same value (the differ's lastUsage baseline is
       // otherwise only set by its own diff / emitInitialUsage).
       if (iev.kind === "UsageDelta") differ.setLastUsage(iev.used);
+      if (forwarded) continue;
       await dispatchEvent(server, cx, acpSid, iev, chunkMsgId);
     }
 
