@@ -12,7 +12,12 @@ export {
 export { ZcodeBackend } from "./client.js";
 export { JsonRpcChild, type JsonRpcChildOptions } from "./jsonrpc-child.js";
 export { EventStreamListener, TurnMonitor, type NextId } from "./listener.js";
-export { resolveZcodeCommand, builtinProviderEnv, zcodeDataBaseDirEnv } from "./resolve.js";
+export {
+  resolveZcodeCommand,
+  backendRuntimeProblem,
+  builtinProviderEnv,
+  zcodeDataBaseDirEnv,
+} from "./resolve.js";
 export { loadZcodeCredentials, mergeEnvWithCreds, type ZcodeCredentials } from "./credentials.js";
 export {
   SANDBOX_ENV,

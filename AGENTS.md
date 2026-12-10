@@ -777,6 +777,31 @@ true }))` with a matching pin means the interpreter gate. **Every desktop
   update needs its pin the same day** — add the row from the installed bundle
   after the audit ("On every backend version bump" above), or the first
   `session/new` of every cold bridge quietly falls back to the local files.
+- **The backend's Node floor is 22.16, and a launch that cannot meet it is
+  REFUSED with the fix in the message** (#509, 2026-12-10): the CLI's
+  migration runner reads `db.isTransaction` unconditionally
+  (`packages/shared/src/sqlite-migrations/runner.ts:51`), so Node 22.14 and
+  22.15 — which open `node:sqlite` fine — passed an "opens sqlite" probe and
+  then died during boot on "SQLite migration initialization failed" /
+  "Migration transaction ownership mismatch", naming neither cause nor fix.
+  `nodeSupportsBackendRuntime` (resolve.ts) probes for the boolean property
+  too (the child names its verdict on stderr: `no-is-transaction`,
+  `no-sqlite`, `no-sea`), which raises the floor for EVERY backend version,
+  an older CLI that boots on Node 22.14 included. The bridge's own
+  executable is a candidate on every platform now (after the PATH `node` on
+  POSIX), so a bridge running on a capable Node is not stranded by an older
+  one on PATH — the shebang fallback would have launched the CLI on exactly
+  the Node the probe just refused. And `ensureBackend` asks
+  `backendRuntimeProblem(argv[0], env)` before it spawns: a JS entry the
+  resolver hands back bare has no capable Node in front (POSIX: it runs on
+  the `node` its shebang finds on the LAUNCH env's PATH, judged here because
+  that env's PATH is the bridge's own, not the login-shell union —
+  `mergeEnvWithCreds` re-spreads `process.env`; Windows: it cannot start at
+  all), so the request fails with "ZCode's CLI needs Node 22.16 or later
+  …", one line per refused Node, and the upgrade hint — warned once per
+  situation. Only a RAW-spelling JS entry is judged: a native launcher, an
+  explicit Node first on the argv, and a symlinked JS entry (npm's bin link,
+  launched on its own shebang whatever the candidates say) are not.
 - **Desktop 3.12+ writes user-added models to `provider_config.json` and legacy
   config.json has STOPPED syncing — the dropdown must union both, EXCEPT custom
   providers where the personal list is authoritative** (observed
