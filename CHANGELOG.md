@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.116.3](https://github.com/william0wang/zcode-acp/compare/v0.116.2...v0.116.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **relay:** slice at whole user messages, keep pages out of the transcript, answer the reconcile attach ([#540](https://github.com/william0wang/zcode-acp/issues/540)) ([be75838](https://github.com/william0wang/zcode-acp/commit/be75838bea690af6185179a79b1aa9e5ad6bae41))
+
 ## [0.116.2](https://github.com/william0wang/zcode-acp/compare/v0.116.1...v0.116.2) (2026-12-11)
 
 
