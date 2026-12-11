@@ -64,6 +64,17 @@ export class ProjectionDiffer {
    * and degraded to [] leaves the anchor untouched.
    */
   historyAnchor: string | null = null;
+  /**
+   * Messages may sit after the anchor that no completion diff baselined. The
+   * turn loop raises it when a turn's messages start arriving and lowers it
+   * when that turn's completion diff baselines them, so every exit that skips
+   * the diff — a user stop, a failure, a stall recovery — leaves it standing.
+   * The next turn must baseline the residue before ITS completion diff reads
+   * the window. The prompt pipeline always baselines the history first; a
+   * backend-owned turn enters at its own `turn.started` and reads the residue
+   * only when this is set (src/v2/orphan.ts).
+   */
+  residue = false;
   /** Whether any TextDelta fired this turn (used by fallback detection). */
   emittedTextThisTurn = false;
   /**
