@@ -321,6 +321,45 @@ before the adopted turn's own first message. Regression tests:
 `tests/v2-prompt.test.ts` ("v2 backend-owned turns" — the stopped turn's
 reply once; the adopted turn's own unstreamed reply still replayed).
 
+The stranding gap the same probes exposed (2026-12-11, fixed): after a
+cancel the turn-end drain nudge always lost a race — the stop pair kills the
+generation at once, but `isV4ForegroundActive` still reads running, so the
+nudge was skipped with nothing ever re-evaluating the drain. The debug-log
+runs settled WHY nothing re-evaluates: **upstream publishes no phase change
+for a stop-terminated turn** — `control.phase` stays "running" after the
+stopped turn's last byte — so a wait-for-the-drop design can never fire (one
+was built first and removed; it never triggered live). The settle-time nudge
+now passes `ignoreForeground` for a cancelled turn (the v2 turn path and the
+orphan chain alike), bypassing the tracker-phase guard ALONE; every other
+guard (pending turns, foreign turns, compaction, debounce) still applies,
+and upstream itself never promotes a queue behind its own live generation.
+Re-opening the drain re-opened a replay hole (2026-12-11, fixed the same
+day): a cancelled turn's store row is persisted only AFTER its loop settled
+— no completion diff runs on a cancel — so the row sits unseen, and the
+next turn's entry (`resetTurn`) used to clear the live-delivery record that
+was the only dedup able to identify it. The queued turn's completion diff
+then re-sent the interrupted reply whole (observed live: the stopped turn's
+445 chars arrived as one chunk on the queued turn's idle snapshot).
+`resetTurn` now keeps the live-delivery window; only the completion diff's
+`markSeen` clears it (`resetLiveDelivery`), and every `fetchLastReply`
+fallback re-checks it (`isReplyAlreadyLiveDelivered`) so a stalled or
+text-less turn cannot surface the cancelled predecessor's reply either;
+rewind clears the record explicitly (it re-delivers the old branch on
+purpose). Regression tests: `tests/turn-attribution.test.ts` ("resetTurn
+keeps the live-delivery window; resetLiveDelivery clears it"; "a cancelled
+turn's late-persisted row is not replayed by the NEXT turn's diff").
+The same probes exposed a further, UNFIXED hazard: the catalog probe's
+throwaway `ZcodeAcpServer` (`initial-model-catalog.ts`) shares this
+process's v4 tracker module, and its `ensureBackend` →
+`resetBackendGeneration` wipes the tracker GLOBALLY — a probe re-run
+mid-conversation (observed when an adopted turn's flight re-probed) empties
+the live session's queue/control state until the next frame repopulates it,
+and a nudge racing the wipe sends a bare command upstream rejects ("CAS
+commands require baseRevision and baseLogEpoch"). Regression tests:
+`tests/v2-prompt.test.ts` ("nudges the queue drain on a cancel despite the
+tracker still reading the turn as running"; "still skips the queue drain for
+a natural end while the tracker reads a foreground phase").
+
 **Relay engine parity audit (2026-12-09 — pi reported without tps, automatic
 compaction or file browsing; "many features not aligned, the other engines
 probably too"; four bridge-owned gaps closed, the engine-level list below is

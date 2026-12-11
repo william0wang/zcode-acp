@@ -279,7 +279,32 @@ ZCode protocol types into ACP notifications directly — always translate.
     bare command with `proto.invalidPayload`). After a turn NOT started by
     a v4 command ends with a non-empty auto-drain queue, the bridge must
     nudge (`setAutoDrain`, CAS, idle-only, debounced) or the queued item
-    sticks forever. While a turn runs the revision moves constantly →
+    sticks forever. **A cancel's nudge must BYPASS the tracker-phase guard
+    (2026-12-11)**: the turn-end nudge fires while the stop pair has already
+    killed the generation, but `isV4ForegroundActive` still reads running —
+    and upstream NEVER publishes a phase change for a stop-terminated turn,
+    so waiting for the patch strands the queued item forever (observed live
+    across five probe runs: the phase stays "running" even after the stopped
+    turn's last byte). The settle-time nudge therefore passes
+    `ignoreForeground` for a cancelled turn (the v2 turn path and the orphan
+    chain alike), which bypasses the tracker-phase guard ALONE — every other
+    guard (pending turns, foreign turns, compaction, debounce) still applies.
+    Upstream itself never promotes a queue behind its own live generation,
+    so arming the drain during the stop's wind-down is safe. **Re-opening the
+    drain re-opened a replay hole (2026-12-11, fixed the same day)**: a
+    cancelled turn's store row is persisted only AFTER its loop settled (no
+    completion diff runs on a cancel, so the row is never marked seen), and
+    the next turn's entry (`resetTurn`) used to clear the live-delivery
+    record that was the only dedup able to identify it — the queued turn's
+    completion diff then re-sent the interrupted reply whole (observed live:
+    the stopped turn's 445 chars arrived as one chunk on the queued turn's
+    idle snapshot). `resetTurn` now KEEPS the live-delivery window; only the
+    completion diff's `markSeen` clears it (`resetLiveDelivery`), and every
+    `fetchLastReply` fallback re-checks it (`isReplyAlreadyLiveDelivered`) —
+    a stalled or text-less turn must not surface the cancelled predecessor's
+    reply either. Rewind clears the record explicitly (it re-delivers the old
+    branch on purpose). While a turn
+    runs the revision moves constantly →
     `status: "stale"` is routine; retry with a refreshed watermark
     (bounded, `sendV4Command`). A queue-command RESPONSE carries whatever
     the tracker holds when the ACK returns: usually the pre-command view,

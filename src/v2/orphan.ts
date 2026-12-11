@@ -275,10 +275,15 @@ export async function runOrphanTurn(
       // Wait for any armed detached compaction (including a below-threshold
       // check) before nudging the v4 queue or offering idle suggestions: an
       // unchained nudge races autoCompactInFlight and promotes the queued turn
-      // while compaction is still active.
+      // while compaction is still active. A stop-terminated backend turn
+      // bypasses the tracker-phase guard — upstream publishes no phase change
+      // for it, so the guard would strand the queued item (observed live
+      // 2026-12-11).
       void (compaction ?? Promise.resolve())
         .then(async () => {
-          await nudgeV4QueueDrain(server, zcodeSid);
+          await nudgeV4QueueDrain(server, zcodeSid, {
+            ignoreForeground: stopReason === "cancelled",
+          });
           await offerPromptSuggestions(server, acpSid);
         })
         .catch(() => undefined);
