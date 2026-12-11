@@ -1,8 +1,8 @@
 /**
  * One turn's clocks for a Relay Bridge — ADR-0037 with the relay as the
- * bridge. Clients divide a turn's output tokens by an LLM-only time for a
- * generation rate (tps), and only the process that sees the whole event
- * stream can measure it:
+ * bridge. The bridge divides a turn's output tokens by an LLM-only time for
+ * the turn rate it publishes (tps, ADR-0037's 2026-12-11 amendment), and
+ * only the process that sees the whole event stream can measure it:
  *
  *   turnMs = answer − send
  *   llmMs  = turnMs − union(tool windows, open asks, first-output waits)

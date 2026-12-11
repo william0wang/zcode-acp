@@ -105,6 +105,7 @@ import {
   isTransientTurnError,
   ProjectionDiffer,
 } from "../translators/index.js";
+import { TURN_RATE_INTERVAL_MS, turnRate } from "../turn-rate.js";
 import { clientConnectionRoot, log, warn, zcodeHomeDir } from "../utils.js";
 import { cancelV2Background, parentOfChild, replayV1Subagents } from "../v2/background.js";
 import type { PendingTurn, TurnStartedInfo, ZcodeAcpServer } from "../server.js";
@@ -141,6 +142,8 @@ import {
 import { handleServerRequests } from "./server-requests.js";
 import {
   emitV2State,
+  emitV2StateSafe,
+  noteV2LiveTurnRate,
   noteV2TurnClocks,
   noteV2TurnEnd,
   type V2Stop,
@@ -5187,10 +5190,11 @@ export function toAcpTurnUsage(u: Record<string, unknown> | null): acp.Usage | u
  * zeros). Spec fields carry the standard counters; backend extras (source,
  * modelRequestCount, web request counts) ride in `_meta.zcode.usage` per the
  * bridge's extension policy, plus `rawInputTokens` whenever normalization
- * changed it (reconciliation/diagnostics) and `llmMs` — the bridge-measured
+ * changed it (reconciliation/diagnostics), `llmMs` — the bridge-measured
  * LLM-only turn clock (wall time minus the union of tool-execution windows,
- * summed across a held-prompt chain) that clients divide outputTokens by for
- * a generation rate (ADR-0037).
+ * summed across a held-prompt chain) — and `tps`, the turn rate the bridge
+ * computes off it: the clients display that figure, they no longer divide for
+ * themselves (ADR-0037 and its 2026-12-11 amendment).
  */
 export function turnResult(
   translator: EventTranslator,
@@ -5209,6 +5213,11 @@ export function turnResult(
   ]) {
     if (raw[k] !== undefined) extras[k] = raw[k];
   }
+  const tps = turnRate(
+    usage.outputTokens,
+    typeof raw["llmMs"] === "number" ? raw["llmMs"] : undefined,
+  );
+  if (tps !== undefined) extras.tps = tps;
   if (typeof raw["inputTokens"] === "number" && raw["inputTokens"] !== usage.inputTokens) {
     extras.rawInputTokens = raw["inputTokens"];
   }
@@ -5240,6 +5249,18 @@ let heldPromptHeartbeatMs = 60_000;
 /** @internal Test seam — hermetic hold timing without fake timers. */
 export function setHeldPromptHeartbeatMsForTests(ms: number | null): void {
   heldPromptHeartbeatMs = ms ?? 60_000;
+}
+
+/**
+ * Live turn rate cadence (ADR-0037, 2026-12-11 amendment). Module-level so
+ * tests can shorten it — none can wait 5 s for a reading. Test-only mutation
+ * via {@link setTurnRateIntervalMsForTests}.
+ */
+let turnRateIntervalMs = TURN_RATE_INTERVAL_MS;
+
+/** @internal Test seam — hermetic live-rate cadence without fake timers. */
+export function setTurnRateIntervalMsForTests(ms: number | null): void {
+  turnRateIntervalMs = ms ?? TURN_RATE_INTERVAL_MS;
 }
 
 /**
@@ -5301,6 +5322,7 @@ export async function runEventTurn(
   let nextNoProgressDecisionAt = lastProtocolProgressAt + NO_PROGRESS_MS;
   let lastWatermarkAdvanceAt = Date.now();
   let lastUpstreamProgressAt = Date.now();
+  let nextTurnRateAt = lastUpstreamProgressAt + turnRateIntervalMs;
   let watermark: string | null = null;
   let pendingWatermarkProgress: ZcodeProjection | null = null;
   const noteWatermark = (proj: ZcodeProjection | null): void => {
@@ -5527,6 +5549,19 @@ export async function runEventTurn(
   };
 
   while (true) {
+    if (!turn.holding && !turn.cancelled && Date.now() >= nextTurnRateAt) {
+      // Live turn rate (ADR-0037, 2026-12-11 amendment): the turn's rate so
+      // far, to the V2 holders on a running snapshot. No timer of its own —
+      // this loop's 500 ms poll is the clock. Not while an ask is open: this
+      // face's clock keeps a question's wait (only the relay's subtracts it),
+      // and a rate falling while the user thinks reads as the model slowing.
+      nextTurnRateAt = Date.now() + turnRateIntervalMs;
+      const tps = server.hasOpenAsk(acpSid) ? null : translator.liveTurnRate();
+      if (tps != null) {
+        noteV2LiveTurnRate(server, acpSid, tps);
+        emitV2StateSafe(server, acpSid);
+      }
+    }
     if (turn.holding) {
       // HELD PROMPT: the last backend turn finished; the prompt stays open
       // for outstanding subagent work. No no-progress/stall decision may

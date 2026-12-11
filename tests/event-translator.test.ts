@@ -488,6 +488,131 @@ describe("EventTranslator llm clock (llmMs)", () => {
   });
 });
 
+/**
+ * The live turn rate (ADR-0037, 2026-12-11 amendment): what the turn's rate
+ * will be, estimated while it runs — output so far over LLM time so far. The
+ * same fake-timer drive as the clock above.
+ */
+describe("EventTranslator live turn rate", () => {
+  beforeAll(() => {
+    vi.useFakeTimers();
+  });
+  afterAll(() => {
+    vi.useRealTimers();
+  });
+
+  const scheduled = (id: string) =>
+    ev("tool.updated", { kind: "scheduled", toolCallId: id, toolName: "Bash" });
+  const result = (id: string) =>
+    ev("tool.updated", { kind: "result", toolCallId: id, result: { content: "x" } });
+  const stream = (kind: string, delta: string, turnId?: string) =>
+    ev("model.streaming", { kind, delta, assistantMessageId: "m1" }, turnId);
+
+  it("is output so far over LLM time so far, and nothing before the clock has run a second", () => {
+    const t = new EventTranslator();
+    vi.setSystemTime(1_000);
+    t.translate(ev("turn.started", {}, "turn1"));
+    // The model is silent for 3 s, then streams.
+    vi.setSystemTime(4_000);
+    t.translate(stream("text_delta", "ab"));
+    vi.setSystemTime(4_200);
+    t.translate(stream("text_delta", "cd")); // books [1000,4000)
+    // 200 ms of clock: too short a sample to divide by.
+    expect(t.liveTurnRate()).toBeNull();
+    vi.setSystemTime(5_000);
+    t.translate(stream("text_delta", "ef"));
+    // 6 chars at 0.25 = 1.5 tokens over 1000 ms.
+    expect(t.liveTurnRate()).toBe(1.5);
+  });
+
+  it("neither falls while the model is silent nor starts from a lone frame", () => {
+    const t = new EventTranslator();
+    vi.setSystemTime(1_000);
+    t.translate(ev("turn.started", {}, "turn1"));
+    expect(t.liveTurnRate()).toBeNull();
+    vi.setSystemTime(4_000);
+    t.translate(stream("text_delta", "ab"));
+    vi.setSystemTime(5_000);
+    // One frame in 4 s: the request is still a wait — a rate of 2 chars over
+    // 4 s would read as a model at a standstill.
+    expect(t.liveTurnRate()).toBeNull();
+    vi.setSystemTime(5_200);
+    t.translate(stream("text_delta", "cd")); // books [1000,4000)
+    vi.setSystemTime(6_000);
+    // The clock runs from the FIRST frame: 4000→6000; 4 chars = 1 token.
+    expect(t.liveTurnRate()).toBe(0.5);
+  });
+
+  it("estimates reasoning and tool-argument deltas like text", () => {
+    const t = new EventTranslator();
+    vi.setSystemTime(1_000);
+    t.translate(ev("turn.started", {}, "turn1"));
+    vi.setSystemTime(2_000);
+    t.translate(stream("reasoning_delta", "ab"));
+    vi.setSystemTime(2_200);
+    t.translate(stream("tool_input_delta", "cd")); // books [1000,2000)
+    vi.setSystemTime(3_000);
+    t.translate(stream("text_delta", "ef"));
+    // 6 chars = 1.5 tokens over 1000 ms.
+    expect(t.liveTurnRate()).toBe(1.5);
+  });
+
+  it("clamps a tool still running to now, and leaves the clock untouched", () => {
+    const t = new EventTranslator();
+    vi.setSystemTime(1_000);
+    t.translate(ev("turn.started", {}, "turn1"));
+    vi.setSystemTime(2_000);
+    t.translate(stream("text_delta", "ab"));
+    vi.setSystemTime(2_200);
+    t.translate(stream("text_delta", "cd")); // books [1000,2000)
+    vi.setSystemTime(3_000);
+    t.translate(scheduled("a"));
+    // 5 s into the tool the rate is what it was when the tool took over.
+    vi.setSystemTime(8_000);
+    expect(t.liveTurnRate()).toBe(1);
+    vi.setSystemTime(9_000);
+    t.translate(result("a"));
+    vi.setSystemTime(10_000);
+    t.translate(ev("turn.completed", { resultType: "success", usage: { outputTokens: 40 } }));
+    // Had the read closed the window at 8000, the clock would read 3000.
+    expect(t.turnUsage?.["llmMs"]).toBe(2_000);
+  });
+
+  it("counts the chain's finished turns by their reported counts, and only this turn's stream", () => {
+    const t = new EventTranslator();
+    vi.setSystemTime(1_000);
+    t.translate(ev("turn.started", {}, "turn1"));
+    vi.setSystemTime(2_000);
+    t.translate(stream("text_delta", "ab"));
+    vi.setSystemTime(2_200);
+    t.translate(stream("text_delta", "cd"));
+    vi.setSystemTime(3_000);
+    t.translate(ev("turn.completed", { resultType: "success", usage: { outputTokens: 90 } }));
+    expect(t.turnUsage?.["llmMs"]).toBe(1_000);
+    // The turn is over: nothing is live.
+    expect(t.liveTurnRate()).toBeNull();
+
+    t.beginChainedTurn();
+    vi.setSystemTime(4_000);
+    t.translate(ev("turn.started", {}, "turn2"));
+    // turn2 is silent: the chain's rate so far is turn1's reported figure.
+    expect(t.liveTurnRate()).toBe(90);
+    // A sibling subagent's stream rides the parent wire under the LAUNCHING
+    // turn's id: not this turn's output.
+    vi.setSystemTime(4_500);
+    t.translate(stream("text_delta", "x".repeat(400), "turn1"));
+    vi.setSystemTime(5_000);
+    t.translate(stream("text_delta", "ef"));
+    vi.setSystemTime(5_200);
+    t.translate(stream("text_delta", "gh")); // books [4000,5000)
+    vi.setSystemTime(6_000);
+    // turn1's 90 reported tokens + this turn's 4 chars (its own stream only,
+    // and turn1's streamed estimate is not counted a second time), over
+    // 1000 + 1000 ms.
+    expect(t.liveTurnRate()).toBe(45.5);
+  });
+});
+
 describe("EventTranslator background-task turn deferral", () => {
   it("skips every event of a background_task turn (defers to BackgroundTaskListener)", () => {
     const t = new EventTranslator();

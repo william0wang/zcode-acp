@@ -10,9 +10,9 @@
  * (2026-12-05): the cap sits well inside the mobile attach budget, it is
  * paid once per notification turn, and an unanswered ask skips it.
  *
- * Mock layout mirrors tests/load-tail.test.ts (tasks-index and the durable
- * alias store are mocked away; the fake backend serves session/messages and
- * asserts the turn marker was already cleared when the fetch landed).
+ * Mock layout: tasks-index and the durable alias store are mocked away; the
+ * fake backend serves session/messages and asserts the turn marker was
+ * already cleared when the fetch landed.
  */
 
 import type * as acp from "@agentclientprotocol/sdk/unstable";

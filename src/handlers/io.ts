@@ -14,6 +14,7 @@ import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
 import type { ClientLike, ClientRegistry } from "../remote/broadcast.js";
 import type { ZcodeAcpServer } from "../server.js";
+import { turnRate } from "../turn-rate.js";
 import { log, warn } from "../utils.js";
 import { userMessageCursor } from "../v2/ops.js";
 import { emitV2, emitV2State, type V2Usage } from "../v2/state.js";
@@ -506,7 +507,8 @@ export const TURN_STATE_METHODS = ["$/zcode/turnState", "_zcode/turnState"] as c
  *
  * The END transition (running:false) may carry the turn's ACP usage block
  * (`usage`, plus `turnMs` wall time and `llmMs` — the LLM-only clock, wall
- * time minus the union of tool-execution windows, ADR-0037):
+ * time minus the union of tool-execution windows, ADR-0037 — and `tps`, the
+ * turn rate the bridge computes off them, its 2026-12-11 amendment):
  * PromptResponse.usage reaches only the client that SENT the prompt, so an
  * attach-only client (zcode-acp-remote watching a turn driven from the TUI
  * or the editor) would never see cache / speed readouts without this.
@@ -521,7 +523,11 @@ export async function emitSessionTurnState(
 ): Promise<void> {
   const targetCx = cx ?? server.clients.broadcast();
   const params: Record<string, unknown> = { sessionId: acpSid, running };
-  if (!running && extras?.usage) params.usage = extras.usage;
+  if (!running && extras?.usage) {
+    params.usage = extras.usage;
+    const tps = turnRate(extras.usage.outputTokens, extras.llmMs, extras.turnMs);
+    if (tps !== undefined) params.tps = tps;
+  }
   if (!running && typeof extras?.turnMs === "number") params.turnMs = extras.turnMs;
   if (!running && typeof extras?.llmMs === "number") params.llmMs = extras.llmMs;
   const results = await Promise.allSettled(
@@ -541,14 +547,19 @@ export async function emitSessionTurnState(
   // V2 clients read state snapshots instead (ADR-0039). The END transition's
   // extras become the idle snapshot's `_meta.zcode` clocks; the phase itself
   // is derived from the engine, never from this call's flag alone.
-  if (server.v2?.held(server, acpSid)) {
-    if (!running) {
-      const state = server.v2.get(server, acpSid);
-      if (typeof extras?.turnMs === "number") state.turnMs = extras.turnMs;
-      if (typeof extras?.llmMs === "number") state.llmMs = extras.llmMs;
-      if (extras?.usage) state.usage = extras.usage as V2Usage;
+  if (server.v2) {
+    // The turn that ended takes its live rate with it, holders or not: a
+    // later busy window (a foreign turn, the next prompt) must not open on it.
+    if (!running) server.v2.dropLiveTps(server, acpSid);
+    if (server.v2.held(server, acpSid)) {
+      if (!running) {
+        const state = server.v2.get(server, acpSid);
+        if (typeof extras?.turnMs === "number") state.turnMs = extras.turnMs;
+        if (typeof extras?.llmMs === "number") state.llmMs = extras.llmMs;
+        if (extras?.usage) state.usage = extras.usage as V2Usage;
+      }
+      await emitV2State(server, acpSid).catch(() => undefined);
     }
-    await emitV2State(server, acpSid).catch(() => undefined);
   }
 }
 

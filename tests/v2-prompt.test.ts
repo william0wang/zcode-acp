@@ -18,6 +18,7 @@ import type { ServerRequest, ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent, ZcodeMessage } from "../src/backend/types.js";
 import { dispatchEvent } from "../src/handlers/dispatch.js";
 import { compact } from "../src/handlers/extensions.js";
+import { setTurnRateIntervalMsForTests } from "../src/handlers/session.js";
 import {
   handleAskUserQuestion,
   resendPendingInteractions,
@@ -1774,5 +1775,128 @@ describe("v2 turn status line", () => {
         }),
       }),
     ]);
+  });
+});
+
+/**
+ * The live turn rate (ADR-0037, 2026-12-11 amendment): a running snapshot
+ * carries the turn's estimated rate, the idle one the figure it ended with.
+ * The cadence is shortened through its test seam; the clock itself is real,
+ * so each turn streams for just over the second a reading needs.
+ */
+describe("v2 live turn rate", () => {
+  const metaOf = (update: unknown): Record<string, unknown> =>
+    (update as { _meta?: { zcode?: Record<string, unknown> } })._meta?.zcode ?? {};
+
+  let ev!: ReturnType<typeof fakeBackend>["ev"];
+  let client: TestClient;
+  let fake: ReturnType<typeof fakeBackend>;
+  let server: ZcodeAcpServer;
+
+  const states = () =>
+    client
+      .sessionUpdates(SESSION)
+      .map((p) => p.update)
+      .filter((u) => u.sessionUpdate === "state_update");
+  const running = () => states().filter((u) => u.state === "running");
+
+  /** A prompt whose backend turn streams two frames and then stays open. */
+  async function streamingTurn(turnId: string): Promise<void> {
+    await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+    fake.push([
+      ev("model.streaming", turnId, {
+        kind: "text_delta",
+        delta: "hello",
+        assistantMessageId: `m_${turnId}`,
+      }),
+    ]);
+    fake.push([
+      ev("model.streaming", turnId, {
+        kind: "text_delta",
+        delta: " world",
+        assistantMessageId: `m_${turnId}`,
+      }),
+    ]);
+    // Two frames start the clock; a reading needs TURN_RATE_MIN_CLOCK_MS of it.
+    await vi.waitFor(() => expect(metaOf(running().at(-1)).tps).toBeTypeOf("number"), {
+      timeout: 3_000,
+    });
+  }
+
+  beforeEach(async () => {
+    setTurnRateIntervalMsForTests(50);
+    let n = 0;
+    fake = fakeBackend({
+      onSend: () => [
+        ev("turn.started", `T${++n}`, {
+          messageId: `msg_${n}`,
+          foregroundExecutionId: `fx_${n}`,
+        }),
+      ],
+    });
+    ev = fake.ev;
+    server = setup(fake.backend);
+    client = await attachedClient(server);
+  });
+
+  afterEach(() => {
+    setTurnRateIntervalMsForTests(null);
+  });
+
+  it("publishes the rate while the turn runs and the figure it ended with", async () => {
+    await streamingTurn("T1");
+    const live = metaOf(running().at(-1));
+    // 11 chars at 0.25 tokens — 2.75 — over the second and a bit of clock.
+    expect(live.tps as number).toBeGreaterThan(0);
+    expect(live.tps as number).toBeLessThan(4);
+    // A running snapshot carries the rate alone, not the idle clocks.
+    expect(live).not.toHaveProperty("llmMs");
+
+    fake.push([
+      ev("turn.completed", "T1", {
+        resultType: "success",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      }),
+    ]);
+    await vi.waitFor(() =>
+      expect(states().filter((u) => u.state === "idle").length).toBeGreaterThan(0),
+    );
+    const idle = metaOf(
+      states()
+        .filter((u) => u.state === "idle")
+        .at(-1),
+    );
+    // The final figure: the bridge's division of the reported tokens by the clock.
+    expect(idle.llmMs).toBeTypeOf("number");
+    expect(idle.tps).toBe(Math.round(50_000 / (idle.llmMs as number)) / 10);
+  });
+
+  it("opens a turn on no rate, and a cancelled one leaves none for the next", async () => {
+    await streamingTurn("T1");
+    await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: SESSION } });
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    const cancelled = states()
+      .filter((u) => u.state === "idle")
+      .at(-1);
+    expect(cancelled).toMatchObject({ state: "idle", stopReason: "cancelled" });
+    expect(metaOf(cancelled)).not.toHaveProperty("tps");
+
+    // The next turn opens on no rate at all — not the cancelled one's last
+    // live figure, which would read as this turn's own speed.
+    const before = running().length;
+    await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "again" }],
+    });
+    await vi.waitFor(() => expect(running().length).toBeGreaterThan(before));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    for (const snapshot of running().slice(before)) {
+      expect(metaOf(snapshot)).not.toHaveProperty("tps");
+    }
   });
 });

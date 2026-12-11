@@ -282,6 +282,45 @@ ladder is unaffected; at most a model-list divergence on
 CN-unlinked-Start machines (host lists Start models the bridge's snapshot
 does not). The CLI still self-reports `0.17.1` (apps/zcode-cli/package.json).
 
+**The bridge publishes the turn rate, live while a ZCode turn runs
+(2026-12-11 — ADR-0037's amendment implemented; the clients stop dividing for
+themselves) + a stopped turn's reply was replayed once more on the V2 face
+(fixed)**: `tps` = `outputTokens` per second of `llmMs`, one decimal
+(`src/turn-rate.ts`), now rides where the clocks ride — the idle V2
+snapshot's `_meta.zcode.tps`, V1's END `turnState.tps`, the prompt answer's
+`_meta.zcode.usage.tps`, on both faces, a relay engine included. While a
+ZCode turn runs the turn loop republishes the turn's rate so far on the
+RUNNING V2 snapshot every 5 s (the chain's finished turns by their reported
+counts, the turn under way by its stream: text, reasoning and tool-argument
+deltas at 0.85 tokens per CJK character and 0.25 per other UTF-16 unit —
+`estimateOutputTokens`, fitted on 365 completed requests in the session
+store, 1.2% aggregate error on GLM-5.4 and 1.7% on GLM-5.3-Flash). The live
+figure is the final one's estimate, not a second quantity: nothing before
+the chain's LLM clock has run 1 s, nothing while an ask is open, from a
+held prompt or after a cancel, and the END transition drops it. V1 gets no
+live notifications and a relay gets the final figure alone (an engine may
+hand its thought over once, so its stream cannot be estimated). Tests:
+`tests/turn-rate.test.ts`, `tests/event-translator.test.ts` ("live turn
+rate"), `tests/v2-prompt.test.ts` ("v2 live turn rate"),
+`tests/relay-state.test.ts`, `tests/relay-server.test.ts`.
+
+The duplicate: "回合最后的消息还是会出现昨天修复的重复展示问题" — a turn the
+user stopped, the next prompt already queued behind it, and the queued
+turn's END showed the stopped turn's reply a second time (11:29 and 13:10
+in `zcode-acp-2026-12-11.log`: `turn.completed (cancelled)` → 177 ms →
+`adopted backend turn`). NOT #527 (one delta streamed twice during a
+turn): `runEventTurn`'s early exits skip the completion diff, so a stopped
+turn's messages stay after the differ's anchor unseen; the prompt pipeline
+re-baselines on every entry, `runOrphanTurn` — where a queued prompt's turn
+lands, the v4 `sendText` path having run no pipeline — did not, and its
+completion diff read the stopped turn's window too. Now
+`ProjectionDiffer.residue` (raised at every loop entry, lowered by a
+completion diff that read the store) and `baselineResidue` (src/v2/orphan.ts)
+read that window once, only while the flag stands, and mark seen everything
+before the adopted turn's own first message. Regression tests:
+`tests/v2-prompt.test.ts` ("v2 backend-owned turns" — the stopped turn's
+reply once; the adopted turn's own unstreamed reply still replayed).
+
 **Relay engine parity audit (2026-12-09 — pi reported without tps, automatic
 compaction or file browsing; "many features not aligned, the other engines
 probably too"; four bridge-owned gaps closed, the engine-level list below is
