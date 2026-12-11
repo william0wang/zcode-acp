@@ -7,12 +7,11 @@
  * escalation) — queueing it would let its subscribed listener dispatch the
  * compaction's internal-turn stream as its own output.
  *
- * Mock layout mirrors tests/turn-state.test.ts, plus compaction controls:
- * session/read reports a HIGH contextUsed until releaseGoal() (the
- * post-compaction refresh and later turns read low), a session/compact request
- * makes session/goal report the prompt lock held until releaseGoal() — the
- * compaction's internal turn — and follow-up session/sends are busy (1308)
- * while that lock is held.
+ * Mock layout, with compaction controls: session/read reports a HIGH
+ * contextUsed until releaseGoal() (the post-compaction refresh and later
+ * turns read low), a session/compact request makes session/goal report the
+ * prompt lock held until releaseGoal() — the compaction's internal turn — and
+ * follow-up session/sends are busy (1308) while that lock is held.
  */
 
 import type * as acp from "@agentclientprotocol/sdk/unstable";

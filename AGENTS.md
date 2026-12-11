@@ -2304,8 +2304,7 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   sake (a contradicting `stopReason` is the older risk), so such an engine's
   clocks reach the prompt's sender alone — the pi adapter sends no
   `state_update` and does not hit this. Before this, relay engines showed no
-  tps at all (the clients
-  divide output tokens by `llmMs`, else by the wall clock). Two differences
+  tps at all. Two differences
   from the ZCode face, each deliberate: a tool window opens at `in_progress`,
   not at the first `tool.updated` (the pi adapter emits `pending` while the
   model still streams the call's arguments — the model's time), and an
@@ -2332,6 +2331,40 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   never add them. The ZCode face has no such signal (the backend reports no
   reasoning count for GLM, whose reasoning streams), so a provider with
   hidden reasoning reads high there.
+- **The bridge computes the turn rate and the clients only display it
+  (ADR-0037 amendment, 2026-12-11)**: `tps` — `outputTokens` per second of
+  `llmMs`, one decimal, of `turnMs` where the LLM clock is not positive
+  (`turnRate`, src/turn-rate.ts) — rides where the clocks ride: the idle V2
+  snapshot's `_meta.zcode.tps`, V1's END `turnState.tps`, the prompt answer's
+  `_meta.zcode.usage.tps` (both faces). A turn that reported no output tokens
+  publishes none. A client no longer divides for itself: an old client
+  ignores the field, a new client on an old bridge falls back to its own
+  division off the clocks, which are still there.
+  **A live rate is the ZCode face's alone**: while a turn runs, the loop
+  republishes the turn's rate so far on the RUNNING V2 snapshot every 5 s
+  (`TURN_RATE_INTERVAL_MS`; no timer of its own — `runEventTurn`'s 500 ms
+  poll is the clock, `noteV2LiveTurnRate` → `emitV2StateSafe`). It is the
+  same quantity as the final figure, so the readings converge on it: the
+  chain's finished turns by their reported counts and clocks, the turn under
+  way by its stream — text, reasoning and tool-argument deltas estimated at
+  0.85 tokens per CJK character and 0.25 per other UTF-16 unit
+  (`estimateOutputTokens`, fitted on 365 completed requests in the session
+  store; "four characters per token" reads about four times low on
+  Chinese). A running tool changes nothing: numerator and clock both stand
+  still. No reading until the CHAIN's clock has run 1 s
+  (`TURN_RATE_MIN_CLOCK_MS` — a chain turn opens on its predecessor's final
+  figure, not on nothing), none while an ask is open (this face's clock
+  keeps a question's wait, and a rate falling while the user thinks reads as
+  the model slowing), none from a held prompt, none after a cancel. The END
+  transition drops the live figure (`dropLiveTps`, holders or not), so no
+  later busy window — a foreign turn, a compaction, the next prompt — opens
+  on the previous turn's. V1 gets no live notifications; a relay engine gets
+  the final figure alone (an engine may hand its thought over once, as a
+  summary, so its tokens cannot be estimated from the stream). A cancelled
+  or degraded turn publishes no rate: its usage is cleared with its clocks.
+  Tests: `tests/turn-rate.test.ts` (the figure and where it rides),
+  `tests/event-translator.test.ts` ("live turn rate"),
+  `tests/v2-prompt.test.ts` ("v2 live turn rate").
 - **Auto-compaction on a relay is HOST-TRIGGERED: the bridge decides when, the
   engine how** (2026-12-09): `autoCompact.threshold` /
   `ZCODE_ACP_AUTO_COMPACT_THRESHOLD` now apply to any relay engine whose agent

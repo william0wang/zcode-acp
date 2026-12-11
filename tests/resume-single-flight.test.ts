@@ -12,8 +12,6 @@
  * (concurrent callers join the in-flight resume), and the call that
  * PERFORMED the resume reads history through fetchMessagesSettled (poll
  * until the count stabilizes, capped).
- *
- * Mock layout mirrors tests/load-tail.test.ts.
  */
 
 import type * as acp from "@agentclientprotocol/sdk/unstable";

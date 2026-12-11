@@ -129,6 +129,18 @@ describe("RelayState (turn clocks — ADR-0037's tps denominator)", () => {
     });
   });
 
+  it("the idle snapshot carries the turn rate the relay computed beside them", () => {
+    const { state, emitted } = harness();
+    const turn = state.turnStarted("s1");
+    state.turnEnded(turn, "end_turn", { outputTokens: 20 }, { turnMs: 4_000, llmMs: 1_000 }, 20);
+    expect(emitted[1]?.[1]).toEqual({
+      ...IDLE,
+      stopReason: "end_turn",
+      usage: { outputTokens: 20 },
+      _meta: { zcode: { turnMs: 4_000, llmMs: 1_000, tps: 20 } },
+    });
+  });
+
   it("a failed turn publishes no clocks", () => {
     const { state, emitted } = harness();
     state.turnEnded(state.turnStarted("s1"), "end_turn", {}, { turnMs: 4_000, llmMs: 1_000 });

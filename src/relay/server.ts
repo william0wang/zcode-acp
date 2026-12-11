@@ -62,6 +62,7 @@ import type {
 import { ClientRegistry, notifyClient } from "../remote/broadcast.js";
 import { faceOf, type AnyClientContext, type ClientHandle } from "../remote/client-handle.js";
 import { serveTerminateDecision } from "../remote/session-close-endpoint.js";
+import { turnRate } from "../turn-rate.js";
 import { AGENT_INFO, clientConnectionRoot, log, warn } from "../utils.js";
 import { projectCommand, projectConfigOption } from "../v2/project.js";
 import { HOST_CLIENT_NAME } from "./hosted-relay.js";
@@ -278,16 +279,23 @@ function usageOf(response: Wire): Wire | undefined {
 }
 
 /**
- * The upstream's prompt answer with the relay's LLM-only clock in
- * `_meta.zcode.usage.llmMs` — the sender's copy of the tps denominator
- * (ADR-0037); the idle snapshot carries it to everyone else.
+ * The upstream's prompt answer with the relay's turn figures in
+ * `_meta.zcode.usage` — `llmMs`, the LLM-only clock (ADR-0037), and `tps`, the
+ * turn rate the relay computes off it (its 2026-12-11 amendment): the
+ * sender's copy; the idle snapshot carries both to everyone else.
  */
-function withLlmClock(response: Wire, llmMs: number): Wire {
+function withLlmClock(response: Wire, llmMs: number, tps?: number): Wire {
   const meta = wire(response["_meta"]);
   const zcode = wire(meta["zcode"]);
   return {
     ...response,
-    _meta: { ...meta, zcode: { ...zcode, usage: { ...wire(zcode["usage"]), llmMs } } },
+    _meta: {
+      ...meta,
+      zcode: {
+        ...zcode,
+        usage: { ...wire(zcode["usage"]), llmMs, ...(tps !== undefined ? { tps } : {}) },
+      },
+    },
   };
 }
 
@@ -886,14 +894,22 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     const usage = usageOf(response);
     // A rate needs output tokens: a turn without usage publishes no clocks.
     const clocks = usage ? clock.finish(usage) : undefined;
-    this.state.turnEnded(turn, stopReason, usage, clocks);
+    const outputTokens = usage?.["outputTokens"];
+    const tps =
+      clocks && typeof outputTokens === "number"
+        ? turnRate(outputTokens, clocks.llmMs, clocks.turnMs)
+        : undefined;
+    this.state.turnEnded(turn, stopReason, usage, clocks, tps);
     this.pushTurnSettled(
       sessionId,
       stopReason === "end_turn" ? "turn completed" : `turn ended (${stopReason})`,
     );
     // The V1 face's answer: the upstream's own, once every update of the
     // turn has been queued ahead of it.
-    job.settle({ ok: true, result: clocks ? withLlmClock(response, clocks.llmMs) : response });
+    job.settle({
+      ok: true,
+      result: clocks ? withLlmClock(response, clocks.llmMs, tps) : response,
+    });
     if (stopReason === "end_turn" && this.autoCompactDue(sessionId)) {
       // Behind THIS turn, the queue's running prompt until the runner
       // returns: the queue starts the compaction as the turn settles, ahead

@@ -14,6 +14,7 @@
  */
 
 import type { ZcodeMessage } from "../backend/types.js";
+import { estimateOutputTokens, TURN_RATE_MIN_CLOCK_MS, turnRate } from "../turn-rate.js";
 import { log, warn } from "../utils.js";
 import {
   buildResultContent,
@@ -46,6 +47,27 @@ interface ZcodeEventPayload {
 function isBackgroundInput(inp: unknown): boolean {
   if (!inp || typeof inp !== "object" || Array.isArray(inp)) return false;
   return (inp as Record<string, unknown>)["run_in_background"] === true;
+}
+
+/**
+ * Total length of the union of `[start, end)` spans: parallel tools and
+ * overlapping waits share real time and must not be subtracted twice.
+ */
+function unionLength(spans: Array<[number, number]>): number {
+  let total = 0;
+  let curStart = Number.NaN;
+  let curEnd = Number.NaN;
+  for (const [s, e] of [...spans].sort((a, b) => a[0] - b[0])) {
+    if (Number.isNaN(curStart) || s > curEnd) {
+      if (!Number.isNaN(curStart)) total += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    } else if (e > curEnd) {
+      curEnd = e;
+    }
+  }
+  if (!Number.isNaN(curStart)) total += curEnd - curStart;
+  return total;
 }
 
 /**
@@ -153,13 +175,14 @@ export class EventTranslator {
    * LLM-only turn clock (published as `llmMs`): wall time from OUR
    * turn.started event arrival to turn.completed arrival, MINUS the union of
    * tool-execution windows (first `tool.updated` sight → terminal) and of
-   * each model request's wait for its first output (`outputStretch`).
-   * Clients divide the turn's outputTokens by it for a generation rate that
-   * tool calls do not dilute. Measured per chain turn; the turn.completed
-   * write adds it ON TOP of turnUsage.llmMs, which beginChainedTurn's
-   * mergeChainUsage fold carries across the chain (llmMs is deliberately NOT
-   * in USAGE_TOKEN_FIELDS — the backend usage payload never carries it, and
-   * listing a chain-summed value as a summing field would double-count).
+   * each model request's wait for its first output (`outputStretch`). It is
+   * the denominator of the turn rate the bridge publishes (`tps`), which the
+   * clients only display (ADR-0037, 2026-12-11 amendment). Measured per
+   * chain turn; the turn.completed write adds it ON TOP of turnUsage.llmMs,
+   * which beginChainedTurn's mergeChainUsage fold carries across the chain
+   * (llmMs is deliberately NOT in USAGE_TOKEN_FIELDS — the backend usage
+   * payload never carries it, and listing a chain-summed value as a summing
+   * field would double-count).
    */
   private turnLlmStartedAt: number | null = null;
   private toolWindows = new Map<string, { start: number; end: number | null }>();
@@ -188,6 +211,14 @@ export class EventTranslator {
     firstOutputAt: number | null;
     waitBooked: boolean;
   } | null = null;
+  /**
+   * Output tokens of the turn under way, estimated from the stream's own
+   * deltas — the numerator of the live turn rate (`liveTurnRate`). The
+   * reported `outputTokens` replaces it at turn.completed, and the chain's
+   * finished turns count by their reported values, so it restarts with each
+   * chain turn.
+   */
+  private estimatedOutputTokens = 0;
 
   /** Open the tool-execution window for a call on its first tool.updated. */
   private openToolWindow(callId: string): void {
@@ -213,7 +244,8 @@ export class EventTranslator {
   }
 
   /** A non-empty output delta of this turn's stream: text, reasoning or tool input. */
-  private noteOutputFrame(): void {
+  private noteOutput(delta: string): void {
+    this.estimatedOutputTokens += estimateOutputTokens(delta);
     const stretch = this.outputStretch;
     if (!stretch) return;
     const at = Date.now();
@@ -240,24 +272,51 @@ export class EventTranslator {
     for (const w of this.toolWindows.values()) {
       if (w.end == null || w.end > end) w.end = end;
     }
-    const spans: Array<[number, number]> = [
+    const busy = unionLength([
       ...[...this.toolWindows.values()].map((w) => [w.start, w.end as number] as [number, number]),
       ...this.waitWindows,
-    ].sort((a, b) => a[0] - b[0]);
-    let busy = 0;
-    let curStart = Number.NaN;
-    let curEnd = Number.NaN;
-    for (const [s, e] of spans) {
-      if (Number.isNaN(curStart) || s > curEnd) {
-        if (!Number.isNaN(curStart)) busy += curEnd - curStart;
-        curStart = s;
-        curEnd = e;
-      } else if (e > curEnd) {
-        curEnd = e;
-      }
-    }
-    if (!Number.isNaN(curStart)) busy += curEnd - curStart;
+    ]);
     return Math.max(0, end - this.turnLlmStartedAt - busy);
+  }
+
+  /**
+   * The same clock read while the turn runs, for the live turn rate: the
+   * windows as they stand, with whatever is still open clamped to now rather
+   * than written. The request under way is a wait of its own until it has
+   * booked its first-output wait — a request still silent, or holding one lone
+   * frame, has time on the clock but no tokens worth dividing by it, and a
+   * rate that fell while the model thought would read as the model slowing.
+   */
+  private llmClockSoFar(): number | null {
+    if (this.turnLlmStartedAt == null) return null;
+    const now = Date.now();
+    const spans: Array<[number, number]> = [
+      ...[...this.toolWindows.values()].map((w) => [w.start, w.end ?? now] as [number, number]),
+      ...this.waitWindows,
+    ];
+    const stretch = this.outputStretch;
+    if (stretch && !stretch.waitBooked) spans.push([stretch.startedAt, now]);
+    return Math.max(0, now - this.turnLlmStartedAt - unionLength(spans));
+  }
+
+  /**
+   * The turn's rate while it runs — an estimate of the figure `turnResult`
+   * publishes at the end (ADR-0037, 2026-12-11 amendment): output so far over
+   * LLM time so far, the chain's finished turns by their reported counts and
+   * clocks, the turn under way by its stream. Null until the CHAIN's clock
+   * has run `TURN_RATE_MIN_CLOCK_MS` (a chain turn opens on its predecessor's
+   * final figure, not on nothing), and once the turn is over: nothing to
+   * publish.
+   */
+  liveTurnRate(): number | null {
+    const own = this.llmClockSoFar();
+    if (own == null) return null;
+    const done = this.chainUsage;
+    const reported = (k: string): number =>
+      typeof done?.[k] === "number" ? (done[k] as number) : 0;
+    const llmMs = reported("llmMs") + own;
+    if (llmMs < TURN_RATE_MIN_CLOCK_MS) return null;
+    return turnRate(reported("outputTokens") + this.estimatedOutputTokens, llmMs) ?? null;
   }
 
   /** Stop the clock without publishing (turn.failed / between chain turns). */
@@ -266,6 +325,7 @@ export class EventTranslator {
     this.toolWindows.clear();
     this.waitWindows = [];
     this.outputStretch = null;
+    this.estimatedOutputTokens = 0;
   }
   /**
    * turnId of the user turn this translator owns (from its `turn.started`).
@@ -291,8 +351,8 @@ export class EventTranslator {
    * have no live deltas and must be replayed.
    *
    * TEXT-only by contract. Text and reasoning share one assistant message id
-   * (the differ tags both replays with `m.info.id`), and GLM-style backends
-   * stream the text live while the CoT reaches us only via the completion
+   * (the differ tags both replays with `m.info.id`), and a backend may stream
+   * the text live while its reasoning reaches us only via the completion
    * snapshot — a shared set would let the streamed text suppress the reasoning
    * replay entirely.
    */
@@ -404,6 +464,7 @@ export class EventTranslator {
       this.turnLlmStartedAt = Date.now();
       this.toolWindows.clear();
       this.waitWindows = [];
+      this.estimatedOutputTokens = 0;
       this.beginOutputStretch();
       log("  [event] turn.started");
     } else if (this.skippingBackgroundTurn) {
@@ -563,7 +624,8 @@ export class EventTranslator {
     // when replaying missing content at turn completion. Per-content-kind:
     // text and reasoning share one assistantMessageId, and the completion
     // replay must stay able to deliver the kind that did NOT stream live
-    // (GLM: text streams, reasoning arrives only via the snapshot).
+    // (a backend may deliver its reasoning only in the snapshot; GLM streams
+    // both, `reasoning_delta` as it thinks).
     const msgId = payload["assistantMessageId"];
     if (typeof msgId === "string" && msgId) {
       if (kind === "reasoning_delta") this.deliveredReasoningMessageIds.add(msgId);
@@ -574,12 +636,13 @@ export class EventTranslator {
     // chunk keeps one messageId per assistant message instead of one per turn.
     const ownerId = typeof msgId === "string" && msgId ? msgId : undefined;
 
-    // The clock's "first output" is the first non-empty delta of the request.
+    // The clock's "first output" is the first non-empty delta of the request;
+    // every such delta is also output the live turn rate estimates by.
     if (
       delta &&
       (kind === "text_delta" || kind === "reasoning_delta" || kind === "tool_input_delta")
     ) {
-      this.noteOutputFrame();
+      this.noteOutput(delta);
     }
 
     if (kind === "text_delta") {

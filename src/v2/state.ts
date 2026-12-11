@@ -20,6 +20,7 @@ import { enqueueSessionSend } from "../handlers/io.js";
 import { notifyClient } from "../remote/broadcast.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
+import { turnRate } from "../turn-rate.js";
 import { warn } from "../utils.js";
 import type { WireUpdate } from "./project.js";
 
@@ -57,6 +58,11 @@ export interface SessionState {
   /** Wall / LLM-only clock of the last completed turn (`_meta.zcode`). */
   turnMs?: number;
   llmMs?: number;
+  /**
+   * The live rate of the turn under way — an estimate, on a non-idle snapshot's
+   * `_meta.zcode.tps`; the idle snapshot carries the figure the turn ended with.
+   */
+  liveTps?: number;
   /** Upstream's retry ladder while a model request is being retried (`_meta.zcode.retry`). */
   retry?: Record<string, unknown>;
 }
@@ -98,6 +104,15 @@ export class V2StateStore {
 
   forget(zcodeSid: string): void {
     this.states.delete(zcodeSid);
+  }
+
+  /**
+   * Forget the live rate of the turn that ended. A session the store never
+   * saw stays unseen: this runs on every END transition, V1 turns included.
+   */
+  dropLiveTps(server: ZcodeAcpServer, acpSid: string): void {
+    const state = this.states.get(this.keyOf(server, acpSid));
+    if (state) delete state.liveTps;
   }
 
   /** V2 handles attached to any alias of `acpSid`, each with the alias it knows. */
@@ -155,8 +170,13 @@ export class V2StateStore {
     if (phase === "idle") {
       if (typeof state.turnMs === "number") meta.turnMs = state.turnMs;
       if (typeof state.llmMs === "number") meta.llmMs = state.llmMs;
-    } else if (state.retry) {
-      meta.retry = state.retry;
+      const tps = state.usage
+        ? turnRate(state.usage.outputTokens, state.llmMs, state.turnMs)
+        : undefined;
+      if (tps !== undefined) meta.tps = tps;
+    } else {
+      if (typeof state.liveTps === "number") meta.tps = state.liveTps;
+      if (state.retry) meta.retry = state.retry;
     }
     const stop = phase === "idle" ? state.stop : null;
     return {
@@ -320,6 +340,17 @@ export function noteV2TurnClocks(
   else delete state.turnMs;
   if (typeof clocks.llmMs === "number") state.llmMs = clocks.llmMs;
   else delete state.llmMs;
+}
+
+/**
+ * The live rate of the turn under way, for the running snapshots until the
+ * turn ends — the turn loop republishes it every few seconds (ADR-0037,
+ * 2026-12-11 amendment). The END transition drops it with the turn (see
+ * `emitSessionTurnState`): a later busy window never opens on this one's.
+ */
+export function noteV2LiveTurnRate(server: ZcodeAcpServer, acpSid: string, tps: number): void {
+  if (!server.v2) return;
+  server.v2.get(server, acpSid).liveTps = tps;
 }
 
 // ---------- loading progress (ADR-0039 B4) ----------

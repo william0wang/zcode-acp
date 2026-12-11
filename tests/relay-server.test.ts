@@ -21,9 +21,11 @@ import {
   answer,
   BARE_CAPS,
   connect,
+  connectV1,
   FakeUpstream,
   FULL_CAPS,
   newSession,
+  newSessionV1,
   open,
   PROFILE,
   refuse,
@@ -489,7 +491,8 @@ describe("session/prompt (relay face)", () => {
         state: "idle",
         stopReason: "end_turn",
         usage: { inputTokens: 5 },
-        // The relay's own turn clocks (ADR-0037): the tps denominator for a client.
+        // The relay's own turn clocks (ADR-0037), and no rate: the usage
+        // reports no output tokens.
         _meta: { zcode: { turnMs: expect.any(Number), llmMs: expect.any(Number) } },
       },
     ]);
@@ -588,6 +591,47 @@ describe("session/prompt (relay face)", () => {
       state: "idle",
       stopReason: "end_turn",
     });
+  });
+
+  it("a turn that reported output tokens publishes its rate beside the clocks", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "s1");
+    const releases = holdPrompts(upstream);
+    await client.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(upstream.methods()).toContain("session/prompt"));
+
+    releases[0]({ ok: true, result: { stopReason: "end_turn", usage: { outputTokens: 50 } } });
+    await until(() => expect(relay.busy()).toBe(false));
+    const meta = client.sessionUpdates(sid).at(-1)?.update["_meta"] as {
+      zcode: { turnMs: number; llmMs: number; tps?: number };
+    };
+    // The relay's own division, to one decimal: nothing is left to the client.
+    expect(meta.zcode.tps).toBe(Math.round(500_000 / meta.zcode.llmMs) / 10);
+  });
+
+  it("the V1 answer carries the clocks and the rate beside the usage", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connectV1(relay);
+    const sid = await newSessionV1(client, upstream, "s1");
+    const releases = holdPrompts(upstream);
+    const pending = client.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(upstream.methods()).toContain("session/prompt"));
+
+    releases[0]({ ok: true, result: { stopReason: "end_turn", usage: { outputTokens: 10 } } });
+    const response = await pending;
+    expect(response.error).toBeUndefined();
+    // The tokens where ACP puts them; the relay's figures beside them.
+    expect(response.result).toMatchObject({
+      stopReason: "end_turn",
+      usage: { outputTokens: 10 },
+    });
+    const extras = (response.result as { _meta?: { zcode?: { usage?: Record<string, number> } } })
+      ._meta?.zcode?.usage;
+    // toMatchObject passes an undefined property: presence is asserted apart.
+    expect(extras).toHaveProperty("llmMs");
+    expect(extras).toHaveProperty("tps");
+    expect(extras?.tps).toBe(Math.round(100_000 / (extras?.llmMs as number)) / 10);
   });
 
   it("an upstream's fork cursor reaches every holder as it came, the sender included", async () => {
