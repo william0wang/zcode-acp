@@ -1458,6 +1458,77 @@ describe("session/resume replay contract (relay face)", () => {
     expect(earlier.result).toMatchObject({ replayMeta: { hasMore: false, totalMessages: 6 } });
   });
 
+  it("never opens a slice inside a user message that spans several frames", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const row = (text: string) => ({
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text },
+    });
+    const reply = (n: number) => ({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: `answer ${n}` },
+    });
+    // Turn 2's prompt is two frames — `/compact`, then the question sent right
+    // after it — which a client folds into ONE bubble.
+    withHistory(relay, [
+      row("question 1"),
+      reply(1),
+      row("/compact"),
+      row("question 2"),
+      reply(2),
+      row("question 3"),
+      reply(3),
+    ]);
+    answer(upstream, "session/resume", {});
+
+    // Three messages from the end is turn 2's reply, so the slice opens at
+    // that turn — on its FIRST frame. Opening on the second cut `/compact`
+    // off the bubble, and paging back then split one message into two.
+    const response = await client.request("session/resume", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      replayFrom: { type: "_zcode_tail", limit: 3 },
+    });
+    expect(response.error).toBeUndefined();
+    const userTexts = client
+      .sessionUpdates("s1")
+      .filter((entry) => entry.update.sessionUpdate === "user_message_chunk")
+      .map((entry) => (entry.update.content as { text: string }).text);
+    expect(userTexts).toEqual(["/compact", "question 2", "question 3"]);
+    expect(response.result).toMatchObject({
+      _meta: { zcode: { replayMeta: { totalMessages: 6, totalTurns: 3 } } },
+    });
+  });
+
+  it("keeps older pages out of the handoff transcript", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    withHistory(relay, [...turn(1), ...turn(2), ...turn(3)]);
+    answer(upstream, "session/resume", {});
+    const response = await client.request("session/resume", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      replayFrom: { type: "_zcode_tail", limit: 2 },
+    });
+    const meta = (response.result as { _meta: { zcode: { replayMeta: { cursor: string } } } })._meta
+      .zcode.replayMeta;
+    const earlier = await client.request("_zcode/session/load_earlier", {
+      sessionId: "s1",
+      before: meta.cursor,
+      limit: 50,
+    });
+    expect(earlier.error).toBeUndefined();
+    // The transcript is newest-last. The page just sent is OLDER than what the
+    // attach left here: observed, it would land after the newest turns (and,
+    // past the cache's cap, push them out).
+    const transcript = await relay.exportTranscript("s1");
+    expect(transcript?.entries.map((entry) => `${entry.role}:${entry.text}`)).toEqual([
+      "user:question 3",
+      "assistant:answer 3",
+    ]);
+  });
+
   it("a limit-0 attach replays nothing and answers the reconcile metadata", async () => {
     const { relay, upstream } = await startRelay();
     const client = await connect(relay);
@@ -1488,6 +1559,63 @@ describe("session/resume replay contract (relay face)", () => {
       .updateKinds("s1")
       .filter((k) => k !== "state_update" && k !== "replay_complete");
     expect(replayed).toHaveLength(6);
+  });
+
+  it("answers the reconcile attach with the count its tail attach reported", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    withHistory(relay, [...turn(1), ...turn(2)]);
+    answer(upstream, "session/resume", {});
+
+    // No `replayFrom`: the product clients' re-entry. It replays nothing —
+    // not even a `replay_complete` — and answers the count their tail attach
+    // did, so an unchanged conversation keeps its painted view. Without it
+    // every re-entry read "history moved" and replayed the tail wholesale.
+    const response = await client.request("session/resume", { sessionId: "s1", cwd: WORKSPACE });
+    expect(response.error).toBeUndefined();
+    expect(client.updateKinds("s1").filter((k) => k !== "state_update")).toEqual([]);
+    expect(response.result).toMatchObject({
+      _meta: {
+        zcode: { replayMeta: { totalMessages: 4, replayedMessages: 0, turnActive: false } },
+      },
+    });
+  });
+
+  it("marks the reconcile attach's metadata while a turn is running", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    withHistory(relay, [...turn(1)]);
+    answer(upstream, "session/resume", {});
+    await client.request("session/resume", { sessionId: "s1", cwd: WORKSPACE });
+    const releases = holdPrompts(upstream);
+    await client.request("session/prompt", { sessionId: "s1", prompt: text("hello") });
+    await until(() => expect(upstream.methods()).toContain("session/prompt"));
+
+    // A second client re-enters mid-turn. The store holds nothing of the
+    // running turn, so the count alone reads "unchanged" — the flag is what
+    // sends the client to a tail replay.
+    const other = await connect(relay);
+    const response = await other.request("session/resume", { sessionId: "s1", cwd: WORKSPACE });
+    expect(response.error).toBeUndefined();
+    expect(response.result).toMatchObject({
+      _meta: { zcode: { replayMeta: { totalMessages: 2, turnActive: true } } },
+    });
+    releases[0](DONE);
+    await until(() => expect(relay.busy()).toBe(false));
+  });
+
+  it("opens the session with no reconcile metadata when the store cannot be read", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    relay.history = { read: () => ({ ok: false, reason: "missing" }), forget: () => undefined };
+    answer(upstream, "session/resume", {});
+
+    // The store is not load-bearing here: nothing to compare against is the
+    // answer a bridge without the field gives, and the client falls through
+    // to a tail attach.
+    const response = await client.request("session/resume", { sessionId: "s1", cwd: WORKSPACE });
+    expect(response.error).toBeUndefined();
+    expect((response.result as { _meta?: unknown })._meta).toBeUndefined();
   });
 
   it("counts a tool card the way a client folds it, not as its own frame", async () => {
