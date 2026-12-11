@@ -335,10 +335,18 @@ describe("turn-completion replay: content-level belt under the id bridge (2026-1
     expect(texts).toHaveLength(0);
   });
 
-  it("resetTurn clears the live-delivery window", () => {
+  it("resetTurn keeps the live-delivery window; resetLiveDelivery clears it", () => {
     const differ = new ProjectionDiffer();
     differ.noteLiveTextDelta("text", "old turn text", "msg_old");
+    // resetTurn runs at every turn entry (getOrCreateDiffer / runEventTurn).
+    // It must NOT clear the record: a cancelled predecessor's store row lands
+    // only after its loop settled, so the next turn's completion diff can meet
+    // that row unseen, and this record is the only dedup that identifies it.
     differ.resetTurn();
+    expect(differ.liveTextDelivered).toBe("old turn text");
+    expect(differ.liveTextMessageIds.has("msg_old")).toBe(true);
+
+    differ.resetLiveDelivery();
     expect(differ.liveTextDelivered).toBe("");
     expect(differ.liveTextMessageIds.size).toBe(0);
 
@@ -350,6 +358,63 @@ describe("turn-completion replay: content-level belt under the id bridge (2026-1
       (e) => e.kind === "TextDelta",
     );
     expect(texts).toHaveLength(1);
+  });
+
+  it("a cancelled turn's late-persisted row is not replayed by the NEXT turn's diff", () => {
+    // The queued-after-cancel shape (live 2026-12-11): the stopped turn
+    // streamed its reply, the queued one ran behind it, and the stopped
+    // turn's row reached the store only after its loop had settled — so no
+    // completion diff ever marked it seen. The next window's entry clears the
+    // per-turn flags (resetTurn), its diff finds the row unseen, and without
+    // the surviving live record it would re-send the interrupted reply whole.
+    const differ = new ProjectionDiffer();
+    const translator = new EventTranslator();
+    translator.translate({
+      type: "model.streaming",
+      payload: {
+        kind: "text_delta",
+        delta: "the interrupted reply",
+        assistantMessageId: "msg_stopped",
+      },
+    });
+    differ.noteLiveTextDelta("text", "the interrupted reply", "msg_stopped");
+
+    // The queued turn is adopted: a new turn window starts (resetTurn), its
+    // own reply streams live, and no baseline ever covered the stopped row.
+    differ.resetTurn();
+    translator.translate({
+      type: "model.streaming",
+      payload: { kind: "text_delta", delta: "the queued reply", assistantMessageId: "msg_queued" },
+    });
+    differ.noteLiveTextDelta("text", "the queued reply", "msg_queued");
+
+    const events = differ.diff({
+      projection: { status: "idle" },
+      messages: [
+        assistantMsg("msg_stopped", "the interrupted reply"),
+        assistantMsg("msg_queued", "the queued reply"),
+      ],
+    });
+    const texts = filterReplayed(events, translator, differ).filter((e) => e.kind === "TextDelta");
+    expect(texts).toHaveLength(0);
+
+    // The completion diff's markSeen + resetLiveDelivery then retires the
+    // record — the rows are seen ids from here on.
+    differ.markSeen([
+      assistantMsg("msg_stopped", "the interrupted reply"),
+      assistantMsg("msg_queued", "the queued reply"),
+    ]);
+    differ.resetLiveDelivery();
+    expect(differ.liveTextDelivered).toBe("");
+    expect(differ.liveTextMessageIds.size).toBe(0);
+    expect(
+      differ
+        .diff({
+          projection: { status: "idle" },
+          messages: [assistantMsg("msg_stopped", "the interrupted reply")],
+        })
+        .filter((e) => e.kind === "TextDelta"),
+    ).toHaveLength(0);
   });
 });
 

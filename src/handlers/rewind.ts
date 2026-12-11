@@ -255,6 +255,10 @@ async function rebaseAfterRewind(server: ZcodeAcpServer, zcodeSid: string): Prom
     server.differs.set(zcodeSid, differ);
   }
   differ.resetTurn();
+  // Rewind rebuilds the client transcript from the rewound store: the
+  // live-delivery record describes text the OLD branch delivered, and keeping
+  // it would suppress the re-delivery the rewind is asking for.
+  differ.resetLiveDelivery();
   try {
     const messages = await fetchMessages(server, zcodeSid);
     if (messages.length > 0) differ.markSeen(messages);

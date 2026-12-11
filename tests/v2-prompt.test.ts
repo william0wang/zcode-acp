@@ -1118,6 +1118,103 @@ describe("v2 backend-owned turns", () => {
     );
   });
 
+  it("nudges the queue drain on a cancel despite the tracker still reading the turn as running", async () => {
+    // Upstream publishes no phase change for a stop-terminated turn: the
+    // tracker's control.phase stays "running" long after the stop pair killed
+    // the generation, so the settle-time nudge must bypass that guard alone or
+    // the queued item strands forever (observed live 2026-12-11, three probe
+    // runs).
+    let ev!: ReturnType<typeof fakeBackend>["ev"];
+    // The turn starts and never completes on its own; the cancel must end it.
+    const fake = fakeBackend({
+      onSend: () => [
+        ev("turn.started", "T1", { messageId: "msg_1", foregroundExecutionId: "fx_1" }),
+      ],
+      v4: (type) => ({ result: { status: "accepted", type } }),
+    });
+    ev = fake.ev;
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    expect(response.result).toMatchObject({ messageId: "msg_1" });
+    // The queue arms with a follow-up while the turn runs, and the tracker
+    // reports a foreground phase — as at a real cancel, where the phase patch
+    // never arrives.
+    ingestV4Frame({
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: {
+          kind: "snapshot",
+          revision: 12,
+          snapshot: {
+            logEpoch: "ep1",
+            control: { phase: "running" },
+            queue: { items: [{ queueItemId: "q1", text: "queued follow-up" }], autoDrain: true },
+          },
+        },
+      },
+    });
+    await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: SESSION } });
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    await vi.waitFor(() =>
+      expect(fake.v4Commands.some((c) => c.type === "setAutoDrain")).toBe(true),
+    );
+  });
+
+  it("still skips the queue drain for a natural end while the tracker reads a foreground phase", async () => {
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", "100000");
+    const fake = fakeBackend({
+      v4: (type) => ({ result: { status: "accepted", type } }),
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+
+    const promptDone = client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    await vi.waitFor(() => expect(fake.calls).toContain("session/send"));
+    fake.push([fake.ev("turn.started", "T1", { messageId: "m_u1", input: "first" })]);
+    await promptDone;
+    // A live turn keeps the foreground phase and a queued item armed: only the
+    // cancel bypass reads past that guard.
+    ingestV4Frame({
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: {
+          kind: "snapshot",
+          revision: 12,
+          snapshot: {
+            logEpoch: "ep1",
+            control: { phase: "running" },
+            queue: { items: [{ queueItemId: "q1", text: "queued follow-up" }], autoDrain: true },
+          },
+        },
+      },
+    });
+    fake.push([
+      fake.ev("model.streaming", "T1", {
+        kind: "text_delta",
+        delta: "done",
+        assistantMessageId: "m_a1",
+      }),
+      fake.ev("turn.completed", "T1", { resultType: "success" }),
+    ]);
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(fake.v4Commands.some((c) => c.type === "setAutoDrain")).toBe(false);
+  });
+
   it("adopts a real queued user turn (with messageId) even while autoCompactInFlight is set, but still skips compact's internal turn", async () => {
     const fake = fakeBackend();
     const server = setup(fake.backend);

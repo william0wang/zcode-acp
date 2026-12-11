@@ -3517,10 +3517,14 @@ export async function runOneTurn(
     // armed detached compaction (including a below-threshold check) before
     // nudging the queue or offering idle suggestions: otherwise the nudge races
     // `autoCompactInFlight` and promotes the queued prompt during compaction.
+    // A cancelled turn bypasses the tracker-phase guard: the stop pair already
+    // killed the generation, but upstream publishes no phase change for a
+    // stop-terminated turn, so the guard would skip the nudge forever and the
+    // queued item would strand (observed live 2026-12-11).
     if (turn.face === "v2" && !stillBusy) {
       void (compaction ?? Promise.resolve())
         .then(async () => {
-          await nudgeV4QueueDrain(server, zcodeSid);
+          await nudgeV4QueueDrain(server, zcodeSid, { ignoreForeground: turn.cancelled });
           await offerPromptSuggestions(server, acpSid);
         })
         .catch(() => undefined);
@@ -5538,7 +5542,7 @@ export async function runEventTurn(
   const recoverLostTerminalTurn = async (): Promise<acp.PromptResponse> => {
     if (!emittedText) {
       const reply = await fetchLastReply(server, turn.zcodeSid, differ);
-      if (reply) {
+      if (reply && !isReplyAlreadyLiveDelivered(differ, reply)) {
         registerFetchedReply(translator, differ, reply);
         await sendTextChunk(cx, acpSid, reply.text, chunkMsgId);
       } else if (!emittedOutput) {
@@ -5672,7 +5676,7 @@ export async function runEventTurn(
             return turnResult(translator, "end_turn");
           } else {
             const reply = await fetchLastReply(server, turn.zcodeSid, differ);
-            if (reply) {
+            if (reply && !isReplyAlreadyLiveDelivered(differ, reply)) {
               registerFetchedReply(translator, differ, reply);
               await sendTextChunk(cx, acpSid, reply.text, chunkMsgId);
               turn.stallRecovered = true;
@@ -6172,7 +6176,7 @@ export async function runEventTurn(
       // Fallback: if no text streamed, surface the last assistant reply.
       if (!emittedText) {
         const reply = await fetchLastReply(server, turn.zcodeSid, differ);
-        if (reply) {
+        if (reply && !isReplyAlreadyLiveDelivered(differ, reply)) {
           registerFetchedReply(translator, differ, reply);
           await sendTextChunk(cx, acpSid, reply.text, chunkMsgId);
         }
@@ -6253,6 +6257,11 @@ export async function runEventTurn(
       differ.markSeen(snapshot.messages ?? []);
       // A failed read leaves the residue flagged: the next entry baselines it.
       if (!historyReadFailed(snapshot.messages ?? [])) differ.residue = false;
+      // The store now covers everything this window delivered, so the
+      // live-delivery record can retire — clearing it here (not at the next
+      // turn's entry) is what keeps a cancelled predecessor's late-persisted
+      // row suppressed until exactly this point.
+      differ.resetLiveDelivery();
       if (bgTasks?.subagentWorkOutstanding()) {
         // HOLD: subagent-kind background work is outstanding — keep
         // session/prompt open for the backend's follow-up turn. Per-chain
@@ -6335,6 +6344,23 @@ function registerFetchedReply(
 ): void {
   if (reply.messageId) translator.deliveredMessageIds.add(reply.messageId);
   differ.noteLiveTextDelta("text", reply.text, reply.messageId ?? undefined);
+}
+
+/**
+ * Whether a fetchLastReply candidate is a reply the client ALREADY received —
+ * typically a CANCELLED turn's row: the backend persists it only after the
+ * stop settles, so the cancelled loop never marked it seen (no completion diff
+ * runs on a cancel), and `hasSeenMessage` cannot skip it. Sending it here would
+ * re-display a reply the user watched being interrupted (observed live
+ * 2026-12-11 behind the queued-after-cancel drain). Id first, then content —
+ * same order as the completion replay's belt.
+ */
+function isReplyAlreadyLiveDelivered(
+  differ: ProjectionDiffer,
+  reply: { text: string; messageId: string | null },
+): boolean {
+  if (reply.messageId && differ.liveTextMessageIds.has(reply.messageId)) return true;
+  return isContentLiveDelivered(differ.liveTextDelivered, reply.text);
 }
 
 /**

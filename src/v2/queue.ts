@@ -102,10 +102,7 @@ export function ingestV4Frame(params: unknown): void {
 const frameConsumers = new Map<string, Set<(frame: unknown) => void>>();
 
 /** Observe every logical frame of a session's topic; returns the unsubscribe. */
-export function onV4Frames(
-  zcodeSid: string,
-  consumer: (frame: unknown) => void,
-): () => void {
+export function onV4Frames(zcodeSid: string, consumer: (frame: unknown) => void): () => void {
   let set = frameConsumers.get(zcodeSid);
   if (!set) {
     set = new Set();
@@ -129,11 +126,12 @@ function ingestLogicalFrame(frame: unknown): void {
     const state: ConversationState = {
       sessionId,
       logEpoch: String(snapshot.logEpoch ?? ""),
-      revision: typeof payload.revision === "number"
-        ? payload.revision
-        : typeof snapshot.revision === "number"
-          ? snapshot.revision
-          : 0,
+      revision:
+        typeof payload.revision === "number"
+          ? payload.revision
+          : typeof snapshot.revision === "number"
+            ? snapshot.revision
+            : 0,
       control: null,
       inputRouting: null,
       queue: null,
@@ -163,7 +161,9 @@ function ingestLogicalFrame(frame: unknown): void {
     try {
       consumer(frame);
     } catch (e) {
-      warn(`v4 frame consumer failed for ${sessionId}: ${e instanceof Error ? e.message : String(e)}`);
+      warn(
+        `v4 frame consumer failed for ${sessionId}: ${e instanceof Error ? e.message : String(e)}`,
+      );
     }
   }
 }
@@ -287,7 +287,11 @@ export async function releaseV4Conversation(
   await backend.request(
     server.nextId(),
     "v4/conversation/unsubscribe",
-    { topic: `conversation/${zcodeSid}`, subscriptionId: sub.subscriptionId, connectionId: CONNECTION_ID },
+    {
+      topic: `conversation/${zcodeSid}`,
+      subscriptionId: sub.subscriptionId,
+      connectionId: CONNECTION_ID,
+    },
     10_000,
   );
 }
@@ -345,8 +349,20 @@ export function resetV4TrackerForTests(): void {
  * item 8). No-op unless the queue holds items with auto-drain on and no
  * foreground work is running — a running turn re-evaluates on its own when it
  * was started by a v4 command. Debounced per session.
+ *
+ * `ignoreForeground` bypasses the tracker-phase guard alone: a turn this
+ * bridge just cancelled reads as running in the tracker long after the stop
+ * pair killed the generation — upstream publishes no phase change for a
+ * stop-terminated turn (observed live 2026-12-11, three probe runs), so
+ * waiting for the drop strands the queued item forever. Upstream itself never
+ * promotes a queue behind its own live generation, so arming the drain during
+ * the stop's wind-down is safe.
  */
-export async function nudgeV4QueueDrain(server: ZcodeAcpServer, zcodeSid: string): Promise<void> {
+export async function nudgeV4QueueDrain(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+  opts: { ignoreForeground?: boolean } = {},
+): Promise<void> {
   const state = states.get(zcodeSid);
   if (!state?.queue || !state.queue.autoDrain || state.queue.items.length === 0) return;
   if (
@@ -355,7 +371,7 @@ export async function nudgeV4QueueDrain(server: ZcodeAcpServer, zcodeSid: string
     ) ||
     server.foreignActiveTurns.has(zcodeSid) ||
     server.autoCompactInFlight?.has(zcodeSid) ||
-    isV4ForegroundActive(zcodeSid)
+    (!opts.ignoreForeground && isV4ForegroundActive(zcodeSid))
   ) {
     return;
   }
