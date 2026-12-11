@@ -221,7 +221,7 @@ describe("durable purge queue", () => {
     expect((await admit(id)).attempt).not.toBe(attempt.attempt);
   });
 
-  it("charges six receipt attempts and preserves the barrier across delete requests", async () => {
+  it("charges six receipt attempts, then re-arms the held entry on an explicit request", async () => {
     const { id } = await setup();
     const attempts = new Set<string>();
     for (let i = 0; i < 6; i++) {
@@ -245,8 +245,16 @@ describe("durable purge queue", () => {
     expect(barrier(id)).toEqual([{ session_id: "root", lock_phase: "unresolved_receipt" }]);
     const merged = await enqueue(["root"]);
     expect(merged.intents[0]!.intent_id).toBe(id);
+    // Same entry, same barrier, a fresh budget: nothing was re-sent by the request.
+    expect(intentRow(id)).toMatchObject({
+      state: "reconciling",
+      execute_attempts: 0,
+      recon_attempts: 0,
+      receipt_json: expect.any(String),
+    });
+    expect(barrier(id)).toEqual([{ session_id: "root", lock_phase: "reconciling" }]);
     expect(value(await purgeQueue.status(undefined, merged.requestId))).toMatchObject([
-      { retryableViaDelete: false, hasActiveBarrier: true, executeAttempts: 6 },
+      { state: "reconciling", hasActiveBarrier: true, executeAttempts: 0 },
     ]);
   });
 
@@ -321,9 +329,31 @@ describe("durable purge queue", () => {
     });
     value(await purgeQueue.schedule());
     expect(taskRow("restore")).toMatchObject({ deleted: 1, archived: 0 });
-    for (const id of ["rebuilt", "repeated", "archived"]) {
+    // Requested twice: the repeated request does not keep its tombstone.
+    expect(taskRow("repeated")).toMatchObject({ deleted: 1, archived: 0 });
+    for (const id of ["rebuilt", "archived"]) {
       expect(taskRow(id)).toMatchObject({ deleted: 1, archived: 1 });
     }
+  });
+
+  it("un-retires a tombstone whose only execute was refused before admission", async () => {
+    const { id } = await setup("refused");
+    makeDue(id);
+    const attempt = await admit(id, ["refused"]);
+    value(
+      await purgeQueue.settleExecute(attempt.claim, attempt.attempt, {
+        kind: "refused",
+        reason: "running",
+      }),
+    );
+    expect(intentRow(id)).toMatchObject({ state: "queued", execute_attempts: 0 });
+    expect(barrier(id)).toEqual([]);
+    expect(taskRow("refused")).toMatchObject({ deleted: 1, archived: 1 });
+    makeDue(id);
+    value(await purgeQueue.cancelDisarmed(value(await purgeQueue.claim(id)), () => false));
+    expect(intentRow(id)).toMatchObject({ state: "terminal", restore_pending: 1 });
+    value(await purgeQueue.schedule());
+    expect(taskRow("refused")).toMatchObject({ deleted: 1, archived: 0 });
   });
 
   it("migrates existing v1 executing records without claiming their RPC returned", async () => {

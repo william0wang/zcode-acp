@@ -919,7 +919,7 @@ describe("queued purge bridge", () => {
     expect(taskRow("root")).toMatchObject({ deleted: 1, archived: 1 });
   });
 
-  it("rechecks an existing gave_up barrier, preserving it on partial evidence and releasing it on a full empty tree", async () => {
+  it("re-arms a gave_up barrier on an explicit request, keeping it on partial evidence and releasing it on a full empty tree", async () => {
     seedTask("root");
     seedTask("child");
     await setSessionArchived("root", true);
@@ -940,6 +940,7 @@ describe("queued purge bridge", () => {
     for (const round of [false, true]) {
       complete = round;
       await enqueue(["root"]);
+      makeDue(prior.intent_id);
       await purgeQueuedZcodeSession(
         server,
         value(await purgeQueue.claim(prior.intent_id)),
@@ -957,6 +958,201 @@ describe("queued purge bridge", () => {
     const next = await enqueue(["root"]);
     expect(next.intents[0]!.intent_id).not.toBe(prior.intent_id);
     expect(await purgeQueue.claim(next.intents[0]!.intent_id)).toMatchObject({ kind: "ok" });
+  });
+
+  it("returns a refused replay to the queue with the barrier released", async () => {
+    seedTask("root");
+    const prior = await admitWithoutReply();
+    let executes = 0;
+    const { server, request } = backend((method) => {
+      if (method !== executeMethod) return undefined;
+      executes++;
+      return executes === 1
+        ? { error: { message: "reply lost" } }
+        : executes === 2
+          ? {
+              result: {
+                sessionId: "root",
+                sessionIds: ["root"],
+                status: "blocked",
+                reason: "running",
+              },
+            }
+          : undefined;
+    });
+    expect(
+      await executeAdmittedPurge(server, server.backend!, prior, server.backendGeneration, 10),
+    ).toMatchObject({ value: { disposition: "unconfirmed" } });
+    makeDue(prior.intent_id);
+    await purgeQueuedZcodeSession(
+      server,
+      value(await purgeQueue.claim(prior.intent_id)),
+      workspace,
+    );
+    expect(intentRow(prior.intent_id)).toMatchObject({ state: "queued", execute_attempts: 0 });
+    expect(barrier(prior.intent_id)).toEqual([]);
+    // An ordinary retry follows, as after any first-attempt refusal.
+    makeDue(prior.intent_id);
+    expect(
+      await purgeQueuedZcodeSession(
+        server,
+        value(await purgeQueue.claim(prior.intent_id)),
+        workspace,
+      ),
+    ).toMatchObject({ value: { disposition: "completed" } });
+    const operations = request.mock.calls
+      .filter((call) => call[1] === executeMethod)
+      .map((call) => call[2]["operationId"]);
+    expect(operations.slice(0, 2)).toEqual([
+      prior.active_attempt_op_id,
+      prior.active_attempt_op_id,
+    ]);
+    expect(operations[2]).not.toBe(prior.active_attempt_op_id);
+    expect(taskRow("root")).toBeUndefined();
+  });
+
+  it("waits out a preview upstream merely blocks instead of charging a recovery round", async () => {
+    seedTask("root");
+    const prior = await admitWithoutReply();
+    value(
+      await purgeQueue.recordRpcFinished(
+        prior.intent_id,
+        prior.active_attempt_op_id!,
+        prior.rpc_id!,
+      ),
+    );
+    const { server, request } = backend((method) =>
+      method === previewMethod
+        ? {
+            result: {
+              sessionId: "root",
+              sessionIds: ["root"],
+              revision: "rev1",
+              blockedReason: "in-use",
+            },
+          }
+        : undefined,
+    );
+    for (let round = 0; round < 12; round++) {
+      makeDue(prior.intent_id);
+      expect(
+        await purgeQueuedZcodeSession(
+          server,
+          value(await purgeQueue.claim(prior.intent_id)),
+          workspace,
+        ),
+      ).toMatchObject({ value: { disposition: "unavailable" } });
+    }
+    expect(intentRow(prior.intent_id)).toMatchObject({ state: "reconciling", recon_attempts: 0 });
+    expect(barrier(prior.intent_id)).toHaveLength(1);
+    expect(request.mock.calls.filter((call) => call[1] === executeMethod)).toHaveLength(0);
+  });
+
+  it("re-arms a barriered gave_up entry on an explicit request and replays it to completion", async () => {
+    seedTask("root");
+    const prior = await admitWithoutReply();
+    value(
+      await purgeQueue.recordRpcFinished(
+        prior.intent_id,
+        prior.active_attempt_op_id!,
+        prior.rpc_id!,
+      ),
+    );
+    let executes = 0;
+    const { server } = backend((method) => {
+      if (method !== executeMethod) return undefined;
+      executes++;
+      return executes === 1
+        ? { error: { message: "reply lost" } }
+        : { result: { sessionId: "root", sessionIds: ["root"], status: "deleted" } };
+    });
+    const round = async () =>
+      purgeQueuedZcodeSession(server, value(await purgeQueue.claim(prior.intent_id)), workspace);
+    makeDue(prior.intent_id);
+    // The one replay an entry gets, lost again: every later round is inconclusive.
+    await round();
+    expect(intentRow(prior.intent_id)).toMatchObject({ state: "reconciling", replayed_attempt: 1 });
+    for (let i = 0; i < 10; i++) {
+      makeDue(prior.intent_id);
+      await round();
+    }
+    expect(intentRow(prior.intent_id)).toMatchObject({ state: "gave_up", recon_attempts: 10 });
+    expect(barrier(prior.intent_id)).toHaveLength(1);
+    expect(executes).toBe(1);
+    // The request re-arms the entry; recovery sends the replay it now allows.
+    const again = await enqueue(["root"]);
+    expect(again.intents[0]!.intent_id).toBe(prior.intent_id);
+    expect(intentRow(prior.intent_id)).toMatchObject({
+      state: "reconciling",
+      recon_attempts: 0,
+      replayed_attempt: 0,
+      execute_attempts: 0,
+    });
+    expect(executes).toBe(1);
+    makeDue(prior.intent_id);
+    expect(await round()).toMatchObject({ value: { disposition: "completed" } });
+    expect(executes).toBe(2);
+    expect(barrier(prior.intent_id)).toEqual([]);
+    expect(taskRow("root")).toBeUndefined();
+  });
+
+  it("re-arms an exhausted receipt on an explicit request and resumes it to completion", async () => {
+    seedTask("root");
+    const { intent } = await queue();
+    let executes = 0;
+    const { server } = backend((method) => {
+      if (method === executeMethod) {
+        executes++;
+        return executes >= 7
+          ? { result: { sessionId: "root", sessionIds: ["root"], status: "deleted" } }
+          : {
+              result: {
+                sessionId: "root",
+                sessionIds: ["root"],
+                status: "incomplete",
+                remaining: ["artifact"],
+              },
+            };
+      }
+      if (method === previewMethod && executes)
+        return {
+          result: {
+            sessionId: "root",
+            sessionIds: ["root"],
+            incomplete: true,
+            revision: "receipt-rev",
+          },
+        };
+      return undefined;
+    });
+    const round = async () =>
+      purgeQueuedZcodeSession(server, value(await purgeQueue.claim(intent.intent_id)), workspace);
+    for (let attempt = 1; attempt <= 6; attempt++) {
+      makeDue(intent.intent_id);
+      await round();
+      expect(intentRow(intent.intent_id).state).toBe(attempt < 6 ? "incomplete_retry" : "gave_up");
+    }
+    // From here the entry only looks, never sends.
+    makeDue(intent.intent_id);
+    await round();
+    expect(intentRow(intent.intent_id)).toMatchObject({ state: "gave_up", execute_attempts: 6 });
+    expect(executes).toBe(6);
+    const again = await enqueue(["root"]);
+    expect(again.intents[0]!.intent_id).toBe(intent.intent_id);
+    expect(intentRow(intent.intent_id)).toMatchObject({
+      state: "reconciling",
+      execute_attempts: 0,
+      receipt_json: expect.any(String),
+    });
+    expect(barrier(intent.intent_id)).toEqual([{ session_id: "root", lock_phase: "reconciling" }]);
+    makeDue(intent.intent_id);
+    await round();
+    expect(intentRow(intent.intent_id).state).toBe("incomplete_retry");
+    makeDue(intent.intent_id);
+    expect(await round()).toMatchObject({ value: { disposition: "completed" } });
+    expect(executes).toBe(7);
+    expect(barrier(intent.intent_id)).toEqual([]);
+    expect(taskRow("root")).toBeUndefined();
   });
 
   it("does not let an expired recovery claim clear a fully verified absence", async () => {

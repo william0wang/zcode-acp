@@ -1266,12 +1266,13 @@ and their archive flags survive.
   imply that a missing or replaced index row was hidden. An attribution
   conflict during initial projection is classified as `terminal`.
 - Disarming or reaching the enqueue time limit can make a never-admitted
-  tombstone revivable again. The bridge clears only the retirement flag it
-  can attribute to that request and only while the index incarnation still
-  matches. It leaves `deleted=1` in place for normal workspace activity
+  tombstone revivable again. An execute that upstream refused before
+  admission counts as never admitted. The bridge clears only the retirement
+  flag it can attribute to that request and only while the index incarnation
+  still matches. It leaves `deleted=1` in place for normal workspace activity
   to revive. A row already archived before the request, replaced since, or
-  covered by another delete is not restored. This does not undo
-  `blocked` on subsequent session activity.
+  owned by a newer intent is not restored; repeating the same request does not
+  change that. This does not undo `blocked` on subsequent session activity.
 
 #### Project purge status
 
@@ -1294,12 +1295,14 @@ unavailable, retry this GET after its `503` with `Retry-After: 1` and
 Each entry in `{ entries: [...] }` includes its `intentId`, `requestIds`,
 `sessionId`, `workspacePath`, `state`, last disposition and error, cleanup
 warning, attempt counts, and timestamps. An unresolved `gave_up` entry shows
-`hasActiveBarrier: true` and `retryableViaDelete: false`. Do not automatically
-issue another destructive attempt. An explicit purge for a locked ID in the
-same workspace can request a read-only recheck, even if the ID belongs to a
-child rather than the root. If purge is armed, the Hub can start a bridge for
-that explicit recheck. The project route links the request ID to the
-unresolved intent when its root is requested and still eligible.
+`hasActiveBarrier: true`. Do not automatically issue another destructive
+attempt. An explicit purge for a locked ID in the same workspace re-arms that
+entry, even if the ID belongs to a child rather than the root: it returns to
+`reconciling` with a fresh attempt budget and time limit, behind the same
+barrier, and recovery then follows the rules below. The request itself sends
+nothing. If purge is armed, the Hub can start a bridge for that recovery. The
+project route links the request ID to the re-armed intent when its root is
+requested and still eligible.
 `completed` requires deletion evidence covering every admitted ID and naming
 none outside the set. A root's completed preview alone may not cover it.
 Completion and absence evidence are not interchangeable. A completed root
@@ -1319,6 +1322,9 @@ Once the original execution can no longer take effect, recovery can replay an
 unconfirmed attempt at most once with the same operation ID, revision and
 owned set. Resuming a confirmed incomplete receipt is a separate continuation
 with a fresh preview of the same held set. Both require purge to remain armed.
+An execute that upstream refuses before admission — a first attempt or the
+replay — returns the entry to the queue and releases the barrier. A preview
+that is merely `in-use` or `running` waits and charges no recovery round.
 Disarming does not cancel an execute already sent, and read-only recovery can
 still settle on an existing bridge. Past the intent time
 limit, unresolved executions or receipts permit only read-only recovery, and
@@ -1339,8 +1345,8 @@ IDs. For a historical receipt, only the requested root is eligible for
 local cleanup. Incomplete-receipt children are still locked and attributed,
 but their current index rows and archive flags are not removed. A purge of
 an already-held ID can write its tombstone before returning
-`409 { purged: false, reason: "owned_set_busy" }`. Poll status for the
-read-only recheck outcome instead of repeatedly requesting deletion.
+`409 { purged: false, reason: "owned_set_busy" }`. Poll status for that
+entry's outcome instead of repeatedly requesting deletion.
 Recovery of an already-admitted direct purge uses that admission's
 original index proof, never a new snapshot of replacement rows. A fresh
 queued project purge does not adopt someone else's receipt. Duplicate index

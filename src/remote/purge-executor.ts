@@ -699,6 +699,19 @@ async function reconcile(
       "unconfirmed",
     );
   }
+  // `in-use` / `running` says nothing about the previous execute. As before
+  // admission it is a retryable wait: charged as a recovery round, ten busy
+  // previews stranded an entry behind its barrier with nothing learned.
+  if (
+    intent.state === "reconciling" &&
+    preview?.blockedReason &&
+    preview.blockedReason !== "not-found"
+  ) {
+    return status(
+      await purgeQueue.defer(binding, preview.blockedReason, "defer", "unavailable"),
+      "unavailable",
+    );
+  }
   if (intent.state !== "gave_up" && preview?.revision && !preview.blockedReason && finished) {
     if (
       preview.incomplete &&

@@ -326,17 +326,43 @@ function releaseBarrier(db: DatabaseSync, intent: PurgeIntent): void {
   db.prepare("DELETE FROM active_purge_locks WHERE intent_id=?").run(intent.intent_id);
 }
 
-function requestBarrierRecheck(
+/**
+ * An explicit new request re-arms an entry that gave up behind its barrier:
+ * back to reconciliation with a fresh attempt budget and time limit. Nothing is
+ * re-sent here — recovery then runs behind the same proof and admission gates
+ * as any other round, and gives up again on its own if they still refuse it.
+ */
+function rearmGaveUp(
   db: DatabaseSync,
   workspaceKey: string,
   ids: readonly string[],
   now: number,
 ): void {
-  const wake = db.prepare(
-    "UPDATE purge_intents SET next_eligible_at=?, last_disposition='recheck_requested' WHERE state='gave_up' AND workspace_key=? " +
-      "AND intent_id IN (SELECT intent_id FROM active_purge_locks WHERE engine='zcode' AND session_id=?)",
+  const held = db.prepare(
+    "SELECT i.intent_id FROM purge_intents i JOIN active_purge_locks l ON l.intent_id=i.intent_id " +
+      "WHERE i.state='gave_up' AND i.workspace_key=? AND l.engine='zcode' AND l.session_id=?",
   );
-  for (const id of ids) wake.run(now, workspaceKey, id);
+  for (const id of ids) {
+    const row = held.get(workspaceKey, id) as { intent_id: string } | undefined;
+    const intent = row && intentById(db, row.intent_id);
+    if (!intent) continue;
+    setBarrierPhase(db, intent, "reconciling", now);
+    update(db, intent, now, {
+      state: "reconciling",
+      last_disposition: "recheck_requested",
+      recon_attempts: 0,
+      execute_attempts: 0,
+      replayed_attempt: 0,
+      charged_attempt_op_id: null,
+      defer_count: 0,
+      next_eligible_at: now,
+      expires_at: now + 30 * DAY_MS,
+      settled_at: null,
+      claim_token: null,
+      claim_expires_at: null,
+      dispatch_started: 0,
+    });
+  }
 }
 
 function setBarrierPhase(db: DatabaseSync, intent: PurgeIntent, phase: string, now: number): void {
@@ -358,9 +384,13 @@ function stop(
 ): void {
   if (preserveBarrier) setBarrierPhase(db, intent, "unresolved_receipt", now);
   else releaseBarrier(db, intent);
+  // Only a request that never reached admission may take its tombstone back:
+  // no upstream receipt, nothing held. `active_attempt_op_id` cannot stand in
+  // for that — it stays set after an execute upstream refused before admission,
+  // which is "never admitted" all the same.
   const restore =
     !preserveBarrier &&
-    !intent.active_attempt_op_id &&
+    !intent.receipt_json &&
     (intent.state === "queued" || intent.state === "claiming") &&
     (reason === "disarmed" || reason === "expired_ttl") &&
     intent.projection_retired_by_purge === 1;
@@ -602,7 +632,7 @@ export class PurgeQueue {
       );
       const map = db.prepare("INSERT INTO purge_request_intents VALUES (?,?,?)");
       for (const row of rows) {
-        requestBarrierRecheck(db, key, [row.taskId], now);
+        rearmGaveUp(db, key, [row.taskId], now);
         let intent = (find.get(key, row.taskId) ?? findLegacy.get(key, row.taskId)) as unknown as
           PurgeIntent | undefined;
         if (intent && SETTLED_STATES.has(intent.state) && !hasBarrier(db, intent.intent_id)) {
@@ -959,7 +989,7 @@ export class PurgeQueue {
       (db, now) => {
         if (!armed()) return superseded("disarmed");
         if (live(input.ids) || conflicts(db, input.ids, id)) {
-          requestBarrierRecheck(db, key, input.ids, now);
+          rearmGaveUp(db, key, input.ids, now);
           return superseded("owned_set_busy");
         }
         if (!attributionStillMatches(db, workspacePath, input.indexProof)) {
@@ -999,7 +1029,7 @@ export class PurgeQueue {
   requestDirectRecheck(workspacePath: string, sessionId: string) {
     const key = purgeWorkspaceKey(workspacePath);
     return this.access(true, (db, now) => {
-      requestBarrierRecheck(db, key, [sessionId], now);
+      rearmGaveUp(db, key, [sessionId], now);
       return ok(conflicts(db, [sessionId], ""));
     });
   }
@@ -1040,30 +1070,42 @@ export class PurgeQueue {
           postpone(db, intent, now, "incomplete_retry", "incomplete", disposition.reason, receipt);
         }
       } else if (disposition.kind === "refused") {
-        const preserve = !!intent.receipt_json || !!intent.replayed_attempt;
+        // `blocked` is upstream's word for "nothing was admitted": it answers
+        // so before `beginSessionDeletion`, and a receipt already on disk would
+        // have been resumed, not refused. That holds for a replay too, so a
+        // refusal without a receipt on record always hands the session back —
+        // a barrier kept here for a refused replay had no later exit.
+        const preserve = !!intent.receipt_json;
         if (!preserve) releaseBarrier(db, intent);
         else setBarrierPhase(db, intent, "unresolved_receipt", now);
-        const next = intent.replayed_attempt
-          ? "reconciling"
-          : preserve
-            ? "incomplete_retry"
-            : "queued";
         if (intent.intent_id.startsWith("legacy:") && !preserve) {
           stop(db, intent, now, "terminal", disposition.reason, false, { execute_attempts: 0 });
         } else {
-          postpone(db, intent, now, next, "blocked", disposition.reason, {
-            execute_attempts:
-              intent.execute_attempts -
-              Number(!intent.replayed_attempt && intent.charged_attempt_op_id === attempt),
-            charged_attempt_op_id: intent.replayed_attempt ? attempt : null,
-            ...(!preserve && {
-              owned_session_ids_json: null,
-              confirmed_owned_identities_json: null,
-              owned_created_at_json: null,
-            }),
-          });
+          postpone(
+            db,
+            intent,
+            now,
+            preserve ? "incomplete_retry" : "queued",
+            "blocked",
+            disposition.reason,
+            {
+              execute_attempts:
+                intent.execute_attempts - Number(intent.charged_attempt_op_id === attempt),
+              charged_attempt_op_id: null,
+              ...(!preserve && {
+                owned_session_ids_json: null,
+                confirmed_owned_identities_json: null,
+                owned_created_at_json: null,
+              }),
+            },
+          );
         }
-      } else if (disposition.kind === "terminal" && !intent.replayed_attempt) {
+      } else if (
+        disposition.kind === "terminal" &&
+        (!intent.replayed_attempt || !intent.receipt_json)
+      ) {
+        // A definitive zero-admission answer ends the attempt, replayed or not;
+        // only a receipt on record still has to be resolved.
         const preserve = !!intent.receipt_json;
         stop(db, intent, now, preserve ? "gave_up" : "terminal", disposition.reason, preserve, {
           execute_attempts:
@@ -1093,8 +1135,7 @@ export class PurgeQueue {
       if (
         lateRefusal &&
         (lateRefusal.kind === "refused" || lateRefusal.kind === "terminal") &&
-        !intent.receipt_json &&
-        !intent.replayed_attempt
+        !intent.receipt_json
       ) {
         const changes = {
           rpc_finished: 1,
@@ -1276,9 +1317,8 @@ export class PurgeQueue {
         const newer = db.prepare(
           "SELECT 1 FROM purge_intents WHERE engine=? AND session_id=? AND intent_id<>? AND created_at>=? LIMIT 1",
         );
-        const requests = db.prepare(
-          "SELECT count(*) AS n FROM purge_request_intents WHERE intent_id=?",
-        );
+        // A request the client repeated maps onto the same intent; that alone
+        // is no reason to keep its tombstone once the request is undone.
         const held = db.prepare("SELECT 1 FROM active_purge_locks WHERE engine=? AND session_id=?");
         let deferred = false;
         for (const id of ids) {
@@ -1291,11 +1331,7 @@ export class PurgeQueue {
           const identity =
             row.projection_identity_json &&
             (JSON.parse(row.projection_identity_json) as PurgeTaskIdentity);
-          if (
-            identity &&
-            !newer.get(row.engine, row.session_id, id, row.created_at) &&
-            requests.get(id)?.["n"] === 1
-          ) {
+          if (identity && !newer.get(row.engine, row.session_id, id, row.created_at)) {
             unretirePurgeProjection(db, identity);
           }
           update(db, row, now, { restore_pending: 0 });
@@ -1421,7 +1457,6 @@ export class PurgeQueue {
             reconAttempts: row.recon_attempts,
             deferCount: row.defer_count,
             hasActiveBarrier,
-            retryableViaDelete: !(row.state === "gave_up" && hasActiveBarrier),
             recordedAt: row.recorded_at,
             createdAt: row.created_at,
             updatedAt: row.updated_at,
