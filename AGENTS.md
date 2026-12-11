@@ -2422,6 +2422,42 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   Tests: `tests/turn-rate.test.ts` (the figure and where it rides),
   `tests/event-translator.test.ts` ("live turn rate"),
   `tests/v2-prompt.test.ts` ("v2 live turn rate").
+- **The relay's replay contract is the CLIENTS' one: `_zcode_tail`, not `start`
+  (2026-12-11)**. The product clients attach with
+  `replayFrom: {type:"_zcode_tail", limit:30}` and reconcile with `limit: 0`
+  (zcode-acp-app `acp_client.rs:740`); the relay used to accept `start` alone
+  and answer -32602 to everything else. Every agy conversation was therefore
+  un-restorable from the app — the attach failed, nothing replayed ("恢复后是
+  空的"), and because `track()` runs only after a successful open the id never
+  entered `known`, so the next prompt answered `-32002 session not found`
+  ("会话ID错误"). Both halves reproduced live on the frontend workspace before
+  the fix. Invariants:
+  - **A tail is SLICED from the engine's store, never cut out of an upstream
+    replay**: `session/load` replays the whole history and a v1 agent marks no
+    boundary, so `src/relay/history-slice.ts` folds the store's frames the way
+    a CLIENT does (`zcode-acp-app replay.rs apply_one`) and slices on turn
+    starts. Consecutive same-role text chunks are ONE message; a tool row joins
+    the trailing assistant message only when that message's last part is
+    itself a tool — after text it opens its own. `totalMessages` must be that
+    fold's count: it is the reconcile key a `limit: 0` attach is compared
+    against, and a count that disagrees forces a full tail replay on every
+    re-entry. Frames carry no message ids, so `lastMessageId` is null.
+  - **`_zcode/session/load_earlier` is part of the same contract** — a sliced
+    attach has nowhere else to page from. It reads the same store, marks every
+    frame `_meta.zcode.earlierPage` (the clients' live-vs-page routing), and
+    answers `cursor expired` (-32602) when the store shrank under the cursor.
+    It is registered on EVERY engine and answers -32601 itself when the engine
+    has no store — a method that silently vanishes is a client's `Method not
+found` with no way to tell "not supported" from "bridge too old".
+  - **A store slice is not a replay window**: it is read from disk, not
+    streamed by the agent, so it needs only `session/resume` upstream and
+    cannot capture a live turn's frames — the "no load over a streaming
+    prompt" rule does not apply to it. Read the store ONLY when the attach
+    asked for history: a long conversation's store is megabytes and a plain
+    attach must not pay for the decode.
+  - An engine with `loadSession` but no `session/resume` cannot serve a slice
+    (its only open replays everything), so its own replay stays the source.
+    Tests: `tests/relay-server.test.ts` ("session/resume replay contract").
 - **Auto-compaction on a relay is HOST-TRIGGERED: the bridge decides when, the
   engine how** (2026-12-09): `autoCompact.threshold` /
   `ZCODE_ACP_AUTO_COMPACT_THRESHOLD` now apply to any relay engine whose agent

@@ -1,0 +1,234 @@
+/**
+ * Slicing a stored conversation for the V2 replay contract (ADR-0040).
+ *
+ * The product clients attach with `replayFrom: {type: "_zcode_tail", limit}`
+ * — the tail-replay contract the ZCode face serves from the store's message
+ * rows — and page older history with `_zcode/session/load_earlier`. An
+ * engine's own store answers `session/update` FRAMES, not message rows, so
+ * this folds them the way a client does and slices on turn starts: a page must
+ * never begin mid-turn, or the client renders half an exchange with no user
+ * row above it.
+ *
+ * The fold mirrors the client's own (zcode-acp-app `replay.rs` `apply_one`),
+ * because `totalMessages` is the reconcile key a metadata-only attach is
+ * compared against — a count that disagrees forces a full tail replay on every
+ * re-entry. Two rules of that fold are load-bearing here:
+ *  - consecutive same-role text chunks are ONE message (a new part only when
+ *    the kind changes, thought vs reply);
+ *  - a tool row following text opens a NEW assistant message (it joins the
+ *    trailing message only when that message's last part is itself a tool).
+ *
+ * Frames carry no message ids (an ACP v1 agent need not mint any), so
+ * `lastMessageId` is null and clients reconcile on the count.
+ */
+
+type Wire = Record<string, unknown>;
+
+type MessageRole = "user" | "assistant";
+type PartKind = "text" | "thought" | "tool";
+
+/** The part a frame appends, or null when it is not a transcript frame. */
+function partOf(update: Wire): PartKind | null {
+  switch (update["sessionUpdate"]) {
+    case "user_message_chunk":
+    case "user_message":
+      return "text";
+    case "agent_message_chunk":
+    case "agent_message":
+      return "text";
+    case "agent_thought_chunk":
+    case "agent_thought":
+      return "thought";
+    case "tool_call":
+    case "tool_call_update":
+      return "tool";
+    default:
+      // Notices, usage, plans, state: no transcript message of their own.
+      return null;
+  }
+}
+
+function roleOf(update: Wire): MessageRole {
+  return update["sessionUpdate"] === "user_message_chunk" ||
+    update["sessionUpdate"] === "user_message"
+    ? "user"
+    : "assistant";
+}
+
+interface Folding {
+  /** Messages a client builds from the whole store. */
+  count: number;
+  /** Per frame, the message index it lands in (-1 for a non-transcript frame). */
+  messageOf: number[];
+  /** Frame indices where a turn starts (a user row, plus 0). */
+  turnStarts: number[];
+}
+
+/** Fold frames into messages exactly as the client's `apply_one` does. */
+function fold(updates: Wire[]): Folding {
+  const messageOf: number[] = [];
+  const turnStarts: number[] = updates.length > 0 ? [0] : [];
+  let count = 0;
+  let lastRole: MessageRole | undefined;
+  let lastPart: PartKind | undefined;
+  updates.forEach((update, index) => {
+    const part = partOf(update);
+    if (part === null) {
+      messageOf.push(count - 1);
+      return;
+    }
+    const role = roleOf(update);
+    if (role === "user" && index > 0) turnStarts.push(index);
+    if (part === "tool") {
+      // A tool row joins the trailing assistant message only when that
+      // message's last part is a tool; after text it opens a new one.
+      if (lastRole !== "assistant" || lastPart !== "tool") {
+        count += 1;
+        lastRole = "assistant";
+      }
+    } else if (lastRole !== role) {
+      count += 1;
+      lastRole = role;
+    }
+    lastPart = part;
+    messageOf.push(count - 1);
+  });
+  return { count, messageOf, turnStarts };
+}
+
+/** The greatest turn start at or before `pos` (0 when none — starts include 0). */
+function alignToTurnStart(starts: number[], pos: number): number {
+  let aligned = 0;
+  for (const start of starts) {
+    if (start <= pos) aligned = start;
+    else break;
+  }
+  return aligned;
+}
+
+/** Wire metadata of one delivered slice — the ZCode face's additive shape. */
+export interface StoredReplayMeta {
+  cursor: string;
+  hasMore: boolean;
+  replayedMessages: number;
+  replayedTurns: number;
+  totalMessages: number;
+  totalTurns: number;
+  lastMessageId: string | null;
+}
+
+export interface StoredSlice {
+  updates: Wire[];
+  meta: StoredReplayMeta;
+}
+
+interface CursorPayload {
+  v: 1;
+  /** Frame index the slice starts at — the page boundary. */
+  at: number;
+  /** Turn starts the store had when the cursor was minted (a shrink expires it). */
+  turns: number;
+}
+
+function encodeCursor(at: number, turns: number): string {
+  const payload: CursorPayload = { v: 1, at, turns };
+  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+}
+
+/** A cursor this module minted; `null` when it is garbage or foreign. */
+export function decodeStoredCursor(before: string): { at: number; turns: number } | null {
+  try {
+    const raw = JSON.parse(Buffer.from(before, "base64url").toString("utf8")) as CursorPayload;
+    if (raw?.v !== 1 || !Number.isInteger(raw.at) || !Number.isInteger(raw.turns)) return null;
+    if (raw.at < 0 || raw.turns < 0) return null;
+    return { at: raw.at, turns: raw.turns };
+  } catch {
+    return null;
+  }
+}
+
+function turnsInRange(starts: number[], start: number, end: number): number {
+  return starts.filter((s) => s >= start && s < end).length;
+}
+
+function build(updates: Wire[], folding: Folding, start: number, end: number): StoredSlice {
+  const { count, messageOf, turnStarts } = folding;
+  // The client counts messages, not frames: a slice that opens mid-message
+  // still builds that message, so count the distinct message indices covered.
+  const first = end > start ? messageOf[start] : -1;
+  const last = end > start ? messageOf[end - 1] : -1;
+  const replayedMessages = first >= 0 && last >= first ? last - first + 1 : 0;
+  return {
+    updates: updates.slice(start, end),
+    meta: {
+      cursor: encodeCursor(start, turnStarts.length),
+      hasMore: start > 0,
+      replayedMessages,
+      replayedTurns: turnsInRange(turnStarts, start, end),
+      totalMessages: count,
+      totalTurns: turnStarts.length,
+      lastMessageId: null,
+    },
+  };
+}
+
+/**
+ * The tail size a V2 `replayFrom` asks for, or `null` when the cursor is not
+ * one this face serves. `start` replays everything (`Infinity`, which the
+ * slicers clamp to the whole store); `_zcode_tail` carries a positive `limit`,
+ * where 0 is the metadata-only attach the clients' reconcile uses.
+ */
+export function readTailLimit(replayFrom: unknown): number | null {
+  if (!replayFrom || typeof replayFrom !== "object") return null;
+  const cursor = replayFrom as { type?: unknown; limit?: unknown };
+  if (cursor.type === "start") return Number.POSITIVE_INFINITY;
+  if (cursor.type !== "_zcode_tail") return null;
+  const limit = cursor.limit;
+  if (typeof limit !== "number" || !Number.isFinite(limit) || limit < 0) return null;
+  return Math.floor(limit);
+}
+
+/**
+ * The last `limit` messages, aligned back to the start of the turn holding the
+ * oldest one. `limit` 0 is the metadata-only attach: no frames, a cursor
+ * anchored at the end of history so `load_earlier` pages the whole tail.
+ */
+export function sliceStoredTail(updates: Wire[], limit: number): StoredSlice {
+  const folding = fold(updates);
+  const clamped = Math.max(0, Math.floor(limit));
+  if (clamped === 0 || folding.count === 0) {
+    return build(updates, folding, updates.length, updates.length);
+  }
+  if (clamped >= folding.count) return build(updates, folding, 0, updates.length);
+  const firstWanted = folding.count - clamped;
+  const frame = folding.messageOf.findIndex((message) => message >= firstWanted);
+  const start = alignToTurnStart(folding.turnStarts, frame < 0 ? 0 : frame);
+  return build(updates, folding, start, updates.length);
+}
+
+/**
+ * Up to `limit` messages strictly older than the cursor's frame, aligned back
+ * to a turn start. `null` when the store shrank under the cursor — the client
+ * maps that to a fresh tail attach.
+ */
+export function sliceStoredBefore(
+  updates: Wire[],
+  before: string,
+  limit: number,
+): StoredSlice | null {
+  const cursor = decodeStoredCursor(before);
+  if (!cursor) return null;
+  const folding = fold(updates);
+  // A conversation that lost turns (compaction, a rewritten store) invalidates
+  // the frame index the cursor names.
+  if (cursor.turns > folding.turnStarts.length || cursor.at > updates.length) return null;
+  const end = cursor.at;
+  if (end === 0) return build(updates, folding, 0, 0);
+  const clamped = Math.max(0, Math.floor(limit));
+  if (clamped === 0) return build(updates, folding, end, end);
+  const lastMessage = folding.messageOf[end - 1];
+  const firstWanted = Math.max(0, lastMessage - clamped + 1);
+  const frame = folding.messageOf.findIndex((message) => message >= firstWanted);
+  const start = alignToTurnStart(folding.turnStarts, frame < 0 ? 0 : frame);
+  return build(updates, folding, start, end);
+}
