@@ -199,15 +199,23 @@ export function bridgeOverlays(): Partial<Record<CodingPlanFamily, Overlay>> {
   return out;
 }
 
-/** Desktop entries retain their order; explicit bridge keys override only their plan. */
+/**
+ * The Desktop provider map with the saved bridge accounts overlaid. Desktop
+ * entries retain their order; explicit bridge keys override only their plan.
+ *
+ * A 3.12+ desktop never writes the legacy file, so an absent one is a layout
+ * and not a fault (#530): it reads as no providers, and the account ladder and
+ * `provider_config.json` decide alone. A present but unreadable file reads the
+ * same way, warned once — every caller treated the throw this used to raise as
+ * "no config" anyway, and the warning it produced on each registry sync read
+ * like the reason a session was not starting.
+ */
 export function readCredentialConfig(legacyFile: string): CredentialConfig {
   const overlays = bridgeOverlays();
   let config: CredentialConfig;
   try {
     config = JSON.parse(readFileSync(legacyFile, "utf8"));
   } catch (error) {
-    if (!Object.keys(overlays).length)
-      throw new Error("Cannot read Desktop credential configuration");
     // Saved accounts stand on their own, and the entitlement rung already
     // counts them, so an unreadable Desktop file must not leave them unanswered.
     if ((error as NodeJS.ErrnoException).code !== "ENOENT")

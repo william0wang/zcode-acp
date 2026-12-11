@@ -1502,6 +1502,17 @@ export async function ensureRealSession(
 
     return sid;
   })();
+  // The request that needed this session fails with the SDK's bare "Internal
+  // error" (the reason rides in `data.details`, which a client may not show),
+  // so nothing used to reach stderr: the last line before the failure — a
+  // best-effort sync's warning — read as the cause (#530). Once per failed
+  // create, however many callers await it; each still gets the rejection.
+  creating.catch((error: unknown) => {
+    warn(
+      `session ${acpSid}: cannot create the backend session — ` +
+        (error instanceof Error ? error.message : String(error)),
+    );
+  });
   pending.creating = creating;
   try {
     return await creating;

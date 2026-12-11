@@ -311,6 +311,36 @@ describe("ensureRealSession", () => {
     expect(calls.filter((c) => c.method === "session/create")).toHaveLength(1);
   });
 
+  it("warns the backend's reason when session/create is refused (#530)", async () => {
+    // The prompt fails with the SDK's bare "Internal error"; without this line
+    // the refusal left no trace on stderr, and the last warning before it read
+    // as the cause.
+    const server = new ZcodeAcpServer();
+    const resp = await newSession(server, newSessionParams("/tmp/ws"));
+    const { backend } = fakeBackend();
+    const answer = backend.request.bind(backend);
+    backend.request = async (id: number, method: string, params: unknown) =>
+      method === "session/create"
+        ? { id, error: { code: -32000, message: "workspace is not a directory" } }
+        : answer(id, method, params);
+    server.backend = backend;
+    const lines: string[] = [];
+    const write = vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
+      lines.push(String(chunk));
+      return true;
+    });
+
+    await expect(ensureRealSession(server, resp.sessionId)).rejects.toThrow(
+      "zcode create failed: workspace is not a directory",
+    );
+    write.mockRestore();
+    expect(lines.join("")).toContain(
+      "cannot create the backend session — zcode create failed: workspace is not a directory",
+    );
+    // The refusal is not sticky: the next use retries the create.
+    expect(server.pendingSessions.get(resp.sessionId)?.creating).toBeUndefined();
+  });
+
   it("starts the session in ZCODE_ACP_MODE when it is set", async () => {
     vi.stubEnv("ZCODE_ACP_MODE", "build");
     const server = new ZcodeAcpServer();
