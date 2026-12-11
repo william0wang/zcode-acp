@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.115.0](https://github.com/william0wang/zcode-acp/compare/v0.114.3...v0.115.0) (2026-12-11)
+
+
+### Features
+
+* **hub:** queue durable purge completion for offline workspaces ([#496](https://github.com/william0wang/zcode-acp/issues/496)) ([86f32ec](https://github.com/william0wang/zcode-acp/commit/86f32ec4ca36a5cb92bf89d8bd6a8445a0c2cecb))
+
 ## [0.114.3](https://github.com/william0wang/zcode-acp/compare/v0.114.2...v0.114.3) (2026-12-11)
 
 
