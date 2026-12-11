@@ -1382,6 +1382,115 @@ describe("v2 backend-owned turns", () => {
     expect(chunksOf("bg part 1 ")).toBe(1);
     expect(chunksOf("part 2")).toBe(1);
   });
+
+  /**
+   * The next prompt is queued behind a running one (the v4 command alone
+   * carries it) and ESC ends that turn: the queued turn then begins as a
+   * backend-owned one. A stopped prompt never runs its completion diff, so
+   * its messages stay after the differ's anchor.
+   */
+  async function stoppedPromptThenBackendTurn(second: {
+    streamed: boolean;
+    reply: string;
+  }): Promise<{ chunksOf: (text: string) => number }> {
+    let ev!: ReturnType<typeof fakeBackend>["ev"];
+    const store: ZcodeMessage[] = [];
+    const fake = fakeBackend({
+      onSend: () => [
+        ev("turn.started", "T1", { messageId: "m_u1", input: "first" }),
+        ev("model.streaming", "T1", {
+          kind: "text_delta",
+          delta: "first reply",
+          assistantMessageId: "m_a1",
+        }),
+      ],
+      messages: () => store.slice(),
+      v4: (type, _payload, env) =>
+        type === "sendText"
+          ? {
+              result: {
+                commandId: env.commandId,
+                status: "accepted",
+                result: { type: "inputAccepted", delivery: "queue", inputId: "in_2" },
+              },
+            }
+          : { result: { status: "accepted" } },
+    });
+    ev = fake.ev;
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+    const msg = (id: string, role: string, text: string): ZcodeMessage =>
+      ({ info: { id, role }, parts: [{ type: "text", text }] }) as ZcodeMessage;
+    const chunksOf = (text: string) =>
+      client
+        .sessionUpdates(SESSION)
+        .filter(
+          (p) =>
+            p.update.sessionUpdate === "agent_message_chunk" &&
+            (p.update.content as { text?: string } | undefined)?.text === text,
+        ).length;
+
+    const first = client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    await vi.waitFor(() => expect(chunksOf("first reply")).toBe(1));
+    store.push(msg("m_u1", "user", "first"), msg("m_a1", "assistant", "first reply"));
+    const queued = client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "second" }],
+    });
+    await vi.waitFor(() => expect(fake.v4Commands.some((c) => c.type === "sendText")).toBe(true));
+    await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: SESSION } });
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    await first;
+    store.push(msg("m_u2", "user", "second"), msg("m_a2", "assistant", second.reply));
+    fake.push([
+      fake.ev("turn.completed", "T1", { resultType: "cancelled" }),
+      fake.ev("turn.started", "T2", { messageId: "m_u2", input: "second" }),
+      ...(second.streamed
+        ? [
+            fake.ev("model.streaming", "T2", {
+              kind: "text_delta",
+              delta: second.reply,
+              assistantMessageId: "m_a2",
+            }),
+          ]
+        : []),
+      fake.ev("turn.completed", "T2", { resultType: "success" }),
+    ]);
+    await queued;
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    return { chunksOf };
+  }
+
+  it("does not replay a stopped prompt's reply at the end of the backend-owned turn after it", async () => {
+    // The adopted turn's completion diff read the stopped turn's messages
+    // after the anchor and re-sent its reply under its own (observed live
+    // 2026-12-11).
+    const { chunksOf } = await stoppedPromptThenBackendTurn({
+      streamed: true,
+      reply: "second reply",
+    });
+    expect(chunksOf("first reply")).toBe(1);
+    expect(chunksOf("second reply")).toBe(1);
+  });
+
+  it("still replays the backend-owned turn's own reply that never streamed", async () => {
+    // The baseline stops before the adopted turn's own messages.
+    const { chunksOf } = await stoppedPromptThenBackendTurn({
+      streamed: false,
+      reply: "second reply",
+    });
+    expect(chunksOf("first reply")).toBe(1);
+    expect(chunksOf("second reply")).toBe(1);
+  });
 });
 
 describe("v2 session/close", () => {

@@ -2033,6 +2033,38 @@ suppressed` warn — treat that line as "the id bridge failed again". Do not
   belt is what keeps the NEXT silent id drift from double-rendering every
   reply. Reproduction/discrimination tooling: `.zcode/scratch/probe-duplicate/`
   (a stdio-ACP probe that records every agent_message_chunk's messageId).
+- **A turn that skipped its completion diff leaves its messages after the
+  differ's anchor — a backend-owned turn must baseline them before its own
+  (2026-12-11, "回合最后的消息还是重复展示")**: `runEventTurn`'s early
+  exits — a user stop, a failed turn, a stall recovery — return before the
+  completion diff, so nothing marks that turn's messages seen and the anchor
+  stays where the previous completion left it. The prompt pipeline
+  re-baselines the history on every entry (`differ.markSeen(await
+  fetchMessagesSinceAnchor(…))` in `runOneTurn`), which is why the next
+  PROMPT was always clean; `runOrphanTurn` (src/v2/orphan.ts) entered the
+  same loop at the backend's `turn.started` with no baseline, so the adopted
+  turn's own completion diff — scoped to `afterMessageId:
+  differ.historyAnchor` — read the stopped turn's messages too and replayed
+  its reply under its own (the fresh translator knew neither id, and
+  `resetTurn()` had emptied the content belt's ledger). Observed twice live:
+  the next prompt queued behind a RUNNING turn (the v4 `sendText` path — no
+  pipeline), ESC ended that one, and the queued turn began as a
+  backend-owned one 177 ms later. NOT #527's case, which streamed one delta
+  twice DURING a turn (the forwarder and the loop). Fix: `ProjectionDiffer.
+  residue` — raised at every `runEventTurn` entry, lowered only when a
+  completion diff read the store — and `baselineResidue` in `runOrphanTurn`,
+  which reads the window ONCE and only while the flag stands (a cold
+  `session/messages` is 10 ms–2 s; every adopted turn used to pay none). It
+  marks seen everything before the adopted turn's OWN first message
+  (`info.id === turn.started.messageId`, or an assistant row whose
+  `parentMessageId` is that id), so the completion diff still reads the
+  turn's own messages for text that never streamed. A start that names no
+  message id (a rewind replacement) is baselined not at all — it cannot be
+  told from the residue; a failed read leaves the flag for the next entry.
+  Two rules: a new entry into the loop that is not the prompt pipeline
+  baselines the residue first, and a baseline taken after a turn started
+  stops before that turn's own messages. Tests: `tests/v2-prompt.test.ts`
+  ("v2 backend-owned turns").
 - **Desktop 4.0.0 / CLI 0.18 gates coding-plan model requests behind CLIENT
   REQUEST SIGNING — the bridge serves the signing credential, and a key the
   signer cannot parse kills the turn in-process (#450, 2026-11-30)**:

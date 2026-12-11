@@ -5295,6 +5295,9 @@ export async function runEventTurn(
     return turnResult(translator, "cancelled");
   };
   differ.resetTurn();
+  // This turn's own messages are residue for the next one until its
+  // completion diff baselines them (ProjectionDiffer.residue).
+  differ.residue = true;
   const NO_PROGRESS_MS = 120_000;
   // Stall termination policy. Two candidate liveness signals were verified
   // against the Aug-28 app-server and both are unusable for kill decisions:
@@ -6248,6 +6251,8 @@ export async function runEventTurn(
       // afterMessageId: anchor) cannot replay them — the same re-baseline
       // the send-accept path performs across turns.
       differ.markSeen(snapshot.messages ?? []);
+      // A failed read leaves the residue flagged: the next entry baselines it.
+      if (!historyReadFailed(snapshot.messages ?? [])) differ.residue = false;
       if (bgTasks?.subagentWorkOutstanding()) {
         // HOLD: subagent-kind background work is outstanding — keep
         // session/prompt open for the backend's follow-up turn. Per-chain
