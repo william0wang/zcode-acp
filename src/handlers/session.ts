@@ -2590,6 +2590,11 @@ export async function loadSession(
  * the window read as "it just stopped", any message typed there preempted
  * the continuation for real, and only the session/load replay later surfaced
  * the orphaned continuation bubble.
+ *
+ * A DECLINED ask continues the same way but on the same backend: nothing
+ * restarted, so that hand-off must not read as a turn ending — the frozen
+ * round publishes no idle/cancelled state while it waits for the chained
+ * round (ZcodeAcpServer.sandboxHandoffs).
  */
 /**
  * Per-prompt options beyond the V1 request (ADR-0039). Unset = the V1 face's
@@ -2623,7 +2628,15 @@ export async function prompt(
   // continuation loop below must NOT re-stamp (bridge-internal rounds are not
   // the user being at the desk).
   noteUserActivity(server);
-  let result = await runPrompt(server, params, cx, requestId, false, client, opts);
+  let result: acp.PromptResponse;
+  try {
+    result = await runPrompt(server, params, cx, requestId, undefined, client, opts);
+  } catch (e) {
+    // A round that queued a same-backend hand-off before it failed must not
+    // leave the session reading busy with no round left to clear it.
+    server.sandboxHandoffs.delete(server.resolveSid(params.sessionId) ?? params.sessionId);
+    throw e;
+  }
   // Sandbox-allow continuation chaining, BOUNDED: each batched restart
   // cancels the in-flight round and queues a continuation for prompt() to
   // consume. A LATER batch (the user approving a second popup seconds after
@@ -2633,10 +2646,14 @@ export async function prompt(
   // preempt, drain gate). Loop so each cancelled round adopts the newest
   // continuation; the bound keeps a pathological cycle from chaining
   // forever.
+  const zcodeSid = server.resolveSid(params.sessionId) ?? params.sessionId;
   for (let hop = 0; hop < 3; hop++) {
     const continuation = server.sandboxContinuations.get(params.sessionId);
     if (!continuation || result.stopReason !== "cancelled") break;
     server.sandboxContinuations.delete(params.sessionId);
+    // A declined ask continues on the SAME backend: nothing restarted, so no
+    // "restarted" status line — and the frozen round above never went idle.
+    const denied = server.sandboxHandoffs.has(zcodeSid);
     // Same request, fresh round: runPrompt re-enters the whole machinery
     // (ensureBackend respawns; ensureRealSession/subscribe-recovery reloads
     // the session into it). The user's preempt/ESC during the continuation
@@ -2647,7 +2664,7 @@ export async function prompt(
         { sessionId: params.sessionId, prompt: [{ type: "text", text: continuation }] },
         cx,
         `sandbox-cont-${randomUUID()}`,
-        true,
+        denied ? "denied" : "restarted",
         client,
         { face: opts.face, onTurnStarted: opts.onTurnStarted },
       );
@@ -2664,9 +2681,13 @@ export async function prompt(
       await sendTextChunk(
         cx,
         params.sessionId,
-        messages().sandboxContinuationFailed(err),
+        denied
+          ? messages().sandboxDeniedContinuationFailed(err)
+          : messages().sandboxContinuationFailed(err),
         randomUUID(),
       ).catch(() => undefined);
+      // The frozen round's END transition was withheld for this hand-off.
+      server.sandboxHandoffs.delete(zcodeSid);
       await emitSessionTurnState(server, params.sessionId, false, cx);
       // A leftover continuation for THIS cancelled round is now orphaned —
       // drop it rather than let a later cancelled prompt adopt it.
@@ -2680,8 +2701,16 @@ export async function prompt(
   // the finally deletes the pendingTurns entry) — leaving it would let an
   // unrelated cancelled prompt adopt it later.
   server.sandboxContinuations.delete(params.sessionId);
+  // A hand-off no round took (the loop's bound, or a round that ended another
+  // way) withheld its frozen round's END transition — publish it now.
+  if (server.sandboxHandoffs.delete(zcodeSid)) {
+    await emitSessionTurnState(server, params.sessionId, false, cx);
+  }
   return result;
 }
+
+/** Kind of a sandbox continuation round (see RunOneTurnOptions.continuationRound). */
+export type SandboxContinuationRound = "restarted" | "denied";
 
 /**
  * Options for {@link runOneTurn}: everything the round machinery needs that
@@ -2701,8 +2730,13 @@ export interface RunOneTurnOptions {
   /** Wire text for the backend send (slash-neutralized on the prompt path). */
   sendText: string;
   attachments?: NativePromptAttachment[];
-  /** Sandbox allow-restart continuation round (emits the resumed status line). */
-  continuationRound?: boolean;
+  /**
+   * A sandbox continuation round — prompt() re-enters runPrompt after a frozen
+   * round unwound. `restarted`: the user allowed a grant and the backend was
+   * respawned under the widened profile (emits the resumed status line).
+   * `denied`: the user declined and the round runs on the SAME backend.
+   */
+  continuationRound?: SandboxContinuationRound;
   /** Run the env-gated maybeAutoCompact after an end_turn. Default true. */
   autoCompact?: boolean;
   /** V2: submit through v4 `sendText` (held queue) instead of legacy `session/send`. */
@@ -3135,7 +3169,9 @@ export async function runOneTurn(
       // bare thinking block with no context. Announce the resumed turn at
       // send-accept so every phase of the allow→restart→continue flow is
       // visibly accounted for (the allow-time hint covers the restart start).
-      if (opts.continuationRound) {
+      // A declined ask continues on the same backend: nothing restarted, so
+      // the line would be false.
+      if (opts.continuationRound === "restarted") {
         await sendTextChunk(cx, acpSid, messages().sandboxResumedStatus, randomUUID());
       }
 
@@ -3421,7 +3457,11 @@ export async function runOneTurn(
     // end keeps the exact pre-extras payload shape.
     const stillBusy =
       [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
-      server.foreignActiveTurns.has(zcodeSid);
+      server.foreignActiveTurns.has(zcodeSid) ||
+      // A declined sandbox ask hands off to a same-backend continuation: this
+      // round's END transition is that continuation's to send (it never went
+      // idle from the client's side).
+      server.sandboxHandoffs.has(zcodeSid);
     // The idle snapshot keeps the last turn's readouts: a turn that reported
     // no usage (a cancel) clears the clocks instead of leaving its
     // predecessor's on the next snapshot.
@@ -3480,7 +3520,7 @@ async function runPrompt(
   params: acp.PromptRequest,
   cx: acp.AgentContext,
   requestId: number | string,
-  continuationRound = false,
+  continuationRound: SandboxContinuationRound | undefined = undefined,
   client?: acp.AgentContext,
   opts: PromptRunOptions = {},
 ): Promise<acp.PromptResponse> {
@@ -3690,6 +3730,9 @@ async function runPrompt(
       return;
     }
     server.pendingTurns.set(requestId, turn);
+    // A declined sandbox ask read busy from its frozen round's unwind until
+    // HERE: from this registration the continuation turn carries the session.
+    server.sandboxHandoffs.delete(zcodeSid);
     preempted = preemptInFlightTurn(server, zcodeSid, requestId);
   });
   if (parked) return parked;
@@ -3776,6 +3819,9 @@ async function runPrompt(
     const delivery = (result._meta as { zcode?: { delivery?: unknown } } | undefined)?.zcode
       ?.delivery;
     if (delivery === "queued" || delivery === "guided") return result;
+    // A round unwinding into a same-backend sandbox hand-off is no settle: the
+    // continuation round pushes when the turn really ends.
+    if (server.sandboxHandoffs.has(zcodeSid)) return result;
     // A turn that ended by degrading after a failure resolves end_turn too —
     // report it as the failure it was (see DEGRADED_AFTER_FAILURE).
     const degradedDetail = (result as DegradedPromptResponse)[DEGRADED_AFTER_FAILURE];

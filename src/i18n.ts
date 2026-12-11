@@ -117,6 +117,8 @@ export interface Messages {
   sandboxContinuationPrompt: (paths: string[]) => string;
   /** The chained continuation round itself failed (backend warm-up window). */
   sandboxContinuationFailed: (err: string) => string;
+  /** Same, for a continuation after a DECLINED ask (nothing was granted). */
+  sandboxDeniedContinuationFailed: (err: string) => string;
   sandboxRestartHint: (path: string) => string;
   sandboxResumedStatus: string;
   /** EPERM seen in tool output but no path could be extracted. */
@@ -344,6 +346,8 @@ const zh: Messages = {
   sandboxContinuationPrompt: (ps) => `[沙箱已放行 ${ps.join("、")},请继续刚才的任务。]`,
   sandboxContinuationFailed: (err) =>
     `[沙箱已放行,但自动续接失败:${err}。请重新发送一条消息(例如"继续刚才的任务")以恢复工作。]`,
+  sandboxDeniedContinuationFailed: (err) =>
+    `[已拒绝沙箱放行,但自动续接失败:${err}。请重新发送一条消息(例如"继续刚才的任务")以继续。]`,
   sandboxRestartHint: (p) =>
     `[沙箱已放行 ${p},数秒内将合并重启后端以应用新权限;若重启后任务未自动继续,请重新发送一条消息(例如"继续刚才的任务")。]`,
   sandboxResumedStatus: "[沙箱后端已重启,会话已恢复,自动继续刚才的任务…]",
@@ -529,6 +533,8 @@ const en: Messages = {
     `[Sandbox granted ${ps.join(", ")}; please continue the previous task.]`,
   sandboxContinuationFailed: (err) =>
     `[Sandbox granted, but the automatic continuation failed: ${err}. Resend a message (e.g. "continue the previous task") to resume the work.]`,
+  sandboxDeniedContinuationFailed: (err) =>
+    `[Sandbox grant declined, but the automatic continuation failed: ${err}. Resend a message (e.g. "continue the previous task") to carry on.]`,
   sandboxRestartHint: (p) =>
     `[Sandbox granted ${p}; the backend restarts in a few seconds to apply it (approvals meanwhile join the same restart). If the task does not auto-continue after the restart, resend a message (e.g. "continue the previous task").]`,
   sandboxResumedStatus: "[Sandbox backend restarted, session restored; continuing the task…]",

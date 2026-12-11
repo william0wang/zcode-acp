@@ -171,6 +171,10 @@ function settleDeniedTurn(
     turn.sandboxRestart = true;
   } else {
     server.sandboxContinuations.set(acpSid, continuationText);
+    // The continuation runs on THIS backend — nothing restarted — so the
+    // hand-off must read as one uninterrupted turn, never as a cancelled one
+    // starting over (see ZcodeAcpServer.sandboxHandoffs).
+    server.sandboxHandoffs.add(turn.zcodeSid);
   }
 }
 

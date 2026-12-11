@@ -481,6 +481,15 @@ export class ZcodeAcpServer {
    */
   readonly sandboxContinuations = new Map<string, string>();
   /**
+   * Backend session ids whose declined sandbox ask is handing off to a
+   * same-backend continuation. The frozen round unwinds cancelled, but nothing
+   * restarted — so the session keeps reading busy (no cancelled/idle
+   * snapshot, no "restarted" status line, no settle push) until the
+   * continuation round registers, where runPrompt drops the entry. Cleared by
+   * prompt() when no round takes it.
+   */
+  readonly sandboxHandoffs = new Set<string>();
+  /**
    * Batched sandbox allow-restarts (ADR-0011): approvals collect for one
    * window, then flushSandboxGrants() (handlers/sandbox-allow.ts) performs a
    * single cancel-wave + continuation + backend close. One restart per

@@ -132,7 +132,13 @@ export class V2StateStore {
       if (turn.face === "v2" && turn.holding) continue;
       return true;
     }
-    return server.foreignActiveTurns.has(zcodeSid) || server.autoCompactInFlight.has(zcodeSid);
+    // A declined sandbox ask hands off to a same-backend continuation between
+    // the two rounds' registrations: that gap is one running turn, not idle.
+    return (
+      server.foreignActiveTurns.has(zcodeSid) ||
+      server.autoCompactInFlight.has(zcodeSid) ||
+      server.sandboxHandoffs.has(zcodeSid)
+    );
   }
 
   /** The phase the engine's facts imply right now. */
