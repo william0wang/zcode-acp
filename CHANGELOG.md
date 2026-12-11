@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.116.0](https://github.com/william0wang/zcode-acp/compare/v0.115.0...v0.116.0) (2026-12-11)
+
+
+### Features
+
+* publish the turn rate from the bridge, live while a ZCode turn runs ([#533](https://github.com/william0wang/zcode-acp/issues/533)) ([4c04f9d](https://github.com/william0wang/zcode-acp/commit/4c04f9ddb660cf9b7cf3eec69ff9b51a282776d2))
+
+
+### Bug Fixes
+
+* **v2:** baseline an abandoned turn's messages before a backend-owned turn's completion diff ([#534](https://github.com/william0wang/zcode-acp/issues/534)) ([760b6ee](https://github.com/william0wang/zcode-acp/commit/760b6eef221f629f8daf0b0a4d9e9a9acaae8458))
+
 ## [0.115.0](https://github.com/william0wang/zcode-acp/compare/v0.114.3...v0.115.0) (2026-12-11)
 
 
