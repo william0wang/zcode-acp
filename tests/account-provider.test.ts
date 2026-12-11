@@ -67,8 +67,9 @@ import {
   startPlanRequestAuthFor,
   zcodeCredentialsPresent,
 } from "../src/config/account-provider.js";
-import { saveBridgeAccount } from "../src/config/bridge-accounts.js";
+import { readCredentialConfig, saveBridgeAccount } from "../src/config/bridge-accounts.js";
 import {} from "../src/config/options.js";
+import { buildProviderRegistry } from "../src/config/provider-registry.js";
 import {
   resetStartPlanVerdictForTests,
   setStartPlanVerdict,
@@ -412,6 +413,30 @@ describe("fresh desktop-only layout — encrypted store entitlement (#320)", () 
   it("never serves a team plan key from the store", () => {
     writeCredentialStore({ [TEAM_KEY]: "stored-team-key" });
     expect(codingPlanRequestAuthFor("account:bigmodel-team-coding-plan")).toBeNull();
+  });
+});
+
+describe("a desktop layout without legacy config.json (#530)", () => {
+  it("reads as no providers instead of throwing when the file is absent", () => {
+    // A 3.12+ desktop never writes config.json, and no bridge account is saved.
+    expect(readCredentialConfig(zcodeCfgPath.value)).toEqual({ provider: {} });
+  });
+
+  it("builds an empty registry from it, so session creation's sync has nothing to warn about", () => {
+    expect(buildProviderRegistry().providers).toEqual([]);
+  });
+
+  it("keeps a saved bridge account standing on its own while the file is absent", async () => {
+    vi.stubEnv("ZCODE_HOME", path.join(root, ".zcode"));
+    await saveBridgeAccount("zai", "bridge-zai-key");
+    expect(Object.keys(readCredentialConfig(zcodeCfgPath.value).provider ?? {})).toEqual([
+      "builtin:zai-coding-plan",
+    ]);
+  });
+
+  it("reads a present but unparseable file as no providers too", () => {
+    writeFileSync(zcodeCfgPath.value, "{ not json");
+    expect(readCredentialConfig(zcodeCfgPath.value)).toEqual({ provider: {} });
   });
 });
 

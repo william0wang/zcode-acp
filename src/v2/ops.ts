@@ -24,7 +24,7 @@ import { emitV2 } from "./state.js";
 import { projectCommand, projectConfigOption, type WireUpdate } from "./project.js";
 import { attachV4Conversation } from "./tools.js";
 
-/** One page of `session/list` (upstream pages at 50). */
+/** One page on the V2 wire. */
 const LIST_PAGE_SIZE = 50;
 
 /** The V2 command list for a session answer (new / resume / fork). */
@@ -44,9 +44,25 @@ export async function listSessionsV2(
   server: ZcodeAcpServer,
   params: v2.ListSessionsRequest,
 ): Promise<v2.ListSessionsResponse> {
-  const result = await listSessions(server, { cwd: params.cwd ?? undefined } as never);
+  let offset = 0;
+  if (params.cursor !== null && params.cursor !== undefined) {
+    const match = typeof params.cursor === "string" ? /^offset_(\d+)$/.exec(params.cursor) : null;
+    offset = Number(match?.[1]);
+    if (!Number.isSafeInteger(offset)) {
+      throw new RequestError(-32602, "invalid session/list cursor");
+    }
+  }
+  // The backend accepts a limit but no offset and otherwise returns just 50 stored sessions.
+  // Archive filtering and timestamp ties can both move rows across that boundary.
+  const result = await listSessions(
+    server,
+    { cwd: params.cwd ?? undefined },
+    Number.MAX_SAFE_INTEGER,
+  );
   const filter = params.archived ?? "exclude";
-  const sessions = (result.sessions as Array<{ sessionId: string; cwd: string; title?: string; updatedAt?: string }>)
+  const sessions = (
+    result.sessions as Array<{ sessionId: string; cwd: string; title?: string; updatedAt?: string }>
+  )
     .map((s) => {
       const archived = isArchivedSession(server.resolveSid(s.sessionId) ?? s.sessionId);
       return {
@@ -57,14 +73,20 @@ export async function listSessionsV2(
         archived,
       } as v2.SessionInfo;
     })
-    .filter((s) => (filter === "include" ? true : filter === "only" ? s.archived === true : s.archived !== true));
-  // Newest first; one page, the rest behind an opaque cursor.
-  sessions.sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
-  const page = sessions.slice(0, LIST_PAGE_SIZE);
+    .filter((s) =>
+      filter === "include" ? true : filter === "only" ? s.archived === true : s.archived !== true,
+    );
+  sessions.sort((a, b) => {
+    const newestFirst = String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? ""));
+    if (newestFirst) return newestFirst;
+    if (a.sessionId === b.sessionId) return 0;
+    return a.sessionId < b.sessionId ? -1 : 1;
+  });
+  const nextOffset = offset + LIST_PAGE_SIZE;
   return {
-    sessions: page,
-    ...(sessions.length > LIST_PAGE_SIZE
-      ? { nextCursor: `offset_${LIST_PAGE_SIZE}` as v2.SessionListCursor }
+    sessions: sessions.slice(offset, nextOffset),
+    ...(nextOffset < sessions.length
+      ? { nextCursor: `offset_${nextOffset}` as v2.SessionListCursor }
       : {}),
   };
 }

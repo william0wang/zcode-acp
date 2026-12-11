@@ -3,7 +3,10 @@
  * `session/request_permission` and `elicitation/create` requests, forwarded
  * to the attached V2 clients through the shared ClientRegistry race — every
  * client is asked, the first answer wins, losers are dismissed by the SDK's
- * own cancellation. The registry's V2 handle projects the request onto the
+ * own cancellation. A form is asked of the connections that declared
+ * `elicitation.form` alone (either face): the relay declares it to its
+ * upstream for their sake, and an editor that did not is never sent one.
+ * The registry's V2 handle projects the request onto the
  * V2 wire on the way out (a permission request gains its required `title`
  * and `subject`).
  *
@@ -18,7 +21,7 @@
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { armAskWatchdog, clearAskWatchdog } from "../push/push.js";
-import type { ClientRegistry } from "../remote/broadcast.js";
+import type { ClientLike, ClientRegistry } from "../remote/broadcast.js";
 import type { AnyClientContext } from "../remote/client-handle.js";
 import { log, warn } from "../utils.js";
 import type { UpstreamError, UpstreamRequest } from "./upstream.js";
@@ -188,14 +191,34 @@ export class RelayInteractions {
     const sid = typeof sessionId === "string" ? sessionId : undefined;
     const params =
       method === PERMISSION ? withPermissionDetail(request.params as Params) : request.params;
+    // An agent owes every client the capabilities THAT client declared: a form
+    // reaches the connections that declared `elicitation.form` alone. The relay
+    // declares it to its upstream for the sake of its V2 holders, so an upstream
+    // asks even where only editors are attached.
+    const audience = method === ELICITATION ? this.formAudience() : null;
+    if (audience && audience.length === 0 && this.clients.size > 0) {
+      // Attached, and none of them can take a form: fail now. Held, the turn
+      // would wait for an answer that cannot come — the timeout is "forever"
+      // unless configured — and an editor must never be sent what it declined.
+      return {
+        ok: false,
+        error: { code: -32601, message: "no attached client can answer an elicitation" },
+      };
+    }
     const ask = createAsk({ ...request, params }, sid);
     this.active.add(ask);
     this.hooks.onOpen?.(sid);
     armAskWatchdog(method, params, this.hooks.sourceLabel?.(sid));
 
-    this.fire(ask, (options) =>
-      this.clients.broadcast().request(method, params, options as acp.SendRequestOptions),
-    );
+    if (audience) {
+      for (const cx of audience) {
+        this.fire(ask, (options) => cx.request(method, params, options));
+      }
+    } else {
+      this.fire(ask, (options) =>
+        this.clients.broadcast().request(method, params, options as acp.SendRequestOptions),
+      );
+    }
 
     const racers: Promise<"cancelled">[] = [];
     if (timeoutMs > 0) {
@@ -274,6 +297,11 @@ export class RelayInteractions {
     );
   }
 
+  /** The attached clients that declared `elicitation.form` (either face). */
+  private formAudience(): ClientLike[] {
+    return this.clients.snapshot().filter((cx) => this.clients.advertisesForm(cx));
+  }
+
   /**
    * Re-ask a client that just (re)attached to the session; joins any open
    * race. A V2 handle or a V1 request context.
@@ -282,6 +310,16 @@ export class RelayInteractions {
     if (this.active.size === 0) return;
     for (const ask of [...this.active]) {
       if (ask.settled || ask.sessionId !== sessionId) continue;
+      if (ask.method === ELICITATION && !this.clients.advertisesForm(client)) {
+        // Never sent what it cannot take. Attaching to a wait nobody else can
+        // answer ends it with the cancel a timeout would give — now, because
+        // the timeout may be "forever".
+        if (ask.inFlight === 0 && this.formAudience().length === 0) {
+          ask.settled = true;
+          ask.resolve(cancelledResult(ask.method));
+        }
+        continue;
+      }
       const timer = setTimeout(() => {
         if (ask.settled) return;
         log(

@@ -43,7 +43,10 @@ interface ProviderModelsJson {
   [modelId: string]: { limit?: { context?: number } } | undefined;
 }
 
-/** Read the config.json contents (UTF-8). Throws on read/parse failure. */
+/**
+ * The Desktop provider map with the bridge accounts overlaid. An absent or
+ * unreadable config.json reads as no providers (3.12+ never writes the file).
+ */
 function readConfig(): unknown {
   return readCredentialConfig(ZCODE_CREDS_PATH);
 }

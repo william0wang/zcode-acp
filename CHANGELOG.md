@@ -5,6 +5,38 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.114.3](https://github.com/william0wang/zcode-acp/compare/v0.114.2...v0.114.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **sandbox:** keep a declined sandbox ask reading as one turn on the same backend ([e9909f9](https://github.com/william0wang/zcode-acp/commit/e9909f99ab2da1f8f7175ddf5980e82716d4228c))
+* **session:** read an absent legacy config.json as empty and report a refused session create ([e43f42a](https://github.com/william0wang/zcode-acp/commit/e43f42ad69f1c9e18562f38bde9c5ab1f19be24b))
+* **stats:** drop each model request's wait for its first output from llmMs ([193624d](https://github.com/william0wang/zcode-acp/commit/193624da342ab8ab5fcb5eafeaba0b04795ea920))
+
+## [0.114.2](https://github.com/william0wang/zcode-acp/compare/v0.114.1...v0.114.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **v2:** drop duplicated text deltas and settle the items the safety net retires ([#527](https://github.com/william0wang/zcode-acp/issues/527)) ([ca80322](https://github.com/william0wang/zcode-acp/commit/ca803225f1becb1bd29fd8b38444c7c762eaed68))
+
+## [0.114.1](https://github.com/william0wang/zcode-acp/compare/v0.114.0...v0.114.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **relay:** align ACP v2 replay, capabilities and session responses ([#523](https://github.com/william0wang/zcode-acp/issues/523)) ([fc20297](https://github.com/william0wang/zcode-acp/commit/fc202973373b4fb20747af4d3ab4b68415a1b3e8))
+* **v2:** consume session/list pagination cursor ([#521](https://github.com/william0wang/zcode-acp/issues/521)) ([ad4be25](https://github.com/william0wang/zcode-acp/commit/ad4be25dd99ba1553fd5623c96ddcab5e60868e4))
+* **v2:** keep session resume replay scoped to the requesting client ([#522](https://github.com/william0wang/zcode-acp/issues/522)) ([8365f3a](https://github.com/william0wang/zcode-acp/commit/8365f3aa1d84056172d778ba6ccffa6fc5118b55))
+
+## [0.114.0](https://github.com/william0wang/zcode-acp/compare/v0.113.2...v0.114.0) (2026-12-10)
+
+
+### Features
+
+* **relay:** fork cursors, dialog forms and compaction rows on relay engines ([#524](https://github.com/william0wang/zcode-acp/issues/524)) ([b5b502e](https://github.com/william0wang/zcode-acp/commit/b5b502e5af34397382dd93034bf92329fea47d76))
+
 ## [0.113.2](https://github.com/william0wang/zcode-acp/compare/v0.113.1...v0.113.2) (2026-12-10)
 
 

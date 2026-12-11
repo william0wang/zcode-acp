@@ -140,7 +140,13 @@ export class AcpUpstream extends JsonRpcChild implements UpstreamHandle {
 
   /**
    * ACP v1 handshake. The relay declares no client-hosted `fs` / `terminal`:
-   * the upstream runs its own tools (ADR-0040 §5).
+   * the upstream runs its own tools (ADR-0040 §5). What it does declare is
+   * what it forwards to its V2 clients, who need no capability for it on that
+   * face: form elicitation, the compaction lifecycle and fork cursors — the
+   * spec lets an upstream send each only to a client that said so. A V1
+   * connection on the relay's other side gets a form or a cursor only when
+   * it said so itself, and a compaction as the row when it said so, as text
+   * otherwise (`shapedFor`, `RelayInteractions.forward`).
    */
   initialize(timeoutMs: number): Promise<UpstreamResult> {
     return this.call(
@@ -150,6 +156,8 @@ export class AcpUpstream extends JsonRpcChild implements UpstreamHandle {
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
+          elicitation: { form: {} },
+          session: { compaction: {}, cursors: {} },
         },
         clientInfo: { name: AGENT_INFO.name, version: AGENT_INFO.version },
       },

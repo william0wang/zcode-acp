@@ -117,11 +117,12 @@ import {
   sendTextChunk,
   withReplayBatch,
 } from "./io.js";
-import type { FetchMessagesOptions, ReplaySlice } from "./replay.js";
+import type { FetchMessagesOptions, ReplayMeta, ReplaySlice } from "./replay.js";
 import {
   fetchMessages,
   fetchMessagesSinceAnchor,
   fullSlice,
+  historyReadFailed,
   readLoadIntent,
   readTailLimit,
   REPLY_READ_LIMIT,
@@ -1501,6 +1502,17 @@ export async function ensureRealSession(
 
     return sid;
   })();
+  // The request that needed this session fails with the SDK's bare "Internal
+  // error" (the reason rides in `data.details`, which a client may not show),
+  // so nothing used to reach stderr: the last line before the failure — a
+  // best-effort sync's warning — read as the cause (#530). Once per failed
+  // create, however many callers await it; each still gets the rejection.
+  creating.catch((error: unknown) => {
+    warn(
+      `session ${acpSid}: cannot create the backend session — ` +
+        (error instanceof Error ? error.message : String(error)),
+    );
+  });
   pending.creating = creating;
   try {
     return await creating;
@@ -1515,9 +1527,11 @@ export async function ensureRealSession(
 export async function listSessions(
   server: ZcodeAcpServer,
   params: acp.ListSessionsRequest,
+  backendLimit?: number,
 ): Promise<acp.ListSessionsResponse> {
   const backend = await server.ensureBackend();
   const zcParams: Record<string, unknown> = {};
+  if (backendLimit !== undefined) zcParams.limit = backendLimit;
   // Serve mode (ADR-0014) pins the workspace: a remote client must not use a
   // client-supplied cwd to enumerate the machine's sessions in OTHER projects
   // (the backend scopes the listing to the workspace it is given).
@@ -2299,8 +2313,12 @@ export async function loadSession(
   server: ZcodeAcpServer,
   params: acp.LoadSessionRequest,
   cx: acp.AgentContext,
-  opts: { replayHistory?: boolean } = {},
-): Promise<acp.LoadSessionResponse> {
+  opts: {
+    replayHistory?: boolean;
+    /** Runs inside the replay batch. Send directly, never enqueue on its FIFO. */
+    onReplayComplete?: (meta: ReplayMeta) => Promise<void>;
+  } = {},
+): Promise<acp.LoadSessionResponse & { replayMeta: ReplayMeta }> {
   const acpSid = params.sessionId;
   if (!acpSid) throw new Error("sessionId required");
   const mcpServers = toWireMcpServers(params.mcpServers);
@@ -2424,6 +2442,7 @@ export async function loadSession(
   log(`session/load → ${zcodeSid}`);
   await server.ensureBackgroundListener(zcodeSid, { subscribe: true });
   await adoptStoredTitle(server, acpSid, zcodeSid);
+  const { onReplayComplete } = opts;
 
   // Goal-loop restart recovery (ADR-0022 §6): surface a recovery hint at most
   // once per bridge process per session — never auto-resume a spend-incurring
@@ -2431,7 +2450,7 @@ export async function loadSession(
   // attached mid-loop: no hint at all. Only a persisted "running" status
   // (running without a driver = the bridge died mid-loop) gets the
   // interrupted wording; user-visible paused states get a neutral line.
-  {
+  const sendGoalLoopLoadHint = async (): Promise<void> => {
     const { GoalLoopDriver, readGoalState } = await goalLoopModules();
     if (!GoalLoopDriver.live(server, zcodeSid) && !server.goalLoopLoadHints.has(zcodeSid)) {
       const prior = readGoalState(cwd, zcodeSid);
@@ -2446,7 +2465,18 @@ export async function loadSession(
         ).catch(() => undefined);
       }
     }
-  }
+  };
+  if (!onReplayComplete) await sendGoalLoopLoadHint();
+
+  // Include editor turns, backend-owned turns, and compaction in the state
+  // a re-attaching client restores. V1 still samples at response time.
+  const describeReplay = (slice: ReplaySlice): ReplayMeta => ({
+    ...slice.meta,
+    turnActive:
+      [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
+      server.foreignActiveTurns.has(zcodeSid) ||
+      server.autoCompactInFlight.has(zcodeSid),
+  });
 
   // Named `history` — a local `messages` would shadow the i18n `messages()`
   // helper (TDZ crash from a catch block). A resume flight's SETTLED snapshot
@@ -2481,6 +2511,9 @@ export async function loadSession(
     // the batch, not dispatch above the replayed history.
     slice = await withReplayBatch(acpSid, async () => {
       const history = settledHistory ?? (await replayHistoryFor());
+      if (onReplayComplete && historyReadFailed(history)) {
+        throw new RequestError(-32603, "Unable to read session history for replay");
+      }
       replayedHistory = history;
       if (history.length > 0 && !retiredForAuto) server.markSessionActive(acpSid);
       const batchSlice = limit === null ? fullSlice(history) : sliceTail(history, limit);
@@ -2491,8 +2524,18 @@ export async function loadSession(
         `session/load: replayed ${batchSlice.meta.replayedMessages} messages` +
           ` (total ${batchSlice.meta.totalMessages}${limit === null ? "" : `, tail limit ${limit}`})`,
       );
+      if (onReplayComplete) await onReplayComplete(describeReplay(batchSlice));
       return batchSlice;
     });
+  }
+
+  // This is a live notice, not a historical message from the replay.
+  if (onReplayComplete) {
+    await sendGoalLoopLoadHint().catch((e: unknown) =>
+      log(
+        `session/load: goal recovery hint skipped (${e instanceof Error ? e.message : String(e)})`,
+      ),
+    );
   }
 
   // Replay the existing todo list as an initial plan so a loaded session shows
@@ -2522,19 +2565,10 @@ export async function loadSession(
   await emitInitialUsage(server, cx, acpSid, zcodeSid, getOrCreateDiffer(server, zcodeSid));
 
   const sessionOptions = await resumedSessionOptions(server, cx, acpSid, zcodeSid, modeSnapshot);
-  // A turn from a prior client may still be in flight (the bridge runs it to
-  // completion regardless of who prompted); flag it so re-attaching clients
-  // restore their running state. Editor-initiated turns land here too — as do
-  // foreign turns the BACKEND started on its own (background-subagent wake,
-  // subagent_message; tracked by the background listener).
-  const turnActive =
-    [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
-    server.foreignActiveTurns.has(zcodeSid) ||
-    server.autoCompactInFlight.has(zcodeSid);
   const result = {
     ...sessionOptions,
     // Additive replay metadata — the anchor for load_earlier pagination.
-    replayMeta: { ...slice.meta, turnActive },
+    replayMeta: describeReplay(slice),
     // The auto-load retirement disclosure (see retiredForAuto above): tells
     // the reconnecting client the conversation was closed remotely so it can
     // retire the tab instead of re-attaching next wake.
@@ -2551,7 +2585,7 @@ export async function loadSession(
       );
     });
   }
-  return result as acp.LoadSessionResponse;
+  return result;
 }
 
 /**
@@ -2567,6 +2601,11 @@ export async function loadSession(
  * the window read as "it just stopped", any message typed there preempted
  * the continuation for real, and only the session/load replay later surfaced
  * the orphaned continuation bubble.
+ *
+ * A DECLINED ask continues the same way but on the same backend: nothing
+ * restarted, so that hand-off must not read as a turn ending — the frozen
+ * round publishes no idle/cancelled state while it waits for the chained
+ * round (ZcodeAcpServer.sandboxHandoffs).
  */
 /**
  * Per-prompt options beyond the V1 request (ADR-0039). Unset = the V1 face's
@@ -2600,7 +2639,15 @@ export async function prompt(
   // continuation loop below must NOT re-stamp (bridge-internal rounds are not
   // the user being at the desk).
   noteUserActivity(server);
-  let result = await runPrompt(server, params, cx, requestId, false, client, opts);
+  let result: acp.PromptResponse;
+  try {
+    result = await runPrompt(server, params, cx, requestId, undefined, client, opts);
+  } catch (e) {
+    // A round that queued a same-backend hand-off before it failed must not
+    // leave the session reading busy with no round left to clear it.
+    server.sandboxHandoffs.delete(server.resolveSid(params.sessionId) ?? params.sessionId);
+    throw e;
+  }
   // Sandbox-allow continuation chaining, BOUNDED: each batched restart
   // cancels the in-flight round and queues a continuation for prompt() to
   // consume. A LATER batch (the user approving a second popup seconds after
@@ -2610,10 +2657,14 @@ export async function prompt(
   // preempt, drain gate). Loop so each cancelled round adopts the newest
   // continuation; the bound keeps a pathological cycle from chaining
   // forever.
+  const zcodeSid = server.resolveSid(params.sessionId) ?? params.sessionId;
   for (let hop = 0; hop < 3; hop++) {
     const continuation = server.sandboxContinuations.get(params.sessionId);
     if (!continuation || result.stopReason !== "cancelled") break;
     server.sandboxContinuations.delete(params.sessionId);
+    // A declined ask continues on the SAME backend: nothing restarted, so no
+    // "restarted" status line — and the frozen round above never went idle.
+    const denied = server.sandboxHandoffs.has(zcodeSid);
     // Same request, fresh round: runPrompt re-enters the whole machinery
     // (ensureBackend respawns; ensureRealSession/subscribe-recovery reloads
     // the session into it). The user's preempt/ESC during the continuation
@@ -2624,7 +2675,7 @@ export async function prompt(
         { sessionId: params.sessionId, prompt: [{ type: "text", text: continuation }] },
         cx,
         `sandbox-cont-${randomUUID()}`,
-        true,
+        denied ? "denied" : "restarted",
         client,
         { face: opts.face, onTurnStarted: opts.onTurnStarted },
       );
@@ -2641,9 +2692,13 @@ export async function prompt(
       await sendTextChunk(
         cx,
         params.sessionId,
-        messages().sandboxContinuationFailed(err),
+        denied
+          ? messages().sandboxDeniedContinuationFailed(err)
+          : messages().sandboxContinuationFailed(err),
         randomUUID(),
       ).catch(() => undefined);
+      // The frozen round's END transition was withheld for this hand-off.
+      server.sandboxHandoffs.delete(zcodeSid);
       await emitSessionTurnState(server, params.sessionId, false, cx);
       // A leftover continuation for THIS cancelled round is now orphaned —
       // drop it rather than let a later cancelled prompt adopt it.
@@ -2657,8 +2712,16 @@ export async function prompt(
   // the finally deletes the pendingTurns entry) — leaving it would let an
   // unrelated cancelled prompt adopt it later.
   server.sandboxContinuations.delete(params.sessionId);
+  // A hand-off no round took (the loop's bound, or a round that ended another
+  // way) withheld its frozen round's END transition — publish it now.
+  if (server.sandboxHandoffs.delete(zcodeSid)) {
+    await emitSessionTurnState(server, params.sessionId, false, cx);
+  }
   return result;
 }
+
+/** Kind of a sandbox continuation round (see RunOneTurnOptions.continuationRound). */
+export type SandboxContinuationRound = "restarted" | "denied";
 
 /**
  * Options for {@link runOneTurn}: everything the round machinery needs that
@@ -2678,8 +2741,13 @@ export interface RunOneTurnOptions {
   /** Wire text for the backend send (slash-neutralized on the prompt path). */
   sendText: string;
   attachments?: NativePromptAttachment[];
-  /** Sandbox allow-restart continuation round (emits the resumed status line). */
-  continuationRound?: boolean;
+  /**
+   * A sandbox continuation round — prompt() re-enters runPrompt after a frozen
+   * round unwound. `restarted`: the user allowed a grant and the backend was
+   * respawned under the widened profile (emits the resumed status line).
+   * `denied`: the user declined and the round runs on the SAME backend.
+   */
+  continuationRound?: SandboxContinuationRound;
   /** Run the env-gated maybeAutoCompact after an end_turn. Default true. */
   autoCompact?: boolean;
   /** V2: submit through v4 `sendText` (held queue) instead of legacy `session/send`. */
@@ -3112,7 +3180,9 @@ export async function runOneTurn(
       // bare thinking block with no context. Announce the resumed turn at
       // send-accept so every phase of the allow→restart→continue flow is
       // visibly accounted for (the allow-time hint covers the restart start).
-      if (opts.continuationRound) {
+      // A declined ask continues on the same backend: nothing restarted, so
+      // the line would be false.
+      if (opts.continuationRound === "restarted") {
         await sendTextChunk(cx, acpSid, messages().sandboxResumedStatus, randomUUID());
       }
 
@@ -3398,7 +3468,11 @@ export async function runOneTurn(
     // end keeps the exact pre-extras payload shape.
     const stillBusy =
       [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
-      server.foreignActiveTurns.has(zcodeSid);
+      server.foreignActiveTurns.has(zcodeSid) ||
+      // A declined sandbox ask hands off to a same-backend continuation: this
+      // round's END transition is that continuation's to send (it never went
+      // idle from the client's side).
+      server.sandboxHandoffs.has(zcodeSid);
     // The idle snapshot keeps the last turn's readouts: a turn that reported
     // no usage (a cancel) clears the clocks instead of leaving its
     // predecessor's on the next snapshot.
@@ -3457,7 +3531,7 @@ async function runPrompt(
   params: acp.PromptRequest,
   cx: acp.AgentContext,
   requestId: number | string,
-  continuationRound = false,
+  continuationRound: SandboxContinuationRound | undefined = undefined,
   client?: acp.AgentContext,
   opts: PromptRunOptions = {},
 ): Promise<acp.PromptResponse> {
@@ -3667,6 +3741,9 @@ async function runPrompt(
       return;
     }
     server.pendingTurns.set(requestId, turn);
+    // A declined sandbox ask read busy from its frozen round's unwind until
+    // HERE: from this registration the continuation turn carries the session.
+    server.sandboxHandoffs.delete(zcodeSid);
     preempted = preemptInFlightTurn(server, zcodeSid, requestId);
   });
   if (parked) return parked;
@@ -3753,6 +3830,9 @@ async function runPrompt(
     const delivery = (result._meta as { zcode?: { delivery?: unknown } } | undefined)?.zcode
       ?.delivery;
     if (delivery === "queued" || delivery === "guided") return result;
+    // A round unwinding into a same-backend sandbox hand-off is no settle: the
+    // continuation round pushes when the turn really ends.
+    if (server.sandboxHandoffs.has(zcodeSid)) return result;
     // A turn that ended by degrading after a failure resolves end_turn too —
     // report it as the failure it was (see DEGRADED_AFTER_FAILURE).
     const degradedDetail = (result as DegradedPromptResponse)[DEGRADED_AFTER_FAILURE];
@@ -4855,6 +4935,10 @@ export async function fetchMessagesSettled(
   for (;;) {
     await new Promise((r) => setTimeout(r, RESUME_SETTLE_GAP_MS));
     const next = await fetchMessages(server, zcodeSid);
+    // Equal empty snapshots differ in provenance: retain a real empty read
+    // rather than the placeholder array returned for a failed RPC.
+    if (next.length === 0 && historyReadFailed(messages) && !historyReadFailed(next))
+      messages = next;
     // Shrinking should not happen; never trade down either way.
     if (next.length <= messages.length) {
       // A failed read comes back EMPTY (fetchMessages swallows errors) — never
@@ -5866,11 +5950,15 @@ export async function runEventTurn(
     }
     for (const iev of internalEvents) {
       if (iev.kind === "TextDelta" || iev.kind === "ReasoningDelta") emittedText = true;
+      // A text delta the session's BackgroundTaskListener already forwarded
+      // reached the clients from there, and sits on the differ's live ledger
+      // (forwardText noted it): dispatching it here too renders it twice.
+      const forwarded = iev.kind === "TextDelta" && bgTasks?.forwardedDelta(ev) === true;
       // Track live-delivered content per kind so the turn-completion replay
       // can content-suppress a journal copy even when the two id systems
       // failed to meet (see the completion loop below).
       if (iev.kind === "TextDelta") {
-        differ.noteLiveTextDelta("text", iev.text, iev.messageId);
+        if (!forwarded) differ.noteLiveTextDelta("text", iev.text, iev.messageId);
       } else if (iev.kind === "ReasoningDelta") {
         differ.noteLiveTextDelta("reasoning", iev.text, iev.messageId);
       }
@@ -5879,6 +5967,7 @@ export async function runEventTurn(
       // UsageDelta for the same value (the differ's lastUsage baseline is
       // otherwise only set by its own diff / emitInitialUsage).
       if (iev.kind === "UsageDelta") differ.setLastUsage(iev.used);
+      if (forwarded) continue;
       await dispatchEvent(server, cx, acpSid, iev, chunkMsgId);
     }
 

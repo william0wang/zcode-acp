@@ -22,7 +22,7 @@
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 
-import { waitForReplayBatch } from "../handlers/io.js";
+import { enqueueSessionSend, waitForReplayBatch } from "../handlers/io.js";
 import { userMessageCursor } from "../v2/ops.js";
 import { clientConnectionRoot, warn } from "../utils.js";
 import {
@@ -96,7 +96,7 @@ export class ClientRegistry {
   /** V2 handles by connection root. */
   private readonly v2 = new Map<object, ClientHandle>();
   /** Each V2 handle's current sender — the connect handle's context once seen. */
-  private readonly v2Senders = new WeakMap<ClientHandle, { current: v2.AgentContext }>();
+  private readonly v2Senders = new WeakMap<ClientHandle, V2Sender>();
 
   add(cx: ClientLike): void {
     this.clients.add(cx);
@@ -124,12 +124,152 @@ export class ClientRegistry {
       if (canonical) this.v2Senders.get(existing)!.current = cx;
       return existing;
     }
-    const sender = { current: cx };
+    const sender: V2Sender = { current: cx, resumes: new Map(), pages: new Map() };
     const handle = createV2Handle(root, sender);
     this.v2Senders.set(handle, sender);
     this.v2.set(root, handle);
     this.add(handle);
     return handle;
+  }
+
+  /** Own a view until resume settles, gating live sends only for a replay. */
+  beginV2Resume(
+    handle: ClientHandle,
+    sessionId: string,
+    opts: {
+      matchesSession: (sid: string) => boolean;
+      parentOf: (sid: string) => string | undefined;
+      replay: boolean;
+    },
+  ) {
+    const { matchesSession, parentOf, replay } = opts;
+    const sender = this.v2Senders.get(handle);
+    if (!sender) throw new Error("V2 resume requires a registered connection");
+    if (
+      [...sender.resumes].some(
+        ([sid, view]) => matchesSession(sid) || view.matchesSession(sessionId),
+      ) ||
+      [...sender.pages.keys()].some(matchesSession)
+    )
+      return null;
+
+    let resolveBoundary: (() => void) | undefined;
+    const ownsUpdate = (sid: string): boolean => {
+      if (matchesSession(sid)) return true;
+      const parent = parentOf(sid);
+      return parent !== undefined && matchesSession(parent);
+    };
+    const canDeliverTo = (sid: string): boolean => {
+      if (handle.closed.has(sid)) return false;
+      if (handle.attached.has(sid)) return true;
+      const parent = parentOf(sid);
+      return (
+        parent !== undefined && matchesSession(parent) && [...handle.attached].some(matchesSession)
+      );
+    };
+    const view: V2ResumeView = { matchesSession, ownsUpdate, canDeliverTo, reopened: new Set() };
+    if (replay) {
+      view.heldUpdates = [];
+      view.boundary = new Promise((resolve) => {
+        resolveBoundary = resolve;
+      });
+    }
+    sender.resumes.set(sessionId, view);
+    const wasAttached = handle.attached.has(sessionId);
+    const closedAliases = [...handle.closed].filter(matchesSession);
+    handle.attached.add(sessionId);
+    for (const sid of closedAliases) handle.closed.delete(sid);
+
+    let pendingWrite: Promise<void> | undefined;
+    let stopped = false;
+    const viewClosed = () => [...handle.closed].some(matchesSession);
+    const flushHeld = async (keep: (p: V2UpdateParams) => boolean): Promise<void> => {
+      const held = view.heldUpdates ?? [];
+      view.heldUpdates = undefined;
+      // Invoke in arrival order. The SDK serializes the transport writes.
+      await Promise.all(
+        held.filter(keep).map((params) => notifyClient(handle, "session/update", params)),
+      );
+    };
+
+    // Only the load's own history and marker bypass this connection's gate.
+    const client: ClientHandle = replay
+      ? {
+          ...handle,
+          notify: async (method, params) => {
+            if (!view.heldUpdates) return handle.notify(method, params);
+            const mayWrite = () => !stopped && !viewClosed();
+            if (!mayWrite()) throw new Error("Session closed during resume");
+            const send = projectNotify(handle, sender.current, method, params, undefined, mayWrite);
+            pendingWrite = send;
+            const clearWrite = () => {
+              if (pendingWrite === send) pendingWrite = undefined;
+            };
+            void send.then(clearWrite, clearWrite);
+            try {
+              await notifyBeforeDeadline(send);
+            } catch (e) {
+              stopped = true;
+              throw e;
+            }
+          },
+        }
+      : handle;
+
+    return {
+      client,
+      completeReplay: async (update: WireUpdate): Promise<void> => {
+        await client.notify("session/update", { sessionId, update });
+        // Within the replay batch, before newer sends on the shared FIFO.
+        // Live chunks have no source offsets here. Text equality is not proof
+        // a delta is already in history (the model may genuinely repeat it).
+        await flushHeld(() => true);
+        resolveBoundary?.();
+      },
+      rollback: (): boolean => {
+        if (!wasAttached && !view.reopened.has(sessionId)) handle.attached.delete(sessionId);
+        if (view.reopened.size === 0) for (const sid of closedAliases) handle.closed.add(sid);
+        return canDeliverTo(sessionId);
+      },
+      finish: async (): Promise<void> => {
+        stopped = true;
+        view.aborted = view.heldUpdates !== undefined;
+        const removeView = () => {
+          sender.resumes.delete(sessionId);
+        };
+        const release = async () => {
+          await flushHeld((p) => typeof p.sessionId === "string" && canDeliverTo(p.sessionId));
+          resolveBoundary?.();
+          // The SDK cannot cancel a notification write. Reject retries while
+          // an old timed-out write could still appear on this connection.
+          if (pendingWrite) void pendingWrite.then(removeView, removeView);
+          else removeView();
+        };
+        if (view.heldUpdates) {
+          // Answer a failed replay first, then return restored views to live traffic.
+          setImmediate(() => {
+            void enqueueSessionSend(sessionId, release).catch(() => {
+              resolveBoundary?.();
+              removeView();
+            });
+          });
+        } else {
+          await release();
+        }
+      },
+    };
+  }
+
+  /** Exclude request-owned pages from a pending resume in either order. */
+  beginV2ReplayPage(handle: ClientHandle, sessionId: string): (() => void) | null {
+    const sender = this.v2Senders.get(handle);
+    if (!sender || findResumeView(sender.resumes, sessionId)) return null;
+    sender.pages.set(sessionId, (sender.pages.get(sessionId) ?? 0) + 1);
+    return () => {
+      const remaining = (sender.pages.get(sessionId) ?? 1) - 1;
+      if (remaining) sender.pages.set(sessionId, remaining);
+      else sender.pages.delete(sessionId);
+    };
   }
 
   /** Forget a V2 connection once its `closed` promise resolved. */
@@ -153,7 +293,10 @@ export class ClientRegistry {
    */
   attach(cx: ClientLike, acpSid: string): void {
     if (faceOf(cx) === "v2") {
-      (cx as ClientHandle).attached.add(acpSid);
+      const handle = cx as ClientHandle;
+      const view = findResumeView(this.v2Senders.get(handle)?.resumes, acpSid);
+      view?.reopened.add(acpSid);
+      handle.attached.add(acpSid);
       return;
     }
     const root = clientConnectionRoot(cx);
@@ -270,7 +413,7 @@ export class ClientRegistry {
    * never through the V1 fan-out, and the status-line notice is picked per
    * face in `dispatchTurnInfo` (handlers/dispatch.ts).
    */
-  advertisesSession(cx: ClientLike, kind: "notices" | "compaction"): boolean {
+  advertisesSession(cx: ClientLike, kind: "notices" | "compaction" | "cursors"): boolean {
     if (faceOf(cx) === "v2") return false;
     const root = clientConnectionRoot(cx);
     if (typeof root !== "object" || root === null) return false;
@@ -415,7 +558,41 @@ export class ClientRegistry {
  * handlers call them with V1-shaped messages, and the projection turns those
  * into V2 wire messages through the connection's current sender.
  */
-function createV2Handle(root: object, sender: { current: v2.AgentContext }): ClientHandle {
+interface V2ResumeView {
+  matchesSession(sid: string): boolean;
+  ownsUpdate(sid: string): boolean;
+  canDeliverTo(sid: string): boolean;
+  reopened: Set<string>;
+  heldUpdates?: V2UpdateParams[];
+  boundary?: Promise<void>;
+  aborted?: boolean;
+}
+
+interface V2UpdateParams {
+  sessionId?: string;
+  update?: WireUpdate;
+}
+
+interface V2Sender {
+  current: v2.AgentContext;
+  resumes: Map<string, V2ResumeView>;
+  pages: Map<string, number>;
+}
+
+function findResumeView(
+  resumes: V2Sender["resumes"] | undefined,
+  sessionId: string,
+  includeChildren = false,
+): V2ResumeView | undefined {
+  if (resumes)
+    for (const view of resumes.values()) {
+      if (includeChildren ? view.ownsUpdate(sessionId) : view.matchesSession(sessionId))
+        return view;
+    }
+  return undefined;
+}
+
+function createV2Handle(root: object, sender: V2Sender): ClientHandle {
   const handle: ClientHandle = {
     face: "v2",
     connectionContext: root,
@@ -423,8 +600,9 @@ function createV2Handle(root: object, sender: { current: v2.AgentContext }): Cli
     capabilities: {},
     attached: new Set(),
     closed: new Set(),
-    notify: (method, params) => projectNotify(handle, sender.current, method, params),
-    request: (method, params, options) => projectRequest(sender.current, method, params, options),
+    notify: (method, params) =>
+      projectNotify(handle, sender.current, method, params, sender.resumes),
+    request: (method, params, options) => projectRequest(sender, method, params, options),
   };
   return handle;
 }
@@ -437,6 +615,8 @@ async function projectNotify(
   sender: v2.AgentContext,
   method: string,
   params?: unknown,
+  resumes?: Map<string, V2ResumeView>,
+  mayWrite: () => boolean = () => true,
 ): Promise<void> {
   const target = v2PrivateMethod(method);
   if (!target) return; // turn-state notifications: V2 clients read state_update snapshots
@@ -444,9 +624,17 @@ async function projectNotify(
   const notify = (m: string, p?: unknown) =>
     (sender as unknown as { notify: RawNotify }).notify(m, p);
   if (target === "session/update") {
-    const p = (params ?? {}) as { sessionId?: string; update?: WireUpdate };
+    const p = (params ?? {}) as V2UpdateParams;
     // A session this connection closed hears nothing more (V2 `session/close`).
     if (typeof p.sessionId === "string" && handle.closed.has(p.sessionId)) return;
+    const held =
+      typeof p.sessionId === "string"
+        ? findResumeView(resumes, p.sessionId, true)?.heldUpdates
+        : undefined;
+    if (held) {
+      held.push(p);
+      return;
+    }
     const update = p.update ? projectUpdate(p.update) : null;
     if (!update) return; // dropped kinds (current_mode_update)
     // Sent at once, like the V1 path: the turn loop already queues its updates
@@ -462,9 +650,10 @@ async function projectNotify(
       rowMeta.zcode.mid &&
       rowMeta.zcode.earlierPage !== true
     ) {
-      return sent.then(() =>
-        notify(target, { ...p, update: userMessageCursor(rowMeta.zcode!.mid as string) }),
-      );
+      return sent.then(async () => {
+        if (mayWrite() && (typeof p.sessionId !== "string" || !handle.closed.has(p.sessionId)))
+          await notify(target, { ...p, update: userMessageCursor(rowMeta.zcode!.mid as string) });
+      });
     }
     return sent;
   }
@@ -472,15 +661,23 @@ async function projectNotify(
 }
 
 async function projectRequest(
-  sender: v2.AgentContext,
+  sender: V2Sender,
   method: string,
   params?: unknown,
   options?: unknown,
 ): Promise<unknown> {
   const mapped = projectRequestParams(method, params) as { sessionId?: string } | null;
   // A replay in progress owns the session until replay_complete.
-  if (typeof mapped?.sessionId === "string") await waitForReplayBatch(mapped.sessionId);
-  return (sender as unknown as { request: RawRequest }).request(method, mapped, options);
+  if (typeof mapped?.sessionId === "string") {
+    const view = findResumeView(sender.resumes, mapped.sessionId, true);
+    if (view?.boundary) {
+      await view.boundary;
+      if (view.aborted && !view.canDeliverTo(mapped.sessionId))
+        throw new Error("Session replay did not complete");
+    }
+    await waitForReplayBatch(mapped.sessionId);
+  }
+  return (sender.current as unknown as { request: RawRequest }).request(method, mapped, options);
 }
 
 /** Build the stable proxy once per registry (module factory: no `this` alias). */
@@ -508,6 +705,25 @@ function createBroadcastProxy(registry: ClientRegistry): acp.AgentContext {
  * never happen is one dead link silencing the others.
  */
 const NOTIFY_SEND_TIMEOUT_MS = 5_000;
+
+/** Replay frames are required; a stalled or rejected write fails the replay. */
+async function notifyBeforeDeadline(send: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      send,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("Session replay write timed out")),
+          NOTIFY_SEND_TIMEOUT_MS,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** Clients whose send already timed out once — the stall warning fires once per client (cleared on a recovered send). */
 const stalledClients = new WeakSet<ClientLike>();

@@ -306,6 +306,9 @@ const REWIND_CLAIM_TTL_MS = 90_000;
 /** Ownership-token sequence for the single rewind-claim slot (per process). */
 let rewindClaimTokenSeq = 0;
 
+/** Ceiling of the forwarded-delta ledger (see `forwardedDelta`). */
+const FORWARDED_DELTA_LEDGER_MAX = 20_000;
+
 export class BackgroundTaskListener implements EventListener {
   private readonly server: ZcodeAcpServer;
   readonly zcodeSid: string;
@@ -328,6 +331,15 @@ export class BackgroundTaskListener implements EventListener {
    * The window's turn terminal settles it even when forwarding never armed.
    */
   private windowTurnId: string | null = null;
+  /**
+   * Identity (`turnId#seq`) of the text deltas the forwarding path delivered,
+   * oldest first, for the turn loops' de-dup (see {@link forwardedDelta}). The
+   * arm clears at the turn's terminal, but a loop stalled in a completion diff
+   * can still be draining that turn's buffered events after later turns armed,
+   * so entries outlive their arm: the oldest roll off at the ceiling, and all
+   * of them go when a turn arms with no loop registered.
+   */
+  private readonly forwardedDeltas = new Set<string>();
   /**
    * Rewind claim (rewind.ts): a bridge-sent v4 editUserQuery/retryTurn admits
    * its replacement turn through the command channel — no turn loop ever owns
@@ -487,11 +499,15 @@ export class BackgroundTaskListener implements EventListener {
    */
   markOutstandingSubagentsTerminal(): number {
     let flipped = 0;
-    for (const task of this.tasks.values()) {
+    for (const [taskId, task] of this.tasks) {
       if (!isSubagentTask(task)) continue;
       if (v2TaskOutcome(task.rawStatus) !== undefined) continue;
       task.lastStatus = "failed";
       task.rawStatus = "failed";
+      // The V2 item ends with the tracked state: left listed, every later
+      // attach replays the dead agent as live work — a cancel button on a
+      // task the backend no longer holds — for the rest of the process.
+      void noteV2TaskTerminal(this.server, this.zcodeSid, taskId, "failed").catch(() => undefined);
       flipped++;
     }
     if (flipped > 0) {
@@ -508,6 +524,49 @@ export class BackgroundTaskListener implements EventListener {
    * replacement turn) — such a turn must NOT be adopted into the chain. */
   isForwardingTurn(turnId: string): boolean {
     return this.activeNotifyTurnId === turnId;
+  }
+
+  /**
+   * Whether the forwarding path already delivered this text delta — the turn
+   * loops ask before dispatching it. A background notification turn that
+   * started while a loop was live but not holding arms the forwarding here,
+   * and that loop (a held prompt's chain, or the chained hand-off a finishing
+   * prompt gives runOrphanTurn) can still take the turn and read the same
+   * buffered events: without this each delta renders twice.
+   */
+  forwardedDelta(event: ZcodeEvent): boolean {
+    const key = this.deltaKey(event);
+    return key !== null && this.forwardedDeltas.has(key);
+  }
+
+  /** Arm the forwarding path for `turnId`. */
+  private armForwarding(turnId: string | null): void {
+    // Every turn loop registers before its first await and hands a chained
+    // turn off synchronously, so with none registered no loop can still be
+    // draining an older turn's forwarded events — none must stay matchable.
+    if (![...this.server.pendingTurns.values()].some((t) => t.zcodeSid === this.zcodeSid)) {
+      this.forwardedDeltas.clear();
+    }
+    this.activeNotifyTurnId = turnId;
+  }
+
+  /** Enter a forwarded delta in the ledger; at the ceiling the oldest rolls off. */
+  private rememberForwarded(key: string): void {
+    const oldest = this.forwardedDeltas.values().next().value;
+    if (this.forwardedDeltas.size >= FORWARDED_DELTA_LEDGER_MAX && oldest !== undefined) {
+      this.forwardedDeltas.delete(oldest);
+    }
+    this.forwardedDeltas.add(key);
+  }
+
+  /** `turnId#seq` of an event — its identity across listeners — or null. */
+  private deltaKey(event: ZcodeEvent): string | null {
+    if (!(event.seq > 0)) return null;
+    const turnId =
+      (event.turnId as string | undefined) ??
+      (event.payload?.["turnId"] as string | undefined) ??
+      "";
+    return `${turnId}#${event.seq}`;
   }
 
   handleEvent(event: ZcodeEvent): void {
@@ -594,7 +653,7 @@ export class BackgroundTaskListener implements EventListener {
               // terminal ever arriving: drop the unfinished turn's generated
               // message id so the new turn's text does not append to it.
               this.firstMessageId = null;
-              this.activeNotifyTurnId = turnId || null;
+              this.armForwarding(turnId || null);
             }
             if (this.activeNotifyTurnId) {
               log(`  [bg] background notification turn started (${turnId.slice(-8)})`);
@@ -615,7 +674,7 @@ export class BackgroundTaskListener implements EventListener {
           // forwarding here can never double-render. Skipping instead would
           // LOSE the replacement text and strand the claim until the TTL
           // backstop misfires its busy settle.
-          this.activeNotifyTurnId = turnId || null;
+          this.armForwarding(turnId || null);
           this.firstMessageId = null;
           // The rewind claim arms BOTH arms (window + forwarding) for a
           // non-background turn — unchanged by the held-prompt split.
@@ -729,6 +788,10 @@ export class BackgroundTaskListener implements EventListener {
                 typeof backendMessageId === "string" && backendMessageId
                   ? backendMessageId
                   : undefined;
+              // Ledger first: a turn loop draining this same event reads it
+              // right after (forwardedDelta) and must not dispatch it too.
+              const key = this.deltaKey(event);
+              if (key) this.rememberForwarded(key);
               void this.forwardText(delta, messageId);
             }
           }

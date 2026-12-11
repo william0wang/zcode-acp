@@ -254,6 +254,57 @@ describe("BackgroundTaskListener", () => {
     expect((chunks[0]!.update["content"] as { text: string }).text).toBe("bg result");
   });
 
+  it("reports a forwarded delta to the turn loops exactly once (forwardedDelta)", async () => {
+    // A turn loop that takes over a turn the forwarding path armed reads the
+    // same buffered events: it asks forwardedDelta before dispatching each.
+    const server = makeServer();
+    const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");
+    l.handleEvent(
+      zcodeEvent("turn.started", { inputSource: "background_task" }, { turnId: "turn_bg" }),
+    );
+    const delta = zcodeEvent(
+      "model.streaming",
+      { kind: "text_delta", delta: "bg result" },
+      { turnId: "turn_bg", seq: 7 },
+    );
+    expect(l.forwardedDelta(delta)).toBe(false);
+    l.handleEvent(delta);
+    expect(l.forwardedDelta(delta)).toBe(true);
+    // Another event (another seq) or a seq-less legacy one never matches.
+    expect(l.forwardedDelta({ ...delta, seq: 8 })).toBe(false);
+    expect(l.forwardedDelta({ ...delta, seq: 0 })).toBe(false);
+
+    // A registered loop may still be draining the turn's buffered events, so
+    // the entry outlives the terminal and any number of later armings.
+    server.pendingTurns.set(1, { zcodeSid: "sess_test" });
+    for (const turnId of ["turn_bg2", "turn_bg3", "turn_bg4"]) {
+      l.handleEvent(zcodeEvent("turn.started", { inputSource: "background_task" }, { turnId }));
+      l.handleEvent(zcodeEvent("turn.completed", { resultType: "success" }, { turnId }));
+      expect(l.forwardedDelta(delta)).toBe(true);
+    }
+    // No loop registered when a turn arms: nothing can read it any more.
+    server.pendingTurns.clear();
+    l.handleEvent(
+      zcodeEvent("turn.started", { inputSource: "background_task" }, { turnId: "turn_bg5" }),
+    );
+    expect(l.forwardedDelta(delta)).toBe(false);
+  });
+
+  it("rolls the oldest forwarded delta off the ledger at the ceiling", () => {
+    const server = makeServer();
+    const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");
+    l.handleEvent(
+      zcodeEvent("turn.started", { inputSource: "background_task" }, { turnId: "turn_bg" }),
+    );
+    const deltaAt = (seq: number) =>
+      zcodeEvent("model.streaming", { kind: "text_delta", delta: "x" }, { turnId: "turn_bg", seq });
+    const CEILING = 20_000;
+    for (let seq = 1; seq <= CEILING + 1; seq++) l.handleEvent(deltaAt(seq));
+    expect(l.forwardedDelta(deltaAt(1))).toBe(false);
+    expect(l.forwardedDelta(deltaAt(2))).toBe(true);
+    expect(l.forwardedDelta(deltaAt(CEILING + 1))).toBe(true);
+  });
+
   it("markCancelled emits a failed update with cancelled flag and clears state", async () => {
     const server = makeServer();
     const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");

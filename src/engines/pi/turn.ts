@@ -11,6 +11,7 @@
  *     rejected prompt instead of a clean `end_turn`.
  */
 
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -41,6 +42,12 @@ export interface TurnMapperOptions {
   readFile?: (path: string) => Promise<string>;
   /** The active model's context window in tokens (0/undefined = unknown). */
   contextWindow?: () => number | undefined;
+  /**
+   * Whether every holder renders a compaction row (it declared
+   * `session.compaction`): pi's compaction then reports as the
+   * `compaction_update` lifecycle; anyone else gets notices.
+   */
+  compactionRows?: () => boolean;
 }
 
 /** One prompt's token usage in ACP's spelling (`PromptResponse.usage`): summed over the turn's responses. */
@@ -59,8 +66,13 @@ export class TurnMapper {
   private readonly configOptions: () => PiConfigOption[];
   private readonly readFile: (path: string) => Promise<string>;
   private readonly contextWindow: () => number | undefined;
+  private readonly compactionRows: () => boolean;
   private readonly cwd: string;
   private runError: string | undefined;
+  /** The compaction in flight: the row its start created is the one its end patches. */
+  private compactionId: string | undefined;
+  /** Whether the compaction in flight reports as rows — decided at its start. */
+  private compactionAsRows = false;
   /** Context tokens of the last response that reported a valid usage. */
   private contextTokens: number | undefined;
   private usage: TurnUsage | null = null;
@@ -69,6 +81,7 @@ export class TurnMapper {
     this.configOptions = options.configOptions;
     this.readFile = options.readFile ?? defaultReadFile;
     this.contextWindow = options.contextWindow ?? (() => undefined);
+    this.compactionRows = options.compactionRows ?? (() => false);
     this.cwd = options.cwd;
   }
 
@@ -122,10 +135,9 @@ export class TurnMapper {
       case "message_end":
         return this.onMessageEnd(event);
       case "compaction_start":
-        return [notice("info", "Compacting context…")];
-      case "compaction_end": {
+        return this.onCompactionStart();
+      case "compaction_end":
         return this.onCompactionEnd(event);
-      }
       case "auto_retry_start":
         return [
           notice(
@@ -344,30 +356,65 @@ export class TurnMapper {
     return update ? [update] : [];
   }
 
+  private onCompactionStart(): AcpUpdate[] {
+    const id = `compact_${randomUUID()}`;
+    this.compactionId = id;
+    // Decided here for the end as well: a holder set that changes while the
+    // compaction runs must not leave a row it opened open for good.
+    this.compactionAsRows = this.compactionRows();
+    return this.compactionAsRows
+      ? [{ sessionUpdate: "compaction_update", compactionId: id, status: "in_progress" }]
+      : [notice("info", "Compacting context…")];
+  }
+
   private onCompactionEnd(event: PiEvent): AcpUpdate[] {
-    if (event["aborted"] === true) {
+    const aborted = event["aborted"] === true;
+    const error = event["errorMessage"];
+    const failed = typeof error === "string" && error ? error : undefined;
+    const result = event["result"] as Record<string, unknown> | undefined;
+    // The last response's usage still describes the pre-compaction context;
+    // pi's own estimate of what remains is the closer number until the next
+    // response reports a real one. An aborted or failed one says nothing.
+    if (!aborted && !failed) {
+      const after = result?.["estimatedTokensAfter"];
+      if (typeof after === "number" && after > 0) this.contextTokens = after;
+    }
+    const gauge = this.usageUpdate();
+    const withGauge = (updates: AcpUpdate[]): AcpUpdate[] =>
+      gauge ? [...updates, gauge] : updates;
+    // An end without a start creates its own row (the first update for an id
+    // is the entity) and decides alone.
+    const rows = this.compactionId !== undefined ? this.compactionAsRows : this.compactionRows();
+    if (rows) {
+      // The row the start created is patched in place.
+      const id = this.compactionId ?? `compact_${randomUUID()}`;
+      this.compactionId = undefined;
+      const row: AcpUpdate = { sessionUpdate: "compaction_update", compactionId: id };
+      if (aborted) return withGauge([{ ...row, status: "cancelled" }]);
+      if (failed) return withGauge([{ ...row, status: "failed", error: failed }]);
+      const summary = result?.["summary"];
+      return withGauge([
+        {
+          ...row,
+          status: "completed",
+          ...(typeof summary === "string" && summary
+            ? { summary: [{ type: "text", text: summary }] }
+            : {}),
+        },
+      ]);
+    }
+    if (aborted) {
       return [notice("warning", "Compaction cancelled")];
     }
-    const errorMessage = event["errorMessage"];
-    if (typeof errorMessage === "string" && errorMessage) {
+    if (failed) {
       // A /compact's own failure is reported by its rejected prompt (agent.ts).
-      return event["reason"] === "manual"
-        ? []
-        : [notice("error", "Compaction failed", errorMessage)];
+      return event["reason"] === "manual" ? [] : [notice("error", "Compaction failed", failed)];
     }
-    const result = event["result"] as Record<string, unknown> | undefined;
     const description =
       result && typeof result["tokensBefore"] === "number"
         ? `tokens ${String(result["tokensBefore"])} → ~${String(result["estimatedTokensAfter"] ?? "?")}`
         : undefined;
-    // The last response's usage still describes the pre-compaction context;
-    // pi's own estimate of what remains is the closer number until the next
-    // response reports a real one.
-    const after = result?.["estimatedTokensAfter"];
-    if (typeof after === "number" && after > 0) this.contextTokens = after;
-    const update = this.usageUpdate();
-    const compacted = notice("info", "Context compacted", description);
-    return update ? [compacted, update] : [compacted];
+    return withGauge([notice("info", "Context compacted", description)]);
   }
 
   /** Add one response's usage to the turn's sums; a response without usage adds nothing. */
@@ -507,22 +554,40 @@ export function resultText(result: Record<string, unknown> | undefined): string 
 }
 
 /**
- * Map a session's messages (the active branch of a `get_entries` reply — see
- * {@link branchMessages}) to replay updates (ACP `session/load`): user /
+ * Map a session's messages to replay updates (ACP `session/load`): user /
  * assistant text, one thought chunk per thinking block, and tool calls WITH
  * their arguments followed by the result (pi-acp #185 lost the arguments).
+ *
+ * An item may be a bare message or a `message` ENTRY from `get_entries` (see
+ * {@link branchEntries}): an entry names its user message, so the row goes out
+ * under that id and — with `cursors` — a fork cursor follows it, the position
+ * right after the row (the same shape the ZCode face announces).
  */
-export function replayMessages(messages: unknown): AcpUpdate[] {
+export function replayMessages(
+  messages: unknown,
+  options: { cursors?: boolean } = {},
+): AcpUpdate[] {
   const updates: AcpUpdate[] = [];
   if (!Array.isArray(messages)) return updates;
   /** toolCallId → the pending replayed call awaiting its result. */
   const pending = new Map<string, { toolName: string; kind: string; title: string }>();
-  for (const message of messages) {
-    const record = (message ?? {}) as Record<string, unknown>;
+  for (const item of messages) {
+    const source = (item ?? {}) as Record<string, unknown>;
+    const held = source["message"];
+    const entry =
+      source["type"] === "message" && held && typeof held === "object" ? source : undefined;
+    const record = (entry ? held : source) as Record<string, unknown>;
+    const entryId = entry && typeof entry["id"] === "string" ? entry["id"] : undefined;
     const role = record["role"];
     if (role === "user") {
       const text = replayUserText(record);
-      if (text) updates.push(chunkUpdate("user_message_chunk", text));
+      if (!text) continue;
+      updates.push({
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text },
+        ...(entryId ? { messageId: entryId } : {}),
+      });
+      if (entryId && options.cursors) updates.push(userMessageCursor(entryId, entryId));
       continue;
     }
     if (role === "assistant") {
@@ -571,14 +636,22 @@ export function replayMessages(messages: unknown): AcpUpdate[] {
   return updates;
 }
 
+/** One `message` entry of a session's active branch: pi's entry id and the message it holds. */
+export interface BranchEntry {
+  id: string;
+  type: "message";
+  message: Record<string, unknown>;
+}
+
 /**
- * The messages of a `get_entries` reply's ACTIVE branch: every `message`
- * entry from the root to `leafId` along `parentId`. `get_entries` holds the
- * whole append-only tree — pre-compaction history and abandoned branches
- * included — where `get_messages` is only pi's working context (pi 1.8.0
- * truncates it at the last compaction).
+ * The message ENTRIES of a `get_entries` reply's ACTIVE branch, root to leaf:
+ * every `message` entry from the root to `leafId` along `parentId`, each with
+ * the id a fork cursor names. `get_entries` holds the whole append-only tree —
+ * pre-compaction history and abandoned branches included — where
+ * `get_messages` is only pi's working context (pi 1.8.0 truncates it at the
+ * last compaction).
  */
-export function branchMessages(entriesReply: unknown): unknown[] {
+export function branchEntries(entriesReply: unknown): BranchEntry[] {
   const reply = (entriesReply ?? {}) as { entries?: unknown; leafId?: unknown };
   const entries = Array.isArray(reply["entries"]) ? reply["entries"] : [];
   const byId = new Map<string, Record<string, unknown>>();
@@ -596,10 +669,32 @@ export function branchMessages(entriesReply: unknown): unknown[] {
     branch.push(entry);
     cursor = typeof entry["parentId"] === "string" ? entry["parentId"] : null;
   }
-  return branch
-    .reverse()
-    .filter((entry) => entry["type"] === "message")
-    .map((entry) => entry["message"]);
+  return branch.reverse().flatMap((entry): BranchEntry[] => {
+    const message = entry["message"];
+    const id = entry["id"];
+    if (entry["type"] !== "message" || typeof id !== "string") return [];
+    if (!message || typeof message !== "object") return [];
+    return [{ ...entry, id, type: "message", message: message as Record<string, unknown> }];
+  });
+}
+
+/** The messages of {@link branchEntries}: the same branch without the entry ids. */
+export function branchMessages(entriesReply: unknown): unknown[] {
+  return branchEntries(entriesReply).map((entry) => entry.message);
+}
+
+/**
+ * The fork cursor behind a user row: the position right after it, forking
+ * enabled. `messageId` is the id the CLIENT knows the row under; `cursorId` is
+ * the agent's own (an `after:` pi entry id) and comes back on `session/fork`.
+ */
+export function userMessageCursor(messageId: string, cursorEntryId: string): AcpUpdate {
+  return {
+    sessionUpdate: "cursor_update",
+    cursorId: `after:${cursorEntryId}`,
+    anchor: { type: "user_message", messageId, position: "after" },
+    capabilities: { fork: {} },
+  };
 }
 
 function refreshTitleOf(state: ToolCallState, input: unknown): void {

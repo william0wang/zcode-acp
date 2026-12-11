@@ -258,6 +258,66 @@ describe("held prompt turn (prompt level)", () => {
     expect(elapsed).toBeGreaterThanOrEqual(HELD_PROMPT_GRACE_MS - 300);
   }, 10_000);
 
+  it("a follow-up that started BEFORE the hold armed streams exactly once", async () => {
+    // The backend chains the notification turn right behind the primary's
+    // terminal, so its turn.started reaches both listeners while the loop is
+    // still in its completion diff (holding not yet set) and the listener arms
+    // its forwarding. The loop then holds: it must leave that turn with the
+    // forwarding path instead of adopting it, or every delta reaches the
+    // client twice.
+    const early = "d-early";
+    const f = fakeBackend({
+      onSend: () => [
+        ...ownTurn(f.ev),
+        f.ev("turn.started", "F1", { inputSource: "background_task" }),
+        f.ev("model.streaming", "F1", {
+          kind: "text_delta",
+          delta: early,
+          assistantMessageId: "m_f1",
+        }),
+      ],
+    });
+    const server = setup(f.backend);
+    // notifyByZcodeSid fans out through the client registry: one recording
+    // client makes a listener-forwarded copy observable next to the loop's.
+    const forwarded: string[] = [];
+    server.clients.add({
+      notify: async (method: string, params: unknown) => {
+        const update = (params as { update?: Record<string, unknown> }).update;
+        if (method === "session/update" && update?.["sessionUpdate"] === "agent_message_chunk") {
+          forwarded.push((update["content"] as { text: string }).text);
+        }
+      },
+      request: async () => undefined,
+    });
+    const { cx, updates } = recordingCx();
+
+    const p = prompt(server, promptParams("go"), cx, 1);
+    expect(await waitForHolding(server)).toBe(true);
+    // The adopted turn keeps streaming live from here on.
+    const live = ["d-live-1", "d-live-2"];
+    for (const delta of live) {
+      f.push([
+        f.ev("model.streaming", "F1", {
+          kind: "text_delta",
+          delta,
+          assistantMessageId: "m_f1",
+        }),
+      ]);
+      await sleep(20);
+    }
+    f.push([f.ev("turn.completed", "F1", { resultType: "success" }), taskTerminal(f.ev)]);
+    const result = await p;
+
+    expect(result.stopReason).toBe("end_turn");
+    for (const delta of [early, ...live]) {
+      // Loop dispatches + listener forwards, together: one copy per delta.
+      const copies =
+        updatesContaining(updates, delta) + forwarded.filter((t) => t === delta).length;
+      expect(copies, `delta "${delta}" reached the client ${copies} times`).toBe(1);
+    }
+  }, 10_000);
+
   it("usage sums across the chain", async () => {
     const f = fakeBackend({
       onSend: () => ownTurn(f.ev, { inputTokens: 100, outputTokens: 10, totalTokens: 110 }),

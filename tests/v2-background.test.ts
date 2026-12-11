@@ -524,6 +524,43 @@ describe("v2 subagents", () => {
     },
   );
 
+  it("ends the V2 item too when the dropped-terminal safety net retires an agent", async () => {
+    const { server, client, ev, push } = await setup();
+    push([
+      ev("session.updated", {
+        taskId: "agent_kid",
+        childSessionId: CHILD,
+        description: "count the entries",
+        status: "running",
+        background: true,
+      }),
+    ]);
+    await settle();
+    expect(states(client).at(-1)).toMatchObject({
+      background: [{ type: "subagent", sessionId: CHILD }],
+    });
+
+    // No end event ever arrives — a stop tears the runtime down before the
+    // task notification goes out — so the held prompt's roster net ends it.
+    expect(server.backgroundListeners.get(ZSID)!.markOutstandingSubagentsTerminal()).toBe(1);
+    await settle();
+    expect(subagentUpdates(client).at(-1)).toMatchObject({
+      sessionId: CHILD,
+      capabilities: null,
+      state: { state: "idle", stopReason: "error" },
+    });
+    expect(states(client).at(-1)).toMatchObject({ background: [] });
+
+    // A connection joining afterwards is not handed the dead agent as live work.
+    const joiner = await connectV2(server);
+    const response = await joiner.request("session/resume", {
+      sessionId: SESSION,
+      cwd: process.env.HOME!,
+    });
+    expect(response.error).toBeUndefined();
+    expect(subagentUpdates(joiner)).toEqual([]);
+  });
+
   // A subagent's first run as the listener sees it: the task event, the
   // child's transcript, the end.
   const FIRST_RUN_ROWS = [

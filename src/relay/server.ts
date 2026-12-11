@@ -63,7 +63,7 @@ import { ClientRegistry, notifyClient } from "../remote/broadcast.js";
 import { faceOf, type AnyClientContext, type ClientHandle } from "../remote/client-handle.js";
 import { serveTerminateDecision } from "../remote/session-close-endpoint.js";
 import { AGENT_INFO, clientConnectionRoot, log, warn } from "../utils.js";
-import { projectConfigOption } from "../v2/project.js";
+import { projectCommand, projectConfigOption } from "../v2/project.js";
 import { HOST_CLIENT_NAME } from "./hosted-relay.js";
 import { RelayInteractions } from "./interactions.js";
 import { BridgeQueue, type ItemOutcome, type PromptJob } from "./queue.js";
@@ -101,16 +101,35 @@ function rowInWorkspace(rowCwd: string | undefined, workspace: string): boolean 
 
 type Wire = Record<string, unknown>;
 
+type SessionMutationOutcome<T> =
+  | { ok: true; result: T }
+  | { ok: false; httpStatus: number; httpMessage: string; rpcError: RequestError };
+
+interface OpeningUpdates {
+  target: AnyClientContext;
+  deferred: Wire[];
+}
+
+interface LoadOpening extends OpeningUpdates {
+  kind: "load";
+  forwardHistory: boolean;
+  upstreamComplete: boolean;
+  sessionInfo?: Wire;
+}
+
+type SessionOpening = LoadOpening | { kind: "resume"; commands?: Wire; delivery?: OpeningUpdates };
+
 /** One page of `session/list` (parity with the ZCode V2 face). */
 const LIST_PAGE_SIZE = 50;
 /** A turn may run for hours; the bound only guards a wedged upstream. */
 const PROMPT_TIMEOUT_MS = 24 * 60 * 60_000;
 /** A history replay of a long session can take a while to push through. */
 const RESUME_TIMEOUT_MS = 60_000;
-/** How often something waiting for a replay window polls it. */
-const REPLAY_POLL_MS = 20;
+/** How often a request waiting for a session opening checks its slot. */
+const OPENING_POLL_MS = 20;
 /** Grace for a cancelled turn to settle before the upstream close. */
 const CLOSE_SETTLE_MS = 3_000;
+const OPENING_WAIT_MS = RESUME_TIMEOUT_MS + CLOSE_SETTLE_MS;
 /** Idempotency keys remembered per bridge (retried prompts only). */
 const MAX_PROMPT_KEYS = 200;
 
@@ -121,6 +140,32 @@ function wire(value: unknown): Wire {
 function readString(record: Wire, key: string): string | undefined {
   const value = record[key];
   return typeof value === "string" && value ? value : undefined;
+}
+
+/**
+ * A `compaction_update` as the notice a client that cannot take the row
+ * reads. An engine that reports rows sends no notice of its own, so the relay
+ * says it — without the row's summary, which is for a card, not a transcript.
+ * A status the relay does not know says nothing.
+ */
+function compactionNotice(update: Wire): Wire | null {
+  const m = messages();
+  switch (update["status"]) {
+    case "in_progress":
+      return { sessionUpdate: "notice", severity: "info", title: m.compactionStarted };
+    case "completed":
+      return { sessionUpdate: "notice", severity: "info", title: m.compactionDone };
+    case "cancelled":
+      return { sessionUpdate: "notice", severity: "warning", title: m.compactionCancelled };
+    case "failed":
+      return {
+        sessionUpdate: "notice",
+        severity: "error",
+        title: m.compactionFailed(readString(update, "error") ?? ""),
+      };
+    default:
+      return null;
+  }
 }
 
 /** A failed upstream call as the client's own error, code and data kept. */
@@ -158,7 +203,7 @@ function sessionCall(params: Wire, withSessionId: boolean): Wire {
 
 /** `session/list` cursor: `offset_<n>` into the newest-first listing. */
 function listOffset(cursor: string | null | undefined): number {
-  if (cursor == null || cursor === "") return 0;
+  if (cursor === null || cursor === undefined) return 0;
   const match = /^offset_(\d+)$/.exec(cursor);
   // A cursor this bridge did not mint is refused, never read as the first
   // page: a paging client would loop on it.
@@ -309,6 +354,8 @@ export class AcpRelayServer implements RemoteBridgeTarget {
    * process ends — as it does with no relay in front of it.
    */
   private readonly configOptions = new Map<string, Wire[]>();
+  /** The latest projected upstream command menu of each session. */
+  private readonly availableCommands = new Map<string, v2.AvailableCommand[]>();
   /** The running turn's clock per session: set when its prompt leaves, read at its answer. */
   private readonly clocks = new Map<string, TurnClock>();
   /** The upstream's last context gauge per session (`usage_update.used`). */
@@ -317,14 +364,8 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   private readonly compactable = new Set<string>();
   /** The last auto-compaction's reading per session, for the re-arm band (see `autoCompactDue`). */
   private readonly compacted = new Map<string, { threshold: number; postUsed: number }>();
-  /**
-   * While an upstream load replays, its frames go to the requesting client
-   * only — until the upstream marks the end of its own history
-   * (`replayLive`) or the load answers. A V2 handle or a V1 request context.
-   */
-  private readonly replayTarget = new Map<string, AnyClientContext>();
-  private readonly replayLive = new Set<string>();
-  private readonly replayCompleteSeen = new Set<string>();
+  /** One upstream open owns the session until its load or store replay is complete. */
+  private readonly sessionOpenings = new Map<string, SessionOpening>();
   /** `session/prompt` idempotency keys: a retried prompt is not run twice. */
   private readonly promptKeys = new Map<string, v2.PromptResponse>();
   /** Connections that introduced themselves as the hosting process (`HOST_CLIENT_NAME`). */
@@ -417,9 +458,24 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     this.capabilities = upstreamCapabilitiesOf(handshake.result);
     const caps = this.capabilities;
     if (caps.session.title)
-      this.renameSession = (sessionId, title) => this.renameUpstreamSession(sessionId, title);
+      this.renameSession = async (sessionId, title) => {
+        const outcome = await this.renameUpstreamSession(sessionId, title);
+        return outcome.ok
+          ? { ok: true, title: outcome.result.title }
+          : { ok: false, code: outcome.httpStatus, message: outcome.httpMessage };
+      };
     if (caps.session.delete) {
-      this.deleteSession = (sessionId, opts) => this.deleteUpstreamSession(sessionId, opts);
+      this.deleteSession = async (sessionId, _opts) => {
+        const outcome = await this.deleteUpstreamSession(sessionId);
+        if (outcome.ok) return { code: 200, body: { ok: true, deleted: true } };
+        return {
+          code: outcome.httpStatus,
+          body:
+            outcome.httpStatus === 409
+              ? outcome.httpMessage
+              : { ok: false, error: outcome.httpMessage },
+        };
+      };
     }
     log(
       `relay: engine "${this.profile.kind}" (${this.profile.label}) ready — upstream ` +
@@ -432,6 +488,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   async shutdown(): Promise<void> {
     this.interactions.cancelAll();
     this.configOptions.clear();
+    this.availableCommands.clear();
     const upstream = this.upstream;
     this.upstream = null;
     if (upstream) await upstream.close().catch(() => undefined);
@@ -440,16 +497,11 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   /** True while a prompt or a history replay runs on the upstream (the serve bridge's busy signal). */
   busy(): boolean {
     return (
-      this.queue.runningCount() > 0 || this.queue.queuedCount() > 0 || this.replayTarget.size > 0
+      this.queue.runningCount() > 0 || this.queue.queuedCount() > 0 || this.sessionOpenings.size > 0
     );
   }
 
   // ---------- upstream inbound ----------
-
-  /** A history replay is in flight and the upstream has not ended it: frames are the replayer's alone. */
-  private replaying(sessionId: string): boolean {
-    return this.replayTarget.has(sessionId) && !this.replayLive.has(sessionId);
-  }
 
   private handleUpstreamNotification(method: string, params: Wire): void {
     if (method !== "session/update") return;
@@ -459,12 +511,19 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     const record = update as Wire;
     if (typeof record["sessionUpdate"] !== "string") return;
 
-    // A session this bridge closed stays closed: a frame the upstream still
-    // sends for it neither reaches a client nor resurrects it in the listings.
-    // The one exception is the load that re-opens it — its replay arrives
-    // before the resume answers.
-    if (this.retired.has(sessionId) && !this.replayTarget.has(sessionId)) return;
-    const replaying = this.replaying(sessionId);
+    const opening = this.sessionOpenings.get(sessionId);
+    const load = opening?.kind === "load" ? opening : undefined;
+    const resumeDelivery = opening?.kind === "resume" ? opening.delivery : undefined;
+    if (resumeDelivery && record["sessionUpdate"] === "replay_complete") return;
+    const replaying = load !== undefined && !load.upstreamComplete;
+    // A closed session stays closed until the open succeeds. Its load can
+    // still carry replay, and a plain resume can announce a replacement menu.
+    if (this.retired.has(sessionId) && !load) {
+      if (opening?.kind === "resume" && record["sessionUpdate"] === "available_commands_update") {
+        opening.commands = record;
+      }
+      return;
+    }
 
     // A live turn's user row is the upstream echoing a prompt the relay
     // already reported at insertion; replayed rows carry history and stay.
@@ -488,21 +547,40 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       this.usage.set(sessionId, record["used"]);
     }
     if (record["sessionUpdate"] === "available_commands_update") {
-      if (commandNames(record).includes("compact")) this.compactable.add(sessionId);
-      else this.compactable.delete(sessionId);
+      this.rememberCommands(sessionId, record);
     }
-    this.transcript.observe(sessionId, record);
+    // The store replay replaces the transcript. Append these live rows only
+    // once that history has been published, or the replacement loses them.
+    if (!resumeDelivery) this.transcript.observe(sessionId, record);
     this.state.observe(sessionId, record);
     const title = readString(record, "title");
     if (record["sessionUpdate"] === "session_info_update" && title) {
       this.sessionTitles.set(sessionId, title);
     }
-    if (record["sessionUpdate"] === "replay_complete" && this.replayTarget.has(sessionId)) {
+    if (load && record["sessionUpdate"] === "replay_complete") {
       // The frame itself is still the replayer's; what follows it is live.
-      this.replayCompleteSeen.add(sessionId);
-      this.replayLive.add(sessionId);
+      if (load.upstreamComplete) return;
+      load.upstreamComplete = true;
+      if (!load.forwardHistory) return;
     }
-    this.emitUpstream(sessionId, record, replaying);
+    if (replaying) {
+      if (load.forwardHistory) this.push(load.target, sessionId, record);
+      else if (record["sessionUpdate"] === "session_info_update") {
+        // Keep the current metadata, not the historical transcript frames.
+        load.sessionInfo = { ...load.sessionInfo, ...record };
+      }
+      return;
+    }
+    // An upstream marker ends history, not the opening itself. Keep live
+    // delivery for everyone else, but the requester needs the successful
+    // open's metadata or store replay first.
+    const delivery = load && !load.forwardHistory ? load : resumeDelivery;
+    if (delivery) {
+      delivery.deferred.push(record);
+      this.send(sessionId, record, clientConnectionRoot(delivery.target));
+    } else {
+      this.send(sessionId, record);
+    }
   }
 
   private async handleUpstreamRequest(request: UpstreamRequest): Promise<void> {
@@ -529,11 +607,12 @@ export class AcpRelayServer implements RemoteBridgeTarget {
    * replay marker), a full `user_message` row becomes a chunk, and a
    * `notice` reaches only a connection that advertised `session.notices`
    * (every other one gets its text as an agent chunk, or it would never
-   * learn why a turn failed).
+   * learn why a turn failed). A compaction row goes the same way.
    */
   private shapedFor(cx: AnyClientContext, update: Wire): Wire | null {
     if (faceOf(cx) === "v2") return update;
-    switch (update["sessionUpdate"]) {
+    const kind = update["sessionUpdate"];
+    switch (kind) {
       case "state_update":
       case "replay_complete":
         return null;
@@ -542,18 +621,38 @@ export class AcpRelayServer implements RemoteBridgeTarget {
           sessionUpdate: "user_message_chunk",
           content: { type: "text", text: promptText(update["content"]) },
         };
-      case "notice": {
-        if (this.clients.advertisesSession(cx, "notices")) return update;
-        const title = readString(update, "title") ?? "";
-        const description = readString(update, "description");
-        return {
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: description ? `${title}\n${description}` : title },
-        };
+      case "notice":
+        return this.noticeFor(cx, update);
+      case "compaction_update": {
+        // The spec lets an agent send the row only to a client that declared
+        // `session.compaction`. The relay declared it to its upstream for the
+        // sake of its V2 holders, who need none (answered above); a V1
+        // connection that said so gets the row, any other one its text —
+        // dropped, a compaction would go by silently where it used to show.
+        if (this.clients.advertisesSession(cx, "compaction")) return update;
+        return this.noticeFor(cx, compactionNotice(update));
       }
+      case "cursor_update":
+        // The same rule, and nothing to say as text: only on its own word.
+        return this.clients.advertisesSession(cx, "cursors") ? update : null;
       default:
         return update;
     }
+  }
+
+  /**
+   * A notice as one V1 connection reads it: itself to a `session.notices`
+   * advertiser, its text as an agent chunk to anyone else.
+   */
+  private noticeFor(cx: AnyClientContext, notice: Wire | null): Wire | null {
+    if (!notice) return null;
+    if (this.clients.advertisesSession(cx, "notices")) return notice;
+    const title = readString(notice, "title") ?? "";
+    const description = readString(notice, "description");
+    return {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: description ? `${title}\n${description}` : title },
+    };
   }
 
   /** Keep a send on the chain; the sender already logged its own failure. */
@@ -622,16 +721,6 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     this.send(sessionId, update, suppress);
   }
 
-  /** An upstream frame: the replayer's alone while its history is in flight, everyone's otherwise. */
-  private emitUpstream(sessionId: string, update: Wire, replaying: boolean): void {
-    const replayer = replaying ? this.replayTarget.get(sessionId) : undefined;
-    if (replayer) {
-      this.push(replayer, sessionId, update);
-      return;
-    }
-    this.send(sessionId, update);
-  }
-
   private emitNotice(
     sessionId: string,
     severity: "info" | "warning" | "error",
@@ -662,15 +751,14 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   }
 
   /**
-   * Resolves once no history replay is in flight for the session. Bounded: a
-   * load that never answers must not wedge what waits behind it.
+   * Wait a tick for the current opening. Callers recheck in their own
+   * continuation so another waiter cannot take the slot before they use it.
    */
-  private async waitForReplay(sessionId: string): Promise<void> {
-    const deadline = Date.now() + RESUME_TIMEOUT_MS + CLOSE_SETTLE_MS;
-    while (this.replayTarget.has(sessionId)) {
-      if (Date.now() >= deadline) return;
-      await new Promise((resolve) => setTimeout(resolve, REPLAY_POLL_MS));
+  private async waitForOpening(sessionId: string, deadline: number): Promise<void> {
+    if (Date.now() >= deadline) {
+      throw new RequestError(-32603, "timed out waiting for session setup", { sessionId });
     }
+    await new Promise((resolve) => setTimeout(resolve, OPENING_POLL_MS));
   }
 
   private markActive(sessionId: string): void {
@@ -699,7 +787,17 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     await new Promise<void>((resolve) => setImmediate(resolve));
     // A history replay in flight owns the session's stream: a turn starting
     // inside it could not be told from the replayed history.
-    await this.waitForReplay(sessionId);
+    const openingDeadline = Date.now() + OPENING_WAIT_MS;
+    try {
+      while (this.sessionOpenings.has(sessionId)) {
+        await this.waitForOpening(sessionId, openingDeadline);
+      }
+    } catch (thrown) {
+      const error = toRequestError(thrown);
+      this.emitNotice(sessionId, "error", "Prompt not sent", error.message);
+      job.settle({ ok: false, error });
+      return;
+    }
     // Closed while it waited: nothing runs and nothing is shown.
     if (this.retired.has(sessionId)) {
       job.settle({ ok: true, result: { stopReason: "cancelled" } });
@@ -748,7 +846,13 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     try {
       result = await upstream.call(
         "session/prompt",
-        { sessionId, prompt: job.prompt },
+        {
+          sessionId,
+          prompt: job.prompt,
+          // The id the clients hold the prompt's row under: an upstream that
+          // announces fork cursors anchors them on it (ADR-0042).
+          ...(job.system ? {} : { _meta: { zcode: { messageId: job.messageId } } }),
+        },
         PROMPT_TIMEOUT_MS,
       );
     } finally {
@@ -781,7 +885,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     }
     const usage = usageOf(response);
     // A rate needs output tokens: a turn without usage publishes no clocks.
-    const clocks = usage ? clock.finish() : undefined;
+    const clocks = usage ? clock.finish(usage) : undefined;
     this.state.turnEnded(turn, stopReason, usage, clocks);
     this.pushTurnSettled(
       sessionId,
@@ -895,6 +999,15 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     if (Array.isArray(options) && options.length > 0) {
       this.configOptions.set(sessionId, [...(options as Wire[])]);
     }
+  }
+
+  private rememberCommands(sessionId: string, update: Wire): void {
+    const commands = update["availableCommands"];
+    if (Array.isArray(commands)) {
+      this.availableCommands.set(sessionId, commands.map(projectCommand) as v2.AvailableCommand[]);
+    }
+    if (commandNames(update).includes("compact")) this.compactable.add(sessionId);
+    else this.compactable.delete(sessionId);
   }
 
   /** An answer's own options, else the ones the upstream last sent for the session. */
@@ -1110,40 +1223,71 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     });
   }
 
+  /** Keep upstream RPC errors intact while retaining the HTTP bridge's status and body. */
+  private async callSessionMutation(
+    method: "session/set_title" | "session/delete",
+    params: Wire,
+  ): Promise<SessionMutationOutcome<Wire>> {
+    try {
+      const result = await this.requireUpstream().call(method, params);
+      if (result.ok) return { ok: true, result: wire(result.result) };
+      return {
+        ok: false,
+        httpStatus: 502,
+        httpMessage: describeUpstreamError(result),
+        rpcError: result.transportError
+          ? new RequestError(-32603, result.error.message)
+          : toRequestError(result.error),
+      };
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      return {
+        ok: false,
+        httpStatus: 502,
+        httpMessage: message,
+        rpcError: new RequestError(-32603, message),
+      };
+    }
+  }
+
   private async renameUpstreamSession(
     sessionId: string,
     title: string,
-  ): Promise<BridgeRenameOutcome> {
-    if (!this.known.has(sessionId)) return { ok: false, code: 404, message: "unknown session" };
-    try {
-      const result = await this.requireUpstream().call("session/set_title", { sessionId, title });
-      if (!result.ok) return { ok: false, code: 502, message: describeUpstreamError(result) };
-    } catch (e) {
-      return { ok: false, code: 502, message: e instanceof Error ? e.message : String(e) };
+  ): Promise<SessionMutationOutcome<{ title: string }>> {
+    if (!this.known.has(sessionId)) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        httpMessage: "unknown session",
+        rpcError: new RequestError(-32002, "unknown session", { sessionId }),
+      };
     }
-    this.sessionTitles.set(sessionId, title);
-    this.transcript.noteTitle(sessionId, title);
-    return { ok: true, title };
+    const outcome = await this.callSessionMutation("session/set_title", { sessionId, title });
+    if (!outcome.ok) return outcome;
+    const upstreamTitle = outcome.result["title"];
+    const acceptedTitle = typeof upstreamTitle === "string" ? upstreamTitle : title;
+    this.sessionTitles.set(sessionId, acceptedTitle);
+    this.transcript.noteTitle(sessionId, acceptedTitle);
+    return { ok: true, result: { title: acceptedTitle } };
   }
 
-  private async deleteUpstreamSession(
-    sessionId: string,
-    _opts: { purge: boolean },
-  ): Promise<BridgeDeleteOutcome> {
+  private async deleteUpstreamSession(sessionId: string): Promise<SessionMutationOutcome<Wire>> {
     if (this.live.has(sessionId)) {
-      return { code: 409, body: "session is live — stop or close it first" };
+      const message = "session is live — stop or close it first";
+      return {
+        ok: false,
+        httpStatus: 409,
+        httpMessage: message,
+        rpcError: new RequestError(-32602, message),
+      };
     }
-    try {
-      const result = await this.requireUpstream().call("session/delete", { sessionId });
-      if (!result.ok)
-        return { code: 502, body: { ok: false, error: describeUpstreamError(result) } };
-    } catch (e) {
-      return { code: 502, body: { ok: false, error: e instanceof Error ? e.message : String(e) } };
-    }
+    const outcome = await this.callSessionMutation("session/delete", { sessionId });
+    if (!outcome.ok) return outcome;
     this.retired.add(sessionId);
     this.history?.forget(sessionId);
     this.configOptions.delete(sessionId);
-    return { code: 200, body: { ok: true, deleted: true } };
+    this.availableCommands.delete(sessionId);
+    return outcome;
   }
 
   // ---------- the V2 face ----------
@@ -1190,22 +1334,14 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     if (caps?.session.title) {
       app.onRequest("session/set_title", async (ctx) => {
         const outcome = await this.renameUpstreamSession(ctx.params.sessionId, ctx.params.title);
-        if (!outcome.ok) throw new RequestError(-32603, outcome.message);
-        // ACP v1's answer carries no title: the stored one is what was sent.
-        return { title: ctx.params.title };
+        if (!outcome.ok) throw outcome.rpcError;
+        return outcome.result;
       });
     }
     if (caps?.session.delete) {
       app.onRequest("session/delete", async (ctx) => {
-        const outcome = await this.deleteUpstreamSession(ctx.params.sessionId, { purge: false });
-        if (outcome.code >= 400) {
-          throw new RequestError(
-            outcome.code,
-            typeof outcome.body === "string"
-              ? outcome.body
-              : String(outcome.body["error"] ?? "delete failed"),
-          );
-        }
+        const outcome = await this.deleteUpstreamSession(ctx.params.sessionId);
+        if (!outcome.ok) throw outcome.rpcError;
         return {};
       });
     }
@@ -1245,7 +1381,6 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       if (caps.mcp.stdio) mcp.stdio = {};
       if (caps.mcp.http) mcp.http = {};
       if (caps.mcp.sse) mcp.sse = {};
-      if (caps.mcp.acp) mcp.acp = {};
       if (Object.keys(mcp).length > 0) session.mcp = mcp;
       if (caps.session.fork) session.fork = {};
       if (caps.session.delete) session.delete = {};
@@ -1296,7 +1431,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       ...(Array.isArray(configOptions)
         ? { configOptions: configOptions.map(projectConfigOption) as never }
         : {}),
-      availableCommands: [],
+      availableCommands: this.availableCommands.get(sessionId) ?? [],
     };
   }
 
@@ -1313,9 +1448,17 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   ): Promise<v2.ResumeSessionResponse> {
     const sessionId = params.sessionId;
     const caps = this.capabilities;
-    const wantsReplay = params.replayFrom != null;
+    const replayFrom = params.replayFrom;
+    const wantsReplay = replayFrom !== null && replayFrom !== undefined;
+    if (wantsReplay && replayFrom.type !== "start") {
+      throw new RequestError(-32602, "relay session/resume only supports replay from start");
+    }
     const canLoad = caps?.loadSession === true;
     const canResume = caps?.session.resume === true;
+    const replayNeedsStore = wantsReplay && !canLoad && canResume;
+    if (replayNeedsStore && !this.history) {
+      throw new RequestError(-32601, "this engine cannot replay session history");
+    }
     // The upstream call that opens the session: a replay needs the history
     // (`session/load`); a plain attach resumes — or loads, on an engine that
     // can only load.
@@ -1335,8 +1478,9 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     // stream). The wait sits BEFORE the claim, never between the check for
     // an open window and setting our own: two requests decided across an
     // await both found no window and both loaded.
-    if (wanted === "session/load" && this.replayTarget.has(sessionId)) {
-      await this.waitForReplay(sessionId);
+    const openingDeadline = Date.now() + OPENING_WAIT_MS;
+    while (this.sessionOpenings.has(sessionId)) {
+      await this.waitForOpening(sessionId, openingDeadline);
     }
     const turnSent = this.queue.isSent(sessionId);
     // A session this bridge already holds needs no second upstream resume —
@@ -1354,8 +1498,8 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       resumeIntent(params) === "auto" &&
       !alreadyOpen &&
       (wasRetired || isClosedSessionId(sessionId, this.backendKind));
-    const needsCall = !alreadyOpen || wantsReplay;
-    if (needsCall && !wanted) {
+    const needsCall = !alreadyOpen || (wantsReplay && canLoad);
+    if ((needsCall || wantsReplay) && !wanted) {
       throw new RequestError(
         -32601,
         `engine "${this.profile.kind}" supports neither session/resume nor session/load`,
@@ -1376,7 +1520,12 @@ export class AcpRelayServer implements RemoteBridgeTarget {
           ? null
           : "session/resume"
         : wanted;
-    const replays = method === "session/load";
+    // A cold resume must not open upstream at all if the required history is
+    // unavailable. Once acquired, publish it only after the open succeeds.
+    const storedHistory = replayNeedsStore ? this.readHistory(sessionId) : undefined;
+    if (replayNeedsStore && !storedHistory) {
+      throw new RequestError(-32602, "session history could not be read", { sessionId });
+    }
 
     // The connection's view follows its request: the replay's frames go out
     // DURING the upstream load, and a connection that closed the conversation
@@ -1397,11 +1546,9 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       // A durably-closed conversation on a fresh bridge joins the retired set
       // now, so its own replay cannot mark it active (handleUpstreamNotification).
       if (closedForAuto) this.retired.add(sessionId);
-      if (replays) {
-        this.replayTarget.set(sessionId, handle);
-        this.replayLive.delete(sessionId);
-        this.replayCompleteSeen.delete(sessionId);
-        this.transcript.replayStarted(sessionId);
+      const opening = this.startOpening(sessionId, method, handle, wantsReplay);
+      if (opening.kind === "resume" && storedHistory) {
+        opening.delivery = { target: handle, deferred: [] };
       }
       let result: UpstreamResult | undefined;
       try {
@@ -1419,40 +1566,34 @@ export class AcpRelayServer implements RemoteBridgeTarget {
           },
           RESUME_TIMEOUT_MS,
         );
+        if (result.ok && storedHistory) {
+          this.replayStoredHistory(sessionId, handle, storedHistory, turnSent);
+        }
       } catch (thrown) {
         // A call that threw established nothing — for a session this bridge
         // already holds too: the connection must not count as a holder of a
         // conversation its request failed on (closeFromClient would read it
-        // as one and keep the session alive with nobody on it). A REFUSED
-        // replay below is the other case: the agent answered, the view works.
+        // as one and keep the session alive with nobody on it).
         restoreView();
         throw thrown;
       } finally {
-        // Unset when the call threw: the replayer must be released either way.
-        this.finishReplay(sessionId, handle, result?.ok ?? false);
+        this.finishOpening(sessionId, opening, result?.ok ?? false, closedForAuto);
       }
       if (result.ok) {
         response = wire(result.result);
         this.rememberConfigOptions(sessionId, response);
-      } else if (alreadyOpen && wantsReplay) {
-        // A replay asked of a session the agent will not reload: the client
-        // still gets a working view — with the history from the engine's own
-        // store when it has one, without any otherwise.
-        if (!this.replayFromStore(sessionId, handle, false)) {
-          warn(
-            `relay: replay of open session ${sessionId.slice(0, 8)} refused upstream — attaching without it`,
-          );
-        }
-      } else {
+      } else if (!(alreadyOpen && wantsReplay && this.replayFromStore(sessionId, handle, false))) {
         // A frame of the refused replay may have marked the session live: a
         // resume the engine refused changed nothing on this bridge.
         if (!alreadyOpen) {
           this.live.delete(sessionId);
           if (wasRetired || closedForAuto) this.retired.add(sessionId);
-          restoreView();
         }
+        restoreView();
         throw toRequestError(result.error);
       }
+    } else if (storedHistory) {
+      this.replayStoredHistory(sessionId, handle, storedHistory, turnSent);
     }
 
     if (closedForAuto) {
@@ -1492,26 +1633,59 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       ...(Array.isArray(configOptions)
         ? { configOptions: configOptions.map(projectConfigOption) as never }
         : {}),
-      availableCommands: [],
+      availableCommands: this.availableCommands.get(sessionId) ?? [],
       ...(closedForAuto ? { _meta: { zcode: { sessionClosed: true } } } : {}),
     };
   }
 
+  private startOpening(
+    sessionId: string,
+    method: "session/load" | "session/resume",
+    target: AnyClientContext,
+    forwardHistory: boolean,
+  ): SessionOpening {
+    const opening: SessionOpening =
+      method === "session/load"
+        ? { kind: "load", target, forwardHistory, upstreamComplete: false, deferred: [] }
+        : { kind: "resume" };
+    if (opening.kind === "load") this.transcript.replayStarted(sessionId);
+    this.sessionOpenings.set(sessionId, opening);
+    return opening;
+  }
+
   /**
-   * Release the replay window; supply the `replay_complete` the upstream may
-   * not send. A V1 target gets none of that: v1 has no such update kind, and
-   * the load's response is its own end-of-history marker.
+   * Release only our own opening. V1 uses the response as its history marker,
+   * and a state-only V2 attach receives metadata but no replay marker.
    */
-  private finishReplay(sessionId: string, target: AnyClientContext, loaded: boolean): void {
+  private finishOpening(
+    sessionId: string,
+    opening: SessionOpening,
+    success: boolean,
+    closedForAuto: boolean,
+  ): void {
+    if (this.sessionOpenings.get(sessionId) !== opening) return;
+    this.sessionOpenings.delete(sessionId);
+    if (opening.kind === "resume") {
+      if (!success) return;
+      if (!closedForAuto && opening.commands) {
+        this.rememberCommands(sessionId, opening.commands);
+      }
+      if (opening.delivery) {
+        for (const update of opening.delivery.deferred) {
+          this.transcript.observe(sessionId, update);
+          this.push(opening.delivery.target, sessionId, update);
+        }
+      }
+      return;
+    }
     this.transcript.replayEnded(sessionId);
-    this.replayLive.delete(sessionId);
-    if (this.replayTarget.get(sessionId) !== target) return;
-    this.replayTarget.delete(sessionId);
-    const upstreamSentComplete = this.replayCompleteSeen.delete(sessionId);
-    if (!loaded || upstreamSentComplete || faceOf(target) === "v1") return;
-    void target
-      .notify("session/update", { sessionId, update: { sessionUpdate: "replay_complete" } })
-      .catch(() => undefined);
+    if (!success) return;
+    if (!opening.forwardHistory) {
+      if (opening.sessionInfo) this.push(opening.target, sessionId, opening.sessionInfo);
+      for (const update of opening.deferred) this.push(opening.target, sessionId, update);
+    } else if (!opening.upstreamComplete && faceOf(opening.target) === "v2") {
+      this.push(opening.target, sessionId, { sessionUpdate: "replay_complete" });
+    }
   }
 
   /**
@@ -1531,8 +1705,15 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     target: AnyClientContext,
     turnStreaming: boolean,
   ): boolean {
+    const updates = this.readHistory(sessionId);
+    if (!updates) return false;
+    this.replayStoredHistory(sessionId, target, updates, turnStreaming);
+    return true;
+  }
+
+  private readHistory(sessionId: string): Wire[] | undefined {
     const history = this.history;
-    if (!history) return false;
+    if (!history) return undefined;
     let read: HistoryRead;
     try {
       read = history.read(sessionId);
@@ -1541,12 +1722,20 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         `relay: history of ${sessionId.slice(0, 8)} could not be read: ` +
           `${error instanceof Error ? error.message : String(error)}`,
       );
-      return false;
+      return undefined;
     }
-    if (!read.ok) return false;
+    return read.ok ? read.updates : undefined;
+  }
+
+  private replayStoredHistory(
+    sessionId: string,
+    target: AnyClientContext,
+    updates: Wire[],
+    turnStreaming: boolean,
+  ): void {
     // The store's record is the whole conversation, as an upstream replay is.
     this.transcript.replayStarted(sessionId, turnStreaming);
-    for (const update of read.updates) {
+    for (const update of updates) {
       this.transcript.observe(sessionId, update);
       this.push(target, sessionId, update);
     }
@@ -1554,7 +1743,6 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     if (faceOf(target) === "v2") {
       this.push(target, sessionId, { sessionUpdate: "replay_complete" });
     }
-    return true;
   }
 
   /**
@@ -1886,12 +2074,17 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     handle: ClientHandle,
   ): Promise<v2.ForkSessionResponse> {
     const source = params.sessionId;
-    // ACP v1's fork takes the target `cwd` and nothing of v2's cursor: the
-    // engine forges from where the conversation stands.
+    // Without a cursor ACP v1's fork takes the target `cwd` and nothing of
+    // v2's position: the engine forges from where the conversation stands. A
+    // `cursorId` is v1 unstable's own field too and rides along — the client
+    // sends one only of the cursors the upstream announced, and the upstream
+    // refuses any other (-32602).
+    const cursorId = typeof params.cursorId === "string" ? params.cursorId : undefined;
     const result = await this.requireUpstream().call("session/fork", {
       sessionId: source,
       ...(params.cwd ? { cwd: params.cwd } : {}),
       mcpServers: toUpstreamMcpServers(params.mcpServers),
+      ...(cursorId ? { cursorId } : {}),
     });
     if (!result.ok) throw toRequestError(result.error);
     const response = wire(result.result);
@@ -1907,7 +2100,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       ...(Array.isArray(configOptions)
         ? { configOptions: configOptions.map(projectConfigOption) as never }
         : {}),
-      availableCommands: [],
+      availableCommands: this.availableCommands.get(forkedId) ?? [],
     };
   }
 
@@ -1976,17 +2169,8 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     }
     if (caps?.session.delete) {
       app.onRequest("session/delete", async (ctx) => {
-        const outcome = await this.deleteUpstreamSession(ctx.params.sessionId, {
-          purge: false,
-        });
-        if (outcome.code >= 400) {
-          throw new RequestError(
-            outcome.code,
-            typeof outcome.body === "string"
-              ? outcome.body
-              : String(outcome.body["error"] ?? "delete failed"),
-          );
-        }
+        const outcome = await this.deleteUpstreamSession(ctx.params.sessionId);
+        if (!outcome.ok) throw new RequestError(outcome.httpStatus, outcome.httpMessage);
         return {};
       });
     }
@@ -2013,6 +2197,12 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   ): acp.InitializeResponse {
     this.clients.nameConnection(client, params.clientInfo?.name ?? "");
     this.clients.recordSessionCapabilities(client, params.clientCapabilities?.session ?? undefined);
+    // Read per connection when an upstream's form is forwarded (RelayInteractions).
+    this.clients.recordFormCapability(
+      client,
+      (params.clientCapabilities?.elicitation as { form?: unknown } | null | undefined)?.form !=
+        null,
+    );
     const root = clientConnectionRoot(client);
     if (params.clientInfo?.name === HOST_CLIENT_NAME && typeof root === "object" && root) {
       this.hostRoots.add(root);
@@ -2097,7 +2287,10 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     // the upstream for its own once the first window has closed. The wait
     // sits before the claim — two requests deciding across an await would
     // both find no window and both load.
-    if (wantsReplay && this.replayTarget.has(sessionId)) await this.waitForReplay(sessionId);
+    const openingDeadline = Date.now() + OPENING_WAIT_MS;
+    while (this.sessionOpenings.has(sessionId)) {
+      await this.waitForOpening(sessionId, openingDeadline);
+    }
     // The V2 rule: no load over a streaming prompt — its history could not be
     // told from the turn's frames. The session is open here already; the
     // client attaches to the live view and is told why there is no history.
@@ -2113,14 +2306,8 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       resumeIntent(params) === "auto" &&
       !alreadyOpen &&
       (wasRetired || isClosedSessionId(sessionId, this.backendKind));
-    const replays = call === "session/load";
     if (call && closedForAuto) this.retired.add(sessionId);
-    if (replays) {
-      this.replayTarget.set(sessionId, client);
-      this.replayLive.delete(sessionId);
-      this.replayCompleteSeen.delete(sessionId);
-      this.transcript.replayStarted(sessionId);
-    }
+    const opening = call ? this.startOpening(sessionId, call, client, wantsReplay) : undefined;
     let result: UpstreamResult | undefined;
     try {
       if (call) {
@@ -2131,7 +2318,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         );
       }
     } finally {
-      this.finishReplay(sessionId, client, result?.ok ?? false);
+      if (opening) this.finishOpening(sessionId, opening, result?.ok ?? false, closedForAuto);
     }
     let response: Wire = {};
     if (result && !result.ok) {
