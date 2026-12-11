@@ -10,6 +10,8 @@
  */
 
 import type { ClientRegistry } from "./broadcast.js";
+import type { CheckPurgeLiveness } from "./purge-executor.js";
+import type { QueuedPurgeRequest, QueuedPurgeResponse } from "./purge-queue.js";
 
 export type SessionRunStatus = "running" | "idle";
 
@@ -152,7 +154,17 @@ export interface RemoteBridgeTarget {
   /** Rename a session; only when the engine advertises it. */
   renameSession?(sessionId: string, title: string): Promise<BridgeRenameOutcome>;
   /** Delete a session; only when the engine advertises it. */
-  deleteSession?(sessionId: string, opts: { purge: boolean }): Promise<BridgeDeleteOutcome>;
+  deleteSession?(
+    sessionId: string,
+    opts: { purge: boolean },
+    checkLive?: CheckPurgeLiveness,
+  ): Promise<BridgeDeleteOutcome>;
+  purgeQueuedSession?(
+    request: QueuedPurgeRequest,
+    checkLive?: CheckPurgeLiveness,
+  ): Promise<QueuedPurgeResponse>;
+  queuedPurgeGeneration?(): number;
+  collectPurgeLiveSessionIds?(): string[];
   /**
    * Read-only liveness check for maintenance: does the backend still hold
    * this session's data? Only when the engine's backend speaks the v4

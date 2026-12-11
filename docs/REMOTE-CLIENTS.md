@@ -60,6 +60,7 @@ ACP editor ────── stdio ──────────┘
 | `GET /api/fs/list?path=`                               | required | One directory level for the browse-and-create flow — see [Starting a session in a new directory](#starting-a-session-in-a-new-directory).                         |
 | `GET /api/projects/sessions?workspacePath=`            | required | A project's full session store incl. closed ones — see [Resuming a closed session](#resuming-a-closed-session).                                                   |
 | `POST /api/projects/delete {workspacePath}`            | required | Soft-delete a project and all its sessions (hidden from every listing) — see [Deleting a project or session](#deleting-a-project-or-session).                     |
+| `GET /api/projects/purge-status`                       | required | Read durable project purge status, optionally scoped by `requestId` or `workspacePath`.                                                                           |
 | `POST /api/maintenance/orphan-archives`                | required | Drop task-index rows whose session data the backend no longer has — see [Cleaning up orphaned index rows](#cleaning-up-orphaned-index-rows).                      |
 | `POST /api/instances {workspacePath[, sessionId]}`     | required | Create a bridge for one known project — a visible terminal TUI window (session-create) or one that boots into a closed session (resume, `sessionId`) — see below. |
 
@@ -1182,9 +1183,12 @@ so it needs BOTH the per-request flag and a machine-level arming switch:
 { "delete": { "purge": true } }
 ```
 
-(or env `ZCODE_ACP_DELETE_PURGE=1`). A purge request on an unarmed machine
-answers `403` and deletes nothing — a stolen token must not be able to
-destroy bytes.
+The config is read live. Set `delete.purge: false` to disarm purge even if
+the process started with the environment override enabled. When the setting
+is absent, `ZCODE_ACP_DELETE_PURGE=1` or `true` arms purge. An unarmed machine answers
+purge requests with `403` before writing a tombstone or calling upstream
+deletion. This switch only controls physical purge. The usual authentication
+and permissions still apply to other routes.
 
 ```text
 POST {hub}/api/instances/{id}/sessions/{sid}/delete
@@ -1193,25 +1197,163 @@ POST {hub}/api/instances/{id}/sessions/{sid}/delete
 POST {hub}/api/projects/delete
      body: { "workspacePath": "...", "purge": true }
                                → 200 { "ok": true, "deletedTasks": 12,
-                                        "purged": ["sess_a", "sess_c"],
-                                        "skipped": [{ "id": "sess_b", "reason": "running" }] }
+                                        "requestId": "...", "purged": ["sess_a"],
+                                        "queued": 1, "queuedIds": ["sess_b"],
+                                        "skipped": [{ "id": "sess_b", "reason": "queued for background purge" }] }
 ```
 
-Semantics:
+For a single-session delete, the bridge answers with plain-text `409` if it
+already holds the session live. Otherwise, it writes the tombstone before the
+upstream call. Before executing, it checks every preview-owned ID, including
+children, against the hub's current heartbeat data. This includes live IDs
+that do not appear in `/api/instances`. The precheck does not reserve an idle
+session. Upstream still checks runtime presence and revision before admitting
+the deletion. A live ID or an upstream refusal such as `in-use` returns
+`409 { ok: false, deleted: true, purged: false, reason }`. A `not-found` result
+retires the tombstone and returns `200 { purged: false, reason: "not-found" }`.
+If the hub's live check is unavailable, the tombstone stands and the bridge
+returns `200 { purged: false, reason: "hub liveness unavailable" }` without
+executing the purge.
+Other degraded outcomes can also return `200` with `purged: false` and a reason.
 
-- The **tombstone is written first** — any purge failure degrades to the soft
-  delete (200 with `purged: false` and a `reason`), never a half state.
-- Upstream guards map to `409` with the reason (`running`, `in-use`,
-  `changed`); a session the backend answers `not-found` for (already
-  physically deleted, or soft-deleted upstream — resume refuses both) gets its
-  tombstone **retired** (hidden for good, never revived) and answers
-  `200 { purged: false, reason: "not-found" }`.
-- A completed purge also removes the tasks-index row (its bytes are gone).
-- Project purge relays each session through the workspace's serve bridge (≤4
-  concurrent, ≤200 sessions per request — the overflow is reported in
-  `skipped` with a cap reason, never silently dropped; re-issue to continue);
-  with no serve bridge reachable the tombstones still apply and the answer
-  carries a `warning` plus per-id `skipped` entries.
+Project purge records a durable request and marks accepted rows `deleted=1,
+archived=1`. A current ZCode bridge can finish the work after the hub or bridge
+restarts. The `200` response reports a snapshot of the request. Each queued ID
+also appears in `skipped` alongside rejected and blocked IDs for older clients.
+`purged` reports confirmed byte deletion, including `cleanup_pending` entries.
+For those entries the bridge retries index cleanup without another deletion
+call. `deletedTasks` counts index changes. `queuedIds` can include IDs whose
+outcome the hub could not verify before replying. Poll `requestId` for the
+durable outcome. Cleanup matches the captured index row so replacement rows
+and their archive flags survive.
+
+- Supply an optional non-empty `ids` array with `purge: true` to select only
+  those sessions. IDs must match `/^[\w.:-]+$/` and cannot be `.` or `..`.
+  Invalid requests return `400`.
+  The hub deduplicates IDs in order and verifies ownership for the first 200
+  distinct entries. An ineligible ID takes a slot in that prefix. Indexed
+  sessions outside the captured selection block execution if they appear in a
+  deletion preview. The first admission can include an unindexed descendant
+  whose creation time shows that it already belonged to the tree at enqueue.
+  Receipt continuation and replay require the persisted owned-ID set.
+  Continuation needs a confirmed receipt, and replay needs the original
+  revision. Reissuing the request for an unsettled root keeps its captured
+  selection and timestamp cutoff. Additional IDs can get their own intents.
+  An empty workspace or a selection with no eligible
+  IDs returns `200` with a `requestId` and zero queued or deleted tasks.
+- One request queues up to 200 IDs. IDs beyond the cap appear in `overflowIds`
+  and `skipped`. A whole-workspace purge sets `deleted=1` on overflow rows if
+  their captured index records still match and leaves `archived` as is.
+  Explicit overflow IDs receive no
+  ownership checks or writes. Overflow rows have no durable intent, so their
+  inline soft-delete is their only projection attempt.
+- If storage is unavailable before enqueue commits, the request returns
+  `503` with `Retry-After: 1` and `{ ok: false, retryable: true, error }`. A
+  subsequent workspace-wide request takes a fresh snapshot. If enqueue succeeds
+  and applying the index changes fails, the hub returns `200` with the queued
+  IDs, the actual `deletedTasks` count and a `warning`. The bridge can finish
+  projecting queued IDs during drain. Poll the original `requestId` after a `200`.
+- Reopening a workspace leaves queued purges in place. Later sessions stay
+  outside the recorded selection. The bridge checks the preview's owned sessions
+  against one cutoff per intent. The cutoff is the later of enqueue time and
+  the root's captured index update, plus 60 seconds. An owned session with
+  a backend or tasks-index update time strictly after that cutoff blocks the
+  purge. A backend-reported creation time after enqueue blocks it independently
+  of the grace window. The index creation time helps identify the captured row.
+  A continuation that finishes within the grace window can still be
+  purged once the session is idle. `blocked` leaves the bytes in place and
+  does not undo a projected `deleted=1, archived=1` tombstone. It does not
+  imply that a missing or replaced index row was hidden. An attribution
+  conflict during initial projection is classified as `terminal`.
+- Disarming or reaching the enqueue time limit can make a never-admitted
+  tombstone revivable again. An execute that upstream refused before
+  admission counts as never admitted. The bridge clears only the retirement
+  flag it can attribute to that request and only while the index incarnation
+  still matches. It leaves `deleted=1` in place for normal workspace activity
+  to revive. A row already archived before the request, replaced since, or
+  owned by a newer intent is not restored; repeating the same request does not
+  change that. This does not undo `blocked` on subsequent session activity.
+
+#### Project purge status
+
+`GET /api/projects/purge-status` requires authentication. All filters are
+optional. `workspacePath` scopes entries to one project, and `requestId` always
+includes every retained entry mapped to that request, including settled and
+archived entries. Both filters apply when supplied together. Without a request
+ID, the default includes unarchived active, `blocked` and `gave_up` entries,
+and direct-purge recovery records that have not completed or reached
+`terminal`. The direct-purge records are stored as archived. Add
+`includeSettled=1` to include completed, terminal and other archived entries.
+
+Settled entries without a receipt or barrier can be pruned after 14 days or
+when they fall outside the 1,000 most recently settled entries eligible for
+pruning. An empty result can also mean an
+unknown request or a request with zero eligible IDs. If the status store is
+unavailable, retry this GET after its `503` with `Retry-After: 1` and
+`{ retryable: true, error }`.
+
+Each entry in `{ entries: [...] }` includes its `intentId`, `requestIds`,
+`sessionId`, `workspacePath`, `state`, last disposition and error, cleanup
+warning, attempt counts, and timestamps. An unresolved `gave_up` entry shows
+`hasActiveBarrier: true`. Do not automatically issue another destructive
+attempt. An explicit purge for a locked ID in the same workspace re-arms that
+entry, even if the ID belongs to a child rather than the root: it returns to
+`reconciling` with a fresh attempt budget and time limit, behind the same
+barrier, and recovery then follows the rules below. The request itself sends
+nothing. If purge is armed, the Hub can start a bridge for that recovery. The
+project route links the request ID to the re-armed intent when its root is
+requested and still eligible.
+`completed` requires deletion evidence covering every admitted ID and naming
+none outside the set. A root's completed preview alone may not cover it.
+Completion and absence evidence are not interchangeable. A completed root
+and an empty-tree child do not settle either outcome.
+If the original RPC can no longer take effect and the backend independently
+reports an empty deletion tree for every locked ID, the entry instead becomes
+`terminal` with `lastDisposition: "backend_absent"`. This releases the
+barrier without reporting the session as purged or cleaning up local index,
+archive, or files. Partial evidence keeps the barrier. Once it is released,
+a later eligible delete can create a fresh intent. Poll with the original
+project `requestId` or `includeSettled=1` to see this result. The default
+listing omits the terminal entry, which is not evidence that a purge succeeded.
+
+An HTTP or RPC wait expiring is not proof that upstream stopped. The bridge
+keeps listening for a definite reply and does not issue a concurrent execute.
+Once the original execution can no longer take effect, recovery can replay an
+unconfirmed attempt at most once with the same operation ID, revision and
+owned set. Resuming a confirmed incomplete receipt is a separate continuation
+with a fresh preview of the same held set. Both require purge to remain armed.
+An execute that upstream refuses before admission — a first attempt or the
+replay — returns the entry to the queue and releases the barrier. A preview
+that is merely `in-use` or `running` waits and charges no recovery round.
+Disarming does not cancel an execute already sent, and read-only recovery can
+still settle on an existing bridge. Past the intent time
+limit, unresolved executions or receipts permit only read-only recovery, and
+confirmed deletions with unfinished local cleanup can settle with a warning.
+The Hub does not continuously start bridges for exhausted barriers and does
+not start purge-only bridges while purge is disarmed. A launcher PID is not
+the PID of the deletion handler. Without a confirmed reply or an identified
+backend, another execute or empty-tree release needs separate evidence that
+the previous execute cannot still run, such as a changed boot identity on
+the same machine. Old records did not capture that identity. A wall-clock
+comparison or loss of their recorded bridge PID does not establish that the
+backend or its watchdog exited. Complete deletion evidence can still settle
+the held set without another execute.
+
+An armed direct purge can continue an older incomplete receipt when the
+preview and index agree on ownership and no overlapping intent holds the
+IDs. For a historical receipt, only the requested root is eligible for
+local cleanup. Incomplete-receipt children are still locked and attributed,
+but their current index rows and archive flags are not removed. A purge of
+an already-held ID can write its tombstone before returning
+`409 { purged: false, reason: "owned_set_busy" }`. Poll status for that
+entry's outcome instead of repeatedly requesting deletion.
+Recovery of an already-admitted direct purge uses that admission's
+original index proof, never a new snapshot of replacement rows. A fresh
+queued project purge does not adopt someone else's receipt. Duplicate index
+spellings for the same workspace or missing timestamps
+do not on their own prevent end-to-end deletion. Dirty index rows remain
+tombstoned instead of being physically cleaned up without an incarnation
+proof. Duplicates across different workspaces still block the direct path.
 
 ### Tombstone retirement (sessions whose bytes are gone)
 

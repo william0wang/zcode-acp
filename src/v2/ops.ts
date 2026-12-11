@@ -108,7 +108,9 @@ export async function archiveSessionV2(
   if (!server.sessionMap.has(acpSid) && !server.acpSidByZcodeSid.has(acpSid)) {
     throw new RequestError(-32002, `session not found: ${acpSid}`, { sessionId: acpSid });
   }
-  setSessionArchived(zcodeSid, archive);
+  if (!(await setSessionArchived(zcodeSid, archive))) {
+    throw new RequestError(-32603, "archive store unavailable", { sessionId: acpSid });
+  }
   if (archive) {
     // Announced before the close: the close ends this connection's view of
     // the session, and the client needs to learn why it ended.

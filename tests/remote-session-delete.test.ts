@@ -13,7 +13,7 @@
 
 import { createServer, type Server } from "node:http";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // softDeleteTask + the purge-path tasks-index helpers are behavior under
 // test here — keep the rest of tasks-index real (its module graph is
@@ -21,7 +21,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const deleteMock = vi.hoisted(() => ({
   available: true,
   calls: [] as Array<{ taskId: string; workspacePath: string }>,
-  workspacePath: null as string | null,
   retired: [] as string[][],
   removedRows: [] as string[][],
 }));
@@ -33,14 +32,20 @@ vi.mock("../src/tasks-index.js", async (importOriginal) => {
       deleteMock.calls.push(opts);
       return deleteMock.available;
     },
-    taskWorkspacePath: async () => deleteMock.workspacePath,
-    retireTasks: async (ids: string[]) => {
-      deleteMock.retired.push(ids);
-      return ids.length;
+    capturePurgeTombstone: async (opts: Parameters<typeof actual.capturePurgeTombstone>[0]) => {
+      deleteMock.calls.push(opts);
+      return actual.capturePurgeTombstone(opts);
     },
-    deleteTaskRows: async (ids: string[]) => {
+    markTasksPurgeQueued: async (...args: Parameters<typeof actual.markTasksPurgeQueued>) => {
+      const [rows] = args;
+      deleteMock.retired.push(rows.map((row) => row.taskId));
+      return actual.markTasksPurgeQueued(...args);
+    },
+    deleteTaskRowsForWorkspace: (...args: Parameters<typeof actual.deleteTaskRowsForWorkspace>) => {
+      const [, rows] = args;
+      const ids = rows.map((row) => row.sessionId);
       deleteMock.removedRows.push(ids);
-      return ids.length;
+      return actual.deleteTaskRowsForWorkspace(...args);
     },
   };
 });
@@ -48,13 +53,14 @@ vi.mock("../src/tasks-index.js", async (importOriginal) => {
 import { zcodeBridgeTarget } from "../src/remote/endpoint.js";
 import { createSessionDeleteHandler } from "../src/remote/session-delete-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
+import { resetPurgeFixture, seedTask } from "./purge-fixture.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
+beforeEach(resetPurgeFixture);
 afterEach(async () => {
   deleteMock.available = true;
   deleteMock.calls = [];
-  deleteMock.workspacePath = null;
   deleteMock.retired = [];
   deleteMock.removedRows = [];
   vi.unstubAllEnvs();
@@ -66,7 +72,7 @@ afterEach(async () => {
 
 /** Boot the delete handler on an ephemeral port; returns its base URL. */
 async function bootDelete(server: ZcodeAcpServer): Promise<string> {
-  const handler = createSessionDeleteHandler(zcodeBridgeTarget(server));
+  const handler = createSessionDeleteHandler(zcodeBridgeTarget(server), async () => false);
   const httpServer: Server = createServer((req, res) => {
     const match = new URL(req.url ?? "/", "http://127.0.0.1").pathname.match(
       /^\/sessions\/([^/]+)\/delete$/,
@@ -178,13 +184,26 @@ function deletionBackend(script: {
         if (method === "v4/storage/sessionData/deletionPreview") {
           return "error" in script.preview
             ? { error: { message: script.preview.error } }
-            : { result: script.preview };
+            : {
+                result: {
+                  sessionId: params.sessionId,
+                  sessionIds: [params.sessionId],
+                  ...script.preview,
+                },
+              };
         }
         if (method === "v4/storage/sessionData/deletionExecute") {
           if (!script.execute) throw new Error("unexpected execute call");
           return "error" in script.execute
-            ? { error: { message: script.execute.error } }
-            : { result: script.execute };
+            ? { id: _id, error: { message: script.execute.error } }
+            : {
+                id: _id,
+                result: {
+                  sessionId: params.sessionId,
+                  sessionIds: [params.sessionId],
+                  ...script.execute,
+                },
+              };
         }
         throw new Error(`unexpected method ${method}`);
       },
@@ -208,7 +227,7 @@ describe("session delete endpoint — opt-in purge (v4 deletion face)", () => {
 
   it("armed + happy path: tombstone first, then preview→execute, then the row goes", async () => {
     vi.stubEnv("ZCODE_ACP_DELETE_PURGE", "1");
-    deleteMock.workspacePath = "/recorded/ws";
+    seedTask("sess_purge2", "/recorded/ws");
     const { backend, frames } = deletionBackend({
       preview: { revision: "rev-1" },
       execute: { status: "deleted" },

@@ -36,10 +36,19 @@ import { createFileHandler } from "./file-endpoint.js";
 import { envWithLoginShell } from "./login-shell-env.js";
 import { archiveZcodeSession, createSessionArchiveHandler } from "./session-archive-endpoint.js";
 import { createSessionCloseHandler, retireSession } from "./session-close-endpoint.js";
-import { createSessionDeleteHandler, deleteZcodeSession } from "./session-delete-endpoint.js";
+import {
+  createQueuedPurgeHandler,
+  createSessionDeleteHandler,
+  deleteZcodeSession,
+} from "./session-delete-endpoint.js";
 import { createOrphanArchiveHandler, inspectSessionLiveness } from "./orphan-archive-endpoint.js";
+import { purgeQueuedZcodeSession } from "./purge-executor.js";
 import { createPushTestHandler } from "./push-test-endpoint.js";
-import { createSessionListHandler, listZcodeHistory } from "./session-list-endpoint.js";
+import {
+  createSessionListHandler,
+  listZcodeHistory,
+  liveZcodeSids,
+} from "./session-list-endpoint.js";
 import { createSessionRenameHandler, renameZcodeSession } from "./session-rename-endpoint.js";
 import { createSettingsHandler } from "./settings-endpoint.js";
 import { collectStatus, createStatusHandler, runningZcodeSids } from "./status-endpoint.js";
@@ -84,6 +93,8 @@ const MAX_PORT_PROBES = 100;
 export interface RemoteEndpointHandle {
   /** Actual loopback port the endpoint bound (may differ from config). */
   port: number;
+  purgePending?(): boolean;
+  stopPurgeAdmission?(): void;
   /** Stop the endpoint and unregister from the hub (best-effort). */
   stop(): Promise<void>;
 }
@@ -256,7 +267,20 @@ export function zcodeBridgeTarget(server: ZcodeAcpServer): RemoteBridgeTarget {
     archiveSession: (sessionId, archive) => archiveZcodeSession(server, sessionId, archive),
     listHistorySessions: (query) => listZcodeHistory(server, query),
     renameSession: (sessionId, title) => renameZcodeSession(server, sessionId, title),
-    deleteSession: (sessionId, opts) => deleteZcodeSession(server, sessionId, opts.purge),
+    deleteSession: (sessionId, opts, checkLive) =>
+      deleteZcodeSession(server, sessionId, opts.purge, checkLive),
+    purgeQueuedSession: (request, checkLive) => {
+      if (!checkLive)
+        return Promise.resolve({ kind: "store_unavailable", error: "hub liveness unavailable" });
+      return purgeQueuedZcodeSession(
+        server,
+        request,
+        server.serveMode ? process.cwd() : server.projectCwd(),
+        checkLive,
+      );
+    },
+    queuedPurgeGeneration: () => server.backendGeneration,
+    collectPurgeLiveSessionIds: () => [...liveZcodeSids(server)],
     inspectSessions: (items) => inspectSessionLiveness(server, items),
   };
 }
@@ -295,7 +319,58 @@ export async function startBridgeEndpoint(
   // Capability-gated routes (ADR-0040): mounted only for an engine that
   // advertises the operation — otherwise the path falls through to 404.
   const sessionRenameHandler = target.renameSession ? createSessionRenameHandler(target) : null;
-  const sessionDeleteHandler = target.deleteSession ? createSessionDeleteHandler(target) : null;
+  // This is a registry precheck, not a reservation against future activity.
+  // The guarded backend execute still verifies runtime presence and revision.
+  const checkPurgeLive = async (ids: readonly string[]): Promise<boolean> => {
+    for (let at = 0; at < ids.length; at += 64) {
+      const reply = await fetch("http://127.0.0.1:" + config.hubPort + "/api/projects/purge-live", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + config.token,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ ids: ids.slice(at, at + 64) }),
+        signal: AbortSignal.timeout(3000),
+      });
+      const value = (await reply.json()) as { live?: unknown } | null;
+      if (!reply.ok || typeof value?.live !== "boolean")
+        throw new Error("hub liveness unavailable");
+      if (value.live) return true;
+    }
+    return false;
+  };
+  let purgeRelays = 0;
+  let acceptingPurges = true;
+  async function trackPurge<T>(run: () => Promise<T>): Promise<T> {
+    purgeRelays++;
+    try {
+      return await run();
+    } finally {
+      purgeRelays--;
+    }
+  }
+  const sessionDeleteHandler = target.deleteSession
+    ? createSessionDeleteHandler(
+        {
+          ...target,
+          deleteSession: async (id, opts, check) => {
+            if (!opts.purge) return target.deleteSession!(id, opts, check);
+            if (!acceptingPurges) return { code: 503, body: "bridge shutting down" };
+            return trackPurge(() => target.deleteSession!(id, opts, check));
+          },
+        },
+        checkPurgeLive,
+      )
+    : null;
+  const queuedPurgeHandler = target.purgeQueuedSession
+    ? createQueuedPurgeHandler(
+        (request) =>
+          acceptingPurges
+            ? trackPurge(() => target.purgeQueuedSession!(request, checkPurgeLive))
+            : Promise.resolve({ kind: "store_unavailable", error: "bridge shutting down" }),
+        config.token,
+      )
+    : null;
   const orphanArchiveHandler = target.inspectSessions ? createOrphanArchiveHandler(target) : null;
   const sessionListHandler = createSessionListHandler(target);
 
@@ -305,6 +380,7 @@ export async function startBridgeEndpoint(
     const archiveMatch = path.match(/^\/sessions\/([^/]+)\/(archive|unarchive)$/);
     const renameMatch = path.match(/^\/sessions\/([^/]+)\/rename$/);
     const deleteMatch = path.match(/^\/sessions\/([^/]+)\/delete$/);
+    const queuedPurgeMatch = path.match(/^\/sessions\/([^/]+)\/purge-queued$/);
     // Settings lives under a prefix so the routes above stay unambiguous, and
     // so the hub can strip the same prefix when it re-serves them (ADR-0025).
     if (path === "/acp") acpHttpHandler(req, res);
@@ -323,6 +399,8 @@ export async function startBridgeEndpoint(
       sessionRenameHandler(req, res, renameMatch[1]!);
     } else if (deleteMatch && sessionDeleteHandler) {
       sessionDeleteHandler(req, res, deleteMatch[1]!);
+    } else if (queuedPurgeMatch && queuedPurgeHandler) {
+      queuedPurgeHandler(req, res, queuedPurgeMatch[1]!);
     } else if (path === "/sessions/orphan-archives" && orphanArchiveHandler) {
       orphanArchiveHandler(req, res);
     } else if (path === "/sessions") sessionListHandler(req, res);
@@ -410,6 +488,11 @@ export async function startBridgeEndpoint(
     // Engine kind, fixed for this bridge process at startup (ADR-0040). A hub
     // that does not know the field ignores it.
     backendKind: target.backendKind,
+    ...(target.purgeQueuedSession && {
+      queuedPurgeVersion: 1,
+      queuedPurgeBackendGeneration: target.queuedPurgeGeneration?.(),
+      purgeLiveSessionIds: target.collectPurgeLiveSessionIds?.(),
+    }),
     ...(tuiPid !== undefined ? { tuiPid } : {}),
     // Hub-incubation correlation (ADR-0016/0017): the hub generates a nonce
     // per spawn and matches its registration poll against it — several
@@ -605,7 +688,12 @@ export async function startBridgeEndpoint(
 
   return {
     port,
+    purgePending: () => purgeRelays > 0,
+    stopPurgeAdmission: () => {
+      acceptingPurges = false;
+    },
     async stop(): Promise<void> {
+      acceptingPurges = false;
       stopped = true;
       clearInterval(heartbeat);
       try {

@@ -46,6 +46,42 @@ export interface HubHandoffInstance {
   tuiPid?: number;
   version?: string;
   codeFingerprint?: string;
+  queuedPurgeVersion?: number;
+  queuedPurgeBackendGeneration?: number;
+  unsupportedQueuedPurgeGeneration?: number;
+  purgeLiveSessionIds?: string[];
+}
+
+export function queuedPurgeCapability(
+  raw: Record<string, unknown>,
+  backendKind: string,
+): Pick<
+  HubHandoffInstance,
+  "queuedPurgeVersion" | "queuedPurgeBackendGeneration" | "purgeLiveSessionIds"
+> {
+  const version = raw.queuedPurgeVersion;
+  const generation = raw.queuedPurgeBackendGeneration;
+  if (
+    backendKind !== "zcode" ||
+    typeof version !== "number" ||
+    !Number.isSafeInteger(version) ||
+    version < 1
+  ) {
+    return {};
+  }
+  return {
+    queuedPurgeVersion: version,
+    ...(Array.isArray(raw.purgeLiveSessionIds) && {
+      purgeLiveSessionIds: raw.purgeLiveSessionIds.filter(
+        (id): id is string => typeof id === "string",
+      ),
+    }),
+    ...(typeof generation === "number" &&
+      Number.isSafeInteger(generation) &&
+      generation >= 0 && {
+        queuedPurgeBackendGeneration: generation,
+      }),
+  };
 }
 
 interface HubHandoffFile {
@@ -124,6 +160,12 @@ function asInstance(raw: unknown): HubHandoffInstance | null {
       : {}),
     ...(typeof r.version === "string" ? { version: r.version } : {}),
     ...(typeof r.codeFingerprint === "string" ? { codeFingerprint: r.codeFingerprint } : {}),
+    ...queuedPurgeCapability(r, r.backendKind),
+    ...(typeof r.unsupportedQueuedPurgeGeneration === "number" &&
+      Number.isSafeInteger(r.unsupportedQueuedPurgeGeneration) &&
+      r.unsupportedQueuedPurgeGeneration >= 0 && {
+        unsupportedQueuedPurgeGeneration: r.unsupportedQueuedPurgeGeneration,
+      }),
   };
 }
 

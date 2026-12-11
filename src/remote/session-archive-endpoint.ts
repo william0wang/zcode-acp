@@ -46,7 +46,7 @@ export async function archiveZcodeSession(
   archive: boolean,
 ): Promise<{ sessionIds: string[] }> {
   const zcodeSid = server.resolveSid(sessionId) ?? sessionId;
-  setSessionArchived(zcodeSid, archive);
+  if (!(await setSessionArchived(zcodeSid, archive))) throw new Error("archive store unavailable");
   let spellings = [sessionId];
   if (archive) {
     // Unknown here (never loaded by this bridge) is fine: the flag is the archive.
