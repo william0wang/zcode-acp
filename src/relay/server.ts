@@ -1489,8 +1489,9 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     const replayFrom = params.replayFrom;
     const wantsReplay = replayFrom !== null && replayFrom !== undefined;
     // The product clients' attach is `_zcode_tail` (their tail-replay
-    // contract, `limit` 0 for a metadata-only reconcile); `start` is a whole
-    // history. Anything else is a cursor this face never minted.
+    // contract); `start` is a whole history. Anything else is a cursor this
+    // face never minted. No `replayFrom` is their reconcile attach: it
+    // replays nothing and answers the metadata their next attach compares.
     const tailLimit = readTailLimit(replayFrom);
     if (wantsReplay && tailLimit === null) {
       throw new RequestError(-32602, `unsupported replay cursor: ${String(replayFrom.type)}`);
@@ -1499,13 +1500,14 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     const canResume = caps?.session.resume === true;
     // The engine's own store: the ONLY source a tail slice can come from (an
     // upstream `session/load` replays its whole history and a v1 agent marks
-    // no boundary to cut it at), and the source of the metadata a
-    // metadata-only attach reconciles on. Serving from it also needs an
-    // upstream open that does NOT replay (`session/resume`) — an engine that
-    // can only load would replay everything, so its own replay is the source.
-    // Read only when this attach asks for history: a plain attach never pays
-    // for a decode (a long conversation's store is megabytes).
-    const stored = wantsReplay && this.history ? this.readHistory(sessionId) : undefined;
+    // no boundary to cut it at), and the source of the metadata a reconcile
+    // attach answers. Serving from it also needs an upstream open that does
+    // NOT replay (`session/resume`) — an engine that can only load would
+    // replay everything, so its own replay is the source. It is read for an
+    // attach that asks for history, and for a reconcile attach on an engine
+    // that can serve one; no other attach pays for the decode.
+    const stored =
+      this.history && (wantsReplay || canResume) ? this.readHistory(sessionId) : undefined;
     const source: "store" | "upstream" | "none" = !wantsReplay
       ? "none"
       : stored !== undefined && canResume
@@ -1593,6 +1595,13 @@ export class AcpRelayServer implements RemoteBridgeTarget {
           : sliceStoredTail(stored!, tailLimit ?? 0);
       slice = sliced;
       replayMeta = sliced.meta;
+    } else if (!wantsReplay && canResume && stored) {
+      // The reconcile attach compares this count with the one its tail attach
+      // answered — the same fold, so an unchanged conversation reads equal and
+      // the client keeps its painted view. Without it every re-entry read
+      // "history moved" and replayed the tail wholesale. No frames leave: the
+      // empty slice a limit of 0 builds carries the metadata alone.
+      replayMeta = sliceStoredTail(stored, 0).meta;
     }
 
     // The connection's view follows its request: the replay's frames go out
@@ -1759,10 +1768,11 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         },
       },
     }));
-    for (const update of marked) {
-      this.transcript.observe(sessionId, update);
-      this.push(handle, sessionId, update);
-    }
+    // The page is OLDER than what the view holds. The transcript cache is
+    // newest-last and appends what it observes, so a paged frame would land
+    // after the newest turns (and, past its cap, push them out) — a page is
+    // never observed; the tail attach left the recent turns in it.
+    for (const update of marked) this.push(handle, sessionId, update);
     return {
       replayMeta: { ...slice.meta, turnActive: this.queue.isSent(sessionId) },
     };
@@ -1828,7 +1838,9 @@ export class AcpRelayServer implements RemoteBridgeTarget {
    *
    * The store's record replaces the cached transcript as an upstream replay
    * does — save for what only this bridge knows while `turnStreaming`: the
-   * reply the turn is still generating, which the store holds none of yet.
+   * reply the turn is still generating, which the store holds none of yet. A
+   * tail slice leaves the tail alone in the cache (the recent turns a handoff
+   * needs); the pages `loadEarlier` sends are never observed.
    */
   private replayFromStore(
     sessionId: string,
@@ -1863,7 +1875,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     updates: Wire[],
     turnStreaming: boolean,
   ): void {
-    // The store's record is the whole conversation, as an upstream replay is.
+    // The slice replaces the cached transcript, as an upstream replay does.
     this.transcript.replayStarted(sessionId, turnStreaming);
     for (const update of updates) {
       this.transcript.observe(sessionId, update);

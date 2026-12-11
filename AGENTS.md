@@ -2424,9 +2424,11 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   `tests/v2-prompt.test.ts` ("v2 live turn rate").
 - **The relay's replay contract is the CLIENTS' one: `_zcode_tail`, not `start`
   (2026-12-11)**. The product clients attach with
-  `replayFrom: {type:"_zcode_tail", limit:30}` and reconcile with `limit: 0`
-  (zcode-acp-app `acp_client.rs:740`); the relay used to accept `start` alone
-  and answer -32602 to everything else. Every agy conversation was therefore
+  `replayFrom: {type:"_zcode_tail", limit:30}`; their reconcile re-entry OMITS
+  `replayFrom` altogether (zcode-acp-app `acp_client.rs:739-741`, React
+  `appStore.ts` `load(0)` — never `_zcode_tail` with `limit: 0`, which the
+  ZCode face refuses). The relay used to accept `start` alone and answer
+  -32602 to everything else. Every agy conversation was therefore
   un-restorable from the app — the attach failed, nothing replayed ("恢复后是
   空的"), and because `track()` runs only after a successful open the id never
   entered `known`, so the next prompt answered `-32002 session not found`
@@ -2435,26 +2437,47 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   - **A tail is SLICED from the engine's store, never cut out of an upstream
     replay**: `session/load` replays the whole history and a v1 agent marks no
     boundary, so `src/relay/history-slice.ts` folds the store's frames the way
-    a CLIENT does (`zcode-acp-app replay.rs apply_one`) and slices on turn
-    starts. Consecutive same-role text chunks are ONE message; a tool row joins
-    the trailing assistant message only when that message's last part is
-    itself a tool — after text it opens its own. `totalMessages` must be that
-    fold's count: it is the reconcile key a `limit: 0` attach is compared
-    against, and a count that disagrees forces a full tail replay on every
-    re-entry. Frames carry no message ids, so `lastMessageId` is null.
+    a CLIENT does (zcode-acp-app `replay.rs` `apply_one`, React `applyOne` —
+    the same fold; identical to both on all 33 stored conversations) and
+    slices on turn starts. Consecutive same-role text chunks are ONE message;
+    a tool row joins the trailing assistant message only when that message's
+    last part is itself a tool — after text it opens its own. A turn starts
+    at the FIRST user frame of a run only: consecutive user frames (`/compact`
+    sent right before the next prompt, two prompts with no reply between — in
+    2 of the 33 stored conversations) are ONE bubble to a client, and a slice
+    that opened at the second cut it in two (90 of the 1034 boundaries the
+    slicer can produce on the stored conversations; 0 since).
+    `totalMessages` is that fold's count — the number the clients' reconcile
+    compares between two attaches. Frames carry no message ids, so
+    `lastMessageId` is null.
   - **`_zcode/session/load_earlier` is part of the same contract** — a sliced
     attach has nowhere else to page from. It reads the same store, marks every
     frame `_meta.zcode.earlierPage` (the clients' live-vs-page routing), and
     answers `cursor expired` (-32602) when the store shrank under the cursor.
     It is registered on EVERY engine and answers -32601 itself when the engine
-    has no store — a method that silently vanishes is a client's `Method not
-found` with no way to tell "not supported" from "bridge too old".
+    has no store: a method that silently vanishes leaves a client's
+    `Method not found` with no way to tell "not supported" from "bridge too old".
+    A page is OLDER than the view and is never observed into the transcript
+    cache: `RelayTranscript` is newest-last and appends, so the first version
+    of `loadEarlier` put paged turns after the newest ones in every Session
+    Handoff of a relay conversation.
   - **A store slice is not a replay window**: it is read from disk, not
     streamed by the agent, so it needs only `session/resume` upstream and
     cannot capture a live turn's frames — the "no load over a streaming
-    prompt" rule does not apply to it. Read the store ONLY when the attach
-    asked for history: a long conversation's store is megabytes and a plain
-    attach must not pay for the decode.
+    prompt" rule does not apply to it. The store is read on two attaches
+    alone: one that asks for history, and the reconcile attach (`replayFrom`
+    omitted) on an engine that can serve a slice. The latter replays nothing
+    — not even a `replay_complete` — and answers the SAME `replayMeta` the
+    tail attach would (the empty slice a limit of 0 builds, plus
+    `turnActive`), so the clients' "unchanged" shortcut fires on a relay as
+    on the ZCode face. 0.116.2 answered none there: every re-entry read
+    "history moved" and cleared the painted view to replay the tail
+    wholesale. `turnActive` is the half that keeps a mid-turn re-entry honest
+    — the store holds nothing of the running turn, so the count alone reads
+    "unchanged". A store that cannot be read fails nothing: the attach opens
+    the session and answers no `replayMeta`, and the client falls through to
+    a tail attach. The decode is 7–26 ms cold on the largest stored
+    conversation (69.8 MB) and 1–3 ms warm.
   - An engine with `loadSession` but no `session/resume` cannot serve a slice
     (its only open replays everything), so its own replay stays the source.
     Tests: `tests/relay-server.test.ts` ("session/resume replay contract").

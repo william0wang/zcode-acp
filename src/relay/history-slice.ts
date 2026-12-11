@@ -10,9 +10,10 @@
  * row above it.
  *
  * The fold mirrors the client's own (zcode-acp-app `replay.rs` `apply_one`),
- * because `totalMessages` is the reconcile key a metadata-only attach is
- * compared against — a count that disagrees forces a full tail replay on every
- * re-entry. Two rules of that fold are load-bearing here:
+ * because `totalMessages` is the number the clients' reconcile compares
+ * between two attaches — a count that moves without a new message forces a
+ * full tail replay on every re-entry. Two rules of that fold are load-bearing
+ * here:
  *  - consecutive same-role text chunks are ONE message (a new part only when
  *    the kind changes, thought vs reply);
  *  - a tool row following text opens a NEW assistant message (it joins the
@@ -60,7 +61,7 @@ interface Folding {
   count: number;
   /** Per frame, the message index it lands in (-1 for a non-transcript frame). */
   messageOf: number[];
-  /** Frame indices where a turn starts (a user row, plus 0). */
+  /** Frame indices where a turn starts (the FIRST user frame of a run, plus 0). */
   turnStarts: number[];
 }
 
@@ -78,7 +79,11 @@ function fold(updates: Wire[]): Folding {
       return;
     }
     const role = roleOf(update);
-    if (role === "user" && index > 0) turnStarts.push(index);
+    // A user frame opens a turn only when it opens a message. Consecutive user
+    // frames — `/compact` sent right before the next prompt, two prompts with
+    // no reply between — are ONE bubble to a client, and a slice that opened
+    // at the second would cut that bubble in two.
+    if (role === "user" && index > 0 && lastRole !== "user") turnStarts.push(index);
     if (part === "tool") {
       // A tool row joins the trailing assistant message only when that
       // message's last part is a tool; after text it opens a new one.
@@ -175,8 +180,10 @@ function build(updates: Wire[], folding: Folding, start: number, end: number): S
 /**
  * The tail size a V2 `replayFrom` asks for, or `null` when the cursor is not
  * one this face serves. `start` replays everything (`Infinity`, which the
- * slicers clamp to the whole store); `_zcode_tail` carries a positive `limit`,
- * where 0 is the metadata-only attach the clients' reconcile uses.
+ * slicers clamp to the whole store); `_zcode_tail` carries a `limit`, where 0
+ * asks for the metadata alone. The product clients reconcile with no
+ * `replayFrom` at all (and the ZCode face refuses a zero limit), so that
+ * spelling is accepted, not expected.
  */
 export function readTailLimit(replayFrom: unknown): number | null {
   if (!replayFrom || typeof replayFrom !== "object") return null;
