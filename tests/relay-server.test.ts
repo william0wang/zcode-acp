@@ -1341,6 +1341,219 @@ describe("auto-compaction (relay face)", () => {
   });
 });
 
+describe("session/resume replay contract (relay face)", () => {
+  /** A stored conversation the tests read through the relay's history seam. */
+  function withHistory(relay: AcpRelayServer, updates: Array<Record<string, unknown>>): void {
+    relay.history = {
+      read: () => ({ ok: true, updates, read: updates.length }),
+      forget: () => undefined,
+    };
+  }
+
+  /** One turn: a user row, a reply chunk, and (optionally) a tool card. */
+  const turn = (n: number, tool = false): Array<Record<string, unknown>> => [
+    { sessionUpdate: "user_message_chunk", content: { type: "text", text: `question ${n}` } },
+    { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `thinking ${n}` } },
+    { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `answer ${n}` } },
+    ...(tool
+      ? [
+          {
+            sessionUpdate: "tool_call",
+            toolCallId: `tc_${n}`,
+            title: "Read a file",
+            status: "completed",
+            kind: "read",
+          },
+        ]
+      : []),
+  ];
+
+  it("serves the clients' _zcode_tail attach from the engine's store", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const stored = [...turn(1), ...turn(2), ...turn(3)];
+    withHistory(relay, stored);
+    answer(upstream, "session/resume", {});
+
+    const response = await client.request("session/resume", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      replayFrom: { type: "_zcode_tail", limit: 30 },
+    });
+    expect(response.error).toBeUndefined();
+    // The whole history fits the limit: every frame came back, in order.
+    const kinds = client.updateKinds("s1").filter((k) => k !== "state_update");
+    expect(kinds).toEqual([
+      "user_message_chunk",
+      "agent_thought_chunk",
+      "agent_message_chunk",
+      "user_message_chunk",
+      "agent_thought_chunk",
+      "agent_message_chunk",
+      "user_message_chunk",
+      "agent_thought_chunk",
+      "agent_message_chunk",
+      "replay_complete",
+    ]);
+    expect(client.updateKinds("s1")).toContain("replay_complete");
+    // The upstream was RESUMED, not loaded: a load would replay the agent's
+    // own history over the slice.
+    expect(upstream.methods()).toContain("session/resume");
+    expect(upstream.methods()).not.toContain("session/load");
+    // The count the client reconciles on: 3 user + 3 assistant messages.
+    expect(response.result).toMatchObject({
+      _meta: { zcode: { replayMeta: { totalMessages: 6, hasMore: false, turnActive: false } } },
+    });
+  });
+
+  it("slices the tail on a turn boundary and pages the rest with load_earlier", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const stored = [...turn(1), ...turn(2), ...turn(3)];
+    withHistory(relay, stored);
+    answer(upstream, "session/resume", {});
+
+    const response = await client.request("session/resume", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      replayFrom: { type: "_zcode_tail", limit: 2 },
+    });
+    expect(response.error).toBeUndefined();
+    const meta = (response.result as { _meta: { zcode: { replayMeta: Record<string, unknown> } } })
+      ._meta.zcode.replayMeta;
+    expect(meta).toMatchObject({ totalMessages: 6, hasMore: true });
+    // Two messages is less than one turn, so the slice opens at turn 3's start
+    // rather than mid-exchange.
+    expect(client.updateKinds("s1").filter((k) => k !== "state_update")).toEqual([
+      "user_message_chunk",
+      "agent_thought_chunk",
+      "agent_message_chunk",
+      "replay_complete",
+    ]);
+
+    const earlier = await client.request("_zcode/session/load_earlier", {
+      sessionId: "s1",
+      before: meta.cursor,
+      limit: 50,
+    });
+    expect(earlier.error).toBeUndefined();
+    const page = client
+      .sessionUpdates("s1")
+      .slice(-6)
+      .map((p) => p.update.sessionUpdate);
+    expect(page).toEqual([
+      "user_message_chunk",
+      "agent_thought_chunk",
+      "agent_message_chunk",
+      "user_message_chunk",
+      "agent_thought_chunk",
+      "agent_message_chunk",
+    ]);
+    // Every paged frame is marked, so a live turn's updates can be told apart.
+    for (const entry of client.sessionUpdates("s1").slice(-6)) {
+      expect((entry.update._meta as { zcode?: { earlierPage?: boolean } }).zcode?.earlierPage).toBe(
+        true,
+      );
+    }
+    expect(earlier.result).toMatchObject({ replayMeta: { hasMore: false, totalMessages: 6 } });
+  });
+
+  it("a limit-0 attach replays nothing and answers the reconcile metadata", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    withHistory(relay, [...turn(1), ...turn(2)]);
+    answer(upstream, "session/resume", {});
+
+    const response = await client.request("session/resume", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      replayFrom: { type: "_zcode_tail", limit: 0 },
+    });
+    expect(response.error).toBeUndefined();
+    expect(client.updateKinds("s1").filter((k) => k !== "state_update")).toEqual([
+      "replay_complete",
+    ]);
+    const meta = (response.result as { _meta: { zcode: { replayMeta: Record<string, unknown> } } })
+      ._meta.zcode.replayMeta;
+    expect(meta).toMatchObject({ totalMessages: 4, hasMore: true });
+    // Its cursor pages the WHOLE tail (it anchors at the end of history).
+    const earlier = await client.request("_zcode/session/load_earlier", {
+      sessionId: "s1",
+      before: meta.cursor,
+      limit: 50,
+    });
+    expect(earlier.error).toBeUndefined();
+    // Two turns of three frames each, on top of the attach's replay_complete.
+    const replayed = client
+      .updateKinds("s1")
+      .filter((k) => k !== "state_update" && k !== "replay_complete");
+    expect(replayed).toHaveLength(6);
+  });
+
+  it("counts a tool card the way a client folds it, not as its own frame", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    // A reply, a tool card, then more reply text. The card opens a message of
+    // its own (the reply's last part is text), and the text after it folds
+    // into THAT message — so the client builds three, not four.
+    withHistory(relay, [
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "go" } },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "one" } },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc_1",
+        title: "Read",
+        status: "completed",
+      },
+      { sessionUpdate: "tool_call_update", toolCallId: "tc_1", status: "completed" },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "two" } },
+    ]);
+    answer(upstream, "session/resume", {});
+    const response = await client.request("session/resume", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      replayFrom: { type: "_zcode_tail", limit: 0 },
+    });
+    // user, reply "one", the card's message (which "two" folds into).
+    expect(response.result).toMatchObject({
+      _meta: { zcode: { replayMeta: { totalMessages: 3 } } },
+    });
+  });
+
+  it("expires a cursor the store no longer supports", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    withHistory(relay, [...turn(1), ...turn(2), ...turn(3)]);
+    answer(upstream, "session/resume", {});
+    const response = await client.request("session/resume", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      replayFrom: { type: "_zcode_tail", limit: 2 },
+    });
+    const meta = (response.result as { _meta: { zcode: { replayMeta: { cursor: string } } } })._meta
+      .zcode.replayMeta;
+    // The conversation shrank (a compaction dropped turns).
+    withHistory(relay, [...turn(1)]);
+    const earlier = await client.request("_zcode/session/load_earlier", {
+      sessionId: "s1",
+      before: meta.cursor,
+      limit: 50,
+    });
+    expect(earlier.error).toMatchObject({ code: -32602, message: "cursor expired" });
+  });
+
+  it("rejects a cursor this face never minted", async () => {
+    const { relay } = await startRelay();
+    const client = await connect(relay);
+    const response = await client.request("session/resume", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      replayFrom: { type: "turn_17" },
+    });
+    expect(response.error).toMatchObject({ code: -32602 });
+  });
+});
+
 describe("RemoteBridgeTarget basics", () => {
   it("names its workspace and engine", async () => {
     const { relay } = await startRelay();
