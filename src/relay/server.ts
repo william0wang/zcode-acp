@@ -885,7 +885,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     }
     const usage = usageOf(response);
     // A rate needs output tokens: a turn without usage publishes no clocks.
-    const clocks = usage ? clock.finish() : undefined;
+    const clocks = usage ? clock.finish(usage) : undefined;
     this.state.turnEnded(turn, stopReason, usage, clocks);
     this.pushTurnSettled(
       sessionId,

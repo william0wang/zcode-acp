@@ -182,7 +182,8 @@ describe("EventTranslator", () => {
 
 /**
  * The LLM-only turn clock (ADR-0037): wall time from OUR turn.started arrival
- * to turn.completed arrival minus the UNION of tool-execution windows.
+ * to turn.completed arrival minus the UNION of tool-execution windows and of
+ * the model requests' waits for their first output.
  * Driven under vitest fake timers so every Date.now() hop is deterministic.
  */
 describe("EventTranslator llm clock (llmMs)", () => {
@@ -345,6 +346,145 @@ describe("EventTranslator llm clock (llmMs)", () => {
     // [3500,6000] is ignored (without the gate it would leave 2000). Chain:
     // 1000 + 4500.
     expect(t.turnUsage?.["llmMs"]).toBe(5_500);
+  });
+
+  // ---- wait for the first output (ADR-0037, 2026-12-10 amendment) ----
+
+  const stream = (kind: string, delta: string, turnId?: string) =>
+    ev("model.streaming", { kind, delta, assistantMessageId: "m1" }, turnId);
+
+  it("subtracts each model request's wait for its first output, booked by a second frame", () => {
+    const t = new EventTranslator();
+    vi.setSystemTime(1_000);
+    t.translate(ev("turn.started", {}, "turn1"));
+    // Request 1: nothing for 3 s, then a stream of reasoning.
+    vi.setSystemTime(4_000);
+    t.translate(stream("reasoning_delta", "th"));
+    vi.setSystemTime(4_250);
+    t.translate(stream("reasoning_delta", "ink")); // books [1000,4000)
+    vi.setSystemTime(6_000);
+    t.translate(scheduled("a"));
+    vi.setSystemTime(7_000);
+    t.translate(result("a"));
+    // Request 2 starts when the tool is done; its own wait is its own.
+    vi.setSystemTime(9_000);
+    t.translate(stream("text_delta", "he"));
+    vi.setSystemTime(9_100);
+    t.translate(stream("text_delta", "llo")); // books [7000,9000)
+    vi.setSystemTime(10_000);
+    t.translate(ev("turn.completed", { resultType: "success", usage: { outputTokens: 30 } }));
+    // wall 9000 − tools 1000 − waits 5000.
+    expect(t.turnUsage?.["llmMs"]).toBe(3_000);
+  });
+
+  it("books no wait behind a lone output frame", () => {
+    const t = new EventTranslator();
+    vi.setSystemTime(1_000);
+    t.translate(ev("turn.started", {}, "turn1"));
+    // A one-chunk reply: its tokens were generated during the "wait".
+    vi.setSystemTime(5_000);
+    t.translate(stream("text_delta", "OK"));
+    vi.setSystemTime(6_000);
+    t.translate(ev("turn.completed", { resultType: "success", usage: { outputTokens: 3 } }));
+    expect(t.turnUsage?.["llmMs"]).toBe(5_000);
+  });
+
+  it("keeps an output-less request's whole wall time (a tool call that lands whole)", () => {
+    const t = new EventTranslator();
+    vi.setSystemTime(1_000);
+    t.translate(ev("turn.started", {}, "turn1"));
+    vi.setSystemTime(4_000);
+    t.translate(
+      ev("model.streaming", { kind: "tool_call", toolCallId: "a", toolName: "Bash", input: {} }),
+    );
+    vi.setSystemTime(4_500);
+    t.translate(scheduled("a"));
+    vi.setSystemTime(5_000);
+    t.translate(result("a"));
+    vi.setSystemTime(8_000);
+    t.translate(stream("text_delta", "OK"));
+    vi.setSystemTime(9_000);
+    t.translate(ev("turn.completed", { resultType: "success", usage: { outputTokens: 34 } }));
+    // wall 8000 − tool 500; neither request proved a stream.
+    expect(t.turnUsage?.["llmMs"]).toBe(7_500);
+  });
+
+  it("times the first output at the first NON-EMPTY delta; tool input deltas count", () => {
+    const t = new EventTranslator();
+    vi.setSystemTime(1_000);
+    t.translate(ev("turn.started", {}, "turn1"));
+    vi.setSystemTime(2_000);
+    t.translate(stream("text_delta", ""));
+    vi.setSystemTime(3_000);
+    t.translate(stream("tool_input_delta", "{"));
+    vi.setSystemTime(3_200);
+    t.translate(stream("tool_input_delta", '"cmd"')); // books [1000,3000)
+    vi.setSystemTime(3_500);
+    t.translate(scheduled("a"));
+    vi.setSystemTime(4_500);
+    t.translate(result("a"));
+    vi.setSystemTime(5_000);
+    t.translate(ev("turn.completed", { resultType: "success", usage: { outputTokens: 12 } }));
+    // wall 4000 − tool 1000 − wait 2000.
+    expect(t.turnUsage?.["llmMs"]).toBe(1_000);
+  });
+
+  it("restarts the wait when the LAST of parallel tools closes", () => {
+    const t = new EventTranslator();
+    vi.setSystemTime(1_000);
+    t.translate(ev("turn.started", {}, "turn1"));
+    vi.setSystemTime(2_000);
+    t.translate(stream("text_delta", "a"));
+    vi.setSystemTime(2_200);
+    t.translate(stream("text_delta", "b")); // books [1000,2000)
+    vi.setSystemTime(3_000);
+    t.translate(scheduled("a"));
+    vi.setSystemTime(3_500);
+    t.translate(scheduled("b"));
+    vi.setSystemTime(4_000);
+    t.translate(result("a"));
+    vi.setSystemTime(4_800);
+    t.translate(result("b"));
+    vi.setSystemTime(7_000);
+    t.translate(stream("text_delta", "c"));
+    vi.setSystemTime(7_100);
+    t.translate(stream("text_delta", "d")); // books [4800,7000)
+    vi.setSystemTime(8_000);
+    t.translate(ev("turn.completed", { resultType: "success", usage: { outputTokens: 20 } }));
+    // wall 7000 − tools [3000,4800) − waits 1000 + 2200.
+    expect(t.turnUsage?.["llmMs"]).toBe(2_000);
+  });
+
+  it("books no wait on a mirrored subagent stream, and resets the waits per chain turn", () => {
+    const t = new EventTranslator();
+    vi.setSystemTime(1_000);
+    t.translate(ev("turn.started", {}, "turn1"));
+    vi.setSystemTime(4_000);
+    t.translate(stream("text_delta", "a"));
+    vi.setSystemTime(4_200);
+    t.translate(stream("text_delta", "b")); // books [1000,4000)
+    vi.setSystemTime(5_000);
+    t.translate(ev("turn.completed", { resultType: "success", usage: { outputTokens: 10 } }));
+    expect(t.turnUsage?.["llmMs"]).toBe(1_000);
+
+    t.beginChainedTurn();
+    vi.setSystemTime(6_000);
+    t.translate(ev("turn.started", {}, "turn2"));
+    // A sibling subagent's stream rides the parent wire under the launching
+    // turn's id: not this request's output.
+    vi.setSystemTime(6_500);
+    t.translate(stream("text_delta", "x", "turn1"));
+    vi.setSystemTime(6_600);
+    t.translate(stream("text_delta", "y", "turn1"));
+    vi.setSystemTime(9_000);
+    t.translate(stream("text_delta", "c"));
+    vi.setSystemTime(10_000);
+    t.translate(
+      ev("turn.completed", { resultType: "success", usage: { outputTokens: 20 } }, "turn2"),
+    );
+    // turn2 books nothing (wall 4000, one own frame); turn1's wait is not
+    // subtracted a second time: 1000 + 4000.
+    expect(t.turnUsage?.["llmMs"]).toBe(5_000);
   });
 });
 

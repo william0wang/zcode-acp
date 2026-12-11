@@ -528,6 +528,51 @@ describe("session/prompt (relay face)", () => {
     expect(meta.zcode.turnMs - meta.zcode.llmMs).toBeGreaterThanOrEqual(40);
   });
 
+  // The stream proves when a request began to generate; thought tokens the
+  // usage bills without streaming them were made during that "wait".
+  it.each([
+    {
+      name: "leaves the clock once a stream proves it",
+      usage: { outputTokens: 2 },
+      subtracts: true,
+    },
+    {
+      name: "stays in the clock behind thought the stream never showed",
+      usage: { outputTokens: 27, thoughtTokens: 25 },
+      subtracts: false,
+    },
+  ])("the wait for a request's first output $name", async ({ usage, subtracts }) => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "s1");
+    const releases = holdPrompts(upstream);
+    await client.request("session/prompt", { sessionId: sid, prompt: text("hello") });
+    await until(() => expect(upstream.methods()).toContain("session/prompt"));
+
+    // The model is silent for a while, then streams.
+    await sleep(60);
+    upstream.push(sid, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "He" },
+    });
+    upstream.push(sid, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "llo" },
+    });
+    releases[0]({ ok: true, result: { stopReason: "end_turn", usage } });
+    await until(() => expect(relay.busy()).toBe(false));
+
+    const meta = client.sessionUpdates(sid).at(-1)?.update["_meta"] as {
+      zcode: { turnMs: number; llmMs: number };
+    };
+    // The silent 60 ms before the first chunk.
+    if (subtracts) {
+      expect(meta.zcode.turnMs - meta.zcode.llmMs).toBeGreaterThanOrEqual(40);
+    } else {
+      expect(meta.zcode.turnMs - meta.zcode.llmMs).toBeLessThan(40);
+    }
+  });
+
   it("a turn that reported no usage publishes no clocks", async () => {
     const { relay, upstream } = await startRelay();
     const client = await connect(relay);

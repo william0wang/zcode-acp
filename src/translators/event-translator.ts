@@ -152,35 +152,87 @@ export class EventTranslator {
   /**
    * LLM-only turn clock (published as `llmMs`): wall time from OUR
    * turn.started event arrival to turn.completed arrival, MINUS the union of
-   * tool-execution windows (first `tool.updated` sight → terminal). Clients
-   * divide the turn's outputTokens by it for a generation rate that tool
-   * calls do not dilute. Measured per chain turn; the turn.completed write
-   * adds it ON TOP of turnUsage.llmMs, which beginChainedTurn's
+   * tool-execution windows (first `tool.updated` sight → terminal) and of
+   * each model request's wait for its first output (`outputStretch`).
+   * Clients divide the turn's outputTokens by it for a generation rate that
+   * tool calls do not dilute. Measured per chain turn; the turn.completed
+   * write adds it ON TOP of turnUsage.llmMs, which beginChainedTurn's
    * mergeChainUsage fold carries across the chain (llmMs is deliberately NOT
    * in USAGE_TOKEN_FIELDS — the backend usage payload never carries it, and
    * listing a chain-summed value as a summing field would double-count).
    */
   private turnLlmStartedAt: number | null = null;
   private toolWindows = new Map<string, { start: number; end: number | null }>();
+  /**
+   * The wait-for-first-output windows booked so far, `[stretch start, first
+   * output frame)` (ADR-0037, 2026-12-10 amendment). ZCode's own debug rate
+   * is `duration − timeToFirstContent` per request, and on this wire the
+   * first non-empty `model.streaming` delta is that instant: GLM answers its
+   * first frame 2–4 s in whatever it is about to say, then streams every
+   * ~250 ms.
+   */
+  private waitWindows: Array<[number, number]> = [];
+  /**
+   * The model request under way: a stretch runs from the turn's start or the
+   * moment the last tool window closed — the next request begins there —
+   * until a tool takes over. Null while a tool runs.
+   *
+   * A stretch's wait is booked ONLY when a SECOND output frame arrives in
+   * it: a lone frame carries output generated during the "wait" (a one-chunk
+   * reply, a thought that never streamed), and subtracting that time would
+   * print an inflated rate. A request that outputs nothing (a tool call that
+   * lands whole) keeps its whole wall time, as before.
+   */
+  private outputStretch: {
+    startedAt: number;
+    firstOutputAt: number | null;
+    waitBooked: boolean;
+  } | null = null;
 
   /** Open the tool-execution window for a call on its first tool.updated. */
   private openToolWindow(callId: string): void {
     if (!callId || this.turnLlmStartedAt == null || this.toolWindows.has(callId)) return;
     this.toolWindows.set(callId, { start: Date.now(), end: null });
+    this.outputStretch = null;
   }
 
   /** Close a call's window (its terminal tool.updated); no-op when unopened. */
   private closeToolWindow(callId: string): void {
     const w = this.toolWindows.get(callId);
-    if (w && w.end == null) w.end = Date.now();
+    if (!w || w.end != null) return;
+    w.end = Date.now();
+    // With no tool running any more, the next model request is under way.
+    if ([...this.toolWindows.values()].every((open) => open.end != null)) {
+      this.beginOutputStretch();
+    }
+  }
+
+  /** The model's request started: nothing output yet. */
+  private beginOutputStretch(): void {
+    this.outputStretch = { startedAt: Date.now(), firstOutputAt: null, waitBooked: false };
+  }
+
+  /** A non-empty output delta of this turn's stream: text, reasoning or tool input. */
+  private noteOutputFrame(): void {
+    const stretch = this.outputStretch;
+    if (!stretch) return;
+    const at = Date.now();
+    if (stretch.firstOutputAt == null) {
+      stretch.firstOutputAt = at;
+    } else if (!stretch.waitBooked) {
+      stretch.waitBooked = true;
+      if (stretch.firstOutputAt > stretch.startedAt) {
+        this.waitWindows.push([stretch.startedAt, stretch.firstOutputAt]);
+      }
+    }
   }
 
   /**
    * Stop the clock at turn.completed: clamp every open window to now (a
-   * background launch card may outlive the turn), merge the windows into
-   * their wall-clock union (parallel/concurrent tools share real time and
-   * must not double-subtract), and return wall − union. Null when this
-   * translator never saw its own turn.started — nothing to publish.
+   * background launch card may outlive the turn), merge the tool and wait
+   * windows into their wall-clock union (parallel/concurrent tools share real
+   * time and must not double-subtract), and return wall − union. Null when
+   * this translator never saw its own turn.started — nothing to publish.
    */
   private finishLlmClock(): number | null {
     if (this.turnLlmStartedAt == null) return null;
@@ -188,9 +240,10 @@ export class EventTranslator {
     for (const w of this.toolWindows.values()) {
       if (w.end == null || w.end > end) w.end = end;
     }
-    const spans = [...this.toolWindows.values()]
-      .map((w) => [w.start, w.end as number] as const)
-      .sort((a, b) => a[0] - b[0]);
+    const spans: Array<[number, number]> = [
+      ...[...this.toolWindows.values()].map((w) => [w.start, w.end as number] as [number, number]),
+      ...this.waitWindows,
+    ].sort((a, b) => a[0] - b[0]);
     let busy = 0;
     let curStart = Number.NaN;
     let curEnd = Number.NaN;
@@ -211,6 +264,8 @@ export class EventTranslator {
   private dropLlmClock(): void {
     this.turnLlmStartedAt = null;
     this.toolWindows.clear();
+    this.waitWindows = [];
+    this.outputStretch = null;
   }
   /**
    * turnId of the user turn this translator owns (from its `turn.started`).
@@ -348,6 +403,8 @@ export class EventTranslator {
       this.turnStarted = true;
       this.turnLlmStartedAt = Date.now();
       this.toolWindows.clear();
+      this.waitWindows = [];
+      this.beginOutputStretch();
       log("  [event] turn.started");
     } else if (this.skippingBackgroundTurn) {
       // Inside a deferred background_task turn: drop everything (the bg
@@ -516,6 +573,14 @@ export class EventTranslator {
     // Carry the owning backend message id onto the emitted delta so the ACP
     // chunk keeps one messageId per assistant message instead of one per turn.
     const ownerId = typeof msgId === "string" && msgId ? msgId : undefined;
+
+    // The clock's "first output" is the first non-empty delta of the request.
+    if (
+      delta &&
+      (kind === "text_delta" || kind === "reasoning_delta" || kind === "tool_input_delta")
+    ) {
+      this.noteOutputFrame();
+    }
 
     if (kind === "text_delta") {
       if (delta)

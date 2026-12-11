@@ -2295,7 +2295,8 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   — a table field must exist for every transport an engine may declare.
 - **A relay turn publishes ADR-0037's clocks, measured from the relay's own
   frames** (2026-12-09, `src/relay/turn-clock.ts`): `turnMs` = answer − send,
-  `llmMs = turnMs − union(tool windows, open asks)`, published on the idle
+  `llmMs = turnMs − union(tool windows, open asks, first-output waits)`,
+  published on the idle
   `state_update` as `_meta.zcode.{turnMs,llmMs}` beside the usage and on the
   V1 prompt result as `_meta.zcode.usage.llmMs` — only for a turn that
   reported usage. An upstream that sends its OWN idle `state_update` keeps
@@ -2311,7 +2312,26 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   upstream ask (a permission prompt, a question) is a window of its own,
   because the pi adapter's approval runs in the `tool_call` hook BEFORE any
   `in_progress` — without it every tool-approval wait on pi read as
-  generation time.
+  generation time. BOTH faces also drop each model request's wait for its
+  FIRST output (ADR-0037 amendment, 2026-12-10 — `EventTranslator` and
+  `TurnClock` alike): the window runs from the request's start (the turn's,
+  or the moment the last tool window closed) to the first non-empty output
+  delta, and it is booked ONLY by a SECOND frame of that request — a lone
+  frame carries output made during the wait (a one-chunk answer read
+  327 tok/s without that rule), and a request that streamed nothing keeps
+  its wall time. GLM's first frame lands 2–4 s into every request, so a
+  one-tool turn read 14 tok/s against a real 108. An engine that BILLS
+  thought tokens would read HIGH under that rule (the thought is made before
+  the visible answer, inside the leading waits, and `outputTokens` may count
+  it), so the relay keeps the OLD clock for such a turn
+  (`TurnClock.finish(usage)`: `thoughtTokens` above zero keeps every wait).
+  Do not try to exempt engines that stream their thought by counting the
+  thought characters shown: Antigravity's whole thought landed as ONE
+  245-character chunk for 227 billed tokens. A 27-token turn there is 25
+  thought tokens and "OK" — `thoughtTokens` is a subset of `outputTokens`,
+  never add them. The ZCode face has no such signal (the backend reports no
+  reasoning count for GLM, whose reasoning streams), so a provider with
+  hidden reasoning reads high there.
 - **Auto-compaction on a relay is HOST-TRIGGERED: the bridge decides when, the
   engine how** (2026-12-09): `autoCompact.threshold` /
   `ZCODE_ACP_AUTO_COMPACT_THRESHOLD` now apply to any relay engine whose agent
