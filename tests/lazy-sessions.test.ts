@@ -20,7 +20,7 @@ const mockFiles = new Map<string, string>();
 const mockDirs = new Set<string>();
 /** Explicit mtimes for files the sweep's statSync consults (absent = now). */
 const mockMtimes = new Map<string, number>();
-const STORE = "/fake-home/.zcode/v2/acp-lazy-sessions.json";
+const STORE = path.join("/fake-home", ".zcode", "v2", "acp-lazy-sessions.json");
 
 vi.mock("node:fs", async () => {
   const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
@@ -66,11 +66,12 @@ afterEach(() => {
 
 describe("lazy session alias store", () => {
   it("writes under ZCODE_HOME when it is set, ignoring HOME", () => {
-    vi.stubEnv("ZCODE_HOME", "/custom-zcode");
+    const customHome = "/custom-zcode";
+    vi.stubEnv("ZCODE_HOME", customHome);
 
     rememberLazySession("acp_env", "/tmp/ws");
 
-    expect(mockFiles.has("/custom-zcode/v2/acp-lazy-sessions.json")).toBe(true);
+    expect(mockFiles.has(path.join(customHome, "v2", "acp-lazy-sessions.json"))).toBe(true);
     expect(mockFiles.has(STORE)).toBe(false);
     expect(lookupLazySession("acp_env")).toEqual({
       cwd: "/tmp/ws",
