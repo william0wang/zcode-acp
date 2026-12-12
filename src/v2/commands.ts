@@ -88,28 +88,58 @@ export async function sendV4Query<T = Record<string, unknown>>(
   }
 }
 
+interface V4CommandOptions {
+  revision?: RevisionSource;
+  noopOk?: boolean;
+}
+
+type SkippableV4CommandOptions = V4CommandOptions & {
+  revision: RevisionSource;
+  skipIfNoRevision: true;
+};
+
 /**
  * Send one v4 command and return its ACK. A `stale` answer on a CAS command
  * is retried with a refreshed watermark (bounded); any other rejection
  * throws a {@link V4CommandError}. A `noop` answer is returned as such when
  * the caller asks for it (a queue command whose target already reached that
- * state), and thrown otherwise.
+ * state), and thrown otherwise. With `skipIfNoRevision`, a revision source
+ * can return undefined immediately before dispatch to skip an obsolete attempt.
  */
+export function sendV4Command(
+  server: ZcodeAcpServer,
+  sessionId: string,
+  type: string,
+  payload: Record<string, unknown>,
+  opts: SkippableV4CommandOptions,
+): Promise<V4Ack | undefined>;
+// eslint-disable-next-line no-redeclare -- TypeScript overload for commands that always return an ACK.
+export function sendV4Command(
+  server: ZcodeAcpServer,
+  sessionId: string,
+  type: string,
+  payload?: Record<string, unknown>,
+  opts?: V4CommandOptions & { skipIfNoRevision?: false },
+): Promise<V4Ack>;
+// eslint-disable-next-line no-redeclare -- Implementation of the TypeScript overloads above.
 export async function sendV4Command(
   server: ZcodeAcpServer,
   sessionId: string,
   type: string,
   payload: Record<string, unknown> = {},
-  opts: { revision?: RevisionSource; noopOk?: boolean } = {},
-): Promise<V4Ack> {
+  opts: V4CommandOptions & { skipIfNoRevision?: boolean } = {},
+): Promise<V4Ack | undefined> {
   // A revision-guarded command without a watermark would go out bare, and
   // upstream rejects it with its own validation error (observed live on
   // `_zcode/queue/setAutoDrain` right after session/new): say so instead.
-  if (opts.revision && !opts.revision()) throw new RequestError(-32602, NOT_RESUMED);
+  if (opts.revision && !opts.skipIfNoRevision && !opts.revision()) {
+    throw new RequestError(-32602, NOT_RESUMED);
+  }
   const backend = await server.ensureBackend();
-  const envelope = (): Record<string, unknown> => {
+  for (let attempt = 0; ; attempt++) {
     const wm = opts.revision?.();
-    return {
+    if (opts.skipIfNoRevision && !wm) return undefined;
+    const envelope = {
       commandId: randomUUID(),
       clientId: "zcode-acp-server",
       sessionId,
@@ -118,14 +148,7 @@ export async function sendV4Command(
       issuedAt: Date.now(),
       ...(wm ? { baseRevision: wm.revision, baseLogEpoch: wm.logEpoch } : {}),
     };
-  };
-  for (let attempt = 0; ; attempt++) {
-    const resp = await backend.request(
-      server.nextId(),
-      "v4/command",
-      envelope(),
-      COMMAND_TIMEOUT_MS,
-    );
+    const resp = await backend.request(server.nextId(), "v4/command", envelope, COMMAND_TIMEOUT_MS);
     if (resp.error) {
       throw new V4CommandError(
         "fault.command.transport",
