@@ -234,6 +234,8 @@ export class ZcodeAcpServer {
     {
       cwd: string;
       creating?: Promise<string>;
+      /** Backend id published by this placeholder's create, for in-flight V2 prompt retries. */
+      materializedSid?: string;
       /** Client-declared MCP servers from session/new, in the backend's wire
        * shape (config/client-mcp-servers.ts), replayed into the backend's
        * session/create when the lazy session materializes. */
