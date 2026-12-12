@@ -30,13 +30,13 @@ function storePath(): string {
 function readTable(): Table {
   try {
     const p = storePath();
-    if (!existsSync(p)) return {};
+    if (!existsSync(p)) return Object.create(null) as Table;
     const raw = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>;
-    if (typeof raw !== "object" || raw === null) return {};
-    const out: Table = {};
+    if (typeof raw !== "object" || raw === null) return Object.create(null) as Table;
+    const out = Object.create(null) as Table;
     for (const [sid, keys] of Object.entries(raw)) {
       if (typeof keys !== "object" || keys === null || Array.isArray(keys)) continue;
-      const clean: Record<string, string> = {};
+      const clean = Object.create(null) as Record<string, string>;
       for (const [key, messageId] of Object.entries(keys)) {
         if (typeof messageId === "string") clean[key] = messageId;
       }
@@ -45,7 +45,7 @@ function readTable(): Table {
     return out;
   } catch {
     // Corrupt or unreadable reads as no keys — never fatal.
-    return {};
+    return Object.create(null) as Table;
   }
 }
 
@@ -72,7 +72,7 @@ export function lookupPromptKey(zcodeSid: string, key: string): string | undefin
 /** Record a key → messageId answer, keeping the newest KEYS_PER_SESSION keys of the session. */
 export function rememberPromptKey(zcodeSid: string, key: string, messageId: string): void {
   const table = readTable();
-  const keys = table[zcodeSid] ?? {};
+  const keys = table[zcodeSid] ?? (Object.create(null) as Record<string, string>);
   keys[key] = messageId;
   // Insertion order is the age order: drop the oldest past the cap.
   const names = Object.keys(keys);
