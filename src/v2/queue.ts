@@ -19,6 +19,7 @@ import process from "node:process";
 
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
+import type { RevisionSource } from "./commands.js";
 import { sendV4Command } from "./commands.js";
 
 /** Per-session v4 conversation state, merged from the snapshot and the patches. */
@@ -363,31 +364,43 @@ export async function nudgeV4QueueDrain(
   zcodeSid: string,
   opts: { ignoreForeground?: boolean } = {},
 ): Promise<void> {
-  const state = states.get(zcodeSid);
-  if (!state?.queue || !state.queue.autoDrain || state.queue.items.length === 0) return;
-  if (
-    [...server.pendingTurns.values()].some(
-      (t) => t.zcodeSid === zcodeSid && !(t.face === "v2" && t.holding),
-    ) ||
-    server.foreignActiveTurns.has(zcodeSid) ||
-    server.autoCompactInFlight?.has(zcodeSid) ||
-    (!opts.ignoreForeground && isV4ForegroundActive(zcodeSid))
-  ) {
-    return;
-  }
+  const eligibleRevision: RevisionSource = () => {
+    const state = states.get(zcodeSid);
+    if (
+      state?.queue?.autoDrain !== true ||
+      !hasQueuedInput(zcodeSid) ||
+      !Number.isFinite(state.revision) ||
+      typeof state.logEpoch !== "string" ||
+      !state.logEpoch.trim()
+    ) {
+      return undefined;
+    }
+    if (
+      [...server.pendingTurns.values()].some(
+        (t) => t.zcodeSid === zcodeSid && !(t.face === "v2" && t.holding),
+      ) ||
+      server.foreignActiveTurns.has(zcodeSid) ||
+      server.autoCompactInFlight?.has(zcodeSid) ||
+      (!opts.ignoreForeground && isV4ForegroundActive(zcodeSid))
+    ) {
+      return undefined;
+    }
+    return { revision: state.revision, logEpoch: state.logEpoch };
+  };
+  if (!eligibleRevision()) return;
   const now = Date.now();
   const last = nudgeAt.get(zcodeSid) ?? 0;
   if (now - last < NUDGE_DEBOUNCE_MS) return;
   nudgeAt.set(zcodeSid, now);
   try {
-    await sendV4Command(
+    const ack = await sendV4Command(
       server,
       zcodeSid,
       "setAutoDrain",
       { autoDrain: true },
-      { revision: revisionSource(zcodeSid) },
+      { revision: eligibleRevision, skipIfNoRevision: true },
     );
-    log(`  [v4] drain nudge sent for ${zcodeSid.slice(-8)} (${state.queue.items.length} queued)`);
+    if (ack) log(`  [v4] drain nudge sent for ${zcodeSid.slice(-8)}`);
   } catch (e) {
     warn(`  [v4] drain nudge failed: ${e instanceof Error ? e.message : String(e)}`);
   }
