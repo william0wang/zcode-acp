@@ -17,6 +17,7 @@ import {
   driveQualified,
   isRawJsEntry,
   isRegularFileSync,
+  readWindowsZcodeForVersion,
   resolveZcodeCommand,
 } from "../backend/resolve.js";
 import { warn } from "../utils.js";
@@ -29,11 +30,9 @@ import { warn } from "../utils.js";
 // out of the published deb archives, 2026-11-27; 4.0.0 also matches in the
 // pacman, rpm and AppImage packages).
 // TWO TIERS (proposal 0004): the version gates read whatever desktop bundle
-// ZCODE_BIN selects (validated as an entry) or one of the resolver's
-// published candidates; the deferred catalog probe executes only from the
-// PROBE-ELIGIBLE fixed layouts (bundledZcodeProbeCandidates — exactly the
-// locations main's gate already trusted) — discovery and the version gates
-// widen, the probe's execution surface does not.
+// ZCODE_BIN or an opted-in Windows PATH selects (validated as an entry), or
+// one of the resolver's published candidates; the deferred catalog probe
+// executes only from the fixed layouts in bundledZcodeProbeCandidates.
 const AUDITED: Readonly<Record<string, string>> = {
   "3.18.0": "26785f28ab8fb9f8b0f3821f2bf71d294f4d0b8bf28108785292f86c7e14090d",
   "3.18.2": "08726b5ef69e1e9072828baa4656713cb3aac93bb096938681278c5600312b2c",
@@ -102,7 +101,7 @@ function publishedNameIs(name: string, published: string): boolean {
   return process.platform === "win32" ? name.toLowerCase() === published : name === published;
 }
 
-/** Validated ZCODE_BIN override verdicts, memoized per raw candidate (the
+/** Validated desktop entry verdicts, memoized per raw candidate (the
  * validation stats a handful of paths per call and the gates run on every
  * session/new flight; per-process staleness is the same trade the bundle-state
  * memo makes — a desktop update is served by the next bridge restart).
@@ -113,12 +112,12 @@ function publishedNameIs(name: string, published: string): boolean {
  * TRANSIENT (the file was absent, unreadable, or its metadata not yet
  * complete — a later flight must re-check it, and the fallback selection it
  * produced must not stick either). */
-interface OverrideVerdict {
+interface DesktopEntryVerdict {
   path: string | null;
   lexical: boolean;
 }
 
-const overrideVerdicts = new Map<string, OverrideVerdict>();
+const desktopEntryVerdicts = new Map<string, DesktopEntryVerdict>();
 
 /** Whether the resources level next to an entry carries the metadata the
  * version reader consumes — the same shapes `readDesktopBundleVersion` reads,
@@ -140,7 +139,7 @@ function resourcesLevelHasMetadata(entry: string): boolean {
 }
 
 /**
- * Validate a ZCODE_BIN candidate as a desktop bundle ENTRY (proposal 0004):
+ * Validate a candidate as a desktop bundle ENTRY (proposal 0004):
  * an absolute regular file named `zcode.cjs` inside a `glm` directory whose
  * sibling resources level carries the metadata the version reader consumes,
  * answered as its CANONICAL (realpath-resolved) path. ZCODE_BIN also carries
@@ -155,8 +154,8 @@ function resourcesLevelHasMetadata(entry: string): boolean {
  * not a desktop bundle entry.
  * Returns the verdict (canonical path plus its stability).
  */
-function validateOverrideEntry(raw: string): OverrideVerdict {
-  const memo = overrideVerdicts.get(raw);
+function validateDesktopEntry(raw: string, memoize = true): DesktopEntryVerdict {
+  const memo = memoize ? desktopEntryVerdicts.get(raw) : undefined;
   if (memo !== undefined) return memo;
   const p = process.platform === "win32" ? path.win32 : path;
   // LEXICAL phase — stable for the process, cached either way: not
@@ -169,8 +168,8 @@ function validateOverrideEntry(raw: string): OverrideVerdict {
     (process.platform === "win32" && !driveQualified(raw)) ||
     !isRawJsEntry(raw)
   ) {
-    const lexical: OverrideVerdict = { path: null, lexical: true };
-    overrideVerdicts.set(raw, lexical);
+    const lexical: DesktopEntryVerdict = { path: null, lexical: true };
+    if (memoize) desktopEntryVerdicts.set(raw, lexical);
     return lexical;
   }
   // FS phase — only POSITIVE verdicts are memoized: an absent, unreadable
@@ -185,8 +184,8 @@ function validateOverrideEntry(raw: string): OverrideVerdict {
       publishedNameIs(p.basename(p.dirname(canonical)), ENTRY_DIR_NAME) &&
       resourcesLevelHasMetadata(canonical)
     ) {
-      const hit: OverrideVerdict = { path: canonical, lexical: false };
-      overrideVerdicts.set(raw, hit);
+      const hit: DesktopEntryVerdict = { path: canonical, lexical: false };
+      if (memoize) desktopEntryVerdicts.set(raw, hit);
       return hit;
     }
   } catch {
@@ -210,16 +209,15 @@ function validateOverrideEntry(raw: string): OverrideVerdict {
  */
 interface EntrySelection {
   entry: string;
+  /** The validated metadata source when `entry` holds the raw launch spelling. */
+  canonicalEntry?: string;
   /** Whether an actual bundle answered. `false` means `entry` is the
    * display fallback (or "" on a platform with no published layout) and no
    * version/digest read may go through it — leftover metadata beside a
    * non-regular fallback path would otherwise answer the gates. */
   found: boolean;
-  /** False when the answer must not be kept for the process: an explicit
-   * override was configured but its validation failed TRANSIENTLY (the file
-   * was absent or incomplete), so a later flight may see it validate — the
-   * fallback it produced meanwhile must not glue the gates to a bundle the
-   * launcher is about to stop using. */
+  /** False when an opted-in Windows PATH choice is still provisional or
+   * entry validation failed transiently: recheck on the next gate call. */
   sticky?: boolean;
 }
 
@@ -241,7 +239,7 @@ function selectedBundleEntry(): EntrySelection {
 function selectDesktopBundleEntry(): EntrySelection {
   const explicit = process.env.ZCODE_BIN;
   if (explicit) {
-    const verdict = validateOverrideEntry(explicit);
+    const verdict = validateDesktopEntry(explicit);
     if (verdict.path) return { entry: verdict.path, found: true };
     if (!verdict.lexical) {
       // The override exists in name but could not be validated yet — the
@@ -249,6 +247,22 @@ function selectDesktopBundleEntry(): EntrySelection {
       // answer below is borrowed for THIS flight only.
       return { ...scanPublishedTiers(), sticky: false };
     }
+  }
+  const windowsPath = readWindowsZcodeForVersion();
+  if (windowsPath?.source === "published") {
+    return { entry: windowsPath.entry, found: isRegularFileSync(windowsPath.entry) };
+  }
+  if (windowsPath) {
+    const { entry, pending } = windowsPath;
+    let sticky = !pending;
+    if (entry && path.win32.basename(entry) === DESKTOP_ENTRY_NAME) {
+      const verdict = validateDesktopEntry(entry, sticky);
+      // Read beside the canonical file, but keep the launch spelling for the
+      // probe's fixed-layout check. An alias cannot inherit path eligibility.
+      if (verdict.path) return { entry, canonicalEntry: verdict.path, found: true, sticky };
+      sticky &&= verdict.lexical;
+    }
+    return { ...scanPublishedTiers(), sticky };
   }
   return scanPublishedTiers();
 }
@@ -333,7 +347,7 @@ let bundleStateMemo: { entry: string; version?: string; digest: string } | null 
 export function resetDeferredProbeMemosForTests(): void {
   bundleStateMemo = null;
   bundleVersionMemo = null;
-  overrideVerdicts.clear();
+  desktopEntryVerdicts.clear();
   bundledProbeCandidatesMemo = null;
   bundledMachineCandidatesMemo = null;
   bundledRegistryCandidatesMemo = null;
@@ -460,7 +474,7 @@ export function readAsarPackageVersion(asarPath: string): string | undefined {
  * resolver's own asar parser. */
 const METADATA_MAX_BYTES = 1024 * 1024;
 
-function readDesktopBundleVersion(entry: string): string | undefined {
+function readDesktopBundleVersion({ entry, canonicalEntry }: EntrySelection): string | undefined {
   // An empty entry (no published layout on the platform) must fail closed
   // BEFORE any path is derived: dirname("") is ".", and the bridge's working
   // directory must never be able to answer the gates.
@@ -471,11 +485,13 @@ function readDesktopBundleVersion(entry: string): string | undefined {
   // macOS bundle whose zcode.cjs links into an older install must not
   // advertise the link's newer Info.plist). The original spelling stays
   // what the probe allowlist and the argv identity check see.
-  let base = entry;
-  try {
-    base = realpathSync(entry);
-  } catch {
-    // unreadable — derive from the given spelling and fail closed below
+  let base = canonicalEntry ?? entry;
+  if (canonicalEntry === undefined) {
+    try {
+      base = realpathSync(entry);
+    } catch {
+      // unreadable — derive from the given spelling and fail closed below
+    }
   }
   // Windows and Linux bundles carry no Info.plist: the desktop version is the
   // package.json inside resources/app.asar (or an unpacked resources/app).
@@ -574,11 +590,17 @@ function bundleState(selection: EntrySelection): { version?: string; digest: str
   // metadata beside the non-regular fallback path must never answer the
   // gates, and no digest of a path that may not exist is attempted.
   if (!selection.found) return { version: undefined, digest: "" };
-  const entry = selection.entry;
+  const { entry, canonicalEntry } = selection;
+  // A version-only read can keep the validated metadata source. The probe
+  // must also know the raw launch path still points at that source before
+  // it uses a version and digest together, even when both were memoized.
+  if (canonicalEntry !== undefined && realpathSync(entry) !== canonicalEntry) {
+    throw new Error(`entry target changed: ${entry}`);
+  }
   const stable = selection.sticky !== false;
   if (stable && bundleStateMemo && bundleStateMemo.entry === entry) return bundleStateMemo;
-  const version = readDesktopBundleVersion(entry);
-  const digest = hashEntry(entry);
+  const version = readDesktopBundleVersion(selection);
+  const digest = hashEntry(canonicalEntry ?? entry);
   const next = { entry, version, digest };
   if (stable) bundleStateMemo = next;
   return next;
@@ -601,7 +623,7 @@ export function desktopBundleVersion(): string | undefined {
   }
   let version: string | undefined;
   try {
-    version = readDesktopBundleVersion(entry);
+    version = readDesktopBundleVersion(selection);
   } catch {
     version = undefined;
   }
