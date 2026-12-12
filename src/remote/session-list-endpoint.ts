@@ -22,9 +22,8 @@
  * row of the previous page, so one millisecond holding more rows than a page
  * never skips or repeats them. The response carries `nextCursor`
  * (`{before, beforeId}`, null on the last page). The backend `session/list`
- * has no native pagination — the full store arrives once, the live/running
- * exclusion applies BEFORE the window, and only then is it windowed here;
- * entries are tiny, so that round-trip is cheap.
+ * accepts a limit but no offset. Each request fetches the workspace candidate
+ * set, excludes live/running sessions, then applies the HTTP page window.
  *
  * Returned rows keep the `live`/`running` fields for shape compatibility —
  * they are always false now (executing conversations never reach a page).
@@ -110,7 +109,11 @@ export async function listZcodeHistory(
   server: ZcodeAcpServer,
   query: SessionListQuery,
 ): Promise<BridgeHistoryPage> {
-  const { sessions } = await listSessions(server, { cwd: server.projectCwd() });
+  const { sessions } = await listSessions(
+    server,
+    { cwd: server.projectCwd() },
+    Number.MAX_SAFE_INTEGER,
+  );
   // Executing conversations are not resumable history: this bridge's live
   // sessions (discovery membership, hasActivity-gated) and its in-flight
   // turns are excluded BEFORE sorting and windowing, so pages stay dense and
