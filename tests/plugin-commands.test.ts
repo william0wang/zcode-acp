@@ -36,17 +36,17 @@ vi.mock("node:fs", async () => {
     readdirSync: (p: string) => {
       // Return mock entries if any exist in the mock store; otherwise delegate.
       const entries: string[] = [];
-      const prefix = p + "/";
+      const prefix = p + path.sep;
       for (const key of mockDirs) {
         if (key.startsWith(prefix)) {
           const rest = key.slice(prefix.length);
-          if (!rest.includes("/")) entries.push(rest);
+          if (!rest.includes(path.sep)) entries.push(rest);
         }
       }
       for (const key of mockFiles.keys()) {
         if (key.startsWith(prefix)) {
           const rest = key.slice(prefix.length);
-          if (!rest.includes("/")) entries.push(rest);
+          if (!rest.includes(path.sep)) entries.push(rest);
         }
       }
       return entries.length > 0 ? entries : actual.readdirSync(p);
@@ -97,8 +97,8 @@ describe("loadPluginCommands", () => {
     resetMocks();
 
     const home = homedir();
-    const configPath = `${home}/.zcode/cli/config.json`;
-    const cacheDir = `${home}/.zcode/cli/plugins/cache`;
+    const configPath = path.join(home, ".zcode", "cli", "config.json");
+    const cacheDir = path.join(home, ".zcode", "cli", "plugins", "cache");
 
     // Config with one enabled plugin
     mockFiles.set(
@@ -115,14 +115,23 @@ describe("loadPluginCommands", () => {
 
     // Plugin directory structure
     mockDirs.add(cacheDir);
-    mockDirs.add(`${cacheDir}/claude-plugins-official`);
-    mockDirs.add(`${cacheDir}/claude-plugins-official/code-review`);
-    mockDirs.add(`${cacheDir}/claude-plugins-official/code-review/0.0.0`);
-    mockDirs.add(`${cacheDir}/claude-plugins-official/code-review/0.0.0/commands`);
+    mockDirs.add(path.join(cacheDir, "claude-plugins-official"));
+    mockDirs.add(path.join(cacheDir, "claude-plugins-official", "code-review"));
+    mockDirs.add(path.join(cacheDir, "claude-plugins-official", "code-review", "0.0.0"));
+    mockDirs.add(
+      path.join(cacheDir, "claude-plugins-official", "code-review", "0.0.0", "commands"),
+    );
 
     // Plugin command file
     mockFiles.set(
-      `${cacheDir}/claude-plugins-official/code-review/0.0.0/commands/code-review.md`,
+      path.join(
+        cacheDir,
+        "claude-plugins-official",
+        "code-review",
+        "0.0.0",
+        "commands",
+        "code-review.md",
+      ),
       `---\ndescription: Code review a pull request\nargument-hint: "[pr number or url]"\n---\n\nReview the PR.`,
     );
 
@@ -139,24 +148,24 @@ describe("loadPluginCommands", () => {
     // An isolated data root that shares nothing with the real ~/.zcode:
     // config + plugin cache there must be discovered, the real home ignored.
     const altRoot = path.join(homedir(), "zcode-alt-home");
-    const configPath = `${altRoot}/cli/config.json`;
-    const cacheDir = `${altRoot}/cli/plugins/cache`;
+    const configPath = path.join(altRoot, "cli", "config.json");
+    const cacheDir = path.join(altRoot, "cli", "plugins", "cache");
 
     // Real-home plugin of the same name — must NOT be picked up.
-    const realCache = `${homedir()}/.zcode/cli/plugins/cache`;
+    const realCache = path.join(homedir(), ".zcode", "cli", "plugins", "cache");
     mockFiles.set(
-      `${homedir()}/.zcode/cli/config.json`,
+      path.join(homedir(), ".zcode", "cli", "config.json"),
       JSON.stringify({
         plugins: { enabledPlugins: { "decoy@claude-plugins-official": true } },
       }),
     );
     mockDirs.add(realCache);
-    mockDirs.add(`${realCache}/claude-plugins-official`);
-    mockDirs.add(`${realCache}/claude-plugins-official/decoy`);
-    mockDirs.add(`${realCache}/claude-plugins-official/decoy/0.0.0`);
-    mockDirs.add(`${realCache}/claude-plugins-official/decoy/0.0.0/commands`);
+    mockDirs.add(path.join(realCache, "claude-plugins-official"));
+    mockDirs.add(path.join(realCache, "claude-plugins-official", "decoy"));
+    mockDirs.add(path.join(realCache, "claude-plugins-official", "decoy", "0.0.0"));
+    mockDirs.add(path.join(realCache, "claude-plugins-official", "decoy", "0.0.0", "commands"));
     mockFiles.set(
-      `${realCache}/claude-plugins-official/decoy/0.0.0/commands/decoy.md`,
+      path.join(realCache, "claude-plugins-official", "decoy", "0.0.0", "commands", "decoy.md"),
       `---\ndescription: Real-home decoy command\n---\n`,
     );
 
@@ -167,12 +176,21 @@ describe("loadPluginCommands", () => {
       }),
     );
     mockDirs.add(cacheDir);
-    mockDirs.add(`${cacheDir}/claude-plugins-official`);
-    mockDirs.add(`${cacheDir}/claude-plugins-official/code-review`);
-    mockDirs.add(`${cacheDir}/claude-plugins-official/code-review/0.0.0`);
-    mockDirs.add(`${cacheDir}/claude-plugins-official/code-review/0.0.0/commands`);
+    mockDirs.add(path.join(cacheDir, "claude-plugins-official"));
+    mockDirs.add(path.join(cacheDir, "claude-plugins-official", "code-review"));
+    mockDirs.add(path.join(cacheDir, "claude-plugins-official", "code-review", "0.0.0"));
+    mockDirs.add(
+      path.join(cacheDir, "claude-plugins-official", "code-review", "0.0.0", "commands"),
+    );
     mockFiles.set(
-      `${cacheDir}/claude-plugins-official/code-review/0.0.0/commands/code-review.md`,
+      path.join(
+        cacheDir,
+        "claude-plugins-official",
+        "code-review",
+        "0.0.0",
+        "commands",
+        "code-review.md",
+      ),
       `---\ndescription: Code review a pull request\n---\n`,
     );
 
