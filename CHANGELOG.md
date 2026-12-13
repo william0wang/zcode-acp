@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.116.5](https://github.com/william0wang/zcode-acp/compare/v0.116.4...v0.116.5) (2026-12-13)
+
+
+### Bug Fixes
+
+* **backend:** use the selected Windows desktop entry for version checks ([c459916](https://github.com/william0wang/zcode-acp/commit/c459916f306323f1ca8b658e21b680f9648fd462))
+* **relay:** follow engine cursors when listing sessions and history ([b002b6a](https://github.com/william0wang/zcode-acp/commit/b002b6ab886ce193184f6175284474c4b37c6155))
+* **remote:** include older ZCode sessions in project history ([0322f63](https://github.com/william0wang/zcode-acp/commit/0322f639e00c24ccf36535a5ed5c51ef924c8cb3))
+* **v2:** coalesce prompt retries during insertion and lazy creation ([1af0812](https://github.com/william0wang/zcode-acp/commit/1af0812c50b18e64b490f1fa13707013d2635a97))
+* **v2:** preserve a queue pause when an automatic drain retries ([c758889](https://github.com/william0wang/zcode-acp/commit/c758889d12641900075f714fda57405fda3675b1))
+
 ## [0.116.4](https://github.com/william0wang/zcode-acp/compare/v0.116.3...v0.116.4) (2026-12-13)
 
 
