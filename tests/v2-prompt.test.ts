@@ -44,6 +44,13 @@ import {
 import { noteV2TurnClocks, V2StateStore } from "../src/v2/state.js";
 import { connect, connectV2, faces, type TestClient } from "./v2-helpers.js";
 
+// The lazy-create cases open a real `session/new`; on a machine with the
+// desktop bundle that response waits for the cold catalog probe, which spawns
+// a backend (tests/session-lazy.test.ts stubs it for the same reason).
+vi.mock("../src/config/initial-model-catalog.js", () => ({
+  probeInitialModelCatalog: vi.fn(async () => null),
+}));
+
 const SESSION = "sess_v2";
 const ZSID = "zs_v2";
 
