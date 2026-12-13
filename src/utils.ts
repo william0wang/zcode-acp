@@ -10,6 +10,7 @@ import process from "node:process";
 
 import { appendDiary, noteStderrBroken, stderrIsBroken } from "./crash-guards.js";
 import { debugEnabled } from "./config/settings.js";
+import { standaloneInfo } from "./standalone.js";
 
 /** ACP protocol version this server speaks. */
 export const PROTOCOL_VERSION = 1;
@@ -21,6 +22,10 @@ export const PROTOCOL_VERSION = 1;
  * release.
  */
 const PACKAGE_VERSION: string = (() => {
+  // A compiled executable has no package.json to read: its module URLs point
+  // into the bundle. The launcher baked the version of the dist it built.
+  const baked = standaloneInfo()?.version;
+  if (baked) return baked;
   try {
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
       version?: string;

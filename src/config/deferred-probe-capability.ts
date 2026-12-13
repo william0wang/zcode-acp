@@ -709,10 +709,23 @@ export function catalogProbeDiagnostic(): string {
  * is installed) before the bundle pin was even read. (#506)
  */
 function probeInterpreterTrusted(interpreter: string): boolean {
-  if (interpreter === realpathSync(process.execPath)) return true;
+  // Judged, never thrown: inside a compiled executable this process's own
+  // interpreter is the executable — one a later build sweeps while the bridge
+  // keeps running — and a throw here reads as "not verified" for the rest of
+  // that bridge's life.
+  const own = realPathOrNull(process.execPath);
+  if (own !== null && interpreter === own) return true;
   if (!process.versions.bun) return false;
   const picked = resolveZcodeCommand({ catalogProbe: true })[0];
   return picked !== undefined && interpreter === realpathSync(picked);
+}
+
+function realPathOrNull(file: string): string | null {
+  try {
+    return realpathSync(file);
+  } catch {
+    return null;
+  }
 }
 
 /**

@@ -140,13 +140,56 @@ Notes:
 The bridge and hub run on Node by default. If a Bun **>= 1.4** install is
 found (`~/.bun/bin/bun`, Homebrew, or `PATH`), they automatically re-exec into
 `bun --smol` — idle RSS drops from ~81 MB to ~48 MB per process, which adds up
-when running many concurrent sessions. Nothing to configure; install Bun and
-restart the editor/CLI. Bun < 1.4 is ignored (no benefit over Node).
+when running many concurrent sessions. On macOS and Linux the handover replaces
+the starting process in place (same PID, stdio and exit code; `process.execve`,
+Node 22.15+ or Bun), so no Node process is left beside the bridge — an older
+Node keeps the two-process form. Nothing to configure; install Bun and restart
+the editor/CLI. Bun < 1.4 is ignored (no benefit over Node).
 
 Force the old behavior (troubleshooting) with:
 
 ```jsonc
 "env": { "ZCODE_ACP_RUNTIME": "node" } // in the editor config, or export it
+```
+
+#### Compiled in place (Bun >= 1.4 only)
+
+With that Bun, the bridge also compiles itself once, **on your own machine**:
+a `bun build --compile` of its own `dist/cli.js` (about 3 s on a Mac, 2 s
+elsewhere; a ~95 MB executable under `~/.zcode/v2/acp-compiled/`). The build
+runs right after the code on disk changed — an `npm install -g` and a local
+`pnpm build` compile the dist they just wrote, before anything starts on it —
+so every launch after an upgrade (bridge, hub, serve) runs that executable
+directly: on an Apple-silicon Mac the ACP handshake arrives about 85 ms
+sooner than through the Node-then-Bun handover, since nothing is parsed or
+resolved from disk at start. The build also starts the executable once where
+it was installed — macOS takes about a second to assess a new executable per
+path — so the first launch after an upgrade is as fast as the rest.
+
+`bun install -g` and `pnpm add -g` hold the package's install script back
+until it is trusted (`bun pm -g trust zcode-acp-server`, `pnpm approve -g
+--all`). Without it the bridge's first launch starts the background build
+described below and every launch after it runs the executable — which is also
+what happens under pnpm with the script approved, because pnpm runs it in a
+staging directory it renames away.
+
+This is an optimization and never a requirement. The install or build that
+triggers it waits for it (about 3 s on a Mac, 60 s at most) and never fails
+because of it; without Bun nothing is built. A launch that finds no
+executable anyway (an install with scripts skipped, a failed build) starts a
+background build for the next launch and runs the way it always did — no
+launch ever waits for a build. A failed build is remembered for a day, an
+executable that will not start is dropped, and in both cases the interpreted
+path keeps serving. Each
+release builds its own entry (keyed by the code fingerprint); entries of
+replaced builds are removed when the next build succeeds. The executable
+still needs a real Node or Bun next to it for the few things that are read
+from disk (the TUI's Martty, the OS-keyring read), and the `zcode` backend
+keeps running on Node as before.
+
+```jsonc
+"env": { "ZCODE_ACP_COMPILE": "0" } // never build or run the executable
+"env": { "ZCODE_ACP_COMPILE": "1" } // build it now (this launch waits), then run it
 ```
 
 Note: the `zcode` backend subprocess always needs real Node (it uses

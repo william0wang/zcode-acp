@@ -29,26 +29,35 @@ import { installCrashGuards } from "../crash-guards.js";
 import { parseHubConfig } from "../remote/config.js";
 import { sandboxBorn, selfRelaunchOutsideSandbox } from "../remote/hub-sandbox.js";
 import { startHub } from "../remote/hub-server.js";
-import { resolveRuntime, runtimeSpawnParts } from "../runtime.js";
+import { diskCliLaunch, distFileLaunch, handOver, packageLaunch } from "../runtime.js";
+import { isStandalone, packageFile } from "../standalone.js";
 import { log, warn } from "../utils.js";
 
+/** dist/bin/hub.js — or, inside a compiled executable, the one of the package it was built from. */
+function hubFile(): string {
+  return packageFile("dist/bin/hub.js", fileURLToPath(new URL("../bin/hub.js", import.meta.url)));
+}
+
 /**
- * Re-exec the hub from the on-disk dist (the freshest build) and exit. Runs
- * after close() released the port, so the child binds cleanly; bridges racing
- * to re-spawn the hub lose politely via the EADDRINUSE singleton behaviour.
+ * Re-exec the hub from the freshest code there is and exit. Runs after
+ * close() released the port, so the child binds cleanly; bridges racing to
+ * re-spawn the hub lose politely via the EADDRINUSE singleton behaviour.
  * stdio is fully ignored — the parent exits immediately, and a piped stderr
  * would EPIPE the child on its first log line.
  */
 function respawnSelf(): void {
   try {
-    // bin/hub.js → ../bin/hub.js is itself (this file's compiled location).
-    const hubJs = fileURLToPath(new URL("../bin/hub.js", import.meta.url));
-    const child = spawn(...runtimeSpawnParts(hubJs), {
+    // The compiled executable this hub runs in while its dist is current —
+    // once that moved on, the dist's entry (it finds the executable of the
+    // day): this one's place in the cache is the next build's to sweep.
+    const launch = packageLaunch(hubFile());
+    const child = spawn(launch.command, launch.args, {
       detached: true,
       stdio: ["ignore", "ignore", "ignore"],
+      env: launch.env,
     });
     child.unref();
-    log(`hub: respawned from ${hubJs} (pid ${child.pid})`);
+    log(`hub: respawned from ${launch.command} (pid ${child.pid})`);
   } catch (e) {
     warn(
       `hub: respawn failed (${e instanceof Error ? e.message : String(e)})` +
@@ -62,6 +71,9 @@ export async function main(): Promise<void> {
   // Crash guards first — the hub is a long-lived daemon whose death takes
   // every remote connection with it (see src/crash-guards.ts).
   installCrashGuards();
+  // Inside a compiled executable this is the hub's whole startup handover:
+  // run here, unless the dist the executable was built from has moved on.
+  if (isStandalone() && (await handOver("", ["hub"]))) return;
   const config = parseHubConfig();
   if (!config) process.exit(1);
   // Born inside our Seatbelt wrap (a sandboxed backend spawned this hub and
@@ -70,10 +82,22 @@ export async function main(): Promise<void> {
   // cleanly. If the relaunch fails, keep running degraded — everything but
   // the visible terminal still works — and say so loudly.
   if (sandboxBorn()) {
-    const hubJs = fileURLToPath(new URL("../bin/hub.js", import.meta.url));
-    const rt = resolveRuntime();
-    if (selfRelaunchOutsideSandbox({ interpreter: [rt.command, ...rt.preArgs], hubJs })) {
-      process.exit(0);
+    // From disk, never the executable's own path in the cache: the job
+    // outlives builds, and that path is the next build's to sweep. An
+    // ordinary run keeps the entry it always had; an executable goes through
+    // the dist's CLI entry, which finds the executable of the day — and hands
+    // over to it in place, so the process macOS holds responsible for the hub
+    // tree is that executable, a new code identity with every build (the
+    // keychain rule in AGENTS.md rests on the same fact).
+    const launch = isStandalone() ? diskCliLaunch("hub") : distFileLaunch(hubFile(), "hub");
+    // `env` is set only for the act-as-Bun last resort, which a launchd job
+    // cannot carry.
+    const relaunched =
+      launch.env === undefined &&
+      selfRelaunchOutsideSandbox({ argv: [launch.command, ...launch.args] });
+    if (relaunched) process.exit(0);
+    if (launch.env !== undefined) {
+      warn("hub: no JavaScript interpreter left on this machine to relaunch the hub with");
     }
     warn(
       "hub: running INSIDE a Seatbelt sandbox — macOS will refuse this hub's " +

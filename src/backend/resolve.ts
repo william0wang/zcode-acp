@@ -28,6 +28,7 @@ import path from "node:path";
 import process from "node:process";
 
 import { resolveOfficialZCodeBaseUrl } from "../config/official-mcp-auth.js";
+import { isStandalone, standaloneInfo } from "../standalone.js";
 import { log, warn, zcodeHomeDir, zcodePersonalProviderPath } from "../utils.js";
 
 /**
@@ -143,7 +144,8 @@ function zedBundledNodes(): string[] {
  * Falls back to the Zed-bundled Node glob as a last resort.
  *
  * The bridge's own executable is a candidate on every platform (skipped under
- * Electron, where execPath is the Electron binary). On Windows it leads:
+ * Electron, where execPath is the Electron binary, and inside a compiled
+ * executable, where it is the executable). On Windows it leads:
  * `which node` is unavailable and the POSIX hardcodes don't exist, and a
  * GUI-launched bridge is exactly the no-PATH case the candidates exist for.
  * Elsewhere it follows the PATH `node`: that one can be older than the Node
@@ -155,8 +157,16 @@ export function candidateNodeBinaries(): string[] {
   const cands: string[] = [];
   const envNode = process.env.ZCODE_NODE;
   if (envNode) cands.push(envNode);
-  const isElectron = Boolean((process.versions as { electron?: string }).electron);
-  const ownExecutable = isElectron ? null : process.execPath;
+  // Under Electron that is the Electron binary; inside a compiled executable
+  // it is the executable itself — neither is a Node. There the interpreter its
+  // first launch ran on stands in: the one Node this package was started with
+  // that a GUI launch's PATH may not name (uninstalling Bun after the build
+  // must not strand the backend). A Bun for one is refused by the probe below.
+  const ownExecutable = (process.versions as { electron?: string }).electron
+    ? null
+    : isStandalone()
+      ? (standaloneInfo()?.launcher.command ?? null)
+      : process.execPath;
   if (process.platform === "win32") {
     if (ownExecutable) cands.push(ownExecutable);
     const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
@@ -1223,6 +1233,19 @@ export function resolveZcodeCommand(opts: { catalogProbe?: boolean } = {}): stri
   return [...argv];
 }
 
+/**
+ * The Nodes a JS backend entry may be launched with, in order. The catalog
+ * probe leads with this process's own interpreter — except where that is no
+ * Node: under Electron it is the Electron binary, and inside a compiled
+ * executable it is the executable, which would read the probe's `-e` as its
+ * own command line.
+ */
+export function backendNodeCandidates(leadWithOwn: boolean): string[] {
+  const own =
+    leadWithOwn && process.release.name === "node" && !process.versions.electron && !isStandalone();
+  return own ? [process.execPath, ...candidateNodeBinaries()] : candidateNodeBinaries();
+}
+
 function resolveZcodeCommandOnce(
   probeEnv: NodeJS.ProcessEnv | undefined,
   catalogProbe: boolean,
@@ -1236,11 +1259,7 @@ function resolveZcodeCommandOnce(
   // An npm-style bin link is one too: left on its shebang it ran on whatever
   // `node` the launch PATH held, past the probe and `ZCODE_NODE` alike, and
   // Node resolves a link for module loading exactly as the shebang did.
-  const candidates =
-    catalogProbe && process.release.name === "node" && !process.versions.electron
-      ? [process.execPath, ...candidateNodeBinaries()]
-      : candidateNodeBinaries();
-  for (const nodeBin of candidates) {
+  for (const nodeBin of backendNodeCandidates(catalogProbe)) {
     if (nodeSupportsBackendRuntime(nodeBin, probeEnv)) {
       let ver = "?";
       try {

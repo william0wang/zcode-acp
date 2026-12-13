@@ -65,7 +65,7 @@ import {
 import { hasPendingPurgeExecution } from "./remote/purge-executor.js";
 import { EngineRouter } from "./relay/engine-router.js";
 import { runRelay } from "./relay/run.js";
-import { reexecToBunIfEligible } from "./runtime.js";
+import { handOver } from "./runtime.js";
 import { messages } from "./i18n.js";
 import { ZcodeAcpServer } from "./server.js";
 import { AGENT_INFO, SLASH_COMMANDS, log, warn } from "./utils.js";
@@ -562,9 +562,10 @@ const invokedDirectly = (() => {
 })();
 
 if (invokedDirectly) {
-  // Editors configured with `node dist/index.js` get the same Bun handover as
-  // the Unified CLI entry (see src/runtime.ts) — no re-exec under Bun itself.
-  reexecToBunIfEligible(process.argv[1] ?? "", process.argv.slice(2)).then((handed) => {
+  // Editors configured with `node dist/index.js` get the same startup handover
+  // as the Unified CLI entry (see src/runtime.ts) — the compiled executable,
+  // else `bun --smol`, never a re-exec under Bun itself.
+  handOver(process.argv[1] ?? "", process.argv.slice(2)).then((handed) => {
     if (handed) return;
     const fatal = (err: unknown): void => {
       warn(`fatal: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);

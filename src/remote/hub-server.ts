@@ -57,8 +57,9 @@ import { fileURLToPath } from "node:url";
 
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 
-import { resolveRuntime, runtimeSpawnParts } from "../runtime.js";
+import { diskCliLaunch, packageLaunch } from "../runtime.js";
 import { sessionTabTitle } from "../terminal-title.js";
+import { packageFile } from "../standalone.js";
 import { AGENT_INFO, compareVersions, log, warn } from "../utils.js";
 import { recordClosedSessionIds } from "../closed-sessions.js";
 import { expandHomePath, hardDeleteArmed, type TerminalPrefs } from "../config/user-config.js";
@@ -724,22 +725,26 @@ const MARTTY_PASSTHROUGH_ENV = ["DSH_TUI_AUTOPROMPT", "DSH_TUI_STATS"] as const;
  * incubation would stall into its timeout). Everything ZCODE_ACP_* travels,
  * plus the MARTTY_PASSTHROUGH_ENV allowlist; values are single-quoted.
  */
-export function terminalTuiScript(cwd: string, cliJs: string, env: NodeJS.ProcessEnv): string {
+export function terminalTuiScript(cwd: string, env: NodeJS.ProcessEnv): string {
   const exports = Object.keys(env)
     .filter(
       (k) =>
         k.startsWith("ZCODE_ACP_") || (MARTTY_PASSTHROUGH_ENV as readonly string[]).includes(k),
     )
     .map((k) => `export ${k}=${shQuote(String(env[k]))}`);
-  // Prefer bun --smol for the long-lived bridge (src/runtime.ts); the tokens
-  // are quoted individually because the interpreter may carry flags.
-  const rt = resolveRuntime();
-  const execLine = [rt.command, ...rt.preArgs, cliJs].map(shQuote).join(" ");
+  // The CLI entry of the dist under a real interpreter — never the compiled
+  // executable's own path, which the script would outlive: a newer build
+  // sweeps it, and the entry picks the runtime (the executable included) by
+  // itself. Tokens are quoted individually because the interpreter may carry
+  // flags.
+  const launch = diskCliLaunch();
+  const execLine = [launch.command, ...launch.args].map(shQuote).join(" ");
   return [
     "#!/bin/sh",
     `# Hub-incubated TUI session (ADR-0016): closing this window ends the bridge.`,
     `cd ${shQuote(cwd)} || exit 1`,
     ...exports,
+    ...(launch.env?.BUN_BE_BUN ? ["export BUN_BE_BUN=1"] : []),
     // OSC 0 names the tab after the conversation — without it terminals show
     // the running process ("node"). printf reads the \033/\007 escapes from
     // the format string; %s keeps the value itself shell-safe. martty never
@@ -817,8 +822,8 @@ export function ghosttyTabAppleScript(app: string, scriptPath: string, cwd: stri
   ].join("\n");
 }
 
-export function writeTuiScript(workspace: string, cliJs: string, env: NodeJS.ProcessEnv): string {
-  const contents = terminalTuiScript(workspace, cliJs, env);
+export function writeTuiScript(workspace: string, env: NodeJS.ProcessEnv): string {
+  const contents = terminalTuiScript(workspace, env);
   const dir = path.join(workspace, ".zcode", "tmp");
   try {
     mkdirSync(dir, { recursive: true });
@@ -869,8 +874,7 @@ async function spawnTerminalTui(opts: {
   launch: TerminalLaunch;
 }): Promise<ChildProcess | null> {
   if (process.platform !== "darwin") return null;
-  const cliJs = fileURLToPath(new URL("../cli.js", import.meta.url));
-  const script = writeTuiScript(opts.cwd, cliJs, opts.env);
+  const script = writeTuiScript(opts.cwd, opts.env);
   const { launch } = opts;
   let argv: string[];
   if (launch.kind === "shell") {
@@ -965,16 +969,18 @@ async function defaultSpawnServe(opts: {
     if (!opts.launch) return null;
     return spawnTerminalTui(opts as typeof opts & { launch: TerminalLaunch });
   }
-  // dist/remote/hub-server.js → dist/cli.js (one level up). A non-ZCode engine
-  // rides the argv (ADR-0040); the default engine's spawn line is unchanged.
-  const cliJs = fileURLToPath(new URL("../cli.js", import.meta.url));
+  // The hub's own dist/cli.js (or the compiled executable built from it —
+  // packageLaunch decides). A non-ZCode engine rides the argv (ADR-0040); the
+  // default engine's spawn line is unchanged.
+  const cliJs = packageFile("dist/cli.js", fileURLToPath(new URL("../cli.js", import.meta.url)));
   const engineArgs =
     opts.backendKind && opts.backendKind !== ZCODE_KIND ? ["--backend", opts.backendKind] : [];
-  const child = spawn(...runtimeSpawnParts(cliJs, "serve", ...engineArgs), {
+  const launch = packageLaunch(cliJs, "serve", ...engineArgs);
+  const child = spawn(launch.command, launch.args, {
     cwd: opts.cwd,
     detached: true,
     stdio: ["ignore", "ignore", "pipe"],
-    env: opts.env,
+    env: { ...opts.env, ...launch.env },
   });
   child.stderr?.setEncoding("utf8");
   child.stderr?.on("data", (d: string) => {
@@ -1402,10 +1408,14 @@ function relayOrphanInspection(
  */
 function defaultCodePaths(): { packageJson: string; distDir: string } {
   // dist/remote/hub-server.js → ../../package.json and dist/ (src/ in dev
-  // has no .js files, so the mtime signal simply stays silent there).
+  // has no .js files, so the mtime signal simply stays silent there). A
+  // compiled executable reads the package it was built from.
   return {
-    packageJson: fileURLToPath(new URL("../../package.json", import.meta.url)),
-    distDir: fileURLToPath(new URL("../", import.meta.url)),
+    packageJson: packageFile(
+      "package.json",
+      fileURLToPath(new URL("../../package.json", import.meta.url)),
+    ),
+    distDir: packageFile("dist", fileURLToPath(new URL("../", import.meta.url))),
   };
 }
 

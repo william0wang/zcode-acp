@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * Build step: hash every .js under dist/ (sorted, path+content) into
+ * Build step: hash every .js under dist/ (sorted, path+content) — and the
+ * package facts an executable bakes on top of them — into
  * dist/code-fingerprint.json. The hub-vs-bridge staleness handshake compares
  * CONTENT, not version numbers or mtimes — a version can lie (a hub started
  * between a release merge and the dist rebuild reports the new version while
@@ -38,6 +39,19 @@ for (const file of files) {
   combined.update(path.relative(distDir, file));
   combined.update("\0");
   combined.update(await readFile(file));
+}
+
+// What else the bundle is made of: the version an executable bakes and the
+// dependency declarations it follows. A release that changes only those
+// rewrites no .js file, and with the dist alone hashed the executable of the
+// release before kept being reused — still reporting the old version.
+const manifest = JSON.parse(await readFile(path.join(distDir, "..", "package.json"), "utf8"));
+const sorted = (record) => JSON.stringify(Object.entries(record ?? {}).sort());
+combined.update("\0package.json\n");
+combined.update(JSON.stringify(manifest.version ?? null));
+for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+  combined.update(`\0${field}\n`);
+  combined.update(sorted(manifest[field]));
 }
 
 const fingerprint = combined.digest("hex");

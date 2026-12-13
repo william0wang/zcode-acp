@@ -6,7 +6,7 @@
  * a per-platform Rust binary from its vendor/ dir) with this package wired in
  * as its ACP agent:
  *
- *   martty --agent <node> --agent-arg <dist/index.js>
+ *   martty --agent <node> --agent-arg <dist/cli.js> --agent-arg server
  *
  * Martty owns the UI; this package stays the protocol bridge. The launcher
  * shares stdio with the child and inherits the environment, and Martty passes
@@ -24,7 +24,8 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { BACKEND_ENV } from "./engines/registry.js";
-import { resolveRuntime } from "./runtime.js";
+import { diskCliLaunch, ownInterpreterLaunch, type ChildLaunch } from "./runtime.js";
+import { packageFile, packageRequireAnchor } from "./standalone.js";
 import { tuiStatsSegments } from "./config/settings.js";
 import { log, warn } from "./utils.js";
 
@@ -33,37 +34,44 @@ export function resolveMarttyJs(): string | null {
   try {
     // "./bin/martty.js" is outside Martty's exports map, so resolve the
     // package.json (always exported) and walk into the package dir.
-    const pkgJson = createRequire(import.meta.url).resolve("zcode-acp-martty/package.json");
+    const pkgJson = createRequire(packageRequireAnchor()).resolve("zcode-acp-martty/package.json");
     return path.join(path.dirname(pkgJson), "bin", "martty.js");
   } catch {
     return null;
   }
 }
 
-/** Absolute path of this package's ACP agent entry (dist/index.js). */
-export function agentEntryJs(): string {
-  return fileURLToPath(new URL("./index.js", import.meta.url));
+/**
+ * Martty argv (after the wrapper script) wiring the bridge in as its agent:
+ * absolute paths avoid PATH/shebang differences across platforms, and each
+ * --agent-arg is exactly one argv token, so interpreter flags ride as their own
+ * tokens before the entry. Pure — exported for unit tests.
+ */
+export function buildTuiArgs(agent: ChildLaunch): string[] {
+  return ["--agent", agent.command, ...agent.args.map((a) => ["--agent-arg", a]).flat()];
 }
 
 /**
- * Martty argv (after the wrapper script) wiring the bridge in as its agent.
- * The interpreter defaults to the dual-runtime choice (bun --smol when
- * available, else the current Node binary) — absolute paths avoid PATH/shebang
- * differences across platforms, and each --agent-arg is exactly one argv
- * token, so interpreter flags ride as their own tokens before the entry.
- * Pure — exported for unit tests.
+ * The agent launch Martty holds for its window's whole life: the dist's CLI
+ * entry under a real interpreter. Martty restarts its agent from this argv
+ * whenever that agent exits, so the argv has to outlive builds — the compiled
+ * executable's place in the cache is swept by the next one, under a window
+ * that outlives an upgrade. Each of Martty's spawns hands over to the
+ * executable of the day and is replaced by it (src/runtime.ts), so no
+ * interpreter stays parked beside the agent. Exported for unit tests.
  */
-export function buildTuiArgs(
-  agentJs: string,
-  interp: { command: string; preArgs: string[] } = resolveRuntime(),
-): string[] {
-  return [
-    "--agent",
-    interp.command,
-    ...interp.preArgs.map((a) => ["--agent-arg", a]).flat(),
-    "--agent-arg",
-    agentJs,
-  ];
+export function agentLaunch(): ChildLaunch {
+  return diskCliLaunch("server");
+}
+
+/**
+ * Martty's Node wrapper under a real interpreter, with `args` after it. The
+ * wrapper is not an entry the compiled executable can stand in for: it picks
+ * a native binary and resolves files on disk. null when the machine holds no
+ * interpreter to run it with.
+ */
+function marttyLaunch(marttyJs: string, args: readonly string[]): ChildLaunch | null {
+  return ownInterpreterLaunch(marttyJs, ...args);
 }
 
 /**
@@ -89,10 +97,9 @@ export async function runTui(): Promise<void> {
     statsFilter !== undefined && statsFilter !== process.env.DSH_TUI_STATS
       ? { ...baseEnv, DSH_TUI_STATS: statsFilter }
       : baseEnv;
-  const child = spawn(process.execPath, [marttyJs, ...buildTuiArgs(agentEntryJs())], {
-    stdio: "inherit",
-    env,
-  });
+  const martty = marttyLaunch(marttyJs, buildTuiArgs(agentLaunch()));
+  if (!martty) throw new Error("cannot start Martty: no Node or Bun runtime is installed");
+  const child = spawn(martty.command, martty.args, { stdio: "inherit", env });
   const code = await settle(child);
   if (code !== 0) process.exitCode = code ?? 1;
 }
@@ -107,11 +114,12 @@ export async function checkTuiRuntime(): Promise<boolean> {
     warn("tui: martty is not installed — reinstall the zcode-acp-server package");
     return false;
   }
-  const child = spawn(
-    process.execPath,
-    [marttyJs, "--check-runtime", ...buildTuiArgs(agentEntryJs())],
-    { stdio: "inherit", env: tuiAgentEnv() },
-  );
+  const martty = marttyLaunch(marttyJs, ["--check-runtime", ...buildTuiArgs(agentLaunch())]);
+  if (!martty) {
+    warn("tui: no Node or Bun runtime is installed to start martty");
+    return false;
+  }
+  const child = spawn(martty.command, martty.args, { stdio: "inherit", env: tuiAgentEnv() });
   return (await settle(child)) === 0;
 }
 
@@ -188,8 +196,9 @@ export function planQuotaSeed(existingContent: string | null, assetContent: stri
  */
 export function seedMarttyQuotaPlugin(env: NodeJS.ProcessEnv = process.env): boolean {
   try {
-    const assetPath = fileURLToPath(
-      new URL("../assets/martty-plugins/quota-dock/plugin.json", import.meta.url),
+    const assetPath = packageFile(
+      "assets/martty-plugins/quota-dock/plugin.json",
+      fileURLToPath(new URL("../assets/martty-plugins/quota-dock/plugin.json", import.meta.url)),
     );
     const assetContent = readFileSync(assetPath, "utf8");
     const target = path.join(resolveMarttyHome(env), "plugins", "zcode-acp-quota", "plugin.json");

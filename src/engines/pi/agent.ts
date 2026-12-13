@@ -37,6 +37,7 @@ import process from "node:process";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { messages } from "../../i18n.js";
+import { packageFile } from "../../standalone.js";
 import { clientConnectionRoot, log, warn, withoutBridgePlumbing } from "../../utils.js";
 import {
   DEFAULT_PI_MODE,
@@ -220,10 +221,16 @@ export class PiAgent {
   constructor(options: PiAgentOptions = {}) {
     this.options = options;
     this.env = options.env ?? process.env;
+    // Compiled layout: dist/engines/pi/bridge-extension.js next to this file.
+    // The extension is handed to the pi child as a file, so inside a compiled
+    // executable (whose modules live in the bundle) it is the one of the
+    // package that was built from.
     this.extensionPath =
       options.extensionPath ??
-      // Compiled layout: dist/engines/pi/bridge-extension.js next to this file.
-      fileURLToPath(new URL("./bridge-extension.js", import.meta.url));
+      packageFile(
+        "dist/engines/pi/bridge-extension.js",
+        fileURLToPath(new URL("./bridge-extension.js", import.meta.url)),
+      );
   }
 
   /** Build the ACP v1 app. Connect it to a stream (or the router) to serve. */

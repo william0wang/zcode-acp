@@ -102,12 +102,25 @@ zcode-acp agents
 
 ### 运行时：Bun（可选，更低内存）
 
-bridge 和 hub 默认运行在 Node 上。如果检测到 Bun **>= 1.4**（`~/.bun/bin/bun`、Homebrew 或 `PATH`），它们会自动以 `bun --smol` 重新执行——每个进程的空闲 RSS 从约 81 MB 降至约 48 MB，并发运行多个会话时收益明显。无需任何配置，安装 Bun 后重启编辑器/CLI 即可。Bun < 1.4 会被忽略（相对 Node 无优势）。
+bridge 和 hub 默认运行在 Node 上。如果检测到 Bun **>= 1.4**（`~/.bun/bin/bun`、Homebrew 或 `PATH`），它们会自动以 `bun --smol` 重新执行——每个进程的空闲 RSS 从约 81 MB 降至约 48 MB，并发运行多个会话时收益明显。在 macOS 和 Linux 上，这次交接是原地替换启动进程（`process.execve`，需要 Node 22.15+ 或 Bun；PID、stdio、退出码都不变），不会留下 Node 进程常驻在 bridge 旁边；更老的 Node 仍保持两个进程的形式。无需任何配置，安装 Bun 后重启编辑器/CLI 即可。Bun < 1.4 会被忽略（相对 Node 无优势）。
 
 如需强制回退到 Node（排查问题时）：
 
 ```jsonc
 "env": { "ZCODE_ACP_RUNTIME": "node" } // 写在编辑器配置中，或在 shell 中 export
+```
+
+#### 就地编译（仅限 Bun >= 1.4）
+
+装有上述 Bun 时，bridge 还会在**你自己的机器上**把自己编译一次：对自身的 `dist/cli.js` 执行 `bun build --compile`（Mac 上约 3 秒，其他平台约 2 秒；产物约 95 MB，放在 `~/.zcode/v2/acp-compiled/`）。编译在磁盘上的代码更新之后立刻进行——`npm install -g` 和本地的 `pnpm build` 都会先编译刚写入的 dist，再启动任何进程——所以升级之后的每次启动（bridge、hub、serve）都直接运行这个可执行文件。在 Apple 芯片的 Mac 上，到 ACP 握手完成比「先 Node 再转 Bun」的路径快约 85 毫秒，因为启动时不再从磁盘解析和加载模块。编译时还会在安装位置把这个可执行文件启动一次——macOS 对每个新路径上的可执行文件都要做一次约一秒的评估——所以升级后的第一次启动和后续一样快。
+
+`bun install -g` 和 `pnpm add -g` 默认不执行包的安装脚本，要先放行（`bun pm -g trust zcode-acp-server`、`pnpm approve -g --all`）。放行之前，bridge 的第一次启动会在后台编译（见下文），之后的每次启动都运行这个可执行文件。pnpm 即使放行了也一样：它在一个随后会被改名移走的临时目录里执行脚本，那次编译出来的产物不会被找到。
+
+这只是优化，绝不是前提条件。触发编译的安装或构建会等它完成（Mac 上约 3 秒，最多 60 秒），但绝不会因它失败；没有 Bun 时什么都不编译。如果启动时仍然找不到可执行文件（安装时跳过了脚本、构建失败），就在后台为下一次启动编译，本次照旧按原方式运行——没有任何一次启动会等编译。构建失败会记一天，起不来的可执行文件会被丢弃，这两种情况下解释执行路径照常服务。每个版本各有一条缓存（按代码指纹区分），被替换掉的旧版本会在下一次构建成功时清除。可执行文件旁边仍需要一个真实的 Node 或 Bun，用于少数必须从磁盘读取的部分（TUI 的 Martty、系统钥匙串读取）；`zcode` 后端照旧运行在 Node 上。
+
+```jsonc
+"env": { "ZCODE_ACP_COMPILE": "0" } // 从不编译，也不运行可执行文件
+"env": { "ZCODE_ACP_COMPILE": "1" } // 现在就编译（本次启动会等），然后运行它
 ```
 
 注意：`zcode` 后端子进程始终需要真正的 Node（它依赖 Bun 未实现的 `node:sea`）——安装 Bun 只会改变 bridge/hub 的运行时，Node >= 22.16 仍是必需条件。bridge 会自行挑选能运行 CLI 的 Node；找不到时，会话会报错并列出每个被拒绝的 Node 以及升级方法。

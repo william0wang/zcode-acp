@@ -1424,8 +1424,9 @@ POST {hub}/api/upgrade   → 200 { "ok": true, "restarting": false, "reason": "u
 Lets a remote client pick up a hub that was rebuilt on the machine (e.g. code
 edited and `pnpm build` run through a remote agent session). A local rebuild
 needs no manual call — `pnpm build`'s last step runs `hub-upgrade-notify`,
-which POSTs here with the configured token (the npm `postinstall` does the
-same for package consumers), so a rebuilt dist is picked up automatically.
+which builds the executable of the new dist and then POSTs here with the
+configured token (the npm `postinstall` does the same for package consumers),
+so a rebuilt dist is picked up automatically.
 The client only **triggers** the check — the restart decision is entirely the
 hub's own. The hub restarts onto the on-disk code only when it judges that
 code NEWER than itself, by any of these signals:

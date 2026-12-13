@@ -2,7 +2,10 @@
 /**
  * Cross-platform postinstall hook.
  *
- * Runs `dist/remote/hub-upgrade-notify.js` if it exists.
+ * Runs `dist/remote/hub-upgrade-notify.js` if it exists: it builds the
+ * executable of the dist just installed, then pokes a running hub. The module
+ * runs its work on import and exits this process itself once that settles —
+ * exiting here cut the poke off before it left.
  * Any errors (e.g. unbuilt dist during development or hub unreachable)
  * are completely silent and always exit 0.
  */
@@ -24,4 +27,3 @@ if (existsSync(distTarget)) {
     // Best-effort notification; swallow errors silently.
   }
 }
-process.exit(0);

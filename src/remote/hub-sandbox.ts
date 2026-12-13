@@ -80,7 +80,7 @@ function relaunchEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /**
- * The LaunchAgent plist body: run the hub entry under this node, with an
+ * The LaunchAgent plist body: run the hub with the given argv, with an
  * ALLOWLISTED copy of this process's env (see relaunchEnv — never the raw
  * environment) minus the birth marker (so the relaunched hub does not
  * re-trigger). RunAtLoad/KeepAlive stay false — the hub is started exactly
@@ -88,9 +88,8 @@ function relaunchEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * machine-singleton behaviour).
  */
 export function buildHubRelaunchPlist(opts: {
-  /** Interpreter argv prefix (e.g. ["bun", "--smol"] or [nodePath]). */
-  interpreter: string[];
-  hubJs: string;
+  /** The whole command line of the hub, interpreter and flags included. */
+  argv: string[];
   env: NodeJS.ProcessEnv;
   logPath: string;
 }): string {
@@ -105,9 +104,7 @@ export function buildHubRelaunchPlist(opts: {
     <string>${HUB_LAUNCH_LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-${[...opts.interpreter, opts.hubJs, "hub"]
-  .map((a) => `        <string>${xmlEscape(a)}</string>`)
-  .join("\n")}
+${opts.argv.map((a) => `        <string>${xmlEscape(a)}</string>`).join("\n")}
     </array>
     <key>EnvironmentVariables</key>
     <dict>
@@ -143,9 +140,8 @@ ${envEntries.map(pair).join("\n")}
  * unreplaced definition is never attempted.
  */
 export function selfRelaunchOutsideSandbox(opts: {
-  /** Interpreter argv prefix (e.g. ["bun", "--smol"] or [nodePath]). */
-  interpreter: string[];
-  hubJs: string;
+  /** The whole command line of the hub, interpreter and flags included. */
+  argv: string[];
   logPath?: string;
 }): boolean {
   const dir = mkdtempSync(path.join(tmpdir(), "zcode-hub-relaunch-"));

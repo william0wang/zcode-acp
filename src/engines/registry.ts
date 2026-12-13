@@ -13,6 +13,8 @@
 import { fileURLToPath } from "node:url";
 
 import { loadUserConfig, type BackendSpawnUserConfig } from "../config/user-config.js";
+import { ownInterpreterLaunch } from "../runtime.js";
+import { packageFile } from "../standalone.js";
 import { warn } from "../utils.js";
 
 export const ZCODE_KIND = "zcode";
@@ -23,11 +25,16 @@ const CUSTOM_PREFIX = "custom:";
 
 /**
  * The Engine Adapter's entry, by absolute path: ACP v1 over stdio on one
- * side, pi's RPC on the other. It runs under this process's own interpreter —
- * an editor's GUI PATH carries no `node`, and the adapter must start wherever
- * the bridge does.
+ * side, pi's RPC on the other. It runs under a real interpreter — an editor's
+ * GUI PATH carries no `node`, and the adapter must start wherever the bridge
+ * does. Inside a compiled executable that is the one of the package it was
+ * built from (the adapter is a file of the dist, not an entry the bundle
+ * serves).
  */
-const PI_ADAPTER_ENTRY = fileURLToPath(new URL("./pi/adapter-main.js", import.meta.url));
+const PI_ADAPTER_ENTRY = packageFile(
+  "dist/engines/pi/adapter-main.js",
+  fileURLToPath(new URL("./pi/adapter-main.js", import.meta.url)),
+);
 
 /**
  * Ids a custom engine may not take: every built-in's kind and short name, so
@@ -168,12 +175,19 @@ export function loadEngineRegistry(env: NodeJS.ProcessEnv = process.env): Engine
     builtin: true,
     spawn: launchLine(backends?.antigravity, ANTIGRAVITY_DEFAULT),
   });
+  const piAdapter = ownInterpreterLaunch(PI_ADAPTER_ENTRY);
   profiles.set(PI_KIND, {
     kind: PI_KIND,
     label: "Pi",
     shortName: PI_KIND,
     builtin: true,
-    spawn: { command: process.execPath, args: [PI_ADAPTER_ENTRY], env: {} },
+    // With no interpreter left on the machine the executable itself is named;
+    // it cannot serve the adapter, and the relay reports the failed start.
+    spawn: {
+      command: piAdapter?.command ?? process.execPath,
+      args: piAdapter?.args ?? [PI_ADAPTER_ENTRY],
+      env: {},
+    },
   });
   // dsh speaks ACP v1 natively, so it needs no adapter — only its own launch
   // line, answered by the same relay as antigravity.

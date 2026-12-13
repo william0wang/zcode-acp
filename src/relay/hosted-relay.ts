@@ -17,7 +17,7 @@ import { createInterface } from "node:readline";
 
 import { distCliEntry } from "../engines/agents-command.js";
 import type { EngineProfile } from "../engines/registry.js";
-import { runtimeSpawnParts } from "../runtime.js";
+import { packageLaunch } from "../runtime.js";
 import { log, warn } from "../utils.js";
 
 export type Frame = Record<string, unknown>;
@@ -42,8 +42,10 @@ export type SpawnRelayFn = (
  * runtime (no bun re-exec hop — that would leave a Node parent per relay).
  */
 export function hostedRelayLaunch(kind: string, cwd: string, env: NodeJS.ProcessEnv): RelaySpawn {
-  const [command, args] = runtimeSpawnParts(distCliEntry(), "server", "--backend", kind);
-  return { command, args, cwd, env };
+  const launch = packageLaunch(distCliEntry(), "server", "--backend", kind);
+  // The launch's own env is the executable acting as Bun where no interpreter
+  // is left; a relay started without it reads the entry as its own command line.
+  return { command: launch.command, args: launch.args, cwd, env: { ...env, ...launch.env } };
 }
 
 /**

@@ -109,6 +109,8 @@ src/
 │   ├── jsonrpc-child.ts  Shared stdio JSON-RPC transport (read-loop mux, watchdog, dialect hooks)
 │   ├── client.ts         ZcodeBackend — zcode dialect (bare frames, arrival responders)
 │   ├── credentials.ts    Reads ~/.zcode/v2/config.json for GLM API key
+│   ├── keyring.ts        The OS-keyring entry opener (the one home of the platform rule)
+│   ├── keyring-read.ts   Shebang helper a compiled executable runs to read that entry
 │   ├── listener.ts       EventStreamListener — subscribes to session/events
 │   └── types.ts          ZCode protocol types
 ├── handlers/             ACP method handlers
@@ -202,12 +204,16 @@ src/
 │   ├── engine-router.ts   Universal Entry (ADR-0041): `/engine:<short>`, frame routing to hosted relays
 │   ├── hosted-relay.ts    A relay child process of the Universal Entry and its handshake
 │   └── engine-aliases.ts  Durable outer id → (engine, upstream id) store + composite ids
+├── runtime.ts            How this package's own processes start: compiled executable → `bun --smol` → node
+├── compiled.ts           The in-place build and its cache (<zcode home>/v2/acp-compiled/)
+├── standalone.ts         What a compiled executable knows about itself (the one build-time constant)
 ├── cli.ts                Unified CLI entry (`zcode-acp`): subcommand dispatch
 │                         (bare invocation → Martty TUI) (ADR-0007, ADR-0020)
-├── tui.ts                Martty launcher: spawn `martty --agent node
-│                         --agent-arg <dist/index.js>` (npm dep `martty`,
-│                         bundled per-platform Rust TUI); `tui --check`
-│                         wraps `martty --check-runtime` for CI smoke
+├── tui.ts                Martty launcher: spawn `martty --agent <node|bun>
+│                         --agent-arg <dist/cli.js> --agent-arg server` (npm
+│                         dep `martty`, bundled per-platform Rust TUI);
+│                         `tui --check` wraps `martty --check-runtime` for CI
+│                         smoke
 └── bin/
     ├── hub.ts            Hub daemon entry (`zcode-acp hub`; spawned by absolute path)
     └── quota.ts          Quota cards entry (`zcode-acp quota`)
@@ -800,7 +806,12 @@ required for`); any other error aborts. Display side, `buildConfigOptions`
   alone — the interpreter `resolveZcodeCommand({ catalogProbe: true })` picks,
   which is exactly what the only caller passes (memoized per process);
   nothing else runs, and the entry bytes stay pinned and are re-hashed inside
-  the child. A Node host still accepts its own interpreter alone. To see why a
+  the child. A Node host still accepts its own interpreter alone. The rule is
+  JUDGED, never thrown (review 2026-12-12): inside an executable this
+  process's own interpreter is the executable, whose file a later build
+  sweeps while the bridge keeps running — the earlier bare
+  `realpathSync(process.execPath)` threw there, read as "not verified", and
+  cost that bridge the catalog probe for the rest of its life. To see why a
   probe is refused: `catalogProbeDiagnostic()` names the bundle state, and a
   false `deferredProbeCapabilityVerified(resolveZcodeCommand({ catalogProbe:
 true }))` with a matching pin means the interpreter gate. **Every desktop
@@ -821,7 +832,12 @@ true }))` with a matching pin means the interpreter gate. **Every desktop
   executable is a candidate on every platform now (after the PATH `node` on
   POSIX), so a bridge running on a capable Node is not stranded by an older
   one on PATH — the shebang fallback would have launched the CLI on exactly
-  the Node the probe just refused. And `ensureBackend` asks
+  the Node the probe just refused. Inside a compiled executable, where
+  `process.execPath` is the executable, the interpreter its first launch ran
+  on stands in that place (`standaloneInfo().launcher`; review 2026-12-12):
+  the Node the editor started the package with, which a GUI launch's PATH may
+  not name once Bun is gone after the build — the probe refuses a Bun found
+  there. And `ensureBackend` asks
   `backendRuntimeProblem(argv[0], env)` before it spawns: a JS entry the
   resolver hands back bare has no capable Node in front (POSIX: it runs on
   the `node` its shebang finds on the LAUNCH env's PATH, judged here because
@@ -841,6 +857,269 @@ true }))` with a matching pin means the interpreter gate. **Every desktop
   and an explicit Node first on the argv. `builtinProviderEnv` and the bundle
   gates keep the raw test — a PATH install boots on the CLI's own table
   lookup, as before.
+- **The bridge compiles itself IN PLACE, and the compiled executable is the
+  same bridge with no disk behind its modules** (2026-12-11; Bun >= 1.4
+  only): **the build belongs to the update flow.** `hub-upgrade-notify`
+  (src/remote/hub-upgrade-notify.ts — `pnpm build`'s last step, and the npm
+  `postinstall`'s payload through scripts/postinstall.mjs) builds the dist
+  just written in a bounded child FIRST, hub configured or not, and only then
+  pokes `POST /api/upgrade`; so the first launch after an upgrade — the hub's
+  own restart, a serve bridge, an editor's agent, all long-lived — is already
+  handed to the executable (`handOver`, src/runtime.ts), ~85 ms sooner at the
+  ACP handshake than the node→bun handover. Until the owner's correction that
+  day the build was the first launch's alone: every long-lived surface IS the
+  first launch after an upgrade, so none of them ever reached the executable
+  ("它优点一点没展示出来"), and the notify skipped it entirely without a hub
+  token. A dist first hop that STILL finds no executable (scripts skipped,
+  that build failed) starts a detached `dist/cli.js __compile` (`bun build
+--compile dist/cli.js`, ~3 s on macOS, ~95 MB into `<zcode home>/v2/acp-compiled/
+<key>/`) and runs today's path — the fallback, never the plan.
+  `ZCODE_ACP_COMPILE=0` never builds or uses it, `=1` builds synchronously
+  and hands over, `ZCODE_ACP_RUNTIME=node` implies off. An optimization path
+  ONLY — the interpreted launch is the fallback at every refusal and
+  failure. Rules:
+  - **Of the installers, only npm runs that install script unasked**
+    (measured 2026-12-12 against real global installs of the packed tarball):
+    `npm install -g` runs it (npm 11.21 prints an `install-scripts` warning
+    naming `--allow-scripts`); `bun install -g` holds it back (`Blocked 1
+postinstall`) until `bun pm -g trust zcode-acp-server`; `pnpm add -g`
+    lists it as awaiting approval until `pnpm approve -g --all`. Each remedy
+    runs the pending script at once — under Bun in the package's final
+    directory, under pnpm in a STAGING directory (`node_modules/.pnpm-<hash>`)
+    that it renames away afterwards, so that build is keyed on a root no
+    launch ever has: never found, swept by the next successful build once it
+    is 10 min old, ~95 MB wasted — left as is. Without the remedy those users
+    have the fallback alone, and it holds (verified on a `bun install -g`
+    copy): the first real launch's Node hop starts the background build
+    (`--version` returns before `handOver` and starts nothing), and every
+    launch after it takes the executable.
+  - **No LAUNCH waits for a build and nothing may depend on it — only the
+    update flow does.** The synchronous builds: the update flow's
+    (`hub-upgrade-notify` → the dist's `__compile` in a BOUNDED child,
+    `compileInChild`, 60 s — it sits inside `npm install` and `pnpm build`,
+    which must not wait on a build for minutes; a failed or refused build
+    only means the next launch runs the dist and builds in the background),
+    `ZCODE_ACP_COMPILE=1`, and a stale executable's hand-back (30 s). The
+    npm wrapper must NOT exit at the import: scripts/postinstall.mjs used to
+    call `process.exit(0)` right after `await import(...)`, and since the
+    module has no top-level await that import resolves while its work is
+    still pending — the build had run, the poke was killed every time
+    (pinned by tests/postinstall.test.ts; a stand-in WITH a top-level await
+    passes against the old wrapper too and proves nothing). The poke needs
+    only a token and a port, and the ENVIRONMENT supplies both when the config
+    file names none: a shell spawned by a serve bridge (an agent session's
+    tools) inherits the REAL `ZCODE_ACP_REMOTE_TOKEN` / `ZCODE_ACP_HUB_PORT`,
+    so a verification that isolates `ZCODE_HOME` / `XDG_CONFIG_HOME` alone
+    reaches the live hub — three restarts on 2026-12-11 before that was
+    found. Unset both for anything that runs the notify. An `__compile`
+    that finds its dist's executable installed builds nothing (a rebuild
+    that changed nothing, a hand-back after the background build). ONE
+    background build per dist per minute: a
+    launch records it in `<key>.started.json` by exclusive create before it
+    spawns (`noteBackgroundBuild`) — editors open several bridges at once, and
+    each first hop would otherwise start the same ~1 s / ~700 MB build. A
+    failed build writes `<key>.failed.json` (honored 24 h with the same Bun
+    version); an executable that cannot be SPAWNED because the FILE is
+    unusable (ENOENT / EACCES / EPERM / ENOEXEC) is dropped by
+    `forgetCompiled` under the same mark — no rebuild loop — while a refusal
+    of the moment (EAGAIN, ENOMEM) drops nothing: a day of interpreted
+    launches must not follow one hiccup. A file damaged in a way the OS
+    names otherwise (an errno outside that list, a trial killed outright) is
+    dropped by nothing either: every launch falls back interpreted with its
+    warning until the next build builds over it.
+    `ZCODE_ACP_COMPILE=0` is obeyed wherever a build would start, an explicit
+    `__compile` included.
+  - **Identity comes from ONE build-time constant** (`--define
+__ZCODE_ACP_STANDALONE__`, read only in src/standalone.ts:
+    `{sourceRoot, fingerprint, version, launcher}`). Inside the executable
+    `import.meta.url` / `process.argv[1]` are virtual (`/$bunfs/...`), so a
+    package file that must be READ from disk goes through
+    `packageFile("dist/…", ordinary)` and `createRequire` anchors on
+    `packageRequireAnchor()` — a path derived from a module URL finds
+    nothing. `readCodeFingerprint()` without a dist answers the BAKED
+    fingerprint there, never the dist's: a rebuild must not relabel a
+    running process. **The fingerprint is the identity of everything an
+    executable bakes — the dist AND the package facts beside it**
+    (caught in review 2026-12-12): `write-code-fingerprint.mjs` hashes
+    `package.json`'s `version` and its `dependencies` /
+    `optionalDependencies` / `peerDependencies` declarations in with the
+    `.js` files. A release that changes only those rewrites no `.js` file,
+    and with the dist alone hashed the executable of the release before was
+    reused — still reporting the old version, so `/api/upgrade` restarted
+    the hub onto the same executable at every call. A forced reinstall of
+    the SAME version that re-resolves a floating dependency is still not
+    seen (left as is).
+  - **A compiled executable must NOT read the OS keyring itself**: macOS
+    keychain ACLs are per code signature and Bun executables are ad-hoc
+    signed, so every rebuild is a new application with a new "allow access"
+    prompt — and a bridge nobody watches would sit on it. `credential-store.ts`
+    spawns `dist/backend/keyring-read.js` under a real interpreter
+    (`plainRuntime()`: a Bun >= 1.4, else the baked launcher while it is
+    still installed, else a Node on the PATH — uninstalling Bun must not
+    strand the helpers on a machine that still has a Node;
+    `ZCODE_ACP_RUNTIME=node` puts that Node first, as it does for an
+    ordinary launch) and takes the
+    password from the pipe, never from an argv — and asks on EVERY key ask,
+    never caching: the ordinary path reads the vault on each decrypt pass and
+    cipher op too, because the desktop may replace the key (a store reset, a
+    new sign-in), and a process still holding the old one can neither read
+    the store nor encrypt anything the desktop can open again (upstream fixed
+    exactly that in its own cipher). A failure is said once per process.
+    `openKeyringEntry` (keyring.ts) is the single home of the platform rule.
+    The hub itself changes identity the same way once it handed over in
+    place: a launchd-relaunched hub IS the ad-hoc executable, so a TCC grant
+    keyed to its code (the Automation ask of the Ghostty `osascript` path)
+    may need a new approval per build — unverified; probing it would put a
+    prompt on the user's screen.
+  - **Whatever is WRITTEN to disk names a dist file, never the executable** —
+    the executable sits at a cache path a newer build sweeps. The hub's
+    terminal script goes through `diskCliLaunch()`; its launchd job keeps the
+    argv it always had (`distFileLaunch` → an interpreter and
+    `dist/bin/hub.js hub`), and only a hub born inside an executable routes
+    that job through the dist's CLI entry. Same for the launch a STALE executable hands back:
+    the DIST builds the executable of the day (`compileInChild` — the dist's
+    own `__compile`, never the old binary's build logic), then the launch goes
+    to `<source>/dist/cli.js`. A Bun-hosted dist first hop therefore starts no
+    build but DOES take an existing executable, or that hand-back would
+    spend its whole life on the dist (a hub restarts rarely).
+  - **Nor is the executable's path HANDED to a process that keeps it**
+    (adversary finding 2026-12-12): Martty holds its agent's argv for the
+    window's whole life and restarts the agent from it (`RuntimeExited` → the
+    next prompt, `app.rs`), so `src/tui.ts` gives it the dist's CLI entry
+    under a real interpreter (`agentLaunch` → `diskCliLaunch("server")`), not
+    `packageLaunch`'s executable — an upgrade sweeps that path under a window
+    that then could no longer restart its agent. Each of Martty's spawns hands
+    over to the executable of the day and is replaced, so no interpreter stays
+    parked. The cache root is resolved ABSOLUTE for the same reason
+    (`cacheEnv`): a relative `ZCODE_HOME` put a relative path on the serve
+    bridges the hub spawns in the workspace's directory. Left as is, on
+    purpose: `forgetCompiled` drops on ENOENT / EACCES / EPERM / ENOEXEC, so a
+    refusal that belongs to ONE caller's sandbox (a profile denying exec of
+    the cache path — this repo's own allows exec) costs every launch the
+    executable for a day (interpreted, as before the feature); and the bound
+    of `compileInChild` kills the `__compile` child alone — a `bun build` that
+    hangs may outlive it, and its partial is the next build's to drop.
+  - **An executable names its own path only while its dist has not moved on**
+    (caught in review before release): the first build of the new dist sweeps
+    the old entry at once — UNDER the processes still running from it (a hub,
+    a serve bridge, an editor bridge: the inode lives on, the path is gone).
+    So once `standaloneIsStale()`, `packageLaunch` goes through the dist's
+    CLI entry (which finds the executable of the day) and
+    `inlineScriptLaunch` through a real interpreter; the hub's restart and the
+    serve bridges it starts after an upgrade otherwise died on ENOENT. A dist
+    that is merely GONE is not stale: the executable then keeps naming
+    itself, there is nothing else left to run. **The switch is read here
+    too** (caught in review 2026-12-12): a launch made from INSIDE a current
+    executable with `ZCODE_ACP_COMPILE=0` (or `ZCODE_ACP_RUNTIME=node`) is
+    handed to the dist entry the same way, without a build — a hub running
+    inside one names the executable for the bridges it starts, in a
+    login-shell env, past the dist entry that would have read the switch —
+    and only while that entry exists. **Its own FILE counts too** (review
+    2026-12-12): nothing left at the executable's path while its dist is
+    still there is stale as well — what a rollback finds after the newer
+    dist's build swept the entry; the fingerprints agree again, and processes
+    still running inside it would name a path that starts nothing (a hub's
+    respawn, the backend watchdog). A dist that is gone stays NOT stale,
+    whatever became of the file.
+  - **The handover REPLACES the process that started it — no interpreter is
+    left parked beside the bridge** (2026-12-12, measured on Node 22.23 /
+    22.24 / 24.24 and Bun 1.4.5): `replaceOrMirror` (src/runtime.ts) calls
+    `process.execve` (POSIX, Node >= 22.15, Bun) — the same pid, the stdio
+    it was started with, its own exit code and signals. Before, the first
+    hop (`node dist/index.js`: what every editor, terminal and launchd job
+    starts) stayed for the bridge's whole life to mirror the child's exit —
+    ~53 MB per bridge on Node (a parked Bun first hop is ~10 MB), as much
+    as the executable it started — and SIGTERM killed that first hop and
+    orphaned the bridge. Two facts the code stands on:
+    - **A failed `process.execve` is NOT an exception in Node — the process
+      ABORTS (exit 134)**, whatever the docs' "will never return, unless an
+      error occurred" suggests (Bun throws). So nothing reaches it on a
+      guess: `refusedByTrial` first starts the launch's own program once in
+      a child — `--version`, every stdio stream ignored, `BUN_BE_BUN=1` so
+      the executable answers as Bun, bounded at 5 s — and a refusal there
+      (ENOENT / EACCES / ENOEXEC / EPERM …) is the one the spawned handover
+      always met, with the same fallback and the same drop of an unusable
+      file. The trial costs ~10 ms; the Bun `detectBun` probed in this very
+      process is not tried again (`startedHere`). A trial that ran but did
+      not exit cleanly proves nothing: the launch falls back and the file
+      stays (before, such a launch died with the child's exit code).
+    - A replacement discards everything of the first hop without an `exit`
+      event — safe because both entries hand over before they touch stdin
+      (data an editor wrote before it waits in the pipe) and no module
+      registers exit-time cleanup (checked).
+      Where the process cannot replace itself (Windows, a Node older than
+      22.15) the launch is spawned and this process stays beside it to mirror
+      its exit — and on THAT path **Node THROWS most exec failures**: only
+      EACCES / EAGAIN / EMFILE / ENFILE / ENOENT arrive as an `'error'` event;
+      EPERM and the ENOEXEC of a damaged executable are thrown by `spawn`
+      itself, which the spawn path catches (caught in review 2026-12-12).
+    - **The file is looked for again between the proof and the
+      replacement** (review 2026-12-12): the trial takes time, and a build
+      that lands in it sweeps the file an older executable names — a
+      replacement that finds no file aborts (134), so that one launch falls
+      back instead of replacing.
+    - **A handover never carries `BUN_BE_BUN` on** (adversary finding
+      2026-12-12): the switch is set for ONE child, and only `dist/cli.js`
+      deleted it — `BUN_BE_BUN=1 node dist/index.js` handed the launch to the
+      executable in CLI mode, which read the bridge's own `server` as a
+      script name (`Script not found`, exit 1, no fallback).
+      `replaceOrMirror` strips an inherited switch from every launch that
+      names no environment of its own; a launch that names it keeps it, being
+      that very child (the executable acting as Bun for the dist entry).
+    - **A handover forwards a launch's arguments, except those of an entry
+      that reads none — the `zcode-acp-server` alias and `dist/index.js`**
+      (review 2026-12-12): each is the stdio server whatever follows it
+      (`resolveInvocation`, cli.ts; index.ts reads no argv), so `handOver`
+      gives the executable its entry alone. Forwarded, `--backend pi` after
+      either was nothing interpreted and started a pi relay once an
+      executable existed.
+  - **`BUN_BE_BUN=1 <executable> -e <script>` (or `--smol file.js`) is how
+    the executable acts as Bun** — the backend watchdog, and the last resort
+    when no interpreter is left; `dist/cli.js`'s main deletes the variable
+    first thing so it never reaches a grandchild. That resort serves ONE
+    child: whatever it starts in turn finds no interpreter either. Left as
+    is — on a machine with neither Bun nor Node the `zcode` backend cannot
+    run at all.
+  - **`BUN_BE_BUN=1` turns ANY Bun-built executable into the Bun CLI — never
+    start one with free-form words (incident 2026-12-12)**: a reviewer's
+    throwaway probe executable, started as `BUN_BE_BUN=1 <probe-exe> a b`
+    with the shell's cwd silently back at the repo root, ran `bun add b`
+    there — package.json (`+b`, `+trustedDependencies`), a `bun.lock`,
+    node_modules relaid by Bun, and through Bun's lifecycle the REAL
+    `postinstall`: an executable built into the real
+    `~/.zcode/v2/acp-compiled/` and `POST /api/upgrade` to the LIVE hub,
+    which restarted onto it. A probe of a compiled or Bun-built binary is
+    ONE command that starts with `cd <scratch> &&` and runs under `env -i`;
+    the cwd an earlier shell command left is never assumed. The repair:
+    `git checkout -- package.json pnpm-lock.yaml`, drop `bun.lock`, then
+    `pnpm install --frozen-lockfile --ignore-scripts` — left undone, pnpm's
+    verify-deps re-writes the lockfile from the modified package.json at
+    the very next `pnpm exec`.
+  - **A fresh executable is trusted only after it has served a launch**: it
+    must print this build's version for `--version` (the build-time constant
+    parsed and main ran) AND answer an ACP `initialize` as `server` in an
+    empty home — the bridge's whole module graph loaded; a bundle failing
+    only there would take every editor launch down with it, since the launch
+    BECOMES that executable — before the rename, and `build.json`
+    is written last, so a half-installed entry is never picked up. **Then it
+    is started once more AT ITS FINAL PATH** (`--version`, result ignored;
+    2026-12-12): macOS assesses a new executable once, about a second, PER
+    PATH — the rename voids the assessment the checks just paid at the build
+    path — and left to the first launch it cost 1.0–1.4 s at the ACP
+    handshake of exactly the launch a user watches after an upgrade
+    (measured on an npm-installed bin link: 1366 ms → 147 ms; the launch
+    after a background build 1015 ms → 102 ms; the build itself 2 → 3 s). A
+    start that fails THERE still installs: the file served the same start at
+    its build path, and the next launch's trial reports and drops it. The build
+    child runs in the package's own directory, never in the project the
+    launch came from. The key hashes the dist fingerprint + package root +
+    platform (two installs never share an entry); the sweep after a
+    successful build removes entries whose source moved on, record-less dirs
+    older than 10 min and aged started records — a superseded entry younger
+    than those 10 minutes is left until the next successful build, the grace
+    being unable to tell it from an interrupted install — and touches
+    nothing that is not named by a key. Windows never compiles — an explicit `buildBlocker`
+    answer (`windows`, force included), not a failed Bun lookup.
 - **Desktop 3.12+ writes user-added models to `provider_config.json` and legacy
   config.json has STOPPED syncing — the dropdown must union both, EXCEPT custom
   providers where the personal list is authoritative** (observed
@@ -1504,8 +1783,11 @@ generation, revision, lastError}` with states unloaded/starting/ready/
   "Warp Preview" bundle. #1917/#3959 describe only the missing .command/CLI
   paths, which made Warp look impossible for a long time.
 - **The interactive CLI is Martty, a dependency — never hand-roll UI here**
-  (ADR-0020): bare `zcode-acp` spawns `martty --agent node --agent-arg
-<dist/index.js>` (src/tui.ts); the in-house Ink REPL was deleted wholesale.
+  (ADR-0020): bare `zcode-acp` spawns `martty --agent <node|bun>` with
+  `--agent-arg <dist/cli.js> --agent-arg server` (src/tui.ts — the dist
+  entry, never the compiled executable's cache path: Martty keeps this argv
+  for its window's whole life and restarts its agent from it); the in-house
+  Ink REPL was deleted wholesale.
   Martty folds chunk-delta replay (`user_message_chunk`/`agent_message_chunk`)
   only when the updates arrive AFTER the response on a load/resume path it
   initiated (complete user_message/agent_message updates never fold — verified
@@ -2552,7 +2834,9 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   - **The hosted child is the RELAY**, `zcode-acp server --backend <kind>`
     through `runtimeSpawnParts(distCliEntry(), …)` (hosted-relay.ts) — never
     the upstream agent directly, and never a plain `node cli.js` hop (that
-    re-execs to bun and leaves a Node parent per relay). Its env is
+    hands itself over first, and where a process cannot replace itself —
+    Windows, a Node older than 22.15 — leaves that Node parked beside every
+    relay). Its env is
     `hostedRelayEnv`: the host's per-role vars (`ZCODE_ACP_REMOTE_ORIGIN`,
     `_REMOTE_PIN_CWD`, `ZCODE_ACP_RESUME_SESSION`, `_BOOT_CREATE_SESSION`,
     `_SPAWN_NONCE`, `_TUI_CLI_PID`, `_TAB_TITLE`) are stripped or the child

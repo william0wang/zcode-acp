@@ -11,21 +11,18 @@
  * symlinks, so both `zcode-acp` and `zcode-acp-server` resolve to dist/cli.js
  * while Node keeps the invoked path in argv — basename tells us which name the
  * user (or editor config) actually typed.
+ *
+ * Only the launcher is imported statically: this file is the first hop of
+ * every launch, and everything else loads once the handover (src/runtime.ts)
+ * has decided where the launch runs.
  */
 
 import { basename } from "node:path";
 import process from "node:process";
 
-import { catalogProbeDiagnostic } from "./config/deferred-probe-capability.js";
-import { agentsCommandText } from "./engines/agents-command.js";
-import { isRelayKind, resolveBackendKind } from "./engines/registry.js";
-import { runAccountSetup } from "./account-setup.js";
-import { main as runHub } from "./bin/hub.js";
-import { main as runQuota } from "./bin/quota.js";
-import { main as runServer, runHeadless } from "./index.js";
-import { reexecToBunIfEligible } from "./runtime.js";
-import { runRelay, type RelayMode } from "./relay/run.js";
-import { checkTuiRuntime, runTui } from "./tui.js";
+import type { RelayMode } from "./relay/run.js";
+import { COMPILE_SUBCOMMAND, compileThisBuild, handOver } from "./runtime.js";
+import { isStandalone } from "./standalone.js";
 import { AGENT_INFO } from "./utils.js";
 
 /** What the dispatcher decided to run. `args` are the tokens after the subcommand. */
@@ -168,26 +165,41 @@ Examples:
  * `--backend` value; without one `ZCODE_ACP_BACKEND` decides, else ZCode.
  */
 async function runBridge(mode: RelayMode, flagged?: string): Promise<void> {
+  const { isRelayKind, resolveBackendKind } = await import("./engines/registry.js");
   const backendKind = resolveBackendKind(flagged);
   if (isRelayKind(backendKind)) {
+    const { runRelay } = await import("./relay/run.js");
     await runRelay(backendKind, mode);
     return;
   }
+  const { main: runServer, runHeadless } = await import("./index.js");
   if (mode === "serve") await runHeadless();
   else await runServer();
 }
 
 async function main(): Promise<void> {
+  // A compiled executable that started this file acted as Bun for that one
+  // spawn (`BUN_BE_BUN=1`, src/runtime.ts diskCliLaunch). From here on the
+  // variable would only reach children that are not this package's dist.
+  delete process.env.BUN_BE_BUN;
   if (process.argv[2] === "--version") {
     process.stdout.write(`${AGENT_INFO.version}\n`);
     return;
   }
+  // The detached build src/runtime.ts starts: build, report on stderr, done.
+  // Handled before the handover — this process is neither handed over nor
+  // does it start another build.
+  if (process.argv[2] === COMPILE_SUBCOMMAND) {
+    compileThisBuild();
+    return;
+  }
   const invocation = resolveInvocation(basename(process.argv[1] ?? ""), process.argv.slice(2));
-  // Long-running surfaces hand over to `bun --smol` when available (idle RSS
-  // ~47 MB vs ~81 MB on Node); the instant paths (help/version/unknown) skip
-  // the re-exec hop entirely — and so does `agents`: a one-shot print, and
-  // the interpreter it prints as the editor's `command` must be the one the
-  // user started, not a runtime picked on the way.
+  // Long-running surfaces hand over to the runtime that should hold them —
+  // the compiled executable, else `bun --smol` (idle RSS ~47 MB vs ~81 MB on
+  // Node); the instant paths (help/version/unknown) skip the re-exec hop
+  // entirely — and so does `agents`: a one-shot print, and the interpreter it
+  // prints as the editor's `command` must be the one the user started, not a
+  // runtime picked on the way.
   if (
     invocation.kind !== "help" &&
     invocation.kind !== "error" &&
@@ -196,19 +208,24 @@ async function main(): Promise<void> {
     invocation.kind !== "doctor" &&
     invocation.kind !== "agents"
   ) {
-    if (await reexecToBunIfEligible(process.argv[1] ?? "", process.argv.slice(2))) return;
+    if (await handOver(process.argv[1] ?? "", process.argv.slice(2))) return;
   }
   switch (invocation.kind) {
-    case "doctor":
+    case "doctor": {
+      const { catalogProbeDiagnostic } = await import("./config/deferred-probe-capability.js");
       process.stdout.write(catalogProbeDiagnostic() + "\n");
       return;
-    case "agents":
+    }
+    case "agents": {
+      const { agentsCommandText } = await import("./engines/agents-command.js");
       process.stdout.write(await agentsCommandText());
       return;
+    }
     case "help":
       process.stdout.write(HELP_TEXT + "\n");
       return;
-    case "tui":
+    case "tui": {
+      const { checkTuiRuntime, runTui } = await import("./tui.js");
       if (invocation.check) {
         process.exitCode = (await checkTuiRuntime()) ? 0 : 1;
         return;
@@ -227,19 +244,26 @@ async function main(): Promise<void> {
       // pipes get the same fallback (JSON-RPC on stdin, exit on EOF).
       await runBridge("server");
       return;
+    }
     case "server":
     case "serve":
       await runBridge(invocation.kind, invocation.backend);
       return;
-    case "hub":
+    case "hub": {
+      const { main: runHub } = await import("./bin/hub.js");
       await runHub();
       return;
-    case "setup":
+    }
+    case "setup": {
+      const { runAccountSetup } = await import("./account-setup.js");
       await runAccountSetup(invocation.args);
       return;
-    case "quota":
+    }
+    case "quota": {
+      const { main: runQuota } = await import("./bin/quota.js");
       await runQuota(invocation.args);
       return;
+    }
     case "error":
     case "unknown": {
       const what =
@@ -254,11 +278,13 @@ async function main(): Promise<void> {
 // Only auto-run when this file is the executed entry — directly
 // (`node dist/cli.js`) or through either bin symlink (`zcode-acp`,
 // `zcode-acp-server`), where argv[1] keeps the symlink path. Imports (the
-// test suite) fall through to a no-op.
+// test suite) fall through to a no-op. A compiled executable has no file to
+// go by — argv[1] is the bundle's virtual entry — and is always this CLI.
 const invokedDirectly = (() => {
   const entry = process.argv[1] ?? "";
   const name = basename(entry);
   return (
+    isStandalone() ||
     entry.endsWith("cli.js") ||
     entry.endsWith("cli.ts") ||
     name === "zcode-acp" ||
