@@ -2481,6 +2481,11 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   - An engine with `loadSession` but no `session/resume` cannot serve a slice
     (its only open replays everything), so its own replay stays the source.
     Tests: `tests/relay-server.test.ts` ("session/resume replay contract").
+  - **The engines with a store are antigravity
+    (`src/engines/antigravity/history.ts`) and pi (`src/engines/pi/history.ts`,
+    2026-12-13 — the pi Gotcha)**: `relayHistory` (src/relay/run.ts) hands
+    `runRelay` the one for its engine and none to any other, which keeps the
+    notice.
 - **Auto-compaction on a relay is HOST-TRIGGERED: the bridge decides when, the
   engine how** (2026-12-09): `autoCompact.threshold` /
   `ZCODE_ACP_AUTO_COMPACT_THRESHOLD` now apply to any relay engine whose agent
@@ -2725,6 +2730,38 @@ true})`). That path answers `unknown` for an untouched lazy placeholder,
     every finished conversation and dropped a pending one.
     `set_thinking_level` is clamped by pi — the reported level is read
     back (`refreshSelection`), never the one asked for.
+  - **The relay reads the same session files for the history it never asks
+    pi to replay** (`src/engines/pi/history.ts`, wired by `relayHistory` in
+    src/relay/run.ts; 2026-12-13, pi 1.9.0 read): a tail attach runs no
+    upstream `session/load` over a prompt that is streaming (the relay's
+    replay Gotcha), and pi had no store for the slice — so the phone App
+    re-entering a running conversation got the "History not replayed" notice
+    over an empty view, and its history only once the turn had ended.
+    `PiHistory` reads the session's `.jsonl` synchronously in the relay
+    process and builds the frames with the adapter's own `branchEntries` /
+    `replayMessages`: equal to what `replayTo` sends, cursors included. Every
+    product client's attach on pi is therefore a store slice with the
+    reconcile metadata, and `_zcode/session/load_earlier` pages for it, as on
+    antigravity; a V1 editor's `session/load` still gets the adapter's own
+    replay. Verified against the real pi (the frames equal a fresh child's
+    own replay, idle and mid-turn) and read-only over 18 real sessions (all
+    version 3, a read ≤ 14 ms). What the reader leans on:
+    - The active branch is the path from the file's LAST entry — where pi's
+      own index leaves the leaf on a load, since nothing in the bridge
+      navigates pi's tree and a fork runs in a child of its own.
+    - Mid-turn the file holds every message that ENDED, the running turn's
+      prompt too (filed as the turn begins), and none of the reply still
+      streaming — so nothing arrives twice. pi announces a message before it
+      appends it, in one synchronous step: an attach that reads between the
+      two misses or repeats that single frame, and the next one reads whole.
+    - A file that moved under the read (size + mtime) is read again, once; a
+      line pi is still writing is left out, as pi's own loader leaves it. The
+      frames of the last read stand while the file is unchanged: every attach
+      and every older page reads the store.
+    - A version-1 file is NOT read (`unreadable`, said once per reason): pi
+      assigns the entry ids when it loads one, so until then the conversation
+      is the upstream's to replay. No file yet is `missing`, and the notice
+      stands as before.
   - **What the CLIENT declared gates three kinds — and behind a relay the
     declarer is the RELAY, not the product client** (2026-12-09;
     `holdersDeclare`, agent.ts; the relay declares all three, see the relay
