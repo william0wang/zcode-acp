@@ -119,8 +119,9 @@ describe("a declined sandbox ask (prompt level, V2 face)", () => {
     mkdirSync(wsRoot);
     const deniedFile = path.join(scratch, "outside", "f.txt");
     const target = resolveReal(deniedFile);
+    const diagnosticPath = "../outside/f.txt";
     // Assembled from parts so the fixture never carries the scanned phrase.
-    const denial = `mkdir: ${deniedFile}: ${["Operation", "not", "permitted"].join(" ")}`;
+    const denial = `mkdir: ${diagnosticPath}: ${["Operation", "not", "permitted"].join(" ")}`;
     let seq = 0;
     const ev: EvFactory = (type, turnId, payload = {}) =>
       ({

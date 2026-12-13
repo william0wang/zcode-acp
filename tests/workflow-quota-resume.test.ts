@@ -186,17 +186,21 @@ describe("fire", () => {
   it("does not double-fire when another LIVE bridge holds the fire claim", async () => {
     const { server, backend } = makeServer();
     await armed(server, backend);
-    // A sibling bridge (pid 1 = launchd, effectively always alive) is mid-fire.
+    // Use the live Vitest parent to stand in for a sibling bridge that is mid-fire.
+    const peerPid = process.ppid;
+    expect(Number.isInteger(peerPid) && peerPid > 0).toBe(true);
+    expect(peerPid).not.toBe(process.pid);
+    expect(process.kill(peerPid, 0)).toBe(true);
     updateQuotaResumeEntryForTest("run_q1", {
       resumeAt: Date.now() - 1,
-      firing: { pid: 1, at: Date.now() },
+      firing: { pid: peerPid, at: Date.now() },
     });
 
     await fire(server, "run_q1", { queryQuota: quotaOk });
 
     expect(backend.commandCalls).toHaveLength(0);
     // The sibling's claim survives untouched — its outcome is the truth.
-    expect(quotaResumeEntryForTest("run_q1")!.firing?.pid).toBe(1);
+    expect(quotaResumeEntryForTest("run_q1")!.firing?.pid).toBe(peerPid);
   });
 
   it("takes over a STALE foreign claim (dead holder)", async () => {
