@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.116.4](https://github.com/william0wang/zcode-acp/compare/v0.116.3...v0.116.4) (2026-12-13)
+
+
+### Bug Fixes
+
+* **relay:** answer a mid-turn attach on pi from its own session files ([f6e0457](https://github.com/william0wang/zcode-acp/commit/f6e04577a2a4cfad53cc9bf83f0000bd50f19309))
+
 ## [0.116.3](https://github.com/william0wang/zcode-acp/compare/v0.116.2...v0.116.3) (2026-12-11)
 
 
