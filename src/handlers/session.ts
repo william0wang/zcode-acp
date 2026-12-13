@@ -1381,6 +1381,7 @@ export async function ensureRealSession(
     // rejects level-bearing models without one).
     cacheModelAvailability(server, sid, result);
 
+    pending.materializedSid = sid;
     server.pendingSessions.delete(acpSid);
     server.registerSession(acpSid, sid);
     // A create that accepted "plan" can echo its underlying "build" mode.
@@ -2624,8 +2625,12 @@ export interface PromptRunOptions {
    * (listener, baseline, attribution, cancel) is the same turn path.
    */
   v4Send?: V4PromptSend;
+  /** Keyed V2 prompts verify their session identity before materializing it. */
+  ensureSession?: () => Promise<string>;
   /** The v4 delivery outcome (a queued or guided input starts no turn here). */
   onDelivery?: (delivery: "started" | "queued" | "guided") => void;
+  /** This prompt was cancelled without a backend accepting its input. */
+  onCancelledBeforeSend?: () => void;
   /** Called once the turn's own `turn.started` passed the attribution gate. */
   onTurnStarted?: (started: TurnStartedInfo) => void;
 }
@@ -3624,7 +3629,7 @@ async function runPrompt(
   let zcodeSid: string;
   const wasPending = !server.resolveSid(params.sessionId);
   try {
-    zcodeSid = await ensureRealSession(server, params.sessionId);
+    zcodeSid = await (opts.ensureSession?.() ?? ensureRealSession(server, params.sessionId));
     if (wasPending) {
       const { emitConfigOptionUpdate } = await import("../config/options.js");
       await emitConfigOptionUpdate(server, cx, params.sessionId, zcodeSid, "model").catch(
@@ -3833,6 +3838,9 @@ async function runPrompt(
       continuationRound,
       ...(opts.v4Send ? { v4Send: opts.v4Send, onDelivery: opts.onDelivery } : {}),
     });
+    if (result.stopReason === "cancelled" && !turn.sendAccepted) {
+      opts.onCancelledBeforeSend?.();
+    }
     // A queued or guided input started no turn: nothing settled, no push.
     const delivery = (result._meta as { zcode?: { delivery?: unknown } } | undefined)?.zcode
       ?.delivery;

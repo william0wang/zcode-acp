@@ -19,6 +19,7 @@ import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
 import {
   cancel,
+  ensureRealSession,
   newSession,
   prompt,
   setConfigOptionHandler,
@@ -43,6 +44,25 @@ import { cancelV2Background, forgetBackground, parentOfChild } from "./backgroun
  * slow cold backend) answers with a bridge-minted id instead.
  */
 const INSERTED_TIMEOUT_MS = 10_000;
+
+// A lazy prompt owns the placeholder object. Creation writes its backend id
+// before publishing the mapping, so aliases can join even during create setup.
+type PromptTarget = string | { materializedSid?: string };
+
+interface PromptSubmission {
+  target: PromptTarget;
+  response: Promise<v2.PromptResponse>;
+}
+
+const pendingSubmissions = new WeakMap<ZcodeAcpServer, Map<string, Set<PromptSubmission>>>();
+
+function backendSidOf(target: PromptTarget): string | undefined {
+  return typeof target === "string" ? target : target.materializedSid;
+}
+
+function duplicatePrompt(messageId: string): v2.PromptResponse {
+  return { messageId, _meta: { zcode: { duplicate: true } } };
+}
 
 /** The client's delivery hints (`_meta.zcode` on `session/prompt`). */
 interface PromptMeta {
@@ -153,43 +173,84 @@ export async function promptV2(
   noteUserActivity(server);
   const acpSid = params.sessionId;
   const zcodeSid = server.resolveSid(acpSid);
-  if (params.idempotencyKey) {
-    if (zcodeSid) {
-      const known = lookupPromptKey(zcodeSid, params.idempotencyKey);
-      // A retry answers the original id and is not inserted again.
-      if (known) return { messageId: known, _meta: { zcode: { duplicate: true } } };
-    } else {
-      throw new RequestError(-32002, `session not found: ${acpSid}`, { sessionId: acpSid });
+  const key = params.idempotencyKey;
+  if (key == null) return submitPrompt(server, params, handle, zcodeSid);
+
+  // Require a live mapping or a known session/new placeholder. The key
+  // cannot opt an unknown session into the shared pipeline's lazy recovery.
+  const target = zcodeSid ?? server.pendingSessions.get(acpSid);
+  if (target === undefined) {
+    throw new RequestError(-32002, `session not found: ${acpSid}`, { sessionId: acpSid });
+  }
+
+  let pending = pendingSubmissions.get(server);
+  const sameKey = pending?.get(key);
+  for (const earlier of sameKey ?? []) {
+    if (
+      earlier.target === target ||
+      (zcodeSid !== undefined && backendSidOf(earlier.target) === zcodeSid)
+    ) {
+      return duplicatePrompt((await earlier.response).messageId);
     }
   }
-  server.clients.attach(handle, acpSid);
-  for (const sid of server.sessionAliases(acpSid)) handle.closed.delete(sid);
-  if (zcodeSid) await attachV4Conversation(server, zcodeSid);
-
-  const meta = promptMetaOf(params);
-  const text = textOf(params.prompt);
-  const response = await submitPrompt(server, params, handle, { meta, text, zcodeSid });
-  if (params.idempotencyKey && zcodeSid) {
-    rememberPromptKey(zcodeSid, params.idempotencyKey, response.messageId);
+  if (zcodeSid !== undefined) {
+    const known = lookupPromptKey(zcodeSid, key);
+    if (known !== undefined) return duplicatePrompt(known);
   }
-  return response;
+
+  const ensureSession = () => {
+    const current = server.resolveSid(acpSid) ?? server.pendingSessions.get(acpSid);
+    if (current !== (backendSidOf(target) ?? target)) {
+      throw new RequestError(-32002, `session changed before prompt submission: ${acpSid}`, {
+        sessionId: acpSid,
+      });
+    }
+    return ensureRealSession(server, acpSid);
+  };
+  // Publish the flight before starting any of the async submission paths.
+  const response = Promise.resolve().then(async () => {
+    const result = await submitPrompt(server, params, handle, zcodeSid, ensureSession);
+    const submittedSid = backendSidOf(target);
+    if (submittedSid !== undefined) rememberPromptKey(submittedSid, key, result.messageId);
+    return result;
+  });
+  if (!pending) {
+    pending = new Map();
+    pendingSubmissions.set(server, pending);
+  }
+  const submissions = sameKey ?? new Set<PromptSubmission>();
+  const submission = { target, response };
+  submissions.add(submission);
+  pending.set(key, submissions);
+  try {
+    return await response;
+  } finally {
+    submissions.delete(submission);
+    if (submissions.size === 0) pending.delete(key);
+    if (pending.size === 0) pendingSubmissions.delete(server);
+  }
 }
 
 async function submitPrompt(
   server: ZcodeAcpServer,
   params: v2.PromptRequest,
   handle: ClientHandle,
-  ctx: { meta: PromptMeta; text: string; zcodeSid: string | undefined },
+  zcodeSid: string | undefined,
+  ensureSession?: PromptRunOptions["ensureSession"],
 ): Promise<v2.PromptResponse> {
   const acpSid = params.sessionId;
+  server.clients.attach(handle, acpSid);
+  for (const sid of server.sessionAliases(acpSid)) handle.closed.delete(sid);
+  if (zcodeSid) await attachV4Conversation(server, zcodeSid);
+
+  const meta = promptMetaOf(params);
   const bridgeTurnRunning =
-    ctx.zcodeSid !== undefined &&
+    zcodeSid !== undefined &&
     [...server.pendingTurns.values()].some(
-      (t) => t.zcodeSid === ctx.zcodeSid && !(t.face === "v2" && t.holding),
+      (t) => t.zcodeSid === zcodeSid && !(t.face === "v2" && t.holding),
     );
   const held =
-    (ctx.zcodeSid !== undefined &&
-      (hasQueuedInput(ctx.zcodeSid) || isV4ForegroundActive(ctx.zcodeSid))) ||
+    (zcodeSid !== undefined && (hasQueuedInput(zcodeSid) || isV4ForegroundActive(zcodeSid))) ||
     server.v2.busy(server, acpSid);
 
   // The v4 `sendText` carries text alone — its attachments are host-registered
@@ -207,13 +268,13 @@ async function submitPrompt(
     );
   }
 
-  if (bridgeTurnRunning && ctx.zcodeSid) {
+  if (bridgeTurnRunning && zcodeSid) {
     // A loop owns the session: the v4 command alone carries the input. The
     // waiter is armed BEFORE the command — the turn can start at once.
-    const started = server.waitForTurnStarted(ctx.zcodeSid, INSERTED_TIMEOUT_MS);
+    const started = server.waitForTurnStarted(zcodeSid, INSERTED_TIMEOUT_MS);
     let outcome;
     try {
-      outcome = await submitV4Prompt(server, ctx.zcodeSid, ctx.text, ctx.meta);
+      outcome = await submitV4Prompt(server, zcodeSid, textOf(params.prompt), meta);
     } catch (e) {
       started.cancel();
       throw e;
@@ -243,12 +304,12 @@ async function submitPrompt(
   // when the session is not plainly idle (a paused queue, backend-owned work).
   const v4Send: PromptRunOptions["v4Send"] = held
     ? {
-        requestedDelivery: ctx.meta.requestedDelivery,
-        heldQueueDisposition: ctx.meta.heldQueueDisposition,
-        expectedHeldQueueItemIds: ctx.meta.expectedHeldQueueItemIds,
+        requestedDelivery: meta.requestedDelivery,
+        heldQueueDisposition: meta.heldQueueDisposition,
+        expectedHeldQueueItemIds: meta.expectedHeldQueueItemIds,
       }
     : undefined;
-  return runTurnPrompt(server, params, handle, v4Send);
+  return runTurnPrompt(server, params, handle, v4Send, ensureSession);
 }
 
 /** True when the prompt carries anything but text (an image, a resource). */
@@ -270,6 +331,7 @@ async function runTurnPrompt(
   params: v2.PromptRequest,
   handle: ClientHandle,
   v4Send: PromptRunOptions["v4Send"],
+  ensureSession: PromptRunOptions["ensureSession"],
 ): Promise<v2.PromptResponse> {
   const acpSid = params.sessionId;
   let inserted!: (messageId: string) => void;
@@ -277,6 +339,7 @@ async function runTurnPrompt(
     inserted = resolve;
   });
   let reported = false;
+  let cancelledBeforeSend = false;
   let delivery: "started" | "queued" | "guided" | undefined;
   const blocks = params.prompt as unknown as acp.ContentBlock[];
   const text = textOf(params.prompt);
@@ -288,6 +351,7 @@ async function runTurnPrompt(
     asClientContext(handle),
     {
       face: "v2",
+      ensureSession,
       ...(v4Send
         ? {
             v4Send: {
@@ -299,6 +363,9 @@ async function runTurnPrompt(
         : {}),
       onDelivery: (d) => {
         delivery = d;
+      },
+      onCancelledBeforeSend: () => {
+        cancelledBeforeSend = true;
       },
       onTurnStarted: (info: TurnStartedInfo) => {
         if (reported) return;
@@ -348,7 +415,15 @@ async function runTurnPrompt(
       },
     };
   }
-  // A local command (slash) answered without a backend turn.
+  // A keyed success here would remember an id for an input the backend never
+  // accepted and suppress a real retry.
+  if (params.idempotencyKey != null && cancelledBeforeSend) {
+    throw new RequestError(-32603, "Prompt cancelled before submission", {
+      type: "zcode_prompt_failed",
+      reasonCode: "cancelledBeforeSend",
+    });
+  }
+  // A local command completed or an accepted send produced no turn.started.
   return { messageId: provisionalId() };
 }
 
