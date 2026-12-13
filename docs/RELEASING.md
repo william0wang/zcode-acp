@@ -1,27 +1,18 @@
 # Releasing
 
-Releases are fully automated: [release-please](https://github.com/googleapis/release-please)
-turns Conventional Commits on `main` into a release PR, and merging that PR
-tags the release, creates the GitHub Release and publishes to npm — no manual
-version bumps, no npm token.
+Releases are cut by [release-please](https://github.com/googleapis/release-please)
+from Conventional Commits on `main`: `feat:` → minor, `fix:`/`perf:` → patch,
+`feat!:` or a `BREAKING CHANGE:` footer → major. Squash-merge PRs with a
+conventional title, or the change is invisible to release-please. Never
+hand-bump `package.json` version or `.release-please-manifest.json` —
+release-please maintains both.
 
-## How to cut a release
+## The procedure is internal
 
-1. Land Conventional Commits on `main` (`feat:` → minor, `fix:`/`perf:` →
-   patch, `feat!:` or `BREAKING CHANGE:` footer → major). Squash-merge PRs
-   with a conventional title, or the change is invisible to release-please.
-2. release-please opens or updates a `chore(main): release X.Y.Z` PR
-   (version bump in `package.json` + `CHANGELOG.md` entry; it also re-stamps
-   the `&v=X.Y.Z` cache-buster on the README contributors image). It rewrites
-   itself as more commits land.
-3. Merge that PR. The `Release` workflow (`.github/workflows/release.yml`)
-   tags `vX.Y.Z`, creates the GitHub Release, then builds, runs the test
-   suite and publishes the package to npm. npmmirror follows on its own
-   sync schedule.
-
-There is no manual tagging step. `package.json` version and
-`.release-please-manifest.json` are maintained by release-please — never edit
-them by hand.
+This document holds no release steps. The step-by-step procedure lives in the
+maintainer's internal runbook, `.zcode/docs/releasing-runbook.md` (gitignored,
+not in this repository), which is the only copy: every release follows its
+steps in order, and every other document only points to it.
 
 ## Registry
 

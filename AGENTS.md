@@ -93,6 +93,11 @@ with `git reset --hard origin/main`, not a local divergence.
 
 **Package manager**: pnpm. **Node**: >=22. **Module system**: ESM (`"type": "module"`).
 
+**Release**: the release process is written in ONE place —
+`.zcode/docs/releasing-runbook.md` (gitignored, internal). Before any release
+work, read it and follow its steps in order; never skip, reorder or improvise
+a step, and never restate the steps here.
+
 ## Architecture
 
 ```
@@ -2065,18 +2070,18 @@ suppressed` warn — treat that line as "the id bridge failed again". Do not
   completion diff, so nothing marks that turn's messages seen and the anchor
   stays where the previous completion left it. The prompt pipeline
   re-baselines the history on every entry (`differ.markSeen(await
-  fetchMessagesSinceAnchor(…))` in `runOneTurn`), which is why the next
+fetchMessagesSinceAnchor(…))` in `runOneTurn`), which is why the next
   PROMPT was always clean; `runOrphanTurn` (src/v2/orphan.ts) entered the
   same loop at the backend's `turn.started` with no baseline, so the adopted
   turn's own completion diff — scoped to `afterMessageId:
-  differ.historyAnchor` — read the stopped turn's messages too and replayed
+differ.historyAnchor` — read the stopped turn's messages too and replayed
   its reply under its own (the fresh translator knew neither id, and
   `resetTurn()` had emptied the content belt's ledger). Observed twice live:
   the next prompt queued behind a RUNNING turn (the v4 `sendText` path — no
   pipeline), ESC ended that one, and the queued turn began as a
   backend-owned one 177 ms later. NOT #527's case, which streamed one delta
   twice DURING a turn (the forwarder and the loop). Fix: `ProjectionDiffer.
-  residue` — raised at every `runEventTurn` entry, lowered only when a
+residue` — raised at every `runEventTurn` entry, lowered only when a
   completion diff read the store — and `baselineResidue` in `runOrphanTurn`,
   which reads the window ONCE and only while the flag stands (a cold
   `session/messages` is 10 ms–2 s; every adopted turn used to pay none). It
@@ -2290,20 +2295,11 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   most recent sessions across ALL workspaces (upstream default limit), so an
   old conversation was never found; a backend rejecting the key (strict zod)
   falls back to the bare listing.
-- **Releases are fully automated** (release-please + npm OIDC trusted
-  publishing, zero npm secrets): land conventional commits on `main`, merge
-  the `chore(main): release X.Y.Z` PR, and tag + GitHub Release + npm publish
-  happen by themselves. Never hand-bump `package.json` version. **After the
-  release PR merges: local sync FIRST, publish check LAST** — `git pull` +
-  `pnpm build` (the hub auto-upgrades) right away; the release commit is on
-  `main` the moment the merge lands, so the local sync needs nothing from the
-  publish job, while `npm view` lags the CDN by minutes — watching the job or
-  waiting on npm first only stalls the local update (a recurring miss, last
-  at v0.83.0). A publish failure with 404 on PUT is an npm-side
-  trusted-publisher mismatch, not the workflow. Public doc:
-  `docs/RELEASING.md`; routine flow (gh write prefix, post-merge order) +
-  setup + troubleshooting: `.zcode/docs/releasing-runbook.md` (gitignored) —
-  read it BEFORE releasing.
+- **Releases: the process lives in `.zcode/docs/releasing-runbook.md` alone.**
+  Read it before any release work and follow its steps in order; do not
+  restate them here (a restatement at this spot was cut off from what an agent
+  session receives, and the local sync was skipped at v0.83.0, v0.116.4 and
+  v0.116.5).
 - **A Relay Bridge serves BOTH faces; its V1 face is a contract change on the
   same relay (ADR-0040, 2026-12-05)**: `relayRouter` (src/relay/run.ts) hands
   the connection to the SDK's protocol router exactly as the ZCode bridge
