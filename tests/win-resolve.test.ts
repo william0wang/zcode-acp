@@ -7,10 +7,11 @@
  * machine-wide Program Files layout this machine actually uses).
  */
 
-import { existsSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import {
   bundledZcodeCandidates,
@@ -21,6 +22,13 @@ import {
   resolveZcodeCommand,
   windowsPathWhich,
 } from "../src/backend/resolve.js";
+import {
+  catalogProbeDiagnostic,
+  deferredProbeCapabilityVerified,
+  desktopBundleVersion,
+  resetDeferredProbeMemosForTests,
+} from "../src/config/deferred-probe-capability.js";
+import { v2AgentCapabilities } from "../src/v2/initialize.js";
 
 const isWin = process.platform === "win32";
 
@@ -192,6 +200,69 @@ describe("resolveZcodeCommand", () => {
       else process.env.ZCODE_BIN = prev;
     }
   });
+});
+
+describe.skipIf(!isWin)("Windows PATH desktop version", () => {
+  const versions = [
+    { pathVersion: "4.2.0", installedVersion: "3.13.0", rewind: true },
+    { pathVersion: "3.13.0", installedVersion: "4.2.0", rewind: false },
+  ];
+  it.each(versions.flatMap((pair) => ["gate", "launch"].map((first) => ({ ...pair, first }))))(
+    "uses $pathVersion when $first runs first",
+    ({ first, pathVersion, installedVersion, rewind }) => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "zacp desktop version "));
+      function expectVersionAndCapabilities(): void {
+        expect(desktopBundleVersion()).toBe(pathVersion);
+        const capabilities = v2AgentCapabilities()._meta?.zcode;
+        if (rewind) expect(capabilities).toHaveProperty("rewind", true);
+        else expect(capabilities).not.toHaveProperty("rewind");
+      }
+      function writeBundle(resources: string, version: string): string {
+        const entryDir = path.join(resources, "glm");
+        const appDir = path.join(resources, "app");
+        mkdirSync(entryDir, { recursive: true });
+        mkdirSync(appDir, { recursive: true });
+        writeFileSync(path.join(appDir, "package.json"), JSON.stringify({ version }));
+        const entry = path.join(entryDir, "zcode.cjs");
+        writeFileSync(
+          entry,
+          `process.stdout.write(JSON.stringify([${JSON.stringify(version)}, ...process.argv.slice(2, 4)]));`,
+        );
+        return entry;
+      }
+      try {
+        const localAppData = path.join(root, "local");
+        const entry = writeBundle(path.join(root, "custom", "resources"), pathVersion);
+        writeBundle(path.join(localAppData, "Programs", "ZCode", "resources"), installedVersion);
+        vi.stubEnv("LOCALAPPDATA", localAppData);
+        vi.stubEnv("ProgramFiles", root);
+        vi.stubEnv("ZCODE_BIN", undefined);
+        vi.stubEnv("ZCODE_NODE", process.execPath);
+        vi.stubEnv("NODE_OPTIONS", undefined);
+        vi.stubEnv("NODE_PATH", undefined);
+        vi.stubEnv("PATH", path.dirname(entry));
+        vi.stubEnv("PATHEXT", ".COM;.EXE;.CMD;.cJs");
+        resetResolveMemosForTests();
+        resetDeferredProbeMemosForTests();
+
+        if (first === "gate") expectVersionAndCapabilities();
+        const argv = resolveZcodeCommand();
+        const backend = spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8", timeout: 10000 });
+        expect(argv).toContain(entry);
+        expect(backend.status, backend.error?.message ?? backend.stderr).toBe(0);
+        expect(JSON.parse(backend.stdout)).toEqual([pathVersion, "app-server", "--stdio"]);
+        expectVersionAndCapabilities();
+        expect(catalogProbeDiagnostic()).toContain("probe=path-ineligible");
+        expect(deferredProbeCapabilityVerified(argv)).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+        resetResolveMemosForTests();
+        resetDeferredProbeMemosForTests();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
 });
 
 describe("builtinProviderEnv", () => {

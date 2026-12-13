@@ -39,17 +39,34 @@ import { log, warn, zcodeHomeDir, zcodePersonalProviderPath } from "../utils.js"
  * PATH is passed to answer what THAT child would run.
  */
 export function windowsPathWhich(bin: string, env: NodeJS.ProcessEnv = process.env): string | null {
-  const dirs = (env.PATH ?? "").split(";").filter(Boolean);
-  const exts = (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+  return findOnWindowsPath(bin, env, windowsPathExtensions(env))?.entry ?? null;
+}
+
+function windowsPathExtensions(env: NodeJS.ProcessEnv): string[] {
+  return (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
     .split(";")
     .map((e) => e.toLowerCase())
     .filter(Boolean);
-  const names = [bin.toLowerCase(), ...exts.map((e) => bin.toLowerCase() + e)];
-  for (const dir of dirs) {
+}
+
+function findOnWindowsPath(
+  bin: string,
+  env: NodeJS.ProcessEnv,
+  extensions: readonly string[],
+  requireDriveQualified = false,
+): { entry: string; driveQualifiedPrefix: boolean } | null {
+  const nameOnPath = bin.toLowerCase();
+  const names = [nameOnPath, ...extensions.map((extension) => nameOnPath + extension)];
+  let driveQualifiedPrefix = true;
+  for (const dir of (env.PATH ?? "").split(";")) {
+    if (!dir) continue;
+    driveQualifiedPrefix &&= driveQualified(dir);
+    // The version gate cannot know what wins past a directory it won't touch.
+    if (requireDriveQualified && !driveQualifiedPrefix) return null;
     for (const name of names) {
       try {
         const full = path.join(dir, name);
-        if (existsSync(full)) return full;
+        if (existsSync(full)) return { entry: full, driveQualifiedPrefix };
       } catch {
         // unreadable PATH entry — skip
       }
@@ -586,7 +603,38 @@ export function bundledZcodeCandidates(): string[] {
 }
 
 /** The CLI `discoverZcodeBin` found, kept for this process (see its doc). */
-let discoveredBinMemo: { key: string; bin: string } | null = null;
+let discoveredBinMemo: {
+  key: string;
+  bin: string;
+  /** Set only for Windows PATH hits; true if every directory checked was drive-qualified. */
+  driveQualifiedPrefix?: boolean;
+} | null = null;
+
+function zcodeDiscoveryKey(): string {
+  return `${process.platform}\0${process.env.PATH ?? ""}`;
+}
+
+type WindowsVersionDiscovery =
+  | { source: "published"; entry: string }
+  | { source: "path"; entry: string | null; pending: boolean };
+
+/** Observe the launcher choice for desktop version checks. Before discovery
+ * has chosen a bin, the answer is provisional and the launcher still makes
+ * its normal choice. Once chosen, keep that choice and honor the same
+ * drive-qualified PATH boundary as the provisional lookup. */
+export function readWindowsZcodeForVersion(): WindowsVersionDiscovery | null {
+  if (process.platform !== "win32" || process.env.ZCODE_BIN !== undefined) return null;
+  const extensions = windowsPathExtensions(process.env);
+  if (!extensions.includes(".cjs")) return null;
+
+  if (discoveredBinMemo?.key === zcodeDiscoveryKey()) {
+    const { bin, driveQualifiedPrefix } = discoveredBinMemo;
+    if (driveQualifiedPrefix === undefined) return { source: "published", entry: bin };
+    return { source: "path", entry: driveQualifiedPrefix ? bin : null, pending: false };
+  }
+  const hit = findOnWindowsPath("zcode", process.env, extensions, true);
+  return { source: "path", entry: hit?.entry ?? null, pending: true };
+}
 
 /**
  * Resolution chain for the zcode CLI when ZCODE_BIN is unset: PATH first
@@ -613,10 +661,14 @@ let discoveredBinMemo: { key: string; bin: string } | null = null;
  * restart, the same trade as the catalog-probe memo in `resolveZcodeCommand`.
  */
 function discoverZcodeBin(): string | null {
-  const key = `${process.platform}\0${process.env.PATH ?? ""}`;
+  const key = zcodeDiscoveryKey();
   if (discoveredBinMemo?.key === key) return discoveredBinMemo.bin;
-  const bin = discoverZcodeBinOnce();
-  if (bin) discoveredBinMemo = { key, bin };
+  const windows = process.platform === "win32";
+  const hit = windows
+    ? findOnWindowsPath("zcode", process.env, windowsPathExtensions(process.env))
+    : null;
+  const bin = hit?.entry ?? discoverZcodeBinOnce(windows ? null : whichSync("zcode"));
+  if (bin) discoveredBinMemo = { key, bin, driveQualifiedPrefix: hit?.driveQualifiedPrefix };
   return bin;
 }
 
@@ -632,8 +684,7 @@ export function isRegularFileSync(path: string): boolean {
   }
 }
 
-function discoverZcodeBinOnce(): string | null {
-  const onPath = whichSync("zcode");
+function discoverZcodeBinOnce(onPath: string | null): string | null {
   if (onPath && (process.platform !== "linux" || isJsEntry(onPath))) return onPath;
   // Tiered first-match scan, mirroring the gates' selection: the fixed and
   // machine-wide tiers answer without the Registry, so a standard install
