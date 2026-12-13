@@ -16,11 +16,19 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 
 import { installCrashGuards } from "../crash-guards.js";
 import { AntigravityHistory } from "../engines/antigravity/history.js";
-import { ANTIGRAVITY_KIND, loadEngineRegistry, type EngineProfile } from "../engines/registry.js";
+import type { EngineHistory } from "../engines/history.js";
+import { PiHistory } from "../engines/pi/history.js";
+import {
+  ANTIGRAVITY_KIND,
+  loadEngineRegistry,
+  PI_KIND,
+  type EngineProfile,
+} from "../engines/registry.js";
 import { trackConnections, trackV2Connections } from "../remote/broadcast.js";
 import { parseRemoteConfig } from "../remote/config.js";
 import { startBridgeEndpoint, type RemoteEndpointHandle } from "../remote/endpoint.js";
-import { AGENT_INFO, log, warn } from "../utils.js";
+import { envWithLoginShell } from "../remote/login-shell-env.js";
+import { AGENT_INFO, log, warn, withoutBridgePlumbing } from "../utils.js";
 import { AcpRelayServer } from "./server.js";
 
 export type RelayMode = "server" | "serve";
@@ -99,6 +107,31 @@ export function watchHostedIdle(
 }
 
 /**
+ * The engine's own conversation store, for an engine that keeps one
+ * (src/engines/history.ts): the history a client attaching mid-turn gets,
+ * which its agent is never asked to replay. An engine without one keeps the
+ * relay's notice.
+ *
+ * pi's store is looked up under the environment its children get — built the
+ * way `launchUpstream` builds it, `options.env` included: pi files a session
+ * where that env says, and a reader under the bare launch env would find
+ * none where only the login shell exports the setting.
+ */
+export async function relayHistory(
+  profile: EngineProfile,
+  cwd: string,
+  options: { env?: NodeJS.ProcessEnv } = {},
+): Promise<EngineHistory | undefined> {
+  if (profile.kind === ANTIGRAVITY_KIND) return new AntigravityHistory();
+  if (profile.kind !== PI_KIND) return undefined;
+  const base = { ...(options.env ?? process.env), ...profile.spawn?.env };
+  return new PiHistory({
+    cwd,
+    env: withoutBridgePlumbing(options.env ? base : await envWithLoginShell(base)),
+  });
+}
+
+/**
  * Run a relay bridge for a non-zcode engine, until the process exits. A relay
  * whose upstream agent cannot start exits at once: with no upstream it has
  * nothing to serve.
@@ -121,7 +154,7 @@ export async function runRelay(kind: string, mode: RelayMode): Promise<void> {
   // The engine's own store answers the history its agent cannot replay. The
   // upstream inherits this process's working directory (launchUpstream passes
   // none), which is the one the agent titles a file read relative to.
-  if (profile.kind === ANTIGRAVITY_KIND) relay.history = new AntigravityHistory();
+  relay.history = await relayHistory(profile, relay.workspace);
   try {
     await relay.start();
   } catch (e) {
