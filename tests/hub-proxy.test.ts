@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { realpathSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
+import { ClientRequest, createServer, type Server } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
@@ -554,7 +554,11 @@ describe("hub project session history (ADR-0015)", () => {
     });
   }
 
-  async function registerServeBridge(hub: HubHandle, port: number): Promise<void> {
+  async function registerServeBridge(
+    hub: HubHandle,
+    port: number,
+    backendKind?: string,
+  ): Promise<void> {
     const res = await fetch(`http://127.0.0.1:${hub.port}/api/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -565,6 +569,7 @@ describe("hub project session history (ADR-0015)", () => {
           origin: "serve",
           port,
           pid: 4242,
+          backendKind,
         }),
       ),
     });
@@ -589,6 +594,32 @@ describe("hub project session history (ADR-0015)", () => {
     });
     // No pagination params — the bridge gets a bare /sessions.
     expect(bridge.seenUrl()).toBe("/sessions");
+  });
+
+  it.each([
+    ["antigravity", 32_000],
+    [undefined, 12_000],
+  ] as const)("uses the project history timeout for engine %s", async (backendKind, expected) => {
+    const bridge = await startSessionsBridge();
+    const hub = await startTestHub({ hubFingerprint: null });
+    await registerServeBridge(hub, bridge.port, backendKind);
+    const query = new URLSearchParams({ workspacePath: PROJECT });
+    if (backendKind) query.set("backendKind", backendKind);
+
+    const requestTimeout = vi.spyOn(ClientRequest.prototype, "setTimeout");
+    try {
+      const res = await fetch(`http://127.0.0.1:${hub.port}/api/projects/sessions?${query}`, {
+        headers: auth,
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ sessions: STORE });
+      const listTimeouts = requestTimeout.mock.calls.flatMap(([ms], i) =>
+        (requestTimeout.mock.contexts[i] as ClientRequest).path === "/sessions" ? [ms] : [],
+      );
+      expect(listTimeouts).toEqual([expected]);
+    } finally {
+      requestTimeout.mockRestore();
+    }
   });
 
   it("incubates a serve bridge when none is live, then reuses it", async () => {

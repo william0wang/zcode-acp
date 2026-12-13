@@ -107,6 +107,12 @@ export function isArchivedSession(
   );
 }
 
+/** Read the current archive flags once for a list of sessions from one engine. */
+export function readArchiveFlags(backendKind: string): (sessionId: string) => boolean {
+  const ids = readIds();
+  return (sessionId) => ids.has(sessionKey(backendKind, sessionId));
+}
+
 /** Set or clear the archive flag. */
 export async function setSessionArchived(
   sessionId: string,

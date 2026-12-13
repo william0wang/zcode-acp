@@ -72,6 +72,7 @@ import {
 } from "../engines/registry.js";
 import { ENGINE_HANDSHAKE_TIMEOUT_MS } from "../engines/probe.js";
 import { resolveMaterializedSessionIds } from "../lazy-sessions.js";
+import { UPSTREAM_CALL_TIMEOUT_MS } from "../relay/upstream.js";
 import { readCodeFingerprint } from "./code-fingerprint.js";
 import {
   remoteEnabledLive,
@@ -1092,6 +1093,8 @@ const MAX_SESSION_LIST_BYTES = 4 * 1024 * 1024;
  * gives its own query 15s).
  */
 const SESSION_LIST_TIMEOUT_MS = 12_000;
+/** Relay history can consume the whole collection deadline before writing its reply. */
+const RELAY_SESSION_LIST_TIMEOUT_MS = UPSTREAM_CALL_TIMEOUT_MS + 2_000;
 /** Best-effort budget for the resume tab-title lookup — the window must
  *  never wait on a slow bridge (the 12s list budget is for listings, not
  *  for cosmetics). */
@@ -1133,6 +1136,7 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
 function fetchBridgeSessions(
   port: number,
   query = "",
+  timeoutMs = SESSION_LIST_TIMEOUT_MS,
 ): Promise<{ sessions?: unknown[]; nextCursor?: unknown }> {
   return new Promise((resolve, reject) => {
     const req = httpGet({ host: "127.0.0.1", port, path: `/sessions${query}` }, (up) => {
@@ -1167,7 +1171,7 @@ function fetchBridgeSessions(
       up.on("error", () => reject(new Error("bridge session list failed")));
     });
     req.on("error", () => reject(new Error("bridge unreachable")));
-    req.setTimeout(SESSION_LIST_TIMEOUT_MS, () => {
+    req.setTimeout(timeoutMs, () => {
       req.destroy();
       reject(new Error("bridge session list timed out"));
     });
@@ -3192,7 +3196,10 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           throw new Error("serve bridge did not register");
         }
         const qs = pagination.toString();
-        const payload = await fetchBridgeSessions(entry.port, qs ? `?${qs}` : "");
+        const timeoutMs = isRelayKind(backendKind)
+          ? RELAY_SESSION_LIST_TIMEOUT_MS
+          : SESSION_LIST_TIMEOUT_MS;
+        const payload = await fetchBridgeSessions(entry.port, qs ? `?${qs}` : "", timeoutMs);
         // The response shape is the one every client before engines read: the
         // engine is the request's own parameter, echoed nowhere.
         res.writeHead(200, {
