@@ -9,7 +9,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ZcodeBackend } from "../src/backend/client.js";
 import { EventTranslator } from "../src/translators/event-translator.js";
 import { ZcodeAcpServer } from "../src/server.js";
-import { resetV4TrackerForTests } from "../src/v2/queue.js";
+import {
+  clearV4ConversationState,
+  conversationOf,
+  nudgeV4QueueDrain,
+  resetV4TrackerForTests,
+} from "../src/v2/queue.js";
 import { resetToolsForTests } from "../src/v2/tools.js";
 import { connectV2 } from "./v2-helpers.js";
 
@@ -363,6 +368,149 @@ describe("v2 queue surface", () => {
     });
     // The snapshot pushes nothing on its own — the transcript is not there yet.
     expect(client.updateKinds(SESSION)).not.toContain("_zcode_turn_summary");
+  });
+});
+
+describe("v2 automatic queue drain", () => {
+  const queued = { items: [{ queueItemId: "q1", text: "next in line" }], autoDrain: true };
+  let drainServer: ZcodeAcpServer | undefined;
+  afterEach(() => drainServer?.dispose());
+
+  async function setupDrain(extra: Record<string, unknown> = {}) {
+    const fixture = await setup({
+      onSubscribe: (b) => b.onV4Frame?.(snapshot({ queue: queued, ...extra })),
+      answers: {
+        "v4/command": (p) => {
+          const revision = p.baseRevision as number;
+          if (revision === 3) {
+            fixture.backend.onV4Frame?.(patchFrame({ revision: 4, logEpoch: "e2" }));
+            return { commandId: p.commandId, status: "stale", revisionAtDecision: 4 };
+          }
+          const { autoDrain } = p.payload as { autoDrain: boolean };
+          fixture.backend.onV4Frame?.(
+            patchFrame({ revision: revision + 1, queue: { ...queued, autoDrain } }),
+          );
+          return { commandId: p.commandId, status: "accepted", revisionAtDecision: revision };
+        },
+      },
+    });
+    const { server, backend, client, calls } = fixture;
+    drainServer = server;
+    server.wireBackendHooks(backend);
+    await client.request("_zcode/queue/get", { sessionId: SESSION });
+    return {
+      server,
+      backend,
+      commands: () => calls.filter((c) => c.method === "v4/command").map((c) => c.params),
+    };
+  }
+
+  async function startRetry(server: ZcodeAcpServer, opts?: { ignoreForeground: boolean }) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const done = nudgeV4QueueDrain(server, ZSID, opts);
+    // Let the stale ACK be handled and the retry timer be armed.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(vi.getTimerCount()).toBe(1);
+    return { done };
+  }
+
+  it("preserves a pause from another V2 client during the retry delay", async () => {
+    const { server, commands } = await setupDrain();
+    const other = await connectV2(server);
+    server.clients.v2Handles()[1]!.attached.add(SESSION);
+    const { done } = await startRetry(server);
+
+    // TestClient.request polls with vi.waitFor, which advances the fake clock.
+    // Send directly so the SDK's pause round trip leaves the retry timer armed.
+    await other.send({
+      jsonrpc: "2.0",
+      id: 999,
+      method: "_zcode/queue/setAutoDrain",
+      params: { sessionId: SESSION, autoDrain: false },
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(other.received.find((message) => message.id === 999)).toMatchObject({
+      result: { ack: { status: "accepted" }, view: { revision: 5, queue: { autoDrain: false } } },
+    });
+    expect(conversationOf(ZSID)).toMatchObject({ revision: 5, queue: { autoDrain: false } });
+
+    await vi.advanceTimersToNextTimerAsync();
+    await done;
+    expect(commands()).toMatchObject([
+      { type: "setAutoDrain", baseRevision: 3, payload: { autoDrain: true } },
+      { type: "setAutoDrain", baseRevision: 4, payload: { autoDrain: false } },
+    ]);
+    expect(conversationOf(ZSID)).toMatchObject({ revision: 5, queue: { autoDrain: false } });
+
+    vi.useRealTimers();
+    const resumed = await other.request("_zcode/queue/setAutoDrain", {
+      sessionId: SESSION,
+      autoDrain: true,
+    });
+    expect(resumed.result).toMatchObject({ view: { revision: 6, queue: { autoDrain: true } } });
+    expect(commands().at(-1)).toMatchObject({ baseRevision: 5, payload: { autoDrain: true } });
+  });
+
+  it.each([
+    { phase: "idle", ignoreForeground: false },
+    { phase: "running", ignoreForeground: true },
+  ])(
+    "retries with the latest watermark in phase $phase with ignoreForeground=$ignoreForeground",
+    async ({ phase, ignoreForeground }) => {
+      const { server, commands } = await setupDrain({ control: { phase } });
+      const { done } = await startRetry(server, { ignoreForeground });
+      await vi.advanceTimersToNextTimerAsync();
+      await done;
+      expect(commands()).toMatchObject([
+        { baseRevision: 3, baseLogEpoch: "e1" },
+        { baseRevision: 4, baseLogEpoch: "e2" },
+      ]);
+    },
+  );
+
+  it.each([
+    [
+      "the queue empties",
+      ({ backend }) => backend.onV4Frame?.(patchFrame({ queue: { ...queued, items: [] } })),
+    ],
+    ["the tracker is cleared", () => clearV4ConversationState(ZSID)],
+    ["the epoch is blank", ({ backend }) => backend.onV4Frame?.(patchFrame({ logEpoch: " " }))],
+    [
+      "the revision is invalid",
+      ({ backend }) => backend.onV4Frame?.(patchFrame({ revision: Number.NaN })),
+    ],
+    ["a foreign turn begins", ({ server }) => server.foreignActiveTurns.set(ZSID, "new_turn")],
+  ] satisfies Array<[string, (fixture: Awaited<ReturnType<typeof setupDrain>>) => void]>)(
+    "skips the retry after cancellation when %s",
+    async (_label, change) => {
+      const fixture = await setupDrain({ control: { phase: "running" } });
+      const { done } = await startRetry(fixture.server, { ignoreForeground: true });
+      change(fixture);
+      await vi.advanceTimersToNextTimerAsync();
+      await done;
+      expect(fixture.commands()).toHaveLength(1);
+    },
+  );
+
+  it("rechecks queue eligibility after waiting for the backend on the first attempt", async () => {
+    const { server, backend, commands } = await setupDrain({ revision: 0 });
+    let ready!: (backend: ZcodeBackend) => void;
+    vi.spyOn(server, "ensureBackend").mockReturnValueOnce(
+      new Promise<ZcodeBackend>((resolve) => {
+        ready = resolve;
+      }),
+    );
+    const done = nudgeV4QueueDrain(server, ZSID);
+    backend.onV4Frame?.(patchFrame({ revision: 1, queue: { ...queued, autoDrain: false } }));
+    ready(backend);
+    await done;
+    expect(commands()).toHaveLength(0);
+  });
+
+  it("accepts revision zero with a valid epoch", async () => {
+    const { server, commands } = await setupDrain({ revision: 0 });
+    await nudgeV4QueueDrain(server, ZSID);
+    expect(commands()).toMatchObject([{ baseRevision: 0, baseLogEpoch: "e1" }]);
   });
 });
 
