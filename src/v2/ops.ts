@@ -10,12 +10,13 @@
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
+import { readArchiveFlags, setSessionArchived } from "../archive-store.js";
 import { buildConfigOptions } from "../config/options.js";
-import { fork } from "../handlers/extensions.js";
 import { clearClosedSessionIds } from "../closed-sessions.js";
-import { closeSessionV2 } from "./session.js";
+import { ZCODE_KIND } from "../engines/registry.js";
+import { fork } from "../handlers/extensions.js";
 import { listSessions } from "../handlers/session.js";
-import { isArchivedSession, setSessionArchived } from "../archive-store.js";
+import { closeSessionV2 } from "./session.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log } from "../utils.js";
@@ -60,11 +61,17 @@ export async function listSessionsV2(
     Number.MAX_SAFE_INTEGER,
   );
   const filter = params.archived ?? "exclude";
-  const sessions = (
-    result.sessions as Array<{ sessionId: string; cwd: string; title?: string; updatedAt?: string }>
-  )
+  const rows = result.sessions as Array<{
+    sessionId: string;
+    cwd: string;
+    title?: string;
+    updatedAt?: string;
+  }>;
+  const isArchived = rows.length > 0 ? readArchiveFlags(ZCODE_KIND) : undefined;
+  const sessions = rows
     .map((s) => {
-      const archived = isArchivedSession(server.resolveSid(s.sessionId) ?? s.sessionId);
+      const sid = server.resolveSid(s.sessionId) ?? s.sessionId;
+      const archived = typeof sid === "string" && sid.length > 0 && isArchived!(sid);
       return {
         sessionId: s.sessionId,
         cwd: s.cwd,
@@ -171,7 +178,9 @@ export async function forkV2(
 }
 
 /** The cursor a fork may target after a user message (announced with every one). */
-export function userMessageCursor(messageId: string): WireUpdate & { sessionUpdate: "cursor_update" } {
+export function userMessageCursor(
+  messageId: string,
+): WireUpdate & { sessionUpdate: "cursor_update" } {
   return {
     sessionUpdate: "cursor_update",
     cursorId: `after:${messageId}`,
