@@ -1579,6 +1579,9 @@ function providerDisplayNames(localModels: ModelRef[]): Map<string, string> {
     names.set(rule.providerId, rule.providerName);
     names.set(configProviderIdFor(rule.providerId), rule.providerName);
   }
+  for (const { pid, rule } of loadPersonalModels()?.providers ?? []) {
+    if (rule.providerName) names.set(pid, rule.providerName);
+  }
   for (const m of localModels) {
     names.set(m.providerId, m.providerName);
   }
