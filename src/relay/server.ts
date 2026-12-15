@@ -318,6 +318,13 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   private readonly configOptions = new Map<string, Wire[]>();
   /** The latest projected upstream command menu of each session. */
   private readonly availableCommands = new Map<string, v2.AvailableCommand[]>();
+  /**
+   * The relay's monotonic command-frame clock, and the last frame each session
+   * was remembered from — the `available_commands_update` an open/resume/fork
+   * answer must not overwrite with its own, older copy (rememberAnswerCommands).
+   */
+  private commandClock = 0;
+  private readonly commandSeenAt = new Map<string, number>();
   /** The running turn's clock per session: set when its prompt leaves, read at its answer. */
   private readonly clocks = new Map<string, TurnClock>();
   /** The upstream's last context gauge per session (`usage_update.used`). */
@@ -480,6 +487,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     this.interactions.cancelAll();
     this.configOptions.clear();
     this.availableCommands.clear();
+    this.commandSeenAt.clear();
     const upstream = this.upstream;
     this.upstream = null;
     this.listingUpstream = null;
@@ -1040,6 +1048,26 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     }
     if (commandNames(update).includes("compact")) this.compactable.add(sessionId);
     else this.compactable.delete(sessionId);
+    this.commandSeenAt.set(sessionId, ++this.commandClock);
+  }
+
+  /**
+   * An open/resume/fork answer can carry the session's command menu itself —
+   * some custom engines return it only there and never announce an
+   * `available_commands_update`. Remember it through the same projection the
+   * notifications take, but never over a command frame the upstream already
+   * sent: one remembered since `since` (a snapshot taken when the call was
+   * issued, or nothing for an id the answer minted) is newer on the wire than
+   * the answer's own copy, and any later notification overwrites this anyway.
+   */
+  private rememberAnswerCommands(
+    sessionId: string,
+    response: Wire,
+    since: number | undefined,
+  ): void {
+    if (!Array.isArray(response["availableCommands"])) return;
+    if (this.commandSeenAt.get(sessionId) !== since) return;
+    this.rememberCommands(sessionId, response);
   }
 
   /** An answer's own options, else the ones the upstream last sent for the session. */
@@ -1261,6 +1289,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       this.history?.forget(sessionId);
       this.configOptions.delete(sessionId);
       this.availableCommands.delete(sessionId);
+      this.commandSeenAt.delete(sessionId);
       return response;
     });
   }
@@ -1412,6 +1441,9 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     const sessionId = readString(response, "sessionId");
     if (!sessionId) throw new RequestError(-32603, "upstream session/new returned no sessionId");
     this.rememberConfigOptions(sessionId, response);
+    // The answer minted the id: any command frame it already carries raced
+    // the answer and wins over the answer's own list (`since` = none seen).
+    this.rememberAnswerCommands(sessionId, response, undefined);
     this.track(sessionId, params.cwd);
     handle.attached.add(sessionId);
     handle.closed.delete(sessionId);
@@ -1582,6 +1614,10 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       if (opening.kind === "resume" && slice) {
         opening.delivery = { target: handle, deferred: [] };
       }
+      // A command frame remembered between here and the answer outranks the
+      // answer's own `availableCommands` (also the replayed ones — the last
+      // historical frame is the newest list a load's replay carries).
+      const commandsSince = this.commandSeenAt.get(sessionId);
       let result: UpstreamResult | undefined;
       try {
         result = await this.requireUpstream().call(
@@ -1614,6 +1650,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       if (result.ok) {
         response = wire(result.result);
         this.rememberConfigOptions(sessionId, response);
+        this.rememberAnswerCommands(sessionId, response, commandsSince);
       } else if (!(alreadyOpen && wantsReplay && this.replayFromStore(sessionId, handle, false))) {
         // A frame of the refused replay may have marked the session live: a
         // resume the engine refused changed nothing on this bridge.
@@ -2175,6 +2212,9 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     const forkedId = readString(response, "sessionId");
     if (!forkedId) throw new RequestError(-32603, "upstream session/fork returned no sessionId");
     this.rememberConfigOptions(forkedId, response);
+    // The answer minted the id: any command frame it already carries raced
+    // the answer and wins over the answer's own list (`since` = none seen).
+    this.rememberAnswerCommands(forkedId, response, undefined);
     this.track(forkedId, params.cwd ?? this.sessionCwds.get(source) ?? this.workspace);
     handle.attached.add(forkedId);
     handle.closed.delete(forkedId);
