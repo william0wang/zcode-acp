@@ -32,6 +32,12 @@ import {
   workspace,
 } from "./purge-fixture.js";
 
+// Real HTTP bridge registration, SQLite sidecar writes, and win32 PowerShell
+// process-birth probes can outrun vitest's 5s default under full-suite parallel
+// load on Windows.
+vi.setConfig({ testTimeout: 15_000 });
+const WAIT_OPTS = { timeout: 5_000 };
+
 const token = "queued-purge-test";
 const previewMethod = "v4/storage/sessionData/deletionPreview";
 const executeMethod = "v4/storage/sessionData/deletionExecute";
@@ -134,7 +140,13 @@ describe("queued purge bridge", () => {
       res.end(req.url === "/api/projects/purge-live" ? '{"live":false}' : "{}");
     });
     await new Promise<void>((resolve) => hub.listen(0, "127.0.0.1", resolve));
-    cleanups.push(() => new Promise<void>((resolve) => hub.close(() => resolve())));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          hub.closeAllConnections?.();
+          hub.close(() => resolve());
+        }),
+    );
     const config = {
       token,
       hubHost: "127.0.0.1",
@@ -152,7 +164,7 @@ describe("queued purge bridge", () => {
       config,
     ))!;
     cleanups.push(() => relay.stop());
-    await vi.waitFor(() => expect(registrations).toHaveLength(2));
+    await vi.waitFor(() => expect(registrations).toHaveLength(2), WAIT_OPTS);
     expect(registrations.find((item) => item["backendKind"] === "zcode")).toMatchObject({
       queuedPurgeVersion: 1,
     });
@@ -678,7 +690,7 @@ describe("queued purge bridge", () => {
     await vi.waitFor(() => {
       expect(hasPendingPurgeExecution(server)).toBe(false);
       expect(intentRow(prior.intent_id).rpc_finished).toBe(1);
-    });
+    }, WAIT_OPTS);
     await purgeQueuedZcodeSession(
       server,
       value(await purgeQueue.claim(prior.intent_id)),
@@ -736,7 +748,7 @@ describe("queued purge bridge", () => {
         workspace,
       );
       try {
-        await vi.waitFor(() => expect(executes).toBe(2));
+        await vi.waitFor(() => expect(executes).toBe(2), WAIT_OPTS);
         const running = intentRow(intent.intent_id);
         expect(running).toMatchObject({ state: "executing", rpc_finished: 0, execute_attempts: 2 });
         expect(running.rpc_id).not.toBe(first.rpc_id);
@@ -840,8 +852,9 @@ describe("queued purge bridge", () => {
     );
     const sent = executeAdmittedPurge(server, server.backend!, prior, server.backendGeneration);
     try {
-      await vi.waitFor(() =>
-        expect(request.mock.calls.some((call) => call[1] === executeMethod)).toBe(true),
+      await vi.waitFor(
+        () => expect(request.mock.calls.some((call) => call[1] === executeMethod)).toBe(true),
+        WAIT_OPTS,
       );
       makeDue(prior.intent_id);
       value(await purgeQueue.claim(prior.intent_id));
@@ -849,7 +862,7 @@ describe("queued purge bridge", () => {
       complete({ error: { message: "handler returned" } });
     }
     expect(await sent).toMatchObject({ kind: "superseded" });
-    await vi.waitFor(() => expect(intentRow(prior.intent_id).rpc_finished).toBe(1));
+    await vi.waitFor(() => expect(intentRow(prior.intent_id).rpc_finished).toBe(1), WAIT_OPTS);
     expect(barrier(prior.intent_id)).toHaveLength(1);
   });
 
@@ -1538,8 +1551,9 @@ describe("queued purge bridge", () => {
     });
     const pending = deleteZcodeSession(server, "legacy", true, async () => false);
     try {
-      await vi.waitFor(() =>
-        expect(request.mock.calls.some((call) => call[1] === executeMethod)).toBe(true),
+      await vi.waitFor(
+        () => expect(request.mock.calls.some((call) => call[1] === executeMethod)).toBe(true),
+        WAIT_OPTS,
       );
       expect(
         sqlite(sidecarPath, (db) =>

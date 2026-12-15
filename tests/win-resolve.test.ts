@@ -66,12 +66,31 @@ describe("windowsPathWhich", () => {
 
 describe("candidateNodeBinaries", () => {
   it.skipIf(!isWin)("includes the bridge's own executable first (non-Electron)", () => {
-    const cands = candidateNodeBinaries();
-    // On this machine the system node IS the Program Files install, so the
-    // dedupe may legitimately collapse the list to one entry.
-    expect(cands[0]).toBe(process.execPath);
-    expect(cands.length).toBeGreaterThanOrEqual(1);
-    expect(cands.some((c) => /nodejs[/\\]node\.exe$/i.test(c))).toBe(true);
+    // Isolate from ambient ZCODE_NODE (e.g. fnm/host env), which intentionally
+    // takes precedence over process.execPath when set.
+    vi.stubEnv("ZCODE_NODE", undefined);
+    try {
+      const cands = candidateNodeBinaries();
+      // On this machine the system node IS the Program Files install, so the
+      // dedupe may legitimately collapse the list to one entry.
+      expect(cands[0]).toBe(process.execPath);
+      expect(cands.length).toBeGreaterThanOrEqual(1);
+      expect(cands.some((c) => /nodejs[/\\]node\.exe$/i.test(c))).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.skipIf(!isWin)("places ZCODE_NODE ahead of the bridge's own executable when set", () => {
+    const customNode = path.join(os.tmpdir(), "custom-zcode-node.exe");
+    vi.stubEnv("ZCODE_NODE", customNode);
+    try {
+      const cands = candidateNodeBinaries();
+      expect(cands[0]).toBe(customNode);
+      expect(cands[1]).toBe(process.execPath);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("never repeats a candidate", () => {
