@@ -211,7 +211,7 @@ export async function promptV2(
   const response = Promise.resolve().then(async () => {
     const result = await submitPrompt(server, params, handle, zcodeSid, ensureSession);
     const submittedSid = backendSidOf(target);
-    if (submittedSid !== undefined) rememberPromptKey(submittedSid, key, result.messageId);
+    if (submittedSid !== undefined) await rememberPromptKey(submittedSid, key, result.messageId);
     return result;
   });
   if (!pending) {
