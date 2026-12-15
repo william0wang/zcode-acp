@@ -2803,6 +2803,19 @@ export async function runOneTurn(
   // The turn's LLM-only clock (generation rate denominator), lifted from the
   // published `_meta.zcode.usage.llmMs` — same value every consumer sees.
   let lastLlmMs: number | undefined;
+  // Report "running" only while no other turn for the session took over
+  // (preempt): the preempting turn's own running:true must survive. A
+  // foreign turn (background-subagent wake / subagent_message — tracked in
+  // server.foreignActiveTurns) that started mid-loop also keeps the flag
+  // up: an END transition must not clear a turn it doesn't own. Shared by
+  // the subscribe-failure catch and the finally so the two cannot drift.
+  const sessionStillBusy = (): boolean =>
+    [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
+    server.foreignActiveTurns.has(zcodeSid) ||
+    // A declined sandbox ask hands off to a same-backend continuation: this
+    // round's END transition is that continuation's to send (it never went
+    // idle from the client's side).
+    server.sandboxHandoffs.has(zcodeSid);
 
   let listener = new EventStreamListener(backend, zcodeSid);
   let monitor = new TurnMonitor(backend, zcodeSid, () => server.nextId());
@@ -2862,7 +2875,11 @@ export async function runOneTurn(
     server.markBackendLoaded(acpSid);
   } catch (e) {
     server.pendingTurns.delete(requestId);
-    await emitTurnState(false);
+    // Same stillBusy rule as the finally below: a second turn for the session
+    // (it registered and preempted this one during the pre-subscribe fetch)
+    // or a foreign turn must keep the running indicator up — a bare false
+    // here broadcast a fake END transition over a live successor turn.
+    await emitTurnState(sessionStillBusy());
     throw e;
   }
   // subscribe() requests includeSnapshot:false (it only needs the eventSeq
@@ -3468,19 +3485,9 @@ export async function runOneTurn(
     // catch up immediately instead of waiting for the 60s interval.
     void forceRefreshQuota();
     // Report "running" only while no other turn for the session took over
-    // (preempt): the preempting turn's own running:true must survive. A
-    // foreign turn (background-subagent wake / subagent_message — tracked in
-    // server.foreignActiveTurns) that started mid-loop also keeps the flag
-    // up: this END transition must not clear a turn it doesn't own. The
-    // usage extras ride along only when the turn reported usage — a bare
-    // end keeps the exact pre-extras payload shape.
-    const stillBusy =
-      [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
-      server.foreignActiveTurns.has(zcodeSid) ||
-      // A declined sandbox ask hands off to a same-backend continuation: this
-      // round's END transition is that continuation's to send (it never went
-      // idle from the client's side).
-      server.sandboxHandoffs.has(zcodeSid);
+    // (see sessionStillBusy). The usage extras ride along only when the turn
+    // reported usage — a bare end keeps the exact pre-extras payload shape.
+    const stillBusy = sessionStillBusy();
     // The idle snapshot keeps the last turn's readouts: a turn that reported
     // no usage (a cancel) clears the clocks instead of leaving its
     // predecessor's on the next snapshot.
