@@ -91,7 +91,7 @@ with `git reset --hard origin/main`, not a local divergence.
 | Format (changed files only) | `pnpm prettier --write <path>`        |
 | Smoke test                  | `pnpm smoke`                          |
 
-**Package manager**: pnpm. **Node**: >=22. **Module system**: ESM (`"type": "module"`).
+**Package manager**: pnpm. **Node**: >=24. **Module system**: ESM (`"type": "module"`).
 
 **Release**: the release process is written in ONE place —
 `.zcode/docs/releasing-runbook.md` (gitignored, internal). Before any release

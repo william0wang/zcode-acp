@@ -6,7 +6,7 @@ under the Apache-2.0 license.
 
 ## Prerequisites
 
-- Node.js **>= 22** (the bridge uses `node:sqlite` for tasks-index sync)
+- Node.js **>= 24** (the bridge uses `node:sqlite` for tasks-index sync)
 - pnpm (install via `corepack enable`)
 - ZCode CLI >= 0.14.8 (for manual / smoke testing)
 

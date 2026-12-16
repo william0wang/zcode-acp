@@ -40,7 +40,7 @@ support text only. Audio transcription is not supported.
 
 ## Requirements
 
-- **Node.js ≥ 22** (the bridge uses `node:sqlite` for tasks-index sync; the
+- **Node.js ≥ 24** (the bridge uses `node:sqlite` for tasks-index sync; the
   ZCode CLI runtime needs Node ≥ 22.16 — CLI 0.18.4 reads
   `DatabaseSync#isTransaction`, which Node 22.15 and older lack)
 - The ZCode CLI: auto-discovered from the desktop app bundle, or on `PATH`,
@@ -397,7 +397,7 @@ pnpm format      # prettier on src/
 CI runs `typecheck`, `lint`, `build`, and `test` on every push and pull
 request — run them locally before pushing (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
-> **Tip (Node version)**: this repo pins Node 22 via a root `.node-version`
+> **Tip (Node version)**: this repo pins Node 24 via a root `.node-version`
 > file. Pair it with [fnm](https://github.com/Schniz/fnm) or
 > [nvm](https://github.com/nvm-sh/nvm) to auto-switch on `cd`. pnpm itself is
 > managed by your local environment (corepack).

@@ -454,7 +454,7 @@ and check the provider endpoint reachability).
 **Troubleshooting steps:**
 
 1. Check whether `node:sqlite` is available:
-   - Requires Node.js >= 22
+   - Requires Node.js >= 24
    - Check whether `loadSqlite()` returns null
 
 2. Check whether `~/.zcode/v2/tasks-index.sqlite` exists:
