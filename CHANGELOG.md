@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.116.6](https://github.com/william0wang/zcode-acp/compare/v0.116.5...v0.116.6) (2026-12-16)
+
+
+### Bug Fixes
+
+* **config:** resolve personal provider names for registry-snapshot models ([#557](https://github.com/william0wang/zcode-acp/issues/557)) ([16bb2b2](https://github.com/william0wang/zcode-acp/commit/16bb2b256ff527f2f3d2ec764c9b4b056d5b24eb))
+* fall back to the OAuth login JWT when the quota CLI's static plan key is stale ([#554](https://github.com/william0wang/zcode-acp/issues/554)) ([1006c1b](https://github.com/william0wang/zcode-acp/commit/1006c1b3b4a115303f8388dde743240d21de1c2b))
+* **relay:** harvest the command menu an open, resume or fork answer carries ([#559](https://github.com/william0wang/zcode-acp/issues/559)) ([05119a3](https://github.com/william0wang/zcode-acp/commit/05119a3597187d44148f565bd6ea3ffc7e1b103d))
+* **session:** keep the busy turn-state on subscribe failure; release v4 observation on close ([#560](https://github.com/william0wang/zcode-acp/issues/560)) ([70e82eb](https://github.com/william0wang/zcode-acp/commit/70e82ebf3cc1e0f3a1990e3e61b49e8e00b0b7b8))
+* **v2:** merge prompt-key writes under the shared file lock ([#558](https://github.com/william0wang/zcode-acp/issues/558)) ([5653dea](https://github.com/william0wang/zcode-acp/commit/5653dea22e444f0343b8656db5507e0ea789dd93))
+
+
+### Performance Improvements
+
+* **archive:** read archive flags at most once per native session list ([#555](https://github.com/william0wang/zcode-acp/issues/555)) ([7f5fe9c](https://github.com/william0wang/zcode-acp/commit/7f5fe9c07a0d523e007b317fd8162b099b2b2e67))
+
 ## [0.116.5](https://github.com/william0wang/zcode-acp/compare/v0.116.4...v0.116.5) (2026-12-13)
 
 
