@@ -1,6 +1,6 @@
 # Unified CLI entry and bin pruning
 
-> Amended by ADR-0020 (`.zcode/docs/adr/`): bare invocation now launches the Martty TUI — the in-house Ink REPL is deleted; the subcommand surface is unchanged.
+> Amended by ADR-0020 (`.zcode/docs/adr/`): bare invocation launched the Martty TUI and deleted the in-house Ink REPL. The embedded Martty TUI was later retired in favour of the ZCode ACP desktop app: bare `zcode-acp` now launches the desktop app (falling back to the stdio server without a TTY); the subcommand surface is unchanged.
 
 The package grew three separate bins (`zcode-acp-server`, `zcode-acp-hub`,
 `zcode-quota`) plus a planned terminal chat surface. Installing four sibling

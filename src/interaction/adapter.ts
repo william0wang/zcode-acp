@@ -85,7 +85,7 @@ function normalizeKind(kind: string | undefined): PermissionOption["kind"] {
 
 /**
  * Cap for the popup title built from tool input. Clients render the title in
- * a single popup line (martty draws it in the overlay border, which truncates
+ * a single popup line (the overlay border truncates
  * past the terminal width), so keep it small enough to survive that cut —
  * the full input still rides in `content` for detail-capable clients.
  */
@@ -120,7 +120,7 @@ function tailLine(value: string): string {
  * Human one-line summary of a tool's input for a permission popup title.
  *
  * The command / file path IS the decision the user is making, and some clients
- * (martty) render only `toolCall.title` in their approval overlay — without
+ * render only `toolCall.title` in their approval overlay — without
  * this summary the popup reads as a bare "tool" and the path is invisible.
  * Commands keep their head (the binary is the informative part); paths keep
  * their TAIL (the filename is). Spec-complete clients also render `content`,
@@ -360,7 +360,7 @@ export function exitPlanModeToAcpPermission(
   const m = messages();
   // The plan text rides in toolCall.content so approval popups can show WHAT
   // is being approved — rawInput alone is a machine-readable blob some clients
-  // never render (martty's overlay shows the title and nothing else).
+  // never render in a title-only overlay.
   const plan =
     typeof params.input === "object" && params.input !== null
       ? (params.input as { plan?: unknown }).plan
@@ -402,95 +402,6 @@ export function acpPermissionResponseToExitPlanMode(
     return { action: "accept", content: { answer_0: "approve" } };
   }
   return { action: "decline", reason: "rejected" };
-}
-
-// ---------- ExitPlanMode via elicitation form ----------
-
-/**
- * Build an elicitation FORM for ExitPlanMode plan approval — the martty
- * surface (see handleSinglePermission's routing comment; the gate lives
- * there). martty renders the field's `description` through its full markdown
- * pipeline in a scrollable detail pane — the COMPLETE plan lives there, not
- * in a one-line popup title. The decision itself is a required enum field
- * (approve / reject); a cancelled or declined form maps to decline. The
- * caller falls back to the requestPermission path when the form channel
- * fails; that path carries the plan in `toolCall.content` for the same
- * reason.
- */
-export function buildPlanApprovalElicitationForm(
-  params: ZcodeInteractionUserInputParams,
-  acpSid: string,
-  toolCallId?: string,
-): {
-  mode: "form";
-  sessionId: string;
-  toolCallId?: string;
-  message: string;
-  requestedSchema: {
-    type: "object";
-    properties: Record<string, unknown>;
-    required: string[];
-  };
-} {
-  const m = messages();
-  const plan =
-    typeof params.input === "object" && params.input !== null
-      ? (params.input as { plan?: unknown }).plan
-      : undefined;
-  const form: {
-    mode: "form";
-    sessionId: string;
-    toolCallId?: string;
-    message: string;
-    requestedSchema: {
-      type: "object";
-      properties: Record<string, unknown>;
-      required: string[];
-    };
-  } = {
-    mode: "form",
-    sessionId: acpSid,
-    message: m.planPopupTitle,
-    requestedSchema: {
-      type: "object",
-      properties: {
-        approval: {
-          type: "string",
-          title: m.planFieldTitle,
-          ...(typeof plan === "string" && plan.trim() ? { description: plan } : {}),
-          oneOf: [
-            { const: "approve", title: m.planApproveOption },
-            { const: "reject", title: m.planRejectOption },
-          ],
-        },
-      },
-      required: ["approval"],
-    },
-  };
-  if (toolCallId) form.toolCallId = toolCallId;
-  return form;
-}
-
-/**
- * Parse an elicitation form response → zcode ExitPlanMode response.
- * Mirrors `acpPermissionResponseToExitPlanMode`: approve → accept with
- * content.answer_0 (the backend reads answer_0), anything else → decline.
- */
-export function parsePlanApprovalElicitationResponse(
-  acpResp: unknown,
-): Extract<ZcodeInteractionResponse, { action: string }> {
-  if (!acpResp || typeof acpResp !== "object") {
-    return { action: "decline", reason: "invalid client response" };
-  }
-  const action = (acpResp as { action?: string }).action;
-  if (action === "decline" || action === "cancel") {
-    return { action: "decline", reason: "plan rejected" };
-  }
-  const content = (acpResp as { content?: Record<string, unknown> }).content ?? {};
-  if (content["approval"] === "approve") {
-    return { action: "accept", content: { answer_0: "approve" } };
-  }
-  return { action: "decline", reason: "plan rejected" };
 }
 
 // ---------- AskUserQuestion split (single + multi-select) ----------
@@ -570,7 +481,7 @@ export function buildAskUserAcpParams(
       toolCallId: params.toolCallId ?? "",
       name: validToolName(params.toolName) ?? "AskUserQuestion",
       rawInput: params.input,
-      // The question IS the popup title: martty's overlay renders nothing but
+      // The question IS the popup title: a title-only overlay renders nothing but
       // the title, so without it the ask reads as a bare "tool" prompt.
       ...(popupTitle ? { title: popupTitle } : {}),
     },

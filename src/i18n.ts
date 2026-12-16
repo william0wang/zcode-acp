@@ -157,8 +157,6 @@ export interface Messages {
   planApproveOption: string;
   planRejectOption: string;
   planPopupTitle: string;
-  /** ExitPlanMode elicitation form (form-capable clients): field label. */
-  planFieldTitle: string;
   /** AskUserQuestion: skip choices in both popup and elicitation forms. */
   askSkipOption: string;
   askSkipQuestionTitle: string;
@@ -177,8 +175,6 @@ export interface Messages {
   slashCompactedWithUsage: (used: string, post: string) => string;
   /** The compaction ran but the occupancy did not drop. */
   slashCompactNotShrunk: (used: string) => string;
-  /** Ack for the boot-resume banner handshake (auto-submitted trigger). */
-  bootResumeAck: string;
   slashCompactTimeout: string;
   slashCompactFailed: string;
   slashCompactAlreadyRunning: string;
@@ -375,7 +371,6 @@ const zh: Messages = {
   planApproveOption: "同意——退出计划模式",
   planRejectOption: "拒绝——继续规划",
   planPopupTitle: "退出计划模式",
-  planFieldTitle: "请审阅计划，然后选择操作",
   askSkipOption: "跳过",
   askSkipQuestionTitle: "跳过此问题",
   askIncludeOption: (lb) => `包含：${lb}`,
@@ -386,7 +381,6 @@ const zh: Messages = {
   slashCompactedWithUsage: (used, post) => `✓ 已压缩对话上下文 ${used} → ${post}`,
   slashCompactNotShrunk: (used) =>
     `⚠ 上下文没有变小（${used}）——可压缩的内容太少，或摘要本身就这么大`,
-  bootResumeAck: "⟲ 已恢复会话 · 历史已回放",
   slashCompactTimeout: "⚠ 压缩超时（300s），后端可能仍在处理——稍等片刻再发送",
   slashCompactFailed: "⚠ 压缩失败：后端未完成上下文压缩（详见日志）",
   slashCompactAlreadyRunning: "⏳ 已有压缩正在进行——已等待其完成",
@@ -567,7 +561,6 @@ const en: Messages = {
   planApproveOption: "Approve — exit plan mode",
   planRejectOption: "Reject — keep planning",
   planPopupTitle: "Exit plan mode",
-  planFieldTitle: "Review the plan, then choose an action",
   askSkipOption: "Skip",
   askSkipQuestionTitle: "Skip this question",
   askIncludeOption: (lb) => `Include: ${lb}`,
@@ -578,7 +571,6 @@ const en: Messages = {
   slashCompactedWithUsage: (used, post) => `✓ compacted conversation context ${used} → ${post}`,
   slashCompactNotShrunk: (used) =>
     `⚠ context did not shrink (${used}) — too little to compact, or the summary is as large`,
-  bootResumeAck: "⟲ session resumed — history replayed",
   slashCompactTimeout:
     "⚠ compact timed out (300s), backend may still be processing — wait a bit before sending",
   slashCompactFailed: "⚠ compaction failed: the backend did not compress the context (see logs)",

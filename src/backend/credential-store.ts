@@ -15,20 +15,22 @@
  * never re-decrypt an unchanged store.
  */
 
+import { spawnSync } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { homedir, platform, userInfo } from "node:os";
 import path from "node:path";
-import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
-import { log, zcodeCredentialsPath } from "../utils.js";
+import { plainRuntime } from "../runtime.js";
+import { isStandalone, packageFile } from "../standalone.js";
+import { log, warn, zcodeCredentialsPath } from "../utils.js";
+import { KEYRING_SERVICE, openKeyringEntry, type KeyringEntry } from "./keyring.js";
 
 const ENCRYPTED_PREFIX = "enc:v1:";
 const V2_OS_PREFIX = "enc:v2:os:";
 const V2_ENV_PREFIX = "enc:v2:env:";
 const CIPHER_ALGORITHM = "aes-256-gcm";
-/** The desktop/CLI store the OS-keyring key under this service (bundle-verified 2026-11-11). */
-const KEYRING_SERVICE = "ZCode Credential Encryption";
 
 /** Machine-bound fallback secret, mirroring ZCode's credential cipher. */
 export function resolveCredentialSecret(env: NodeJS.ProcessEnv = process.env): string {
@@ -78,38 +80,121 @@ export function decryptCredential(value: string, secret: string): string {
  * Returns null when the keyring is unavailable or holds no key (callers fall
  * back to the legacy cipher path).
  */
-const keyringEntryCache = new Map<string, { getPassword(): string | null } | null>();
+const keyringEntryCache = new Map<string, KeyringEntry | null>();
 function v2OsKeyForCredentialsFile(file: string): Buffer | null {
   const account = createHash("sha256").update(path.resolve(file)).digest("hex");
+  if (isStandalone()) return keyFromHelper(account);
   let entry = keyringEntryCache.get(account);
   if (entry === undefined) {
-    try {
-      const req = createRequire(import.meta.url);
-      const { Entry } = req("@napi-rs/keyring") as {
-        Entry: new (
-          service: string,
-          account: string,
-          options?: { linux?: { store?: string } },
-        ) => { getPassword(): string | null };
-      };
-      // Linux MUST pin the same store the desktop pinned ("secret-service" —
-      // upstream systemCredentialCipher) or the bridge reads a different vault
-      // than the one the desktop wrote; macOS/Windows have a single store.
-      entry = new Entry(KEYRING_SERVICE, account, { linux: { store: "secret-service" } });
-    } catch {
-      entry = null; // native module unavailable on this platform
-    }
+    entry = openKeyringEntry(KEYRING_SERVICE, account);
     keyringEntryCache.set(account, entry);
   }
   if (!entry) return null;
   try {
-    const password = entry.getPassword();
-    if (!password || !/^[A-Za-z0-9_-]{43}$/.test(password)) return null;
-    const key = Buffer.from(password, "base64url");
-    return key.length === 32 ? key : null;
+    return keyFromPassword(entry.getPassword());
   } catch {
     return null; // no key stored yet (pre-migration store)
   }
+}
+
+/** The vault password as the AES-256-GCM key, or null when it is not the 32-byte base64url secret the store uses. */
+export function keyFromPassword(password: string | null): Buffer | null {
+  if (!password || !/^[A-Za-z0-9_-]{43}$/.test(password)) return null;
+  const key = Buffer.from(password, "base64url");
+  return key.length === 32 ? key : null;
+}
+
+const KEYRING_HELPER_TIMEOUT_MS = 10_000;
+
+/** What one run of the helper child answered. */
+interface HelperAnswer {
+  status: number | null;
+  stdout: string;
+  error?: Error;
+}
+
+interface HelperLaunch {
+  command: string;
+  args: string[];
+  timeoutMs: number;
+}
+
+const spawnKeyringHelper: (launch: HelperLaunch) => HelperAnswer = (launch) => {
+  try {
+    const res = spawnSync(launch.command, launch.args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: launch.timeoutMs,
+    });
+    return {
+      status: res.status,
+      stdout: res.stdout ?? "",
+      ...(res.error ? { error: res.error } : {}),
+    };
+  } catch (e) {
+    return { status: null, stdout: "", error: e instanceof Error ? e : new Error(String(e)) };
+  }
+};
+
+let runKeyringHelper = spawnKeyringHelper;
+
+/** Test seam: answer the OS-keyring read without a child process (null: the real one). */
+export function setKeyringHelperForTests(
+  runner: ((launch: HelperLaunch) => HelperAnswer) | null,
+): void {
+  runKeyringHelper = runner ?? spawnKeyringHelper;
+  said.clear();
+}
+
+/** The states a read of the key can fail in, each said once per process: they repeat on every read of the store. */
+const said = new Set<string>();
+
+function warnOnce(state: string, message: string): void {
+  if (said.has(state)) return;
+  said.add(state);
+  warn(message);
+}
+
+/**
+ * The key for a compiled executable: read by a child under a real
+ * interpreter (keyring-read.ts says why the executable itself must not ask
+ * the vault). Asked on EVERY call, as the ordinary path asks the vault on
+ * every call — the key is never kept. The desktop may replace it meanwhile
+ * (a store reset, a fresh sign-in builds a new system key), and a process
+ * still holding the old one could neither read the store nor encrypt
+ * anything the desktop can open again. null whenever no answer comes (no
+ * interpreter left, the child failing, a malformed one) and the caller then
+ * takes the legacy cipher path, exactly as it does when the keyring is
+ * unavailable.
+ */
+function keyFromHelper(account: string): Buffer | null {
+  const plain = plainRuntime();
+  if (!plain) {
+    warnOnce(
+      "no-runtime",
+      "credential-store: no Node or Bun runtime found to read the OS keyring — " +
+        "enc:v2:os entries stay unreadable",
+    );
+    return null;
+  }
+  const helper = packageFile(
+    "dist/backend/keyring-read.js",
+    fileURLToPath(new URL("./keyring-read.js", import.meta.url)),
+  );
+  const answer = runKeyringHelper({
+    command: plain.command,
+    args: [...plain.preArgs, helper, KEYRING_SERVICE, account],
+    timeoutMs: KEYRING_HELPER_TIMEOUT_MS,
+  });
+  if (answer.error || answer.status !== 0) {
+    const failed = answer.error?.message ?? `exit ${answer.status ?? "signal"}`;
+    warnOnce(
+      "helper",
+      `credential-store: the OS-keyring read failed (${failed}) — enc:v2:os entries stay unreadable`,
+    );
+    return null;
+  }
+  return keyFromPassword(answer.stdout.trim());
 }
 
 /**

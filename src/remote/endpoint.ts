@@ -27,7 +27,8 @@ import {
 import { WebSocketServer } from "ws";
 import { isArchivedSession } from "../archive-store.js";
 
-import { runtimeSpawnParts } from "../runtime.js";
+import { packageLaunch } from "../runtime.js";
+import { packageFile } from "../standalone.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { AGENT_INFO, log, warn } from "../utils.js";
 import type { AdvertisedSession, RemoteBridgeTarget } from "./bridge-target.js";
@@ -451,17 +452,6 @@ export async function startBridgeEndpoint(
   let unexpectedStatus: number | null = null;
   let spawnThrottledUntil = 0;
 
-  // The incubated TUI tree this bridge belongs to (ZCODE_ACP_TUI_CLI_PID —
-  // the .command script's $$, exec'd into the CLI): lets the hub's instance
-  // shutdown tear the whole window down, not just this leaf bridge. Serve
-  // origin only — an editor bridge inheriting the var from a TUI-launched
-  // shell must never name another tree.
-  const tuiPidRaw = Number.parseInt((process.env.ZCODE_ACP_TUI_CLI_PID ?? "").trim(), 10);
-  const tuiPid =
-    config.origin === "serve" && Number.isInteger(tuiPidRaw) && tuiPidRaw > 1
-      ? tuiPidRaw
-      : undefined;
-
   // Read ONCE, at startup: this is the code this process is running, and it
   // must not drift if a rebuild lands while the bridge lives — that drift is
   // exactly what the hub's reuse check needs to see.
@@ -493,7 +483,6 @@ export async function startBridgeEndpoint(
       queuedPurgeBackendGeneration: target.queuedPurgeGeneration?.(),
       purgeLiveSessionIds: target.collectPurgeLiveSessionIds?.(),
     }),
-    ...(tuiPid !== undefined ? { tuiPid } : {}),
     // Hub-incubation correlation (ADR-0016/0017): the hub generates a nonce
     // per spawn and matches its registration poll against it — several
     // incubations can race for one workspace, and without this one's poll
@@ -512,8 +501,11 @@ export async function startBridgeEndpoint(
 
   const spawnHub = async (): Promise<void> => {
     try {
-      // dist/remote/endpoint.js → dist/bin/hub.js (one level up, then bin/).
-      const hubJs = fileURLToPath(new URL("../bin/hub.js", import.meta.url));
+      // The hub entry of this package — the compiled executable when this
+      // launch may use one, else dist/bin/hub.js on disk.
+      const launch = packageLaunch(
+        packageFile("dist/bin/hub.js", fileURLToPath(new URL("../bin/hub.js", import.meta.url))),
+      );
       // The hub is detached and long-lived; it spawns the terminal windows,
       // serve bridges and (through them) the backends. If IT starts with a
       // bare launchd PATH, every one of those inherits it and a remotely
@@ -521,13 +513,14 @@ export async function startBridgeEndpoint(
       // environment here, once, at the root of the tree. Awaited (async probe)
       // so this bridge's own event loop never freezes for the probe's timeout.
       const shellEnv = await envWithLoginShell();
-      const child = spawn(...runtimeSpawnParts(hubJs), {
+      const child = spawn(launch.command, launch.args, {
         detached: true,
         // Surface the daemon's stderr through the bridge's diagnostics — a
         // detached "ignore" pipe silently eats startup failures.
         stdio: ["ignore", "ignore", "pipe"],
         env: {
           ...shellEnv,
+          ...launch.env,
           ZCODE_ACP_HUB_PORT: String(config.hubPort),
           ZCODE_ACP_HUB_HOST: config.hubHost,
           ZCODE_ACP_REMOTE_TOKEN: config.token,

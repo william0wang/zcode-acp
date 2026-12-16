@@ -9,6 +9,8 @@
 
 import { fileURLToPath } from "node:url";
 
+import { ownInterpreterLaunch } from "../runtime.js";
+import { packageFile } from "../standalone.js";
 import { AGENT_INFO } from "../utils.js";
 import { probeEngine, type EngineProbe, type ProbeOptions } from "./probe.js";
 import { loadEngineRegistry, type EngineProfile, ZCODE_KIND } from "./registry.js";
@@ -32,21 +34,31 @@ export interface AgentsReport {
 
 /** This build's `dist/cli.js`, by absolute path: an editor's GUI PATH carries no `zcode-acp`. */
 export function distCliEntry(): string {
-  return fileURLToPath(new URL("../cli.js", import.meta.url));
+  return packageFile("dist/cli.js", fileURLToPath(new URL("../cli.js", import.meta.url)));
 }
 
 /**
  * The configuration entry that runs a bridge under THIS process's interpreter
  * — an editor's GUI PATH carries no `node` either. The subcommand runs on the
- * runtime it was started with (no bun re-exec), so `command` is honest. The
+ * runtime it was started with (no handover), so `command` is honest. The
  * ZCode engine is the default: its entry carries no `--backend`.
+ *
+ * A compiled executable has no interpreter of its own: the entry then names
+ * one that is really installed (the executable's own place in the cache is
+ * swept by the next build, and must not be pasted into a config), and only
+ * with no interpreter left does it name itself.
  */
 export function launchEntry(cliEntry: string, profile?: EngineProfile): EditorAgentEntry {
   const other = profile && profile.kind !== ZCODE_KIND;
+  const serverArgs = ["server", ...(other ? ["--backend", profile.kind] : [])];
+  const launch = ownInterpreterLaunch(cliEntry, ...serverArgs) ?? {
+    command: process.execPath,
+    args: serverArgs,
+  };
   return {
     name: profile ? `${AGENT_INFO.name} (${profile.label})` : AGENT_INFO.name,
-    command: process.execPath,
-    args: [cliEntry, "server", ...(other ? ["--backend", profile.kind] : [])],
+    command: launch.command,
+    args: launch.args,
   };
 }
 

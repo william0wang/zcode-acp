@@ -22,7 +22,6 @@ import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { convertPromptContent, type NativePromptAttachment } from "./prompt-content.js";
 import { pendingWorkMeta } from "./pending-background-work.js";
 
-import { backendCapabilities } from "../backend/adapter.js";
 import type { ZcodeBackend } from "../backend/client.js";
 import { EventStreamListener, TurnMonitor } from "../backend/listener.js";
 import { disallowedToolList } from "../backend/resolve.js";
@@ -41,13 +40,11 @@ import {
   buildConfigOptions,
   buildInitialConfigOptions,
   defaultModelCandidates,
-  defaultModelRef,
   formatModelValue,
   isModelUsable,
   loadAllModels,
   modesFromResolution,
   modelRetired,
-  parseModelValue,
   pendingModes,
   planFromSettings,
   publishResolvedMode,
@@ -55,15 +52,9 @@ import {
   rememberModelChoice,
   resolveSessionMode,
   settingsFromResult,
-  usageWindowSize,
   type TrustedSessionSettings,
 } from "../config/options.js";
-import { currentModelCached, emitInitialUsage } from "../config/model-cache.js";
-import {
-  forceRefreshQuota,
-  scheduleQuotaDockBackstop,
-  startQuotaRefresher,
-} from "../quota/live.js";
+import { emitInitialUsage } from "../config/model-cache.js";
 import { warmStartPlanVerdict } from "../quota/startplan.js";
 import { warmTeamPlanVerdict } from "../config/team-plan-verdict.js";
 import { noteUserActivity, pushSettled, pushSourceLabel } from "../push/push.js";
@@ -93,7 +84,6 @@ import {
   recordMaterializedSession,
   rememberLazySession,
 } from "../lazy-sessions.js";
-import { refreshTerminalTabTitle } from "../terminal-title.js";
 import { isClosedSessionId } from "../closed-sessions.js";
 import {
   EventTranslator,
@@ -342,7 +332,7 @@ async function workflowFlag(
 /**
  * Per-session tool denylist (#340). The app-server command path parses
  * `--disallowed-tools` but never consumes it (upstream cli/src/run.ts hands
- * `toolDisallowlist` to the prompt/TUI paths only), so the merged
+ * `toolDisallowlist` to the prompt path only), so the merged
  * ZCODE_DISALLOWED_TOOLS + Cron* default list was silently dropped and every
  * "disallowed" tool still reached the model. session/create AND session/resume
  * take `toolDenylist` and project it onto `runtimeConfig.toolDisallowlist` — a
@@ -706,54 +696,6 @@ function toIso(ms: number | undefined): string | undefined {
   return new Date(ms).toISOString();
 }
 
-/** Env carrying the hub's boot-resume target (ADR-0017). */
-const BOOT_RESUME_ENV = "ZCODE_ACP_RESUME_SESSION";
-
-/**
- * Read and consume the boot-resume session id: the first `session/new` after
- * process start claims it, the env is deleted so later `session/new` calls
- * (the TUI's /new) create fresh sessions. Whitespace-only counts as unset.
- */
-export function consumeBootResumeTarget(): string | null {
-  const target = (process.env[BOOT_RESUME_ENV] ?? "").trim();
-  delete process.env[BOOT_RESUME_ENV];
-  return target || null;
-}
-
-/** Env marking a hub-incubated create TUI's pre-generated session bind. */
-const BOOT_CREATE_BIND_ENV = "ZCODE_ACP_BOOT_CREATE_SESSION";
-
-/**
- * Read and consume the hub's session-create binding: when the create flag is
- * set, the RESUME-env value is a hub-PRE-GENERATED placeholder id (not an
- * existing conversation) that the boot path MINTS lazily instead of loading.
- * Consumes both envs together (the resume path must not see them); returns
- * null unless the create flag is set.
- */
-function consumeBootCreateBind(): string | null {
-  const flag = process.env[BOOT_CREATE_BIND_ENV] ?? "";
-  delete process.env[BOOT_CREATE_BIND_ENV];
-  if (flag !== "1") return null;
-  const target = (process.env[BOOT_RESUME_ENV] ?? "").trim();
-  delete process.env[BOOT_RESUME_ENV];
-  return target || null;
-}
-
-/**
- * Banner-handshake trigger for a boot-resumed TUI (ADR-0017 follow-up).
- * Martty's welcome banner paints INSTEAD of the transcript and only dives
- * when text is submitted — so a boot-resumed TUI showed its replayed history
- * only after the user's first message. The hub therefore also incubates the
- * resume TUI with `DSH_TUI_AUTOPROMPT=<this string>`: martty auto-submits it
- * at boot (banner dives immediately, the text queues until the boot bind),
- * and the prompt path answers it with a one-line ack instead of a model
- * turn — scoped to the booting connection (see bootResumeTriggerConnection).
- * Plain text on purpose: a leading `/` would route through martty's
- * slash dispatch (whose gates run before agent capabilities are known) and
- * `!` would run a local shell command.
- */
-export const BOOT_RESUME_TRIGGER = "resume session";
-
 /**
  * `_meta.zcode` on the session/new response (#400): the provider metadata ACP
  * clients render a provider picker from, mirroring the `model` configOption's
@@ -774,14 +716,6 @@ function attachProviderMeta(resp: acp.NewSessionResponse): acp.NewSessionRespons
  * deferred to first use (`ensureRealSession`) so an editor startup that never
  * sends a message leaves no empty session in the backend or the App's task
  * index. The created session uses mode yolo (hardcoded).
- *
- * Exception — boot-resume interception (ADR-0017, amended by ADR-0020): when
- * the hub incubated this bridge for a specific conversation
- * (ZCODE_ACP_RESUME_SESSION), the TUI client's opening `session/new` is
- * served as a `session/load` of that id instead. The client adopts the
- * resumed conversation with zero client-side support. A failed load falls
- * back to a fresh session so the window still lands on a usable prompt
- * (the retired in-house REPL had the same fallback).
  */
 export async function newSession(
   server: ZcodeAcpServer,
@@ -791,143 +725,6 @@ export async function newSession(
   // Converted before anything below records state: a malformed MCP entry is
   // a -32602 and must leave no placeholder behind.
   const mcpServers = toWireMcpServers(params.mcpServers);
-  // Martty bookkeeping (ADR-0021): start the lazy refresher when THIS
-  // connection is martty. Identity is per-connection — recorded at the
-  // connection's own initialize (server.ts), never the sticky process flag,
-  // so a phone app's session/new must not become a quota-dock target.
-  if (
-    backendCapabilities(server.backendKind).quota &&
-    server.marttyConnectionRoots.has(clientConnectionRoot(client))
-  ) {
-    startQuotaRefresher(server);
-  }
-  // Hub session-create binding (remote create, ADR-0016): adopt the hub's
-  // pre-generated session id (see server.bootCreateBindSession) so the TUI
-  // window and the attaching phone share ONE session. Unlike the one-shot
-  // resume env below, the bind persists — each connection claims it on its
-  // FIRST session/new only (a later session/new, e.g. the TUI's /new, mints
-  // a fresh placeholder as usual).
-  if (server.bootCreateBindSession === null) {
-    const bound = consumeBootCreateBind();
-    if (bound) server.bootCreateBindSession = bound;
-  }
-  const bindRoot = clientConnectionRoot(client);
-  if (server.bootCreateBindSession !== null && !server.bootCreateBindClaimed.has(bindRoot)) {
-    server.bootCreateBindClaimed.add(bindRoot);
-    const bindSid = server.bootCreateBindSession;
-    // First claim MINTS the shared LAZY placeholder (no backend session until
-    // first use — an abandoned create window leaves nothing behind); later
-    // claims (the phone, sibling windows) adopt it as-is.
-    if (!server.pendingSessions.has(bindSid) && !server.resolveSid(bindSid)) {
-      const cwd = server.serveMode
-        ? process.cwd()
-        : (sanitizeClientCwd(params.cwd) ?? process.cwd());
-      server.pendingSessions.set(bindSid, { cwd, mcpServers });
-      server.sessionCwds.set(bindSid, cwd);
-      rememberSessionMcpServers(server, bindSid, mcpServers);
-      // Remote-created: discovery must advertise it in the ACTIVE list for
-      // as long as this bridge lives (a phone has no editor-side session
-      // storage of its own; the window closing ends the listing).
-      server.remoteCreatedSessions.add(bindSid);
-      rememberLazySession(bindSid, cwd);
-      server.titleEligibleSessions.add(bindSid);
-      refreshTerminalTabTitle(server, bindSid);
-      log(`session/new (create-bind) → ${bindSid} cwd=${cwd}`);
-    }
-    // Same banner handshake as boot-resume: the TUI's auto-submitted trigger
-    // (DSH_TUI_AUTOPROMPT) drops martty's welcome banner so the window shows
-    // the shared conversation instead of waiting for local input.
-    // Per-connection martty identity, NOT the sticky process flag: the phone
-    // claims this same bind below, and a sticky-gated arm re-pointed the
-    // handshake at the phone — the TUI's trigger then reached the model.
-    if (
-      backendCapabilities(server.backendKind).bootResumeHandshake &&
-      server.marttyConnectionRoots.has(bindRoot)
-    ) {
-      server.bootResumeTriggerConnection = bindRoot;
-    }
-    const modes = await pendingModes(server);
-    server.lastMode.set(bindSid, modes.currentModeId);
-    emitBootUsageUpdate(server, bindSid);
-    scheduleQuotaDockBackstop(server);
-    const cwd = server.sessionCwds.get(bindSid) ?? process.cwd();
-    const configOptions = await buildInitialConfigOptions(
-      server,
-      bindRoot,
-      await initialCatalogForNew(server, cwd),
-    );
-    const boundPending = server.pendingSessions.get(bindSid);
-    const boundModel = advertisedModelFrom(configOptions);
-    if (boundPending && boundModel) {
-      boundPending.advertisedModel = boundModel;
-      recordAdvertisedModel(bindSid, boundModel);
-    }
-    return attachProviderMeta({ sessionId: bindSid, modes, configOptions });
-  }
-  const bootResume = consumeBootResumeTarget();
-  if (bootResume) {
-    try {
-      // replayHistory:false — a PRE-response replay would arrive for a session
-      // id the client has not adopted yet and be dropped; the tail replay is
-      // deferred past the response instead (below).
-      const loaded = await loadSession(
-        server,
-        { sessionId: bootResume } as acp.LoadSessionRequest,
-        // Targeted (per-connection) delivery — a replay is the requesting
-        // client's rendering state; broadcast() would append the whole
-        // history to every OTHER attached client's transcript (the
-        // "replay disorder" bug). broadcast only as a fallback for a
-        // client-less hub bind.
-        client ?? server.clients.broadcast(),
-        { replayHistory: false },
-      );
-      log(`session/new: boot-resume → ${bootResume}`);
-      refreshTerminalTabTitle(server, bootResume);
-      // Deferred tail replay, same as the TUI's /resume (see resumeSession):
-      // once the session/new response is written the booting martty has
-      // adopted the returned session id, so post-response chunks can fold
-      // into its transcript. The chunks sit BEHIND martty's welcome banner
-      // until text is submitted — the DSH_TUI_AUTOPROMPT handshake armed
-      // below drops the banner for the user.
-      if (
-        backendCapabilities(server.backendKind).bootResumeHandshake &&
-        server.marttyConnectionRoots.has(clientConnectionRoot(client))
-      ) {
-        // Scope the handshake to THIS connection: a phone app attached to the
-        // same bridge may prompt during the boot window and must not disarm it.
-        // Per-connection martty identity, NOT the sticky process flag — an
-        // attaching phone's session/new can win the race for the env; it must
-        // neither arm for itself nor leave a wrong arm for the TUI's trigger.
-        server.bootResumeTriggerConnection = clientConnectionRoot(client);
-        // Targeted replay — the booting TUI's own connection, never broadcast
-        // (see the loadSession comment above).
-        const cx = client ?? server.clients.broadcast();
-        const zcodeSid = server.resolveSid(bootResume);
-        if (zcodeSid) {
-          setImmediate(() => {
-            replayResumeHistory(server, cx, bootResume, zcodeSid).catch((e) => {
-              warn(
-                `session/new boot-resume: TUI history replay failed (non-fatal): ` +
-                  `${e instanceof Error ? e.message : String(e)}`,
-              );
-            });
-          });
-        }
-      }
-      emitBootUsageUpdate(server, bootResume);
-      scheduleQuotaDockBackstop(server);
-      return attachProviderMeta({
-        sessionId: bootResume,
-        modes: loaded.modes,
-        configOptions: loaded.configOptions,
-      });
-    } catch (e) {
-      warn(
-        `session/new: boot-resume of ${bootResume} failed (` +
-          `${e instanceof Error ? e.message : String(e)}) — starting a fresh session`,
-      );
-    }
-  }
   // Creation is the one moment a client's cwd is trusted (the editor
   // declaring its worktree); "/" is still rejected as a degenerate root.
   // Serve mode (ADR-0014) is the exception: a headless bridge exists for ONE
@@ -950,7 +747,6 @@ export async function newSession(
   // Only freshly-created sessions are eligible for auto-title on first
   // end_turn; resumed/loaded sessions already have a title and must keep it.
   server.titleEligibleSessions.add(acpSid);
-  refreshTerminalTabTitle(server, acpSid);
   log(`session/new (lazy) → ${acpSid} cwd=${cwd}`);
   // Opening the project cancels its project-delete hide (ADR-0031 amendment):
   // a fully-invisible workspace revives at session/new — the CLI's /resume
@@ -980,8 +776,6 @@ export async function newSession(
   // representations with zero backend reads).
   const modes = await pendingModes(server);
   server.lastMode.set(acpSid, modes.currentModeId);
-  emitBootUsageUpdate(server, acpSid);
-  scheduleQuotaDockBackstop(server);
   const catalog = await initialCatalogForNew(server, cwd);
   const configOptions = await buildInitialConfigOptions(
     server,
@@ -995,61 +789,6 @@ export async function newSession(
     recordAdvertisedModel(acpSid, advertisedModel);
   }
   return attachProviderMeta({ sessionId: acpSid, modes, configOptions });
-}
-
-/**
- * Initial usage_update after a session/new binding (ADR-0021): martty only —
- * unlike emitInitialUsage this does NOT skip used=0, so the TUI's context
- * window (size at least) shows from the very first screen. Deferred past the
- * session/new response via setImmediate: a pre-response notification carries
- * a session id the client has not adopted yet and would be dropped.
- */
-function emitBootUsageUpdate(server: ZcodeAcpServer, acpSid: string): void {
-  if (!isMarttyClient(server)) return;
-  const cx = server.clients.broadcast();
-  setImmediate(() => {
-    void (async () => {
-      try {
-        const zcodeSid = server.resolveSid(acpSid);
-        let used = 0;
-        let backendSize: number | undefined;
-        if (zcodeSid) {
-          const backend = await server.ensureBackend();
-          const resp = await backend.request(
-            server.nextId(),
-            "session/read",
-            // messageLimit: only the projection is read; the cap keeps the
-            // backend from serializing the whole message array for it.
-            { sessionId: zcodeSid, messageLimit: 1 },
-            5000,
-          );
-          const proj = ((resp.result ?? {}) as { projection?: ZcodeProjection }).projection;
-          // Occupancy only (#228): never substitute totalTokenCount (lifetime
-          // consumption) for the meter — boot shows size first, used stays 0
-          // until the backend reports real occupancy.
-          used = proj?.contextUsed ?? 0;
-          backendSize = proj?.contextWindow;
-        }
-        const fallback = defaultModelRef();
-        let providerId = fallback.providerId;
-        let modelId = fallback.modelId;
-        if (zcodeSid) {
-          ({ providerId, modelId } = parseModelValue(await currentModelCached(server, zcodeSid)));
-        }
-        // The same context-window ladder as every other usage_update.
-        await sendSessionUpdate(cx, acpSid, {
-          sessionUpdate: "usage_update",
-          used,
-          size: usageWindowSize(providerId, modelId, backendSize),
-        });
-      } catch (e) {
-        log(
-          `session/new: boot usage_update failed (non-fatal): ` +
-            `${e instanceof Error ? e.message : String(e)}`,
-        );
-      }
-    })();
-  });
 }
 
 /**
@@ -1217,7 +956,7 @@ export async function ensureRealSession(
       // post-resume re-assert needs it to undo the backend's silent revert
       // to the workspace default (see reassertModelChoice).
       // Newer-wins (strictly) across EVERY alias of this backend session:
-      // another acpSid (editor + TUI/phone attach, or an adopted
+      // another acpSid (editor + remote attach, or an adopted
       // conversation) may hold a fresher choice, and a stale record must
       // not overwrite what this process already recovered or a live switch
       // recorded.
@@ -1555,8 +1294,8 @@ export async function listSessions(
     updatedAt: toIso(s.updatedAt),
   }));
   // Tombstone filter (upstream deleteTask semantics): sessions the user
-  // deleted or archived stay hidden from EVERY listing — ACP session/list,
-  // the /sessions history endpoint, martty's /resume picker. Silent
+  // deleted or archived stay hidden from EVERY listing — ACP session/list
+  // and the /sessions history endpoint. Silent
   // best-effort: no index / read failure → list unfiltered.
   try {
     // Listing a workspace's sessions is itself "the project is open": a fully
@@ -1641,7 +1380,6 @@ async function adoptStoredTitle(
   if (sibling !== undefined) {
     server.sessionTitles.set(acpSid, sibling);
     server.touchSessionSummary(acpSid, sibling);
-    refreshTerminalTabTitle(server, acpSid);
     return;
   }
   // Tier 2 — durable user rename: `title_overridden=1` in the App's
@@ -1655,7 +1393,6 @@ async function adoptStoredTitle(
       server.sessionTitles.set(acpSid, task.title);
       for (const sid of server.sessionAliases(acpSid)) server.titleUserSetBy.add(sid);
       server.touchSessionSummary(acpSid, task.title);
-      refreshTerminalTabTitle(server, acpSid);
       log(`adopted user-renamed title for ${acpSid.slice(0, 8)}: ${task.title}`);
       return;
     }
@@ -1682,7 +1419,6 @@ async function adoptStoredTitle(
     if (hit?.title) {
       server.sessionTitles.set(acpSid, hit.title);
       server.touchSessionSummary(acpSid, hit.title);
-      refreshTerminalTabTitle(server, acpSid);
       log(`adopted stored title for ${acpSid.slice(0, 8)}: ${hit.title}`);
     }
   } catch (e) {
@@ -1744,59 +1480,6 @@ async function resolveResumeTarget(
   // callers wrap raw-origin resume failures with an actionable message
   // instead of the backend's cryptic "session not found".
   return { zcodeSid: acpSid, alreadyLive: false, origin: "raw" };
-}
-
-/**
- * Tail size for the TUI resume replay. Bounded so a long store session does
- * not push thousands of chunk notifications into one window; turn-aligned
- * by sliceTail (a slice can run slightly past the limit to a turn start).
- */
-const MARTTY_RESUME_TAIL = 200;
-
-/**
- * How many of the tail's most recent turns keep their tool records in the
- * TUI replay. Multi-turn sessions hold hundreds of tool rows; even folded
- * (martty's default) they scroll the conversation out of the terminal —
- * older turns replay chat text only. Editors are unaffected (session/load
- * replays full fidelity).
- */
-const MARTTY_TOOL_TURN_WINDOW = 2;
-
-/** True when the connecting client is Martty, the bundled TUI frontend. */
-function isMarttyClient(server: ZcodeAcpServer): boolean {
-  // Sticky flag first: clientName is last-write-wins and a remote client's
-  // initialize can land between the TUI's initialize and its session/new.
-  return server.marttyClientSeen || (server.clientName ?? "").toLowerCase().includes("martty");
-}
-
-/**
- * Stream a resumed session's history to the TUI as chunk updates — the same
- * wire form session/load replays (chunks fold in Martty; complete-form
- * user/agent messages do not). Editors are unaffected: they replay through
- * session/load and would double-render a resume replay.
- */
-async function replayResumeHistory(
-  server: ZcodeAcpServer,
-  cx: acp.AgentContext,
-  acpSid: string,
-  zcodeSid: string,
-): Promise<void> {
-  // Guarded fetch (a resume flight settles the store, but a capped flight
-  // leaves hydration running — fetchMessagesForReplay re-settles then) INSIDE
-  // the batch: the guard must be held across the session/messages RPC.
-  // Fetched outside, a prompt landing in that window dispatches live turn
-  // updates through the lock-free fast path (enqueueSessionSend) and the TUI
-  // renders the new turn ABOVE the history that arrives afterwards.
-  await withReplayBatch(acpSid, async () => {
-    const messages = await fetchMessagesForReplay(server, zcodeSid);
-    if (messages.length === 0) return;
-    const slice = sliceTail(messages, MARTTY_RESUME_TAIL);
-    await replayMessages(cx, acpSid, slice.batch, { toolTurnWindow: MARTTY_TOOL_TURN_WINDOW });
-    log(
-      `session/resume: replayed ${slice.meta.replayedMessages} messages for the TUI` +
-        ` (tail ${MARTTY_RESUME_TAIL} of ${slice.meta.totalMessages} on record)`,
-    );
-  });
 }
 
 /**
@@ -1869,7 +1552,7 @@ export async function resumeSession(
   // Resolving a durable alias may restore its recorded cwd; read it afterward.
   let cwd = server.serveMode ? process.cwd() : authoritativeSessionCwd(server, acpSid);
 
-  // Same settle-before-read as loadSession (the TUI's deferred history replay
+  // Same settle-before-read as loadSession (the deferred history replay
   // fetches right after this returns; an active notification turn's final
   // text only persists at its completion).
   await waitForBackgroundTurnIdle(server, zcodeSid);
@@ -1930,28 +1613,9 @@ export async function resumeSession(
   log(`session/resume -> ${zcodeSid}`);
   await server.ensureBackgroundListener(zcodeSid, { subscribe: true });
   await adoptStoredTitle(server, acpSid, zcodeSid);
-  // Martty's /resume rides session/resume (no history by ACP design) and only
-  // folds updates addressed to a session id it has already adopted — i.e.
-  // delivered AFTER the resume response (pre-response updates are dropped;
-  // verified against martty 0.2.35). setImmediate lets the response write
-  // first: microtasks (the SDK's response send) drain before immediates.
-  if (isMarttyClient(server)) {
-    setImmediate(() => {
-      // The replay's fetch is marker-guarded (see fetchMessagesForReplay): a
-      // resume flight settles the store before this session/resume returned,
-      // and a capped flight leaves the marker for the replay to re-settle.
-      replayResumeHistory(server, cx, acpSid, zcodeSid).catch((e) => {
-        warn(
-          `session/resume: TUI history replay failed (non-fatal): ` +
-            `${e instanceof Error ? e.message : String(e)}`,
-        );
-      });
-    });
-  }
   // Initial usage_update so the editor shows the context bar immediately for a
   // resumed session (mirrors Python _on_session_resume → _emit_initial_usage).
   await emitInitialUsage(server, cx, acpSid, zcodeSid, getOrCreateDiffer(server, zcodeSid));
-  scheduleQuotaDockBackstop(server);
   if (server.clients.advertisesSubagents(cx)) {
     setImmediate(() => {
       void replayV1Subagents(server, acpSid, cx).catch((e: unknown) =>
@@ -2025,7 +1689,7 @@ export async function forkedSessionResponse(
 /**
  * `/resume` slash command: rebind the CURRENT ACP session (an editor thread)
  * to an existing backend session and replay its history into that thread —
- * the editor-side path for adopting a conversation started elsewhere (TUI /
+ * the editor-side path for adopting a conversation started elsewhere (remote /
  * App), complementing Zed's Import Threads (which needs a manual import
  * step). Only an EMPTY thread may adopt: a thread that already has a
  * conversation can neither merge nor replace history cleanly (the editor has
@@ -2152,11 +1816,7 @@ export async function resumeIntoSession(
     replayedHistory = history;
     if (history.length > 0) server.markSessionActive(acpSid);
     const slice = fullSlice(history);
-    await replayMessages(cx, acpSid, slice.batch, {
-      // TUI condensation (see MARTTY_TOOL_TURN_WINDOW) — an editor typing
-      // /resume keeps full-fidelity replay.
-      toolTurnWindow: isMarttyClient(server) ? MARTTY_TOOL_TURN_WINDOW : undefined,
-    });
+    await replayMessages(cx, acpSid, slice.batch);
     log(
       `/resume: replayed ${slice.meta.replayedMessages} messages into ${acpSid.slice(0, 8)}` +
         ` (total ${slice.meta.totalMessages})`,
@@ -2318,7 +1978,6 @@ export async function loadSession(
   params: acp.LoadSessionRequest,
   cx: acp.AgentContext,
   opts: {
-    replayHistory?: boolean;
     /** Runs inside the replay batch. Send directly, never enqueue on its FIFO. */
     onReplayComplete?: (meta: ReplayMeta) => Promise<void>;
   } = {},
@@ -2494,44 +2153,27 @@ export async function loadSession(
   // Hoisted for the buildSnapshot reuse below — the load just paid for this
   // history (settle poll included), the differ baseline must not pay again.
   let replayedHistory: ZcodeMessage[] | undefined;
-  let slice: ReplaySlice;
-  if (opts.replayHistory === false) {
-    // Boot-resume interception (session/new): the terminal TUI client does not
-    // render replayed updates (its transcript lives in its own local store)
-    // and blocks on the response until the replay finishes — so skip the
-    // dispatch. The differ baseline below still runs, so the next turn's
-    // completion diff does not re-emit the historical messages.
-    replayedHistory = settledHistory ?? (await fetchMessagesForReplay(server, zcodeSid));
-    // History on disk = real interaction (covers untitled sessions resumed from
-    // a previous bridge lifetime) — make the session discoverable remotely.
-    if (replayedHistory.length > 0 && !retiredForAuto) server.markSessionActive(acpSid);
-    slice = limit === null ? fullSlice(replayedHistory) : sliceTail(replayedHistory, limit);
+  // The whole fetch+replay runs INSIDE the batch (see replayResumeHistory): a
+  // prompt landing while the history RPC is in flight must queue behind the
+  // batch, not dispatch above the replayed history.
+  const slice: ReplaySlice = await withReplayBatch(acpSid, async () => {
+    const history = settledHistory ?? (await replayHistoryFor());
+    if (onReplayComplete && historyReadFailed(history)) {
+      throw new RequestError(-32603, "Unable to read session history for replay");
+    }
+    replayedHistory = history;
+    if (history.length > 0 && !retiredForAuto) server.markSessionActive(acpSid);
+    const batchSlice = limit === null ? fullSlice(history) : sliceTail(history, limit);
+    await replayMessages(cx, acpSid, batchSlice.batch);
+    // total M always logged: a first-entry total below the session's real size
+    // is the signature of a mid-hydration read (see fetchMessagesSettled).
     log(
-      `session/load: history replay skipped (boot-resume); ${slice.meta.totalMessages} messages on record`,
+      `session/load: replayed ${batchSlice.meta.replayedMessages} messages` +
+        ` (total ${batchSlice.meta.totalMessages}${limit === null ? "" : `, tail limit ${limit}`})`,
     );
-  } else {
-    // The whole fetch+replay runs INSIDE the batch (see replayResumeHistory):
-    // a prompt landing while the history RPC is in flight must queue behind
-    // the batch, not dispatch above the replayed history.
-    slice = await withReplayBatch(acpSid, async () => {
-      const history = settledHistory ?? (await replayHistoryFor());
-      if (onReplayComplete && historyReadFailed(history)) {
-        throw new RequestError(-32603, "Unable to read session history for replay");
-      }
-      replayedHistory = history;
-      if (history.length > 0 && !retiredForAuto) server.markSessionActive(acpSid);
-      const batchSlice = limit === null ? fullSlice(history) : sliceTail(history, limit);
-      await replayMessages(cx, acpSid, batchSlice.batch);
-      // total M always logged: a first-entry total below the session's real size
-      // is the signature of a mid-hydration read (see fetchMessagesSettled).
-      log(
-        `session/load: replayed ${batchSlice.meta.replayedMessages} messages` +
-          ` (total ${batchSlice.meta.totalMessages}${limit === null ? "" : `, tail limit ${limit}`})`,
-      );
-      if (onReplayComplete) await onReplayComplete(describeReplay(batchSlice));
-      return batchSlice;
-    });
-  }
+    if (onReplayComplete) await onReplayComplete(describeReplay(batchSlice));
+    return batchSlice;
+  });
 
   // This is a live notice, not a historical message from the replay.
   if (onReplayComplete) {
@@ -2578,7 +2220,6 @@ export async function loadSession(
     // retire the tab instead of re-attaching next wake.
     ...(retiredForAuto ? { _meta: { zcode: { sessionClosed: true } } } : {}),
   };
-  scheduleQuotaDockBackstop(server);
   if (server.clients.advertisesSubagents(cx)) {
     // Replay live subagents AFTER the load response resolves: during
     // pre-response replay, Zed strips `state` and `capabilities` from
@@ -3481,9 +3122,6 @@ export async function runOneTurn(
     if (residentBackend && residentBackend === server.backend && !residentBackend.isDead) {
       server.markBackendLoaded(acpSid);
     }
-    // Turn end = quota refresh point (ADR-0021): usage moved, the dock should
-    // catch up immediately instead of waiting for the 60s interval.
-    void forceRefreshQuota();
     // Report "running" only while no other turn for the session took over
     // (see sessionStillBusy). The usage extras ride along only when the turn
     // reported usage — a bare end keeps the exact pre-extras payload shape.
@@ -3569,10 +3207,9 @@ async function runPrompt(
   );
   // Staged attachments (file-kind) are referenced by nothing until the turn
   // commits. Every path below that abandons the prompt BEFORE the send —
-  // boot-resume ack, slash interception, a thrown gate (evicted session,
-  // listener re-arm), goal-loop rejection, compact-busy — must unlink them or
-  // they orphan in ~/.zcode/v2/acp-attachments, which has no GC (found in
-  // review of #315).
+  // slash interception, a thrown gate (evicted session, listener re-arm),
+  // goal-loop rejection, compact-busy — must unlink them or they orphan in
+  // ~/.zcode/v2/acp-attachments, which has no GC (found in review of #315).
   let stagedDiscarded = false;
   const discardStagedFiles = (): void => {
     if (stagedDiscarded) return;
@@ -3581,53 +3218,6 @@ async function runPrompt(
       if (a.localPath) void unlink(a.localPath).catch(() => undefined);
     }
   };
-
-  // Boot-resume banner handshake (see BOOT_RESUME_TRIGGER): martty queues the
-  // auto-submitted trigger until its boot bind, so it arrives as the FIRST
-  // prompt OF THAT CONNECTION — ack with one chunk and end the turn without
-  // touching the backend. Scoped to the arming connection's identity: a
-  // phone app attached to the same bridge may prompt inside the boot window
-  // and must neither spend nor disarm the handshake (observed live: its
-  // prompt raced ahead and the trigger leaked to the model). The same
-  // connection submitting anything else first means the auto-submit was
-  // lost — disarm so the trigger text typed manually later stays a normal
-  // prompt.
-  const promptRoot = clientConnectionRoot(client);
-  const ackBootResumeTrigger = async (): Promise<acp.PromptResponse> => {
-    discardStagedFiles();
-    await sendTextChunk(cx, params.sessionId, messages().bootResumeAck, randomUUID());
-    log("session/prompt: boot-resume banner handshake acknowledged");
-    await emitSessionTurnState(server, params.sessionId, false, cx);
-    return { stopReason: "end_turn" };
-  };
-  if (
-    server.bootResumeTriggerConnection !== null &&
-    promptRoot === server.bootResumeTriggerConnection
-  ) {
-    server.bootResumeTriggerConnection = null;
-    if (text === BOOT_RESUME_TRIGGER) {
-      return await ackBootResumeTrigger();
-    }
-  } else if (
-    // Unarmed fallback: the boot-resume env was consumed by a NON-martty
-    // first session/new (an attaching phone can win the race against the
-    // TUI's boot), so no arm exists for the TUI — its auto-submitted trigger
-    // still needs the ack or it reaches the model (observed from the mobile
-    // app, 2026-09-23). A MARTTY connection's first prompt matching the
-    // trigger verbatim is that handshake; a phone typing the same words is
-    // real input (marttyConnectionRoots does not contain it) and goes to the
-    // model as typed.
-    backendCapabilities(server.backendKind).bootResumeHandshake &&
-    server.bootResumeTriggerConnection === null &&
-    text === BOOT_RESUME_TRIGGER &&
-    server.marttyConnectionRoots.has(promptRoot) &&
-    !server.connectionPromptSeen.has(promptRoot)
-  ) {
-    return await ackBootResumeTrigger();
-  }
-  // First-prompt bookkeeping for the unarmed fallback above: only a martty
-  // connection's FIRST prompt is a handshake candidate.
-  if (promptRoot !== undefined) server.connectionPromptSeen.add(promptRoot);
 
   // Materialize a lazy session/new placeholder on first use. Placed after the
   // empty-prompt check so an invalid request doesn't create a backend session.
@@ -3806,7 +3396,6 @@ async function runPrompt(
         ?.slice(0, 80) ?? text.slice(0, 80);
     server.sessionTitles.set(params.sessionId, title);
     server.touchSessionSummary(params.sessionId, title);
-    refreshTerminalTabTitle(server, params.sessionId);
     const { updateSessionTitle } = await import("../tasks-index.js");
     void updateSessionTitle(zcodeSid, title, text);
     void sendSessionUpdate(cx, params.sessionId, {
@@ -3900,17 +3489,6 @@ export async function setConfigOptionHandler(
 ): Promise<acp.SetSessionConfigOptionResponse> {
   if (typeof params.value !== "string") {
     throw new Error(`unsupported config value type: ${String(params.value)}`);
-  }
-  // The `quota` option (ADR-0021) is a read-only display channel for the TUI
-  // dock — setting it is a no-op that returns the current options unchanged.
-  if (params.configId === "quota") {
-    return {
-      configOptions: await buildConfigOptions(
-        server,
-        server.resolveSid(params.sessionId) ?? null,
-        clientConnectionRoot(cx),
-      ),
-    };
   }
   // Materialize a lazy session/new placeholder on first use.
   const zcodeSid = await ensureRealSession(server, params.sessionId);
@@ -4788,11 +4366,11 @@ export function cacheModelAvailability(
  * Single-flight per backend session id (server.resumeInFlight), and the
  * flight covers resume RPC + hydration settle TOGETHER: a concurrent caller
  * for the SAME session (the ADR-0017 first-entry race — the App's
- * session/load racing the TUI's boot-resume) joins the in-flight flight
+ * session/load racing a resume flight) joins the in-flight flight
  * instead of sending its own resume, AND its later history read observes the
  * settled store — a joiner that only awaited the RPC could still read a
  * mid-hydration prefix, and the joiner is the client that actually renders
- * the history (the TUI boot path replays nothing). Joiners await the same
+ * the history (the history-skipping load path replays nothing). Joiners await the same
  * promise (a failed flight fails them too) and share the performer's
  * outcome — including the backend-authoritative workspace, so a joiner never
  * overwrites the performer's corrected session root with its own stale cwd.
@@ -5179,7 +4757,7 @@ export function getOrCreateDiffer(server: ZcodeAcpServer, zcodeSid: string): Pro
  * read+write tokens (verified live 2026-09-18: totalTokens == inputTokens +
  * outputTokens on a real turn.completed frame). ACP's de-facto convention —
  * claude-agent-acp passthrough and DeepSeek's dsh-token-meter four-bucket
- * model alike — reports inputTokens EXCLUDING cache, and clients (martty's
+ * model alike — reports inputTokens EXCLUDING cache, and clients (e.g.
  * stats-view, Zed) compute cache hit rate as cachedRead / (input + cachedRead
  * + cachedWrite). Forwarding the inclusive number double-counts the cache in
  * their denominator, so normalize: inputTokens here is cache-exclusive,

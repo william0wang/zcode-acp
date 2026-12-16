@@ -290,7 +290,7 @@ export function formatQuotaPlain(result: QuotaResult, opts?: FormatOptions): str
 // ---------- quota dock (ADR-0021) ----------
 
 /**
- * Format a compact one-line quota string for the Martty TUI's resident dock
+ * Format a compact one-line quota string for the hub's /api/quota/dock route
  * (ADR-0021): `45% 14:23 · 12% 10-18 · go 8% 10-11` — each window's used
  * percent with its reset moment inline (clock time for the 5h window, date for
  * weekly/monthly). MCP quota

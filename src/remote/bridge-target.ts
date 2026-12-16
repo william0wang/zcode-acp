@@ -42,8 +42,6 @@ export interface SessionListQuery {
 export interface ServeTerminateDecision {
   /** Terminate this bridge once the close response has flushed. */
   terminate: boolean;
-  /** Foreground process-group id of the incubated TUI tree; absent = headless. */
-  tuiPgid?: number;
 }
 
 export interface RetireOutcome {

@@ -24,12 +24,15 @@ pnpm build        # tsc -> dist/
 pnpm dev          # tsc --watch (hot reload)
 ```
 
-`pnpm build` ends by poking a RUNNING local hub (`hub-upgrade-notify` →
-`POST /api/upgrade`): the hub compares its frozen fingerprint / version / dist
-mtimes against the disk and restarts itself onto the fresh build when it
-judges the disk newer — no manual hub restart after a rebuild. Long-lived
-bridge processes (editor hosts, TUI windows) still keep the old code until
-closed.
+`pnpm build`'s last step (`hub-upgrade-notify`) first compiles the
+executable of the dist it just wrote (about 3 s on macOS, 2 s elsewhere, with
+Bun >= 1.4 installed — see "Compiled in place" in the README; skipped
+otherwise), then pokes a RUNNING local hub (`POST /api/upgrade`): the hub
+compares its frozen fingerprint / version / dist mtimes against the disk and
+restarts itself onto the fresh build — that executable included — when it
+judges the disk newer; no manual hub restart after a rebuild. Long-lived
+bridge processes (editor hosts, the desktop app) still keep the old code
+until closed.
 
 ### Test
 

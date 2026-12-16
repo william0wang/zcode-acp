@@ -13,7 +13,7 @@ The server launches the ZCode headless app-server (`zcode app-server --stdio`) a
 
 - **Native editor experience** — streaming diffs, permission prompts and plan mode in Zed / JetBrains' own agent panel. No side-by-side terminal.
 - **The official harness, not a reimplementation** — drives the real `zcode app-server`: native tools, skills, MCP and slash commands, auto-compaction, session resume/fork.
-- **Beyond the editor** — an interactive terminal chat (`zcode-acp`, a [Martty](https://github.com/openma-ai/Martty)-powered TUI, works over SSH), phone/web access to the same sessions (`zcode-acp-remote`), opt-in writes-only sandbox. Credentials stay in `~/.zcode`.
+- **Beyond the editor** — a native desktop workbench (`zcode-acp`, launched from the terminal), phone/web access to the same sessions (`zcode-acp-remote`), opt-in writes-only sandbox. Credentials stay in `~/.zcode`.
 
 Because it drives the real ZCode client, your GLM Coding Plan comes along untouched — current perks (the 150% quota bonus, priority routing over raw API) and the plan's flat-rate economics apply exactly as in the official app. No API keys in editor settings.
 
@@ -133,20 +133,62 @@ Notes:
   must be installed separately (`npm i -g @earendil-works/pi-coding-agent`)
   and have a model configured (`pi auth login` or a provider API key).
 - A thread changes engines only while it holds no message yet.
-- The terminal TUI (`zcode-acp`) keeps running the ZCode engine only.
 
 ### Runtime: Bun (optional, lower memory)
 
 The bridge and hub run on Node by default. If a Bun **>= 1.4** install is
 found (`~/.bun/bin/bun`, Homebrew, or `PATH`), they automatically re-exec into
 `bun --smol` — idle RSS drops from ~81 MB to ~48 MB per process, which adds up
-when running many concurrent sessions. Nothing to configure; install Bun and
-restart the editor/CLI. Bun < 1.4 is ignored (no benefit over Node).
+when running many concurrent sessions. On macOS and Linux the handover replaces
+the starting process in place (same PID, stdio and exit code; `process.execve`,
+Node 22.15+ or Bun), so no Node process is left beside the bridge — an older
+Node keeps the two-process form. Nothing to configure; install Bun and restart
+the editor/CLI. Bun < 1.4 is ignored (no benefit over Node).
 
 Force the old behavior (troubleshooting) with:
 
 ```jsonc
 "env": { "ZCODE_ACP_RUNTIME": "node" } // in the editor config, or export it
+```
+
+#### Compiled in place (Bun >= 1.4 only)
+
+With that Bun, the bridge also compiles itself once, **on your own machine**:
+a `bun build --compile` of its own `dist/cli.js` (about 3 s on a Mac, 2 s
+elsewhere; a ~95 MB executable under `~/.zcode/v2/acp-compiled/`). The build
+runs right after the code on disk changed — an `npm install -g` and a local
+`pnpm build` compile the dist they just wrote, before anything starts on it —
+so every launch after an upgrade (bridge, hub, serve) runs that executable
+directly: on an Apple-silicon Mac the ACP handshake arrives about 85 ms
+sooner than through the Node-then-Bun handover, since nothing is parsed or
+resolved from disk at start. The build also starts the executable once where
+it was installed — macOS takes about a second to assess a new executable per
+path — so the first launch after an upgrade is as fast as the rest.
+
+`bun install -g` and `pnpm add -g` hold the package's install script back
+until it is trusted (`bun pm -g trust zcode-acp-server`, `pnpm approve -g
+--all`). Without it the bridge's first launch starts the background build
+described below and every launch after it runs the executable — which is also
+what happens under pnpm with the script approved, because pnpm runs it in a
+staging directory it renames away.
+
+This is an optimization and never a requirement. The install or build that
+triggers it waits for it (about 3 s on a Mac, 60 s at most) and never fails
+because of it; without Bun nothing is built. A launch that finds no
+executable anyway (an install with scripts skipped, a failed build) starts a
+background build for the next launch and runs the way it always did — no
+launch ever waits for a build. A failed build is remembered for a day, an
+executable that will not start is dropped, and in both cases the interpreted
+path keeps serving. Each
+release builds its own entry (keyed by the code fingerprint); entries of
+replaced builds are removed when the next build succeeds. The executable
+still needs a real Node or Bun next to it for the few things that are read
+from disk (the OS-keyring read), and the `zcode` backend
+keeps running on Node as before.
+
+```jsonc
+"env": { "ZCODE_ACP_COMPILE": "0" } // never build or run the executable
+"env": { "ZCODE_ACP_COMPILE": "1" } // build it now (this launch waits), then run it
 ```
 
 Note: the `zcode` backend subprocess always needs real Node (it uses
@@ -233,8 +275,7 @@ status line so the answer stays visible. Error and cancellation warnings still
 appear; structured usage updates and prompt-response usage are unchanged.
 
 Deliberately NOT file-configurable: per-process plumbing
-(`ZCODE_ACP_RESUME_SESSION`, `ZCODE_ACP_REMOTE_ORIGIN`,
-`ZCODE_ACP_REMOTE_PIN_CWD`, `ZCODE_ACP_TUI_CLI_PID`) and startup-time
+(`ZCODE_ACP_REMOTE_ORIGIN`, `ZCODE_ACP_REMOTE_PIN_CWD`) and startup-time
 bootstrap variables (`ZCODE_BIN`, `ZCODE_NODE`, `ZCODE_HOME`,
 `ZCODE_PROVIDER`, `ZCODE_MODEL`,
 `ZCODE_DISALLOWED_TOOLS`) — those carry per-run state or are resolved once
@@ -292,11 +333,11 @@ the primary client. Discovery API, tunnels, auth, and semantics:
 
 ## Unified CLI (`zcode-acp`)
 
-One command for every surface: an interactive terminal chat TUI (`zcode-acp`,
-powered by Martty), plan quota cards (`zcode-acp quota`, GLM + Opencode Go + Ollama Cloud),
+One command for every surface: the desktop app launcher (bare `zcode-acp`),
+plan quota cards (`zcode-acp quota`, GLM + Opencode Go + Ollama Cloud),
 the remote hub daemon (`zcode-acp hub`), the stdio server editors invoke
 (`zcode-acp server`), and the engine table with each editor configuration
-(`zcode-acp agents`). TUI keys and quota setup: [docs/CLI.md](docs/CLI.md).
+(`zcode-acp agents`). Quota setup: [docs/CLI.md](docs/CLI.md).
 
 ## Manual Coding Plan account setup
 
@@ -393,7 +434,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architecture docum
 - [Config Options](docs/CONFIG-OPTIONS.md) — configOptions, model value encoding, `_meta.zcode` provider metadata (ACP client guide)
 - [Sandbox](docs/SANDBOX.md) — full sandbox manual (switches, whitelist, popups, verification)
 - [Remote Access](docs/REMOTE.md) — hub, discovery API, tunnels, remote session-create
-- [Unified CLI](docs/CLI.md) — interactive TUI, quota cards, hub/server subcommands
+- [Unified CLI](docs/CLI.md) — desktop app launcher, quota cards, hub/server subcommands
 - [Remote Clients](docs/REMOTE-CLIENTS.md) — remote access integration contract (discovery, transport, recovery)
 - [Replay Guide](docs/REPLAY-GUIDE.md) — building a client UI on tail replay
 - [Development](docs/DEVELOPMENT.md) — local development, debugging, adding extension methods

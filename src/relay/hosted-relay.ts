@@ -17,7 +17,7 @@ import { createInterface } from "node:readline";
 
 import { distCliEntry } from "../engines/agents-command.js";
 import type { EngineProfile } from "../engines/registry.js";
-import { runtimeSpawnParts } from "../runtime.js";
+import { packageLaunch } from "../runtime.js";
 import { log, warn } from "../utils.js";
 
 export type Frame = Record<string, unknown>;
@@ -42,8 +42,10 @@ export type SpawnRelayFn = (
  * runtime (no bun re-exec hop — that would leave a Node parent per relay).
  */
 export function hostedRelayLaunch(kind: string, cwd: string, env: NodeJS.ProcessEnv): RelaySpawn {
-  const [command, args] = runtimeSpawnParts(distCliEntry(), "server", "--backend", kind);
-  return { command, args, cwd, env };
+  const launch = packageLaunch(distCliEntry(), "server", "--backend", kind);
+  // The launch's own env is the executable acting as Bun where no interpreter
+  // is left; a relay started without it reads the entry as its own command line.
+  return { command: launch.command, args: launch.args, cwd, env: { ...env, ...launch.env } };
 }
 
 /**
@@ -77,17 +79,12 @@ export const HOST_CLIENT_NAME = "zcode-acp-host";
 /**
  * Per-role state of the host that a hosted relay must not inherit: each names
  * a job of the process that received it, and in a child it would make the
- * relay act as its host's twin (re-register as a TUI's serve bridge, resume
- * the host's boot session, signal the host's window on close).
+ * relay act as its host's twin (re-register as the host's serve bridge).
  */
 const HOST_ONLY_ENV: readonly string[] = [
   "ZCODE_ACP_REMOTE_ORIGIN",
   "ZCODE_ACP_REMOTE_PIN_CWD",
-  "ZCODE_ACP_RESUME_SESSION",
-  "ZCODE_ACP_BOOT_CREATE_SESSION",
   "ZCODE_ACP_SPAWN_NONCE",
-  "ZCODE_ACP_TUI_CLI_PID",
-  "ZCODE_ACP_TAB_TITLE",
 ];
 
 /** The environment a hosted relay runs in: the host's, minus its per-role state, plus the hosted mark. */

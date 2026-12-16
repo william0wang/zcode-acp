@@ -6,8 +6,8 @@
  *
  * Why the bridge needs its own copy: the backend reports a model's window only
  * through turn-time usage events, so everything the bridge emits OUTSIDE a
- * turn (the gauge right after a model switch, the TUI's boot reading, the
- * models list the settings pages render) has to know the number locally.
+ * turn (the gauge right after a model switch, the models list the settings
+ * pages render) has to know the number locally.
  * Legacy `config.json` `limit.context` stopped syncing and `provider_config.json`
  * only describes models the user added by hand — a model that arrives through
  * the table alone is in neither (observed 2026-11-23: GLM-5.4 showed no

@@ -17,20 +17,17 @@
  * would point the suite back at a real store.
  *
  * The serve-origin markers are DELETED the same way: a vitest run started
- * from inside an incubated TUI inherits them, and the session-close handler
- * reading them would treat the test worker as that TUI's bridge — signalling
- * the REAL window's process tree (observed live 2026-09-08: the run killed
- * its own host window). Tests that need them re-stub explicitly.
+ * from inside an incubated serve bridge inherits them, and the session-close
+ * handler reading them would treat the test worker as that bridge's process.
+ * Tests that need them re-stub explicitly.
  *
  * The rest of the serve-bridge birth env is DELETED for the same reason
  * (observed 2026-10-21, three session/new tests failing only inside a
  * hub-incubated serve session): ZCODE_ACP_REMOTE_PIN_CWD flips the handlers
  * into serve mode (session/new pins the cwd to process.cwd() instead of the
- * client's), ZCODE_ACP_RESUME_SESSION arms the boot-resume (a "lazy create
- * spawns nothing" test then waits on a backend that never comes), and
- * ZCODE_ACP_REMOTE + the hub coordinates/token would register the test worker
- * with the developer's LIVE hub. ZCODE_ACP_SANDBOX_ACTIVE is the sandboxed-
- * spawn birth mark the hub keys its launchd re-exec on.
+ * client's), and ZCODE_ACP_REMOTE + the hub coordinates/token would register
+ * the test worker with the developer's LIVE hub. ZCODE_ACP_SANDBOX_ACTIVE is
+ * the sandboxed-spawn birth mark the hub keys its launchd re-exec on.
  *
  * XDG_CONFIG_HOME is DELETED for the same reason as HOME is redirected: the
  * user config loader (~/.config/zcode-acp/config.json) prefers it, so a
@@ -52,15 +49,6 @@
  * explicit env override the config — assertions on the merged child env then
  * see the developer's pin instead of the fixture value (observed: the PR #215
  * regression tests failing only inside bridge-run sessions).
- *
- * The martty boot handshake vars are DELETED for the same reason (observed
- * 2026-11-05, four Desktop Presence tests failing only inside a boot-resumed
- * TUI window): the terminal script exports DSH_TUI_AUTOPROMPT (the trigger
- * martty auto-submits) and the boot-create/resume session vars into the
- * window's shell, so a vitest run started there inherits them — and
- * envWithLoginShell's union carries them straight into every hub-incubation
- * env the tests assert on (a headless spawn must carry NONE of the
- * handshake).
  *
  * ZCODE_ACP_BACKEND is DELETED for the same reason (ADR-0040): a developer
  * who exported it would flip every "which engine does this entry serve" test
@@ -119,16 +107,12 @@ delete process.env.ZCODE_DYNAMIC_WORKFLOW_MODE;
 delete process.env.ZCODE_MODEL;
 delete process.env.ANTHROPIC_API_KEY;
 delete process.env.ZCODE_ACP_REMOTE_ORIGIN;
-delete process.env.ZCODE_ACP_TUI_CLI_PID;
 delete process.env.ZCODE_ACP_REMOTE_PIN_CWD;
-delete process.env.ZCODE_ACP_RESUME_SESSION;
 delete process.env.ZCODE_ACP_REMOTE;
 delete process.env.ZCODE_ACP_REMOTE_TOKEN;
 delete process.env.ZCODE_ACP_HUB_HOST;
 delete process.env.ZCODE_ACP_HUB_PORT;
 delete process.env.ZCODE_ACP_SANDBOX_ACTIVE;
-delete process.env.ZCODE_ACP_BOOT_CREATE_SESSION;
-delete process.env.DSH_TUI_AUTOPROMPT;
 delete process.env.ZCODE_ACP_BACKEND;
 
 afterAll(() => {

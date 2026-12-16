@@ -22,6 +22,7 @@ import { isWindows, killTree } from "../platform/win32.js";
 import { createInterface } from "node:readline";
 import process from "node:process";
 
+import { inlineScriptLaunch } from "../runtime.js";
 import { log, warn } from "../utils.js";
 import type {
   BackendAdapter,
@@ -304,12 +305,15 @@ export abstract class JsonRpcChild implements BackendAdapter {
       setInterval(tick, 2000);
       tick();
     `;
-    const env = sanitize ? { ...process.env } : undefined;
-    if (env) {
+    // A compiled executable is not an interpreter: it takes an inline script
+    // only when told to act as Bun, and the launch then carries its own env.
+    const launch = inlineScriptLaunch(["-e", script]);
+    const env = launch.env ?? (sanitize ? { ...process.env } : undefined);
+    if (sanitize && env) {
       delete env.NODE_OPTIONS;
       delete env.NODE_PATH;
     }
-    this.watchdog = spawn(process.execPath, ["-e", script], {
+    this.watchdog = spawn(launch.command, launch.args, {
       stdio: "ignore",
       detached: true, // own process group, not part of the backend group
       env,

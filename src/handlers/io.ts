@@ -238,8 +238,7 @@ export function echoUserPromptToOthers(
  * shows), but the injection never passes through session/prompt, so no OTHER
  * client ever sees the text without this echo. Clients that STEERED through
  * `_session/steering` are excluded (server.steerEchoSuppressedRoots): they
- * render the injected text locally (martty keeps its Send Now cell on
- * injected/startedNewTurn) and would see it twice. Backend-internal guides
+ * render the injected text locally and would see it twice. Backend-internal guides
  * (plan-approval feedback, workflow refine) have no steering client, so
  * every connected client hears those. FIFO, one chunk per input, keyed by
  * the backend's injected message id when present (stable across event
@@ -362,21 +361,20 @@ export function sendAvailableCommands(
 
 /**
  * Does this client see the `$` skill-name grouping? The prefix is a DISPLAY
- * convention for editors (Zed groups skills visually under `$`); martty and
- * unnamed clients (the remote App sends no clientInfo) surface commands by
- * typing `/` — a `$`-prefixed name never matches there, hiding every skill.
- * Both spellings route identically (slash.ts accepts bare and `$`-prefixed
- * skill names), so per-client display is safe.
+ * convention for editors (Zed groups skills visually under `$`); unnamed
+ * clients (the remote App sends no clientInfo) surface commands by typing `/`
+ * — a `$`-prefixed name never matches there, hiding every skill. Both
+ * spellings route identically (slash.ts accepts bare and `$`-prefixed skill
+ * names), so per-client display is safe.
  */
 export function skillPrefixForClient(name: string | null): string {
-  if (name === null || name.toLowerCase().includes("martty")) return "";
-  return "$";
+  return name === null ? "" : "$";
 }
 
 /**
  * Send `available_commands_update` with a PER-CLIENT command list: skill names
- * keep their `$` prefix for grouping-capable editors and lose it for martty /
- * unnamed clients (see `skillPrefixForClient`).
+ * keep their `$` prefix for grouping-capable editors and lose it for unnamed
+ * clients (see `skillPrefixForClient`).
  */
 export function sendAvailableCommandsPerClient(
   registry: ClientRegistry,
@@ -480,7 +478,7 @@ export function throwError(code: number, message: string): never {
  * `_zcode/turnState` is the spec-compliant spelling (strict routers like the
  * Python `agent-client-protocol` library error on `$/`). Both are emitted per
  * transition during the migration window; `$/` is deprecated and will be
- * dropped once consumers (martty, zcode-acp-remote) move over. Clients must
+ * dropped once consumers (zcode-acp-remote) move over. Clients must
  * subscribe to exactly ONE name or they see every transition twice.
  */
 export const TURN_STATE_METHODS = ["$/zcode/turnState", "_zcode/turnState"] as const;
@@ -510,8 +508,8 @@ export const TURN_STATE_METHODS = ["$/zcode/turnState", "_zcode/turnState"] as c
  * time minus the union of tool-execution windows, ADR-0037 — and `tps`, the
  * turn rate the bridge computes off them, its 2026-12-11 amendment):
  * PromptResponse.usage reaches only the client that SENT the prompt, so an
- * attach-only client (zcode-acp-remote watching a turn driven from the TUI
- * or the editor) would never see cache / speed readouts without this.
+ * attach-only client (zcode-acp-remote watching a turn driven from the editor
+ * or another remote connection) would never see cache / speed readouts without this.
  * Additive fields — clients that read only `running` are unaffected.
  */
 export async function emitSessionTurnState(

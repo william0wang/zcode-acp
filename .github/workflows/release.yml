@@ -38,9 +38,9 @@ jobs:
         with:
           node-version: 24 # npm >= 11.5 for OIDC trusted publishing
           registry-url: https://registry.npmjs.org
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
-          version: 10
+          version: 12
       # npm >= 11.5 is required for OIDC trusted publishing; Node 24 bundles 11.3.
       - run: npm install -g npm@latest
       - run: pnpm install --frozen-lockfile

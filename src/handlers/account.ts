@@ -238,20 +238,20 @@ export async function accountUsageStats(): Promise<UsageStatsResult> {
 }
 
 /**
- * Budget for the hub-first lookup in {@link accountUsageStatsViaHub}. Longer
- * than the dock's 500ms (live.ts): this answers an explicit client request,
- * and the hub's own cache may be cold — better to wait than to fire a second
- * full provider sweep in this process. A down hub still falls back instantly
+ * Budget for the hub-first lookup in {@link accountUsageStatsViaHub}.
+ * Generous for a lookup: this answers an explicit client request, and the
+ * hub's own cache may be cold — better to wait than to fire a second full
+ * provider sweep in this process. A down hub still falls back instantly
  * (loopback connect-refused), so the budget only ever waits on a live hub.
  */
 const HUB_QUOTA_BUDGET_MS = 2_000;
 
 /**
  * Hub-first `account/usage_stats` — quota traffic converges on the hub's
- * cache whenever one exists (same policy as the dock refresher, live.ts), so
- * many clients/bridges translate to one upstream sweep per TTL window. Any
- * failure (no remote config, hub down, budget exceeded) falls back to the
- * local {@link accountUsageStats} — the normal path for local-only setups.
+ * cache whenever one exists (same policy as the hub's dock cache), so many
+ * clients/bridges translate to one upstream sweep per TTL window. Any failure
+ * (no remote config, hub down, budget exceeded) falls back to the local
+ * {@link accountUsageStats} — the normal path for local-only setups.
  */
 export async function accountUsageStatsViaHub(
   env: NodeJS.ProcessEnv = process.env,

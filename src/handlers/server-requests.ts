@@ -35,7 +35,6 @@ import {
   acpPermissionResponseToZcode,
   buildAskUserAcpParams,
   buildAskUserElicitationForm,
-  buildPlanApprovalElicitationForm,
   enrichPermissionOptions,
   exitPlanModeToAcpPermission,
   isAskUserQuestion,
@@ -45,7 +44,6 @@ import {
   isSessionAllowPick,
   parseAskUserElicitationResponse,
   parseAskUserResponse,
-  parsePlanApprovalElicitationResponse,
   splitAskUserQuestions,
   zcodePermissionToAcp,
 } from "../interaction/adapter.js";
@@ -794,34 +792,11 @@ async function handleSinglePermission(
     );
   }
 
-  // ExitPlanMode routing splits by client KIND, not by form capability:
-  //   - martty gets an elicitation FORM: its request_permission overlay draws
-  //     only the title — a one-line popup can never show a plan, while the
-  //     form renders the plan markdown in a scrollable detail pane.
-  //   - Every other client (Zed, remote apps) keeps session/request_permission:
-  //     editors render toolCall.content as full markdown (Zed: MarkdownElement,
-  //     code blocks and links included), while elicitation form descriptions
-  //     are plain Labels there (verified against Zed v1.19.2 sources) — the
-  //     form would DOWNGRADE the plan display. Zed ≥1.12 declares
-  //     elicitation.form, so a capability gate cannot tell the two apart;
-  //     only martty actually needs the form.
-  // Both converge on the same zcode accept/decline response shape, and the
-  // form path still falls back to request_permission if the form channel
-  // fails (see handlePlanApprovalViaElicitation).
-  if (epm && server.hasMarttyClient()) {
-    const elicited = await handlePlanApprovalViaElicitation(
-      server,
-      cx,
-      acpSid,
-      p as ZcodeInteractionUserInputParams,
-      turn,
-    );
-    // null = the form channel failed (capability flags are OR-merged across
-    // clients at initialize and survive detach, so the flag can outlive the
-    // form-capable client). Fall through to request_permission below — every
-    // client can answer that popup — instead of silently declining the plan.
-    if (elicited !== null) return elicited;
-  }
+  // ExitPlanMode rides session/request_permission: editors render
+  // toolCall.content as full markdown (Zed: MarkdownElement, code blocks and
+  // links included), while elicitation form descriptions are plain Labels
+  // there (verified against Zed v1.19.2 sources) — a form would DOWNGRADE the
+  // plan display.
   const acpParams = perm
     ? zcodePermissionToAcp(permParams, acpSid)!
     : exitPlanModeToAcpPermission(p as ZcodeInteractionUserInputParams, acpSid);
@@ -1017,46 +992,6 @@ async function handleAskUserViaElicitation(
   }
   log(`  ✓ AskUserQuestion elicitation answered (${Object.keys(answers).length})`);
   return { action: "accept", content: { answers } };
-}
-
-/**
- * ExitPlanMode via elicitation form — the plan-review surface for
- * form-capable clients. The form's field description carries the complete
- * plan markdown (martty renders it scrollable in a detail pane); the decision
- * is a required approve/reject enum. Cancelled/declined forms map to decline.
- * Returns null when the form channel itself failed (timeout, or no client that
- * can answer elicitation any more) so the caller can fall back to
- * request_permission.
- */
-async function handlePlanApprovalViaElicitation(
-  server: ZcodeAcpServer,
-  cx: acp.AgentContext,
-  acpSid: string,
-  params: ZcodeInteractionUserInputParams,
-  turn?: PendingTurn,
-): Promise<ZcodeInteractionResponse | null> {
-  const toolCallId = params.toolCallId ?? "";
-  const formParams = buildPlanApprovalElicitationForm(params, acpSid, toolCallId || undefined);
-  log("  ⟳ ExitPlanMode forwarding elicitation/create (form, plan review)");
-  const acpResp = await requestWithTimeout(
-    server,
-    cx,
-    "elicitation/create",
-    formParams,
-    "plan approval (elicitation)",
-    undefined,
-    turn,
-  );
-  if (acpResp === INTERRUPTED) {
-    return onInteractionInterrupted(cx, acpSid, toolCallId, turn);
-  }
-  if (acpResp === null) {
-    warn("plan approval elicitation got no form response; falling back to request_permission");
-    return null;
-  }
-  const resp = parsePlanApprovalElicitationResponse(acpResp);
-  log(`  ✓ plan approval: ${resp.action}`);
-  return resp;
 }
 
 /** Emit the prerequisite tool_call for an AskUserQuestion popup. */

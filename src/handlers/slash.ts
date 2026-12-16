@@ -136,8 +136,8 @@ function knownCommandSet(): Set<string> {
       ...UNSUPPORTED_TUI_COMMANDS,
       ...loadPluginCommands().map((c) => c.name),
       // Skills travel BOTH spellings: `$name` for grouping-capable editors
-      // (Zed) and bare `name` for martty / the remote App (whose `/` menus
-      // cannot match a `$`-prefixed name). Both are passthrough to the model.
+      // (Zed) and bare `name` for the remote App (whose `/` menus cannot match
+      // a `$`-prefixed name). Both are passthrough to the model.
       ...loadSkillCommands().flatMap((c) =>
         c.name.startsWith("$") ? [c.name, c.name.slice(1)] : [c.name],
       ),
@@ -559,7 +559,7 @@ export async function handleSlashCommand(
         rememberModelChoice(server, acpSid, zcodeSid, { model: landed });
         await emitConfigOptionUpdate(server, cx, acpSid, zcodeSid, "model");
         // Ack with the landed MODEL id — the user typed a short form, and the
-        // full `provider\model` encoding reads as noise in the TUI.
+        // full `provider\model` encoding reads as noise.
         return ok(messages().slashModelSet(parseModelRefValue(landed).modelId));
       }
       case "mode":

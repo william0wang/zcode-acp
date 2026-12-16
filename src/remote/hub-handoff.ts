@@ -43,7 +43,6 @@ export interface HubHandoffInstance {
   origin: "editor" | "serve";
   backendKind: string;
   nonce?: string;
-  tuiPid?: number;
   version?: string;
   codeFingerprint?: string;
   queuedPurgeVersion?: number;
@@ -155,9 +154,6 @@ function asInstance(raw: unknown): HubHandoffInstance | null {
     origin: r.origin,
     backendKind: r.backendKind,
     ...(typeof r.nonce === "string" && r.nonce ? { nonce: r.nonce } : {}),
-    ...(typeof r.tuiPid === "number" && Number.isInteger(r.tuiPid) && r.tuiPid > 1
-      ? { tuiPid: r.tuiPid }
-      : {}),
     ...(typeof r.version === "string" ? { version: r.version } : {}),
     ...(typeof r.codeFingerprint === "string" ? { codeFingerprint: r.codeFingerprint } : {}),
     ...queuedPurgeCapability(r, r.backendKind),

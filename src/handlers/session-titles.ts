@@ -42,7 +42,6 @@ import { randomUUID } from "node:crypto";
 import type { EventListener } from "../backend/client.js";
 import type { ZcodeEvent } from "../backend/types.js";
 import { isTitleOverridden, renameSessionTask, updateSessionTitle } from "../tasks-index.js";
-import { refreshTerminalTabTitle } from "../terminal-title.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
 import { sendSessionUpdate } from "./io.js";
@@ -145,7 +144,6 @@ export async function renameSessionCore(
     // A rename must not resurrect an alias retired by a remote close
     // (ADR-0006) — same guard as the listener's adoption loop.
     if (!server.discoveryRetiredAt.has(sid)) server.touchSessionSummary(sid, title);
-    refreshTerminalTabTitle(server, sid);
   }
   if (zcodeSid) {
     // Manual intent finalizes the auto-title phase regardless of whether a
@@ -254,7 +252,6 @@ export class SessionTitleListener implements EventListener {
       // next genuine use (markSessionActive).
       if (this.server.discoveryRetiredAt.has(sid)) continue;
       this.server.touchSessionSummary(sid, title);
-      refreshTerminalTabTitle(this.server, sid);
     }
     void updateSessionTitle(this.zcodeSid, title, title).catch((e) =>
       log(

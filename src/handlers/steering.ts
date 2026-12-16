@@ -162,9 +162,8 @@ export async function steering(
     const detail = ack.message ?? ack.reasonCode ?? ack.status ?? "not accepted";
     throw new RequestError(-32603, `steering rejected by backend: ${detail}`);
   }
-  // The agent owns the message from here on, and the steering client
-  // renders it LOCALLY (martty keeps its Send Now cell on injected/
-  // startedNewTurn; a priority:"next" client shows its queued state).
+  // The agent owns the message from here on, and the steering client renders
+  // it LOCALLY (a priority:"next" client shows its queued state).
   // Record the origin so the later drain echo (echoSteeredInputs) excludes
   // it — the steerer must not see the injected text twice.
   if (origin) {

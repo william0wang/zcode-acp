@@ -58,7 +58,7 @@ import { envWithLoginShell } from "./remote/login-shell-env.js";
 import { V2StateStore, noteStartupProgress } from "./v2/state.js";
 import { clearV4ConversationState, ingestV4Frame } from "./v2/queue.js";
 import { stopAllWorkflowRunPollers } from "./workflow/poller.js";
-import { AGENT_INFO, clientConnectionRoot, PROTOCOL_VERSION, log, warn } from "./utils.js";
+import { AGENT_INFO, PROTOCOL_VERSION, log, warn } from "./utils.js";
 
 /** `session/list`'s `sessionIds` array schema cap (upstream index.ts) — the
  * batch tombstone-liveness oracle chunks at this bound. */
@@ -273,14 +273,13 @@ export class ZcodeAcpServer {
   readonly sessionMcpServers = new Map<string, import("./backend/types.js").ZcodeMcpServer[]>();
   /**
    * In-flight `session/resume` single-flight, keyed by backend session id
-   * (ADR-0017 first-entry race): the hub answers the App's incubation request
-   * as soon as the TUI's bridge REGISTERS — before the TUI's boot-resume
-   * finishes — so the App's `session/load` for the SAME backend session can
-   * run concurrently and both would send `session/resume`. Concurrent callers
-   * instead join the first flight (see resumePreservingModel); the loser's
-   * `session/messages` query then lands AFTER hydration, not mid-restore
-   * (a mid-restore query returns a prefix and the first-entry replay "ends
-   * in the middle").
+   * (ADR-0017 first-entry race): the hub answers an incubation request as soon
+   * as the bridge REGISTERS — before its resume finishes — so a concurrent
+   * `session/load` for the SAME backend session can run and both would send
+   * `session/resume`. Concurrent callers instead join the first flight (see
+   * resumePreservingModel); the loser's `session/messages` query then lands
+   * AFTER hydration, not mid-restore (a mid-restore query returns a prefix and
+   * the first-entry replay "ends in the middle").
    */
   readonly resumeInFlight = new Map<string, { generation: number; promise: Promise<unknown> }>();
   /**
@@ -523,70 +522,10 @@ export class ZcodeAcpServer {
   /** Capabilities advertised by connected clients (Zed, JetBrains, remote). */
   clientCapabilities: ClientCapabilities = {};
   /**
-   * Client name from `initialize` clientInfo ("martty", "Zed", …). Gates
-   * client-specific behavior (the TUI resume history replay).
+   * Client name from `initialize` clientInfo ("Zed", …), recorded per
+   * connection in the client registry.
    */
   clientName: string | null = null;
-  /**
-   * Sticky: some client named ≈"martty" completed `initialize` this process.
-   * `clientName` alone is last-write-wins across the stdio editor and remote
-   * WS attaches (a phone app initializing between the TUI's initialize and
-   * its session/new would blank it mid-boot), so martty-gated behavior reads
-   * this flag instead.
-   */
-  marttyClientSeen = false;
-  /**
-   * Connection roots (clientConnectionRoot identity) of connections known to
-   * be Martty — recorded at THAT connection's `initialize`, never inherited
-   * from the process-wide sticky flag (a phone app initializing after the TUI
-   * must not become a dock target). The quota dock refresher (ADR-0021)
-   * targets exactly these connections with `config_option_update`s, and
-   * buildConfigOptions appends the pseudo `quota` option only for them;
-   * editors must not see it.
-   */
-  readonly marttyConnectionRoots = new Set<unknown>();
-  /**
-   * Latest formatted quota dock string (ADR-0021), or null when the last
-   * refresh failed / has nothing to show. Maintained by src/quota/live.ts;
-   * read by buildConfigOptions when appending the read-only `quota` option.
-   */
-  quotaDock: string | null = null;
-  /**
-   * One-shot banner-handshake scope (see BOOT_RESUME_TRIGGER): the
-   * `connectionContext` identity of the client whose boot-resumed session/new
-   * armed the trigger. Only THAT connection's first `session/prompt` can
-   * spend it — prompts from other attached clients (a phone app racing the
-   * boot window) never disarm it. Null once spent or when the auto-submit was
-   * lost (the same connection's first prompt was something else).
-   *
-   * Armed ONLY for a MARTTY connection (marttyConnectionRoots — the
-   * per-connection identity, NOT the sticky process flag): the create-bind
-   * path lets an attaching phone's session/new claim the same bind, and a
-   * sticky-gated arm there re-pointed the handshake at the phone — the TUI's
-   * auto-submitted trigger then missed the ack and reached the model
-   * (observed live from the mobile app, 2026-09-23).
-   */
-  bootResumeTriggerConnection: unknown = null;
-  /**
-   * Per-connection `connectionContext` roots that have already submitted at
-   * least one prompt. Backs the unarmed trigger fallback in runPrompt: a
-   * martty connection's FIRST prompt is a candidate for the banner
-   * handshake; anything after it is real user input.
-   */
-  readonly connectionPromptSeen = new Set<unknown>();
-  /**
-   * Hub session-create binding (remote create, ADR-0016): when the hub
-   * incubates a TUI for a remote session-create it pre-generates the ACP
-   * session id (ZCODE_ACP_BOOT_CREATE_SESSION + ZCODE_ACP_RESUME_SESSION), so
-   * the TUI window at boot AND the attaching phone adopt the SAME session on
-   * their first session/new — without it each mints its own placeholder and
-   * the phone's conversation never reaches the window (two sessions, updates
-   * dropped on the sessionId mismatch). Unlike the one-shot resume env, the
-   * bind persists for the bridge's lifetime; each connection claims it once.
-   */
-  bootCreateBindSession: string | null = null;
-  /** Connection roots that already claimed the create bind (see above). */
-  readonly bootCreateBindClaimed = new Set<unknown>();
   /**
    * All connected ACP clients (the stdio editor plus any remote WebSocket
    * clients). Handlers push notifications through `clients.broadcast()` so
@@ -984,11 +923,10 @@ export class ZcodeAcpServer {
       env.ZCODE_ACP_SANDBOX_ACTIVE = "1";
     }
     // The backend's working directory is inherited from THIS process, which the
-    // launch path already put in the project directory: a remote TUI window's
-    // `.command` script `cd`s before exec (terminalTuiScript), and the headless
-    // serve spawn passes `cwd` (defaultSpawnServe). Forcing a single `cwd` here
-    // would be both redundant and wrong — the backend is one process shared by
-    // every session, while the directory belongs to each window/session.
+    // launch path already put in the project directory: the headless serve
+    // spawn passes `cwd` (defaultSpawnServe). Forcing a single `cwd` here would
+    // be both redundant and wrong — the backend is one process shared by every
+    // session, while the directory belongs to each session.
     const backend = new ZcodeBackend(argv, env, this.catalogProbe);
     this.backend = backend;
     this.resetBackendGeneration();
@@ -1389,14 +1327,13 @@ export class ZcodeAcpServer {
   }
 
   /**
-   * Connection roots whose clients render steered text locally (martty's
-   * Send Now cell), by backend session. `_session/steering` records the
-   * steerer when the agent takes the message; the drain echo
-   * (echoSteeredInputs) excludes those roots so the steerer does not see
-   * the injected text twice. Bounded per session — most sessions have one
-   * steering client, whose root dedupes to a single entry. Accepted
-   * trade-off: a later backend-internal guide (plan-approval feedback) that
-   * drains for the same session skips that client's echo too.
+   * Connection roots whose clients render steered text locally, by backend
+   * session. `_session/steering` records the steerer when the agent takes the
+   * message; the drain echo (echoSteeredInputs) excludes those roots so the
+   * steerer does not see the injected text twice. Bounded per session — most
+   * sessions have one steering client, whose root dedupes to a single entry.
+   * Accepted trade-off: a later backend-internal guide (plan-approval
+   * feedback) that drains for the same session skips that client's echo too.
    */
   readonly steerEchoSuppressedRoots = new Map<string, unknown[]>();
 
@@ -1954,19 +1891,6 @@ export class ZcodeAcpServer {
   }
 
   /**
-   * Whether a martty TUI is (or was) attached to this bridge process. Same
-   * semantics as session.ts's isMarttyClient: the sticky flag wins because
-   * clientName is last-write-wins across multi-client attaches. Used to gate
-   * surfaces where martty's rendering is the limiting factor — its
-   * request_permission overlay draws only the title, so plan approval needs
-   * the elicitation form there; editors render toolCall.content and must NOT
-   * be pushed to the form (its descriptions are plain text in Zed).
-   */
-  hasMarttyClient(): boolean {
-    return this.marttyClientSeen || (this.clientName ?? "").toLowerCase().includes("martty");
-  }
-
-  /**
    * OR-merge capabilities from a newly connected client. Each connection runs
    * its own `initialize`; boolean capabilities are unioned across clients so a
    * feature advertised by ANY attached client (Zed or a remote one) enables the
@@ -1995,9 +1919,7 @@ export class ZcodeAcpServer {
   }
 
   /** Handle `initialize`: negotiate version + declare agent capabilities.
-   *  `client` is the calling connection's AgentContext — martty identity is
-   *  recorded PER CONNECTION here, so later non-martty attaches never inherit
-   *  quota-dock targeting from the sticky process flag. */
+   *  `client` is the calling connection's AgentContext. */
   async initialize(
     params: acp.InitializeRequest,
     client?: acp.AgentContext,
@@ -2016,11 +1938,6 @@ export class ZcodeAcpServer {
       );
       this.clients.recordSubagentsCapability(client, params.clientCapabilities?.subagents != null);
       this.clients.recordPlanCapability(client, params.clientCapabilities?.plan != null);
-    }
-    if ((this.clientName ?? "").toLowerCase().includes("martty")) {
-      this.marttyClientSeen = true;
-      const root = clientConnectionRoot(client);
-      if (root !== undefined) this.marttyConnectionRoots.add(root);
     }
     this.mergeClientCapabilities((params.clientCapabilities as ClientCapabilities) ?? {});
     log(

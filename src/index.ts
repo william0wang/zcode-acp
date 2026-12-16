@@ -65,7 +65,7 @@ import {
 import { hasPendingPurgeExecution } from "./remote/purge-executor.js";
 import { EngineRouter } from "./relay/engine-router.js";
 import { runRelay } from "./relay/run.js";
-import { reexecToBunIfEligible } from "./runtime.js";
+import { handOver } from "./runtime.js";
 import { messages } from "./i18n.js";
 import { ZcodeAcpServer } from "./server.js";
 import { AGENT_INFO, SLASH_COMMANDS, log, warn } from "./utils.js";
@@ -102,10 +102,10 @@ function buildAllCommands() {
 
 export async function main(): Promise<void> {
   // Crash guards FIRST: any later async task that rejects without a catch
-  // must warn, not kill the process (the whole TUI window dies with us).
+  // must warn, not kill the process (the whole editor window dies with us).
   installCrashGuards();
-  // Remote config is parsed BEFORE the server exists: a hub-incubated REPL
-  // bridge (ADR-0016) arrives with ZCODE_ACP_REMOTE_PIN_CWD=1, and the pin
+  // Remote config is parsed BEFORE the server exists: a hub-incubated serve
+  // bridge arrives with ZCODE_ACP_REMOTE_PIN_CWD=1, and the pin
   // must hold from the very first session/new — not from the endpoint start.
   const remoteConfigEarly = parseRemoteConfig();
   // stdout is the outbound channel to the client; stdin is inbound.
@@ -203,8 +203,8 @@ export interface ProtocolFaces {
 
 /**
  * One router over the two faces: a connection's face is fixed by its
- * `initialize` and never changes (the bundled TUI and external editors speak
- * V1, the app's own clients V2).
+ * `initialize` and never changes (external editors speak V1, the app's own
+ * clients V2).
  */
 export function buildProtocolRouter(
   server: ZcodeAcpServer,
@@ -219,8 +219,8 @@ export function buildProtocolRouter(
 /**
  * The V1 ACP method surface (spec + ZCode extensions), shared verbatim by the
  * stdio server (`main`) and the headless serve bridge (`runHeadless`) — one
- * build, two transports. Its behavior is an invariant of the V2 work: the
- * bundled TUI and external editors stay on it (ADR-0039).
+ * build, two transports. Its behavior is an invariant of the V2 work:
+ * external editors stay on it (ADR-0039).
  */
 export function buildV1App(
   server: ZcodeAcpServer,
@@ -269,7 +269,7 @@ export function buildV1App(
         // broadcast proxy): a replay is per-client rendering state, and
         // fanning it out appends the whole history to every OTHER attached
         // client's transcript at the bottom — the "replay disorder" report
-        // (editor + TUI + app sharing one bridge through the hub). Live turn
+        // (editor + app sharing one bridge through the hub). Live turn
         // updates keep fanning out via prompt()'s broadcast cx.
         const result = await resumeSession(server, params, ctx.client);
         server.clients.attach(ctx.client, params.sessionId);
@@ -562,9 +562,10 @@ const invokedDirectly = (() => {
 })();
 
 if (invokedDirectly) {
-  // Editors configured with `node dist/index.js` get the same Bun handover as
-  // the Unified CLI entry (see src/runtime.ts) — no re-exec under Bun itself.
-  reexecToBunIfEligible(process.argv[1] ?? "", process.argv.slice(2)).then((handed) => {
+  // Editors configured with `node dist/index.js` get the same startup handover
+  // as the Unified CLI entry (see src/runtime.ts) — the compiled executable,
+  // else `bun --smol`, never a re-exec under Bun itself.
+  handOver(process.argv[1] ?? "", process.argv.slice(2)).then((handed) => {
     if (handed) return;
     const fatal = (err: unknown): void => {
       warn(`fatal: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);

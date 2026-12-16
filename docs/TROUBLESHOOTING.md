@@ -298,10 +298,8 @@ log (`~/.zcode/cli/log/zcode-YYYY-MM-DD.jsonl`) for the underlying cause
    - `⟳ AskUserQuestion forwarding elicitation/create (form, N fields)` → elicitation path
    - `⟳ AskUserQuestion forwarding session/request_permission` → fallback path
    - The path is decided by `clientCapabilities.elicitation.form`
-   - ExitPlanMode has its own gate: `⟳ ExitPlanMode forwarding elicitation/create` only
-     fires when `hasMarttyClient` is true (a martty TUI attached to this bridge — the
-     flag is sticky for the process lifetime); other clients take
-     `session/request_permission` (their popups render the plan markdown)
+   - ExitPlanMode always takes `session/request_permission` (the client's popup
+     renders the plan markdown)
 
 3. Check whether `askOnce` (fallback path) or `handleAskUserViaElicitation`
    (elicitation path) successfully sent the request:
@@ -527,8 +525,8 @@ that ends in the middle; leaving and re-entering shows the full conversation.
 Happens often (but not always) with large sessions.
 
 **Cause:** the hub answers the resume request as soon as the incubated
-terminal bridge registers — before the terminal's boot-resume finishes — so
-the App's `session/load` raced the boot-resume for the SAME backend session.
+serve bridge registers, so a follow-up `session/load` could race another
+attach for the SAME backend session.
 Both sent `session/resume` concurrently, and `session/messages` reflects only
 what the backend has hydrated so far: a query landing mid-restore returns a
 PREFIX, which was replayed as if it were the whole conversation. Fixed by
@@ -579,10 +577,10 @@ provider to a GLM Coding Plan one; the bridge answers with
 `headersApplied:false` and the backend surfaces a clear error rather than
 bypassing captcha checks (see #123, #363).
 
-### Interactive TUI / `script` / `expect` fails with `Operation not permitted` under the sandbox
+### `script` / `expect` fails with `Operation not permitted` under the sandbox
 
 **Symptom:** inside an armed Seatbelt sandbox, pseudo-terminal allocation
-fails (`script: openpty: Operation not permitted`, or a TUI binary dying at
+fails (`script: openpty: Operation not permitted`, or a pty binary dying at
 terminal init with `os error 1`); the same binaries run fine headless.
 
 **Cause:** `openpty` opens `/dev/ptmx` and the granted `/dev/ttysNNN` pair
@@ -601,38 +599,6 @@ tool output contains `Operation not permitted` — that warning is your signal
 to suspect the sandbox. Path grants for legitimate writes go in
 `~/.config/zcode-acp/sandbox.json` (machine-global) or in the workspace's
 own `.zcode/acp/sandbox.json` (project-scoped).
-
-### UNRESOLVED: CLI (martty) freezes at an old state while the mobile app keeps updating
-
-**Symptom (observed once, 2026-09, no live instance preserved):** a CLI window
-attached to a conversation stops receiving everything — messages, model
-dropdown, thought-level updates — while the mobile app on the same
-conversation keeps receiving and interacting normally. The CLI stays frozen at
-a state noticeably older than the conversation.
-
-**Working hypotheses (in rough likelihood order), none confirmed:**
-
-1. **Session-alias divergence** — the interaction moved to an ACP session id
-   the martty connection never adopted (e.g. a phone-side `session/new` racing
-   the window's binding). martty drops every update addressed to a session id
-   it does not know (same failure shape as the 2026-09-06 boot-create
-   diagnosis in AGENTS.md). Everything stalling at once — config updates
-   included — fits a sessionId mismatch, since all of them are session-scoped.
-2. **Two different bridge processes** — the phone attached to the hub's serve
-   bridge while the CLI runs its own bridge: live events do not cross
-   processes by design (only session listings do). The CLI then only ever
-   updates for its own turns.
-3. **martty stdio wedge** — the TUI's own input thread stalls; the bridge's
-   notifies buffer into the pipe and the mobile (WS path) is unaffected.
-   Bridge-side nothing is wrong; typing in the frozen CLI would also be dead.
-
-**If it recurs, capture before closing anything:** whether typing still works
-in the frozen CLI (separates hypothesis 3 from 1/2); the bridge's stderr with
-`ZCODE_ACP_DEBUG=1` (do `session/update` notifies still leave?); the hub's
-instance listing (`GET /api/instances`) — which bridge id the phone's
-conversation is on vs the CLI's; and both ends' session ids (CLI transcript vs
-phone). See also the resume-race diagnosis in the same period: a partial
-first-entry replay is a different bug (history prefix), do not conflate.
 
 ## Log Debugging
 

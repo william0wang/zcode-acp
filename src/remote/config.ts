@@ -21,12 +21,6 @@
  *                                   containerized tunnel agent)
  *     ZCODE_ACP_REMOTE_PORT=8378    bridge endpoint start port (auto-increment
  *                                   when taken; loopback only)
- *     ZCODE_ACP_HUB_TERMINAL=0      disable the visible-terminal incubation
- *     ZCODE_ACP_HUB_TERMINAL_APP=<name>   terminal app for the TUI window
- *     ZCODE_ACP_HUB_TERMINAL_APPS=<a,b,…>  ordered terminal fallback list
- *                                   (file `remote.terminal.terminals` wins;
- *                                   tried in order before going headless)
- *     ZCODE_ACP_HUB_TERMINAL_COMMAND=<sh> shell command template ({script})
  *     ZCODE_ACP_WEB_DIR=<abs path>  web-client dist for same-origin hosting
  *                                   (file `remote.webDir` wins; empty = off;
  *                                   a leading ~ is expanded to the home dir)
@@ -39,12 +33,11 @@
  * Process-role plumbing stays env-only by design (never file-configurable):
  *   ZCODE_ACP_REMOTE_ORIGIN=serve  registration origin override (ADR-0016)
  *   ZCODE_ACP_REMOTE_PIN_CWD=1     pin session roots to the process cwd
- *   ZCODE_ACP_RESUME_SESSION=<id>  per-request boot-resume target (ADR-0017)
  */
 
 import path from "node:path";
 
-import { expandHomePath, loadUserConfig, type TerminalPrefs } from "../config/user-config.js";
+import { expandHomePath, loadUserConfig } from "../config/user-config.js";
 import { warn } from "../utils.js";
 
 export interface RemoteConfig {
@@ -66,10 +59,9 @@ export interface RemoteConfig {
   webDir: string;
   /**
    * Pin every session root to the process cwd (serveMode for the bridge).
-   * Set by the hub when it incubates a REPL in a visible terminal
-   * (ADR-0016): the REPL bridge is a stdio bridge by lifecycle, but its
-   * sessions must obey ADR-0014's whitelist semantics — a remote client
-   * must not steer them into arbitrary directories.
+   * Set by the hub when it incubates a headless serve bridge: its sessions
+   * must obey ADR-0014's whitelist semantics — a remote client must not
+   * steer them into arbitrary directories.
    */
   pinCwd: boolean;
 }
@@ -175,38 +167,6 @@ export function parseHubConfig(env: NodeJS.ProcessEnv = process.env): RemoteConf
     webDir,
     origin: "editor",
     pinCwd: false,
-  };
-}
-
-/**
- * Terminal incubation preferences for the hub (ADR-0016), merged file > env.
- * Read LIVE by the hub at every incubation so editing the file takes effect
- * without a hub restart — the hub outlives the shells that configured it.
- */
-export function remoteTerminalPrefs(env: NodeJS.ProcessEnv = process.env): TerminalPrefs {
-  const file = loadUserConfig(env).remote?.terminal ?? {};
-  const fileTerminals = Array.isArray(file.terminals)
-    ? file.terminals.filter((v) => typeof v === "string" && v.trim())
-    : undefined;
-  const envTerminals = (env.ZCODE_ACP_HUB_TERMINAL_APPS ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const terminals = fileTerminals?.length
-    ? fileTerminals
-    : envTerminals.length
-      ? envTerminals
-      : undefined;
-  const app = file.app ?? ((env.ZCODE_ACP_HUB_TERMINAL_APP ?? "").trim() || undefined);
-  const command = file.command ?? ((env.ZCODE_ACP_HUB_TERMINAL_COMMAND ?? "").trim() || undefined);
-  const enabled =
-    file.enabled ??
-    !["0", "false", "off"].includes((env.ZCODE_ACP_HUB_TERMINAL ?? "").trim().toLowerCase());
-  return {
-    enabled,
-    ...(terminals ? { terminals } : {}),
-    ...(app ? { app } : {}),
-    ...(command ? { command } : {}),
   };
 }
 

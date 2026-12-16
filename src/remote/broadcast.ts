@@ -463,7 +463,7 @@ export class ClientRegistry {
   /**
    * Fan out a notification whose payload is built PER CLIENT from its recorded
    * name (null payload = skip that client). Used for `available_commands_update`:
-   * editors keep the `$` skill grouping, martty and unnamed clients get the
+   * editors keep the `$` skill grouping, unnamed clients get the
    * bare names so their `/` completion menu shows skills at all.
    */
   async notifyEach(
@@ -480,7 +480,7 @@ export class ClientRegistry {
   }
 
   /**
-   * Fan out a notification to the V1 clients only (stdio editor, TUI), with
+   * Fan out a notification to the V1 clients only (stdio editor, remote V1), with
    * the payload built per client name as in `notifyEach`. V2 handles are
    * skipped: the V2 face sends them its own complete message instead of the
    * V1 echo (ADR-0039 B5).

@@ -13,7 +13,7 @@
 
 - **에디터 네이티브 경험** - 스트리밍 diff, 권한 프롬프트, 플랜 모드가 Zed / JetBrains 자체 에이전트 패널에서 동작합니다. 별도 터미널을 나란히 띄울 필요가 없습니다.
 - **재구현이 아닌 공식 하네스** - 실제 `zcode app-server`를 구동하므로 네이티브 도구, 스킬, MCP, 슬래시 커맨드, 자동 압축, 세션 재개/포크를 모두 쓸 수 있습니다.
-- **에디터 밖에서도 확장** - 대화형 터미널 채팅(`zcode-acp`, [Martty](https://github.com/openma-ai/Martty) 기반 TUI, SSH 환경 지원), 같은 세션에 대한 모바일/웹 접속(`zcode-acp-remote`), 선택적 쓰기 전용 샌드박스를 제공합니다. 자격 증명은 `~/.zcode`에 그대로 유지됩니다.
+- **에디터 밖에서도 확장** - 네이티브 데스크톱 워크벤치(터미널에서 `zcode-acp` 실행), 같은 세션에 대한 모바일/웹 접속(`zcode-acp-remote`), 선택적 쓰기 전용 샌드박스를 제공합니다. 자격 증명은 `~/.zcode`에 그대로 유지됩니다.
 
 실제 ZCode 클라이언트를 구동하므로 기존 GLM Coding Plan이 그대로 적용됩니다. 현재 플랜 혜택(150% 쿼터 보너스, 일반 API 대비 우선 라우팅)과 정액제 요금 구조도 공식 앱과 동일합니다. 에디터 설정에 별도 API 키를 넣을 필요도 없습니다.
 
@@ -98,16 +98,28 @@ zcode-acp agents
 
 - 사용하기 전에 해당 에이전트에 로그인하세요 — 브리지는 인증을 대신 처리하지 않습니다. Pi는 따로 설치해야 합니다(`npm i -g @earendil-works/pi-coding-agent`). 모델도 구성되어 있어야 합니다(`pi auth login` 또는 provider API 키).
 - 스레드에 메시지가 하나도 없을 때만 엔진을 바꿀 수 있습니다.
-- 터미널 TUI(`zcode-acp`)는 계속 ZCode 엔진만 실행합니다.
 
 ### 런타임: Bun (선택 사항, 메모리 절감)
 
-브리지와 허브는 기본적으로 Node에서 실행됩니다. Bun **>= 1.4**가 설치되어 있으면(`~/.bun/bin/bun`, Homebrew 또는 `PATH`) 자동으로 `bun --smol`로 재실행됩니다. 프로세스당 유휴 RSS가 약 81 MB에서 약 48 MB로 줄어들므로 여러 세션을 동시에 실행할 때 효과가 큽니다. 별도 설정은 필요 없습니다. Bun을 설치한 뒤 에디터/CLI를 재시작하면 됩니다. Bun < 1.4는 무시됩니다(Node 대비 이점이 없음).
+브리지와 허브는 기본적으로 Node에서 실행됩니다. Bun **>= 1.4**가 설치되어 있으면(`~/.bun/bin/bun`, Homebrew 또는 `PATH`) 자동으로 `bun --smol`로 재실행됩니다. 프로세스당 유휴 RSS가 약 81 MB에서 약 48 MB로 줄어들므로 여러 세션을 동시에 실행할 때 효과가 큽니다. macOS와 Linux에서는 이 handover가 시작 프로세스를 그 자리에서 교체하므로(`process.execve`, Node 22.15+ 또는 Bun 필요; PID·stdio·종료 코드 그대로) 브리지 옆에 Node 프로세스가 남지 않으며, 더 오래된 Node에서는 프로세스 두 개 형태가 유지됩니다. 별도 설정은 필요 없습니다. Bun을 설치한 뒤 에디터/CLI를 재시작하면 됩니다. Bun < 1.4는 무시됩니다(Node 대비 이점이 없음).
 
 문제 해결 등의 이유로 기존 동작을 강제하려면 다음을 설정하세요:
 
 ```jsonc
 "env": { "ZCODE_ACP_RUNTIME": "node" } // 에디터 설정에 넣거나 셸에서 export
+```
+
+#### 제자리 컴파일 (Bun >= 1.4 전용)
+
+위 Bun이 있으면 브리지는 **사용자의 머신에서** 자기 자신을 한 번 컴파일하기도 합니다. 자신의 `dist/cli.js`에 대해 `bun build --compile`을 실행합니다(Mac에서 약 3초, 그 외 약 2초; 약 95 MB 실행 파일이 `~/.zcode/v2/acp-compiled/`에 저장됨). 이 빌드는 디스크의 코드가 바뀐 직후에 실행됩니다. `npm install -g`과 로컬 `pnpm build`는 방금 기록한 dist를 어떤 프로세스가 시작되기 전에 먼저 컴파일하므로, 업그레이드 이후의 모든 실행 — 브리지, 허브, serve — 은 그 실행 파일을 직접 구동합니다. Apple 실리콘 Mac에서 ACP 핸드셰이크까지 Node에서 Bun으로 넘어가는 경로보다 약 85 ms 빨라지는데, 시작할 때 디스크에서 모듈을 파싱하거나 resolve하는 일이 없어지기 때문입니다. 빌드 때에는 설치된 위치에서 실행 파일을 한 번 시작하기도 합니다. macOS가 새 경로의 실행 파일을 검사하는 데 약 1초가 걸리기 때문이며, 덕분에 업그레이드 후 첫 실행도 나머지 실행만큼 빠릅니다.
+
+`bun install -g`와 `pnpm add -g`는 패키지의 설치 스크립트를 신뢰하기 전까지 실행하지 않습니다(`bun pm -g trust zcode-acp-server`, `pnpm approve -g --all`). 그 전에는 브리지의 첫 실행이 백그라운드 빌드를 시작하고(아래 참고) 그 이후의 모든 실행은 실행 파일을 구동합니다. 스크립트를 승인한 pnpm에서도 마찬가지인데, pnpm은 스크립트를 나중에 이름을 바꿔 치우는 임시 디렉터리에서 실행하기 때문에 그 빌드로 만든 실행 파일은 찾을 수 없습니다.
+
+이것은 최적화일 뿐 요구 사항이 아닙니다. 이 빌드를 일으키는 설치나 빌드는 빌드가 끝나기를 기다리지만(Mac에서 약 3초, 최대 60초) 빌드 때문에 실패하지는 않으며, Bun이 없으면 아무것도 빌드하지 않습니다. 그래도 실행 시점에 실행 파일이 없으면(스크립트를 건너뛴 설치, 실패한 빌드) 다음 실행을 위해 백그라운드로 빌드를 시작하고 해당 실행은 예전 방식대로 진행합니다. 어떤 실행도 빌드를 기다리지 않습니다. 실패한 빌드는 하루 동안 기억되고, 시작되지 않는 실행 파일은 버려지며, 두 경우 모두 인터프리터 경로가 계속 동작합니다. 릴리스마다 자체 항목이 만들어지고(코드 핑거프린트가 키), 교체된 빌드의 항목은 다음 빌드가 성공할 때 제거됩니다. 실행 파일 옆에는 디스크에서 읽어야 하는 소수의 부분(TUI의 Martty, OS 키링 읽기)을 위해 여전히 실제 Node 또는 Bun이 필요하며, `zcode` 백엔드는 이전처럼 Node에서 실행됩니다.
+
+```jsonc
+"env": { "ZCODE_ACP_COMPILE": "0" } // 실행 파일을 빌드하지도 실행하지도 않음
+"env": { "ZCODE_ACP_COMPILE": "1" } // 지금 빌드하고(이 실행은 기다림) 그다음 실행
 ```
 
 참고: `zcode` 백엔드 자식 프로세스는 항상 실제 Node가 필요합니다(`node:sea`를 사용하는데 Bun은 이를 구현하지 않음). Bun 설치는 브리지/허브의 런타임만 바꿉니다. Node >= 22.16 요구 사항은 변하지 않습니다. 브리지가 CLI를 실행할 수 있는 Node를 스스로 찾으며, 없으면 세션이 거부된 Node 목록과 업그레이드 방법을 담은 메시지와 함께 실패합니다.
@@ -169,7 +181,7 @@ AppImage는 고정 경로가 없으므로 마운트(`--appimage-mount`)한 뒤 `
 
 T3 Code처럼 마지막 어시스턴트 메시지를 최종 응답으로 표시하는 클라이언트에서는 `session.showCompletionStatus`를 `false`(또는 `ZCODE_ACP_SHOW_COMPLETION_STATUS=0`)로 설정하세요. 이렇게 하면 정상 완료/캐시 상태 줄이 생략되어 실제 답변이 그대로 표시됩니다. 오류 및 취소 경고는 계속 표시됩니다. 구조화된 사용량 업데이트와 프롬프트 응답의 사용량 정보도 유지됩니다.
 
-의도적으로 파일 설정에서 제외된 항목: 프로세스별 내부 전달 변수(`ZCODE_ACP_RESUME_SESSION`, `ZCODE_ACP_REMOTE_ORIGIN`, `ZCODE_ACP_REMOTE_PIN_CWD`, `ZCODE_ACP_TUI_CLI_PID`)와 시작 시점 부트스트랩 변수(`ZCODE_BIN`, `ZCODE_NODE`, `ZCODE_HOME`, `ZCODE_PROVIDER`, `ZCODE_MODEL`, `ZCODE_DISALLOWED_TOOLS`)는 실행별 상태를 담거나 설정 파일을 읽기 전에 한 번만 해석되기 때문입니다.
+의도적으로 파일 설정에서 제외된 항목: 프로세스별 내부 전달 변수(`ZCODE_ACP_REMOTE_ORIGIN`, `ZCODE_ACP_REMOTE_PIN_CWD`)와 시작 시점 부트스트랩 변수(`ZCODE_BIN`, `ZCODE_NODE`, `ZCODE_HOME`, `ZCODE_PROVIDER`, `ZCODE_MODEL`, `ZCODE_DISALLOWED_TOOLS`)는 실행별 상태를 담거나 설정 파일을 읽기 전에 한 번만 해석되기 때문입니다.
 
 ## 환경 변수
 
@@ -209,7 +221,7 @@ T3 Code처럼 마지막 어시스턴트 메시지를 최종 응답으로 표시�
 
 ## 통합 CLI (`zcode-acp`)
 
-명령 하나로 모든 기능을 다룹니다: 대화형 터미널 채팅 TUI(`zcode-acp`, Martty 기반), 플랜 쿼터 카드(`zcode-acp quota`, GLM + Opencode Go + Ollama Cloud), 원격 hub 데몬(`zcode-acp hub`), 에디터가 실행하는 stdio 서버(`zcode-acp server`), 그리고 엔진 표와 에디터별 설정(`zcode-acp agents`). TUI 단축키 및 쿼터 설정: [docs/CLI.md](docs/CLI.md).
+명령 하나로 모든 기능을 다룹니다: 데스크톱 앱 런처(맨 `zcode-acp`), 플랜 쿼터 카드(`zcode-acp quota`, GLM + Opencode Go + Ollama Cloud), 원격 hub 데몬(`zcode-acp hub`), 에디터가 실행하는 stdio 서버(`zcode-acp server`), 그리고 엔진 표와 에디터별 설정(`zcode-acp agents`). 쿼터 설정: [docs/CLI.md](docs/CLI.md).
 
 ## 수동 Coding Plan 계정 설정
 
@@ -282,7 +294,7 @@ CI는 모든 push와 pull request에서 `typecheck`, `lint`, `build`, `test`를 
 - [설정 옵션](docs/CONFIG-OPTIONS.md) - configOptions, 모델 값 인코딩, `_meta.zcode` 프로바이더 메타데이터 (ACP 클라이언트 가이드)
 - [샌드박스](docs/SANDBOX.md) - 샌드박스 전체 매뉴얼 (스위치, 화이트리스트, 팝업, 검증)
 - [원격 접속](docs/REMOTE.md) - hub, 디스커버리 API, 터널, 원격 세션 생성
-- [통합 CLI](docs/CLI.md) - 대화형 TUI, 쿼터 카드, hub/server 하위 명령
+- [통합 CLI](docs/CLI.md) - 데스크톱 앱 런처, 쿼터 카드, hub/server 하위 명령
 - [원격 클라이언트](docs/REMOTE-CLIENTS.md) - 원격 접속 연동 계약 (디스커버리, 전송, 복구)
 - [리플레이 가이드](docs/REPLAY-GUIDE.md) - tail 리플레이 기반 클라이언트 UI 구축
 - [개발 가이드](docs/DEVELOPMENT.md) - 로컬 개발, 디버깅, 확장 메서드 추가

@@ -46,23 +46,23 @@ ACP editor ────── stdio ──────────┘
 
 ## Discovery API
 
-| Endpoint                                               | Auth     | Purpose                                                                                                                                                           |
-| ------------------------------------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/health`                                      | none     | Liveness probe; `200` body `ok`.                                                                                                                                  |
-| `GET /api/instances`                                   | required | Registered bridge instances. Add `?probe=1` to verify first.                                                                                                      |
-| `GET /api/instances/{id}/status`                       | required | Real-time per-session running status of one bridge.                                                                                                               |
-| `POST /api/instances/{id}/sessions/{sessionId}/close`  | required | Retire a session from remote discovery — see [Closing a session](#closing-a-session).                                                                             |
-| `POST /api/instances/{id}/sessions/{sessionId}/rename` | required | Rename a session — see [Renaming a session](#renaming-a-session).                                                                                                 |
-| `POST /api/instances/{id}/sessions/{sessionId}/delete` | required | Soft-delete (hide) a session from every listing — see [Deleting a project or session](#deleting-a-project-or-session).                                            |
-| `GET /api/quota`                                       | required | Account-level usage stats — same payload as `account/usage_stats`, no ACP connection needed.                                                                      |
-| `POST /api/upgrade`                                    | required | Trigger the hub's own staleness check — see [Hub self-upgrade](#hub-self-upgrade).                                                                                |
-| `GET /api/projects`                                    | required | Known-project list (remote session-create whitelist) — see below.                                                                                                 |
-| `GET /api/fs/list?path=`                               | required | One directory level for the browse-and-create flow — see [Starting a session in a new directory](#starting-a-session-in-a-new-directory).                         |
-| `GET /api/projects/sessions?workspacePath=`            | required | A project's full session store incl. closed ones — see [Resuming a closed session](#resuming-a-closed-session).                                                   |
-| `POST /api/projects/delete {workspacePath}`            | required | Soft-delete a project and all its sessions (hidden from every listing) — see [Deleting a project or session](#deleting-a-project-or-session).                     |
-| `GET /api/projects/purge-status`                       | required | Read durable project purge status, optionally scoped by `requestId` or `workspacePath`.                                                                           |
-| `POST /api/maintenance/orphan-archives`                | required | Drop task-index rows whose session data the backend no longer has — see [Cleaning up orphaned index rows](#cleaning-up-orphaned-index-rows).                      |
-| `POST /api/instances {workspacePath[, sessionId]}`     | required | Create a bridge for one known project — a visible terminal TUI window (session-create) or one that boots into a closed session (resume, `sessionId`) — see below. |
+| Endpoint                                               | Auth     | Purpose                                                                                                                                       |
+| ------------------------------------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/health`                                      | none     | Liveness probe; `200` body `ok`.                                                                                                              |
+| `GET /api/instances`                                   | required | Registered bridge instances. Add `?probe=1` to verify first.                                                                                  |
+| `GET /api/instances/{id}/status`                       | required | Real-time per-session running status of one bridge.                                                                                           |
+| `POST /api/instances/{id}/sessions/{sessionId}/close`  | required | Retire a session from remote discovery — see [Closing a session](#closing-a-session).                                                         |
+| `POST /api/instances/{id}/sessions/{sessionId}/rename` | required | Rename a session — see [Renaming a session](#renaming-a-session).                                                                             |
+| `POST /api/instances/{id}/sessions/{sessionId}/delete` | required | Soft-delete (hide) a session from every listing — see [Deleting a project or session](#deleting-a-project-or-session).                        |
+| `GET /api/quota`                                       | required | Account-level usage stats — same payload as `account/usage_stats`, no ACP connection needed.                                                  |
+| `POST /api/upgrade`                                    | required | Trigger the hub's own staleness check — see [Hub self-upgrade](#hub-self-upgrade).                                                            |
+| `GET /api/projects`                                    | required | Known-project list (remote session-create whitelist) — see below.                                                                             |
+| `GET /api/fs/list?path=`                               | required | One directory level for the browse-and-create flow — see [Starting a session in a new directory](#starting-a-session-in-a-new-directory).     |
+| `GET /api/projects/sessions?workspacePath=`            | required | A project's full session store incl. closed ones — see [Resuming a closed session](#resuming-a-closed-session).                               |
+| `POST /api/projects/delete {workspacePath}`            | required | Soft-delete a project and all its sessions (hidden from every listing) — see [Deleting a project or session](#deleting-a-project-or-session). |
+| `GET /api/projects/purge-status`                       | required | Read durable project purge status, optionally scoped by `requestId` or `workspacePath`.                                                       |
+| `POST /api/maintenance/orphan-archives`                | required | Drop task-index rows whose session data the backend no longer has — see [Cleaning up orphaned index rows](#cleaning-up-orphaned-index-rows).  |
+| `POST /api/instances {workspacePath[, sessionId]}`     | required | Create or reuse a bridge for one known project (session-create or resume with `sessionId`) — a headless serve bridge — see below.             |
 
 HTTP auth: `Authorization: Bearer <token>` or `?token=<token>`.
 
@@ -170,7 +170,7 @@ POST {hub}/api/instances  body {"workspacePath":"/Users/me/proj"}
    → 200 {"id":"47073","reused":false}
    → 403 "unknown project"          (path not on the known-project list)
    → 502 (spawn failed / bridge died during startup / never registered;
-          ~10s headless, ~20s when a terminal window is opened)
+          ~10s headless)
 ```
 
 - `GET /api/projects` aggregates the App's tasks index: every workspace that
@@ -191,50 +191,20 @@ POST {hub}/api/instances  body {"workspacePath":"/Users/me/proj"}
   the ZCode session store, so a directory that only ever ran another
   engine's sessions never enters it. See [Starting a session in a new
   directory](#starting-a-session-in-a-new-directory).
-- On create the hub incubates a VISIBLE interactive TUI (Martty) in the machine's
-  terminal (ADR-0016, macOS): the project's owner gets a real local CLI
-  window, and its bridge registers with the hub like any serve instance (it
-  appears in `/api/instances` with `origin:"serve"` — allow up to ~20s for
-  the GUI round-trip). Headless machines, SSH sessions, or
-  `ZCODE_ACP_HUB_TERMINAL=0` fall back to the detached `zcode-acp serve`
-  bridge of the original design. Connect with the normal
+- On create the hub answers with the workspace's live serve-origin instance
+  (`reused: true`) when one exists, and otherwise incubates a detached
+  headless `zcode-acp serve` bridge — the project's owner gets no local
+  window; the desktop app is the local surface. Its bridge registers with
+  the hub like any serve instance (it appears in `/api/instances` with
+  `origin:"serve"` — allow up to ~10s). Connect with the normal
   `WS /acp?instance=<id>` and drive it like any instance; the new
   conversation's cwd is the project directory regardless of what
-  `session/new` sends (session roots are pinned in both surfaces).
-- **Which terminal opens** (nothing is auto-detected — the hub is a
-  background process and macOS has no default-terminal setting):
-  `ZCODE_ACP_HUB_TERMINAL_COMMAND` (a shell command; `{script}` is replaced
-  by the quoted script path) wins over `ZCODE_ACP_HUB_TERMINAL_APP`, which
-  is matched against built-in launch recipes: Terminal and iTerm run the
-  script via `open -a` (both execute `.command`); WezTerm, kitty, and
-  Alacritty are driven by their own CLI (`open -na <app> --args … -e …`);
-  Ghostty opens an AppleScript tab in the project directory that types the
-  script into the default shell (auto-closes when the CLI exits); Warp opens its
-  `warp://action/new_tab?path=…` URI. Any other name passes through to
-  `open -a` as-is. Default: Terminal.app.
-- Create NEVER reuses a live serve-origin instance (ADR-0016 amendment):
-  the App flow lists project history first, which incubates a headless serve
-  bridge, and reuse meant the promised terminal window could never open once
-  a project was browsed. Every create incubates its own window and answers
-  with the NEW instance; concurrent identical creates join the same in-flight
-  spawn instead of racing a duplicate. A client that wants a HEADLESS attach
-  should not POST at all — attach to the instance id the history listing
-  already returns.
-- **Desktop Presence** (ADR-0016 amendment; app ADR-0010): while the ZCode
-  ACP desktop app is present, no window opens for anyone — create AND resume,
-  from the app, the phone, or the web alike — because the desktop app is the
-  presenting surface. The hub sees presence three ways: a proxied ACP
-  connection whose `initialize` carries `clientInfo.name:
-"zcode-acp-remote-desktop"`; an HTTP call stamped `x-zcode-client:
-zcode-acp-remote-desktop` (every desktop hub call is); or such a stamped
-  call within the last 45s — the app polls `GET /api/instances` every 15s
-  for its whole lifetime, so an idle app with no open tab (and therefore no
-  proxied connection) still counts. Under presence the reuse rule flips
-  back: a create or resume answers with the workspace's live serve-origin
-  instance (`reused: true`, nothing spawned) — a resume with the instance
-  already holding that session live, whatever its origin — and only a
-  workspace without one spawns, headless. Attach and `session/new` /
-  `session/load` exactly as after a headless fallback.
+  `session/new` sends (session roots are pinned).
+- Create never spawns a duplicate when a serve-origin bridge is already live
+  for the workspace: the POST answers that instance (`reused: true`, nothing
+  spawned); identical concurrent creates join the same in-flight spawn
+  instead of racing. A client that wants a HEADLESS attach should not POST
+  at all — attach to the instance id the history listing already returns.
 - **A reuse target must run the CURRENT code** (bridge ≥0.83.3): every bridge
   reports a `codeFingerprint` (with its `version`) on each registration. When
   that fingerprint differs from the dist on disk — i.e. a rebuild or release
@@ -250,9 +220,7 @@ zcode-acp-remote-desktop` (every desktop hub call is); or such a stamped
   must never load one conversation), and a stale bridge is never killed — it
   keeps its attached clients and running turns and exits on its own idle
   window.
-- Lifetime depends on the surface: a terminal-TUI instance lives while its
-  window lives (the owner closing it retires the bridge — re-create on
-  demand); the headless fallback exists for remote interest only and exits
+- Lifetime: a serve instance exists for remote interest only and exits
   ~10 minutes after the last client detaches AND the last running turn
   finishes. Treat any vanished instance like a dead bridge.
 - **A hub self-upgrade restart keeps discovery intact** (bridge ≥0.104): the
@@ -295,8 +263,8 @@ POST {hub}/api/instances  body {"workspacePath":"/Users/me/Develop/newproj"}
   With no roots configured everything still browses, but `creatable` is
   true only on known projects. A create that ignores it gets the normal
   403 "unknown project".
-- The create itself is the ordinary session-create flow above (visible
-  terminal TUI on the machine, ~20s budget). After the first ZCode session
+- The create itself is the ordinary session-create flow above (headless
+  serve bridge, ~10s budget). After the first ZCode session
   runs, the directory enters the tasks index and appears in
   `GET /api/projects` like any known project. A directory that only ran
   another engine's sessions stays off that list but keeps answering the
@@ -324,9 +292,9 @@ GET {hub}/api/projects/sessions?workspacePath=/Users/me/proj
 
 POST {hub}/api/instances  body {"workspacePath":"/Users/me/proj",
                                 "sessionId":"sess_9f2…"}
-  → 200 {"id":"47080","reused":false}   (a NEW instance: the terminal window's bridge)
+  → 200 {"id":"47080","reused":false}   (a NEW headless serve instance)
   → 400 "invalid sessionId — session id expected"
-  → 502 (spawn failed / never registered; ~20s — a terminal window opens)
+  → 502 (spawn failed / never registered; ~10s)
 ```
 
 - The listing is the project's backend session store — closed conversations
@@ -349,38 +317,17 @@ POST {hub}/api/instances  body {"workspacePath":"/Users/me/proj",
 - The first listing of a cold project incubates its serve bridge (the same
   machinery as remote session-create; budget ~12s) — later listings and the
   follow-up load reuse it.
-- **Resume in the App (no local surface)**: attach DIRECTLY to the instance
-  the listing already returned (`WS /acp?instance=<listing instance id>` —
-  no POST; a bare POST would now pop a desktop window, see the amendment
-  above), then `session/load {"sessionId":"<the listed id>"}` — history
-  replays and the conversation continues with `session/prompt`, entirely in
-  the client. A cold project (no listing yet) lists first — the listing IS
-  the headless incubator.
-- **Resume on the desktop (ADR-0017, amended by ADR-0020)**: `POST
-/api/instances` with the `sessionId` too — the hub incubates a VISIBLE
-  terminal TUI window that boots straight into that conversation (the same
-  terminal/`ZCODE_ACP_HUB_TERMINAL` selection and headless fallback as
-  session-create). The window lands on the right session AND shows the previous
-  transcript: the bridge serves the boot `session/new` as a load of the target
-  id, replays a chunk-formatted history tail after the response (Martty folds
-  those), and incubates the window with a `DSH_TUI_AUTOPROMPT` trigger that
-  Martty auto-submits at boot — dropping its welcome banner, which would
-  otherwise cover the transcript until the user's first message — and the
-  bridge answers with a one-line ack instead of a model turn. This happens EVEN when a serve bridge is already live
-  (the listing incubated one) — the answer is always the NEW instance, the
-  bridge the window runs on; attach to it and `session/load` the same id to
-  follow along in the client (both surfaces then share one bridge, one
-  backend process). A bogus id still opens the window: the bridge logs the
-  load failure and starts a fresh session instead. The terminal tab is named
-  after the conversation: the hub reads the title from the serve bridge's
-  session history (best-effort, 2s budget — a miss falls back to the project
-  name) and the launch script emits it as an OSC 0 title before starting the
-  CLI (Martty never sets a terminal title itself, so the name sticks).
-  Resuming the same session
-  twice pops two windows; only identical concurrent requests share one
-  incubation. Desktop Presence changes both rules — no window opens, and the
-  live bridge that already holds (or can host) the session answers instead
-  (see the Desktop Presence bullet under session-create).
+- **Resume**: attach DIRECTLY to the instance the listing already returned
+  (`WS /acp?instance=<listing instance id>` — no POST), then
+  `session/load {"sessionId":"<the listed id>"}` — history replays and the
+  conversation continues with `session/prompt`, entirely in the client. A
+  cold project (no listing yet) lists first — the listing IS the headless
+  incubator. `POST /api/instances` with the `sessionId` also works: it
+  answers the instance already holding that session live (`reused: true`),
+  or the workspace's live serve-origin instance, or spawns a headless serve
+  bridge — which loads nothing on its own, so the `session/load` above is
+  still the client's job; concurrent requests for one workspace share a
+  single incubation.
 - **`intent` (optional body field)**: `"auto"` marks the POST as a client's
   own reconnect ladder (a tab re-incubating itself after its bridge left
   discovery); `"user"` — the default when omitted, so older clients need no
@@ -1045,12 +992,8 @@ Everything above describes **editor-origin** bridges (retire-only). For
 session-create/resume — closing the LAST advertised conversation also
 TERMINATES the CLI that hosts it:
 
-- A **terminal TUI** bridge is taken down with one group signal to its whole
-  process tree (cli → martty → bridge); martty restores the TTY and exits
-  cleanly, and each terminal's own close-on-exit preference then takes the
-  window (default: closes in Terminal, iTerm2, Ghostty, Warp).
-- A **headless serve** bridge exits immediately (its idle timeout pulled
-  forward to zero).
+- A **serve** bridge exits immediately (its idle timeout pulled forward to
+  zero).
 
 The instance disappears from `/api/instances` as soon as the exiting bridge
 unregisters (the orderly shutdown path; the heartbeat TTL stays the fallback
@@ -1078,7 +1021,7 @@ The session title is set **once**, automatically: the first prompt seeds a
 provisional title (first non-empty line, capped at 80 chars) and the backend's
 first LLM-generated title may replace it — after that the title is frozen for
 every automatic path. Only a manual rename may change it afterwards: this
-endpoint, the `/rename <title>` slash command (editors and the CLI TUI), or a
+endpoint, the `/rename <title>` slash command (editors), or a
 rename made in the ZCode desktop app.
 
 The bridge applies the rename everywhere (via the shared `renameSessionCore`):
@@ -1424,8 +1367,9 @@ POST {hub}/api/upgrade   → 200 { "ok": true, "restarting": false, "reason": "u
 Lets a remote client pick up a hub that was rebuilt on the machine (e.g. code
 edited and `pnpm build` run through a remote agent session). A local rebuild
 needs no manual call — `pnpm build`'s last step runs `hub-upgrade-notify`,
-which POSTs here with the configured token (the npm `postinstall` does the
-same for package consumers), so a rebuilt dist is picked up automatically.
+which builds the executable of the new dist and then POSTs here with the
+configured token (the npm `postinstall` does the same for package consumers),
+so a rebuilt dist is picked up automatically.
 The client only **triggers** the check — the restart decision is entirely the
 hub's own. The hub restarts onto the on-disk code only when it judges that
 code NEWER than itself, by any of these signals:
@@ -1523,10 +1467,10 @@ text with an invisible zero-width-space prefix; clients see the text verbatim
 in replay and echoes. Clients should not special-case this.
 
 Skill names are PER-CLIENT in the advertised list: editors that group
-visually (Zed) receive `$name` (e.g. `$tdd`), while martty and clients that
-send no `clientInfo` receive the bare `name` so their `/` completion menu
-surfaces skills at all. Both spellings route identically — `/tdd` and `/$tdd`
-are the same command.
+visually (Zed) receive `$name` (e.g. `$tdd`), while clients that send no
+`clientInfo` receive the bare `name` so their `/` completion menu surfaces
+skills at all. Both spellings route identically — `/tdd` and `/$tdd` are the
+same command.
 
 ## Tail replay and history pagination
 

@@ -13,7 +13,7 @@
  * session/create·resume carries no `mcpServers` — a client-declared list
  * displaces them, which `mergeUserConfigMcpServers` (user-mcp-servers.ts)
  * compensates for. This module is purely informational — it lists what's
- * configured so users know what's available without needing the TUI.
+ * configured so users know what's available without an editor attached.
  */
 
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";

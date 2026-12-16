@@ -1,10 +1,10 @@
 /**
  * Resume single-flight + read-back settle (ADR-0017 first-entry race).
  *
- * The hub answers the App's incubation POST as soon as the TUI's bridge
- * REGISTERS — before the TUI's boot-resume finishes — so the App's
- * session/load races the boot-resume for the SAME backend session. Both used
- * to send `session/resume` concurrently, and the loser's session/messages
+ * The hub answers the App's incubation POST as soon as the bridge
+ * REGISTERS, so a follow-up session/load can race another attach for the
+ * SAME backend session. Both used to send `session/resume` concurrently, and
+ * the loser's session/messages
  * query could land mid-hydration, replaying a PREFIX (the conversation "ends
  * in the middle" on first entry; re-entry is fine).
  *

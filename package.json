@@ -30,7 +30,6 @@
   "types": "dist/index.d.ts",
   "files": [
     "dist",
-    "assets",
     "scripts/postinstall.mjs",
     "README.md",
     "LICENSE",
@@ -45,15 +44,13 @@
     "format": "prettier --write src",
     "lint": "eslint .",
     "smoke": "node dist/cli.js doctor && node dist/index.js < /dev/null",
-    "smoke:tui": "node dist/cli.js tui --check",
     "prepublishOnly": "pnpm run build && pnpm run test",
     "postinstall": "node scripts/postinstall.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.12.0",
     "@napi-rs/keyring": "^2.1.2",
-    "ws": "^8.21.3",
-    "zcode-acp-martty": "0.3.1-zcode.2"
+    "ws": "^8.21.3"
   },
   "peerDependencies": {
     "zod": "^3.25.0 || ^4.0.0"

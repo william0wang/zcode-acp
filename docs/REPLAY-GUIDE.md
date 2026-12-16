@@ -1,6 +1,6 @@
 # Replay guide — building a client UI on tail replay
 
-Audience: frontend implementors (web, mobile, CLI TUI) of any ACP client for
+Audience: frontend implementors (web, mobile, desktop) of any ACP client for
 this bridge. The **wire contract** (field names, errors, framing) lives in
 [REMOTE-CLIENTS.md](REMOTE-CLIENTS.md) — this guide does not repeat it; it
 shows how to _consume_ it: the UI state model, scroll-up pagination, and
@@ -161,8 +161,8 @@ The notification is **dual-emitted under two names** (#311): the deprecated
 `_zcode/turnState` (ACP reserves `_`-prefixed names for extension
 notifications). Subscribe to exactly ONE of them — a client handling both
 sees every transition twice. New clients should use `_zcode/turnState`; the
-`$/` spelling remains for existing consumers (martty, zcode-acp-remote) and
-will be removed once they migrate. Both names are advertised in
+`$/` spelling remains for existing consumers (zcode-acp-remote) and will be
+removed once they migrate. Both names are advertised in
 `initialize`'s `agentCapabilities._meta.zcode.turnState`.
 
 The client that sent `session/prompt` already knows its own turn via the

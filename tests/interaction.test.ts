@@ -90,9 +90,8 @@ describe("zcode permission → ACP", () => {
     expect(acp!.options.map((o) => o.optionId)).toEqual(["allow_once", "allow_project", "deny"]);
   });
 
-  // The approval popup must show WHAT is being approved. martty renders only
-  // toolCall.title in its overlay (untitled → a bare "tool" prompt), so the
-  // title carries "Tool: command/path" and content carries the full input.
+  // The approval popup must show WHAT is being approved: the title carries
+  // "Tool: command/path" and content carries the full input.
 });
 
 describe("ACP response → zcode permission", () => {
