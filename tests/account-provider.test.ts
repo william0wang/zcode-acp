@@ -68,7 +68,7 @@ import {
   zcodeCredentialsPresent,
 } from "../src/config/account-provider.js";
 import { readCredentialConfig, saveBridgeAccount } from "../src/config/bridge-accounts.js";
-import {} from "../src/config/options.js";
+import { buildInitialConfigOptions, loadAllModels } from "../src/config/options.js";
 import { buildProviderRegistry } from "../src/config/provider-registry.js";
 import {
   resetStartPlanVerdictForTests,
@@ -79,6 +79,7 @@ import {
   setTeamPlanVerdict,
 } from "../src/config/team-plan-verdict.js";
 import { authenticate } from "../src/handlers/authenticate.js";
+import { ZcodeAcpServer } from "../src/server.js";
 /** Minimal bundled table with two coding-plan providers (one zai, one bigmodel). */
 const TABLE = {
   schemaVersion: 1,
@@ -1141,5 +1142,82 @@ describe("Team Coding Plan entitlement and ACP model exposure", () => {
       family: "bigmodel",
       team: TEAM_SELECTION,
     });
+  });
+});
+
+describe("ACP model display names from provider_config.json", () => {
+  it("names a registry-snapshot provider that has no personal model rules", async () => {
+    writeFileSync(zcodeCfgPath.value, JSON.stringify({ provider: {} }));
+    writeFileSync(
+      path.join(dataRoot.value, "provider_config.json"),
+      JSON.stringify({
+        config: {
+          providerConfigRules: {
+            providerRules: [
+              {
+                providerId: "bigmodel-api",
+                providerName: "Work Plan",
+                enabled: true,
+                config: { access: { type: "zhipu-coding-plan-api-key", apiKey: "key-work" } },
+              },
+              {
+                providerId: "bigmodel-api-2",
+                providerName: "Personal Plan",
+                enabled: true,
+                config: { access: { type: "zhipu-coding-plan-api-key", apiKey: "key-personal" } },
+              },
+              {
+                providerId: "account:bigmodel-individual-coding-plan",
+                providerName: "Renamed Builtin Plan",
+                enabled: true,
+              },
+            ],
+          },
+          modelConfigRules: {
+            // ZCode 4.x writes model rules only for the first manual key; the
+            // second key's models come from the coding-plan catalog alone.
+            providerModelRules: [
+              { providerId: "bigmodel-api", modelId: "GLM-5.3", config: { enabled: true } },
+            ],
+          },
+        },
+      }),
+    );
+
+    expect(loadAllModels().map((m) => m.providerId)).toEqual(["bigmodel-api"]);
+
+    const server = new ZcodeAcpServer();
+    try {
+      const options = await buildInitialConfigOptions(server, undefined, {
+        session: { sessionId: "sess-1" },
+        settings: {
+          model: {
+            current: { providerId: "bigmodel-api-2", modelId: "GLM-5.4" },
+            available: [
+              { ref: { providerId: "bigmodel-api", modelId: "GLM-5.4" } },
+              { ref: { providerId: "bigmodel-api-2", modelId: "GLM-5.4" } },
+              {
+                ref: { providerId: "account:bigmodel-individual-coding-plan", modelId: "GLM-5.4" },
+              },
+            ],
+          },
+        },
+      });
+      const modelOption = options.find((option) => option.id === "model");
+      expect(modelOption?.type).toBe("select");
+      if (modelOption?.type !== "select") throw new Error("expected a select model option");
+      expect(modelOption.options).toEqual(
+        expect.arrayContaining([
+          { value: "bigmodel-api\\GLM-5.4", name: "Work Plan › GLM-5.4" },
+          { value: "bigmodel-api-2\\GLM-5.4", name: "Personal Plan › GLM-5.4" },
+          {
+            value: "account:bigmodel-individual-coding-plan\\GLM-5.4",
+            name: "Renamed Builtin Plan › GLM-5.4",
+          },
+        ]),
+      );
+    } finally {
+      server.dispose();
+    }
   });
 });
