@@ -64,6 +64,7 @@ import { projectCommand, projectConfigOption } from "../v2/project.js";
 import { HOST_CLIENT_NAME } from "./hosted-relay.js";
 import {
   readTailLimit,
+  ReplayCounter,
   sliceStoredBefore,
   sliceStoredTail,
   type StoredReplayMeta,
@@ -85,6 +86,7 @@ import {
 } from "./upstream.js";
 
 type Wire = Record<string, unknown>;
+type RelayReplayMeta = Omit<StoredReplayMeta, "cursor"> & { cursor?: string };
 
 type SessionMutationOutcome<T> =
   | { ok: true; result: T }
@@ -100,6 +102,7 @@ interface LoadOpening extends OpeningUpdates {
   upstream: UpstreamHandle | null;
   forwardHistory: boolean;
   upstreamComplete: boolean;
+  replayCounter?: ReplayCounter;
   sessionInfo?: Wire;
   replayedTitle?: { title: string | null; walkAtReceipt: number };
   titleConfirmed?: boolean;
@@ -580,8 +583,10 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       if (!load.forwardHistory) return;
     }
     if (replaying) {
-      if (load.forwardHistory) this.push(load.target, sessionId, record);
-      else if (record["sessionUpdate"] === "session_info_update") {
+      if (load.forwardHistory) {
+        if (record["sessionUpdate"] !== "replay_complete") load.replayCounter?.observe(record);
+        this.push(load.target, sessionId, record);
+      } else if (record["sessionUpdate"] === "session_info_update") {
         // Keep the current metadata, not the historical transcript frames.
         load.sessionInfo = { ...load.sessionInfo, ...record };
       }
@@ -1571,7 +1576,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     // The slice this attach replays, decided before the open so a store that
     // cannot serve one fails the attach instead of opening it empty.
     let slice: StoredSlice | undefined;
-    let replayMeta: StoredReplayMeta | undefined;
+    let replayMeta: RelayReplayMeta | undefined;
     if (source === "store") {
       const sliced =
         tailLimit === Number.POSITIVE_INFINITY
@@ -1601,6 +1606,14 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       if (!viewWasAttached) handle.attached.delete(sessionId);
       if (viewWasClosed) handle.closed.add(sessionId);
     };
+    const notifySnapshot = (update: Wire): Promise<void> =>
+      handle.notify("session/update", { sessionId, update }).catch(() => undefined);
+
+    await notifySnapshot({
+      sessionUpdate: "state_update",
+      state: "_zcode_loading",
+      loading: { stage: "resume" },
+    });
 
     let response: Wire = {};
     if (method && needsCall) {
@@ -1643,6 +1656,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         // conversation its request failed on (closeFromClient would read it
         // as one and keep the session alive with nobody on it).
         restoreView();
+        await notifySnapshot(this.state.snapshot(sessionId));
         throw thrown;
       } finally {
         this.finishOpening(sessionId, opening, result?.ok ?? false, closedForAuto);
@@ -1651,6 +1665,17 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         response = wire(result.result);
         this.rememberConfigOptions(sessionId, response);
         this.rememberAnswerCommands(sessionId, response, commandsSince);
+        if (source === "upstream" && opening.kind === "load" && opening.replayCounter) {
+          const counts = opening.replayCounter.summary();
+          replayMeta = {
+            hasMore: false,
+            replayedMessages: counts.totalMessages,
+            replayedTurns: counts.totalTurns,
+            totalMessages: counts.totalMessages,
+            totalTurns: counts.totalTurns,
+            lastMessageId: null,
+          };
+        }
       } else if (!(alreadyOpen && wantsReplay && this.replayFromStore(sessionId, handle, false))) {
         // A frame of the refused replay may have marked the session live: a
         // resume the engine refused changed nothing on this bridge.
@@ -1659,6 +1684,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
           if (wasRetired || closedForAuto) this.retired.add(sessionId);
         }
         restoreView();
+        await notifySnapshot(this.state.snapshot(sessionId));
         throw toRequestError(result.error);
       }
     } else if (slice) {
@@ -1687,22 +1713,17 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         handle,
       );
     }
-    if (!closedForAuto) {
-      // The V2 contract: a current snapshot after the replay and before the
-      // response, even without one. V2 clients read turn progress from
-      // snapshots alone — a client attaching mid-turn would otherwise see the
-      // chunks of a turn it never learned was running, and no Cancel for it.
-      // The requester's alone: every other holder saw the phase change live.
-      await handle
-        .notify("session/update", { sessionId, update: this.state.snapshot(sessionId) })
-        .catch(() => undefined);
-    }
+    // The V2 contract: a current snapshot after the replay and before the
+    // response, even without one. V2 clients read turn progress from snapshots
+    // alone — a client attaching mid-turn would otherwise see the chunks of a
+    // turn it never learned was running, and no Cancel for it. The requester's
+    // alone: every other holder saw the phase change live.
+    await notifySnapshot(this.state.snapshot(sessionId));
     const configOptions = this.configOptionsOf(sessionId, response);
-    // The replay's own metadata: the clients' pagination cursor, their
-    // reconcile count and — for an engine that sends no snapshot of its own —
-    // whether a turn is running. A store slice knows all three; an upstream
-    // replay answers no cursor, so the clients page nothing (the whole history
-    // is already there).
+    // The replay metadata gives clients their reconcile count and — for an
+    // engine that sends no snapshot of its own — whether a turn is running. A
+    // store slice also carries a pagination cursor; an upstream replay already
+    // sent the full history, so it reports no cursor and hasMore=false.
     const zcodeMeta = replayMeta
       ? {
           replayMeta: {
@@ -1728,9 +1749,10 @@ export class AcpRelayServer implements RemoteBridgeTarget {
    * `_zcode/session/load_earlier`: one page of history older than the cursor a
    * tail attach answered with. The frames go to the requesting connection
    * alone (history is never broadcast) and are marked `_meta.zcode.earlierPage`
-   * so a live turn's updates arriving mid-flight can be told apart. A cursor
-   * the store no longer supports (it shrank) answers `cursor expired` — the
-   * clients' signal to redo a full tail attach.
+   * so a live turn's updates arriving mid-flight can be told apart. An engine
+   * without a history store answers -32601; a cursor the store no longer
+   * supports (it shrank) answers `cursor expired` (-32602), so clients redo a
+   * full tail attach.
    */
   private async loadEarlier(
     params: { sessionId: string; before: string; limit?: number },
@@ -1739,6 +1761,11 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     const sessionId = params.sessionId;
     if (!this.known.has(sessionId) && !this.live.has(sessionId)) {
       throw new RequestError(-32002, `session not found: ${sessionId}`, { sessionId });
+    }
+    if (!this.history) {
+      throw new RequestError(-32601, "this engine does not provide paged session history", {
+        sessionId,
+      });
     }
     const updates = this.readHistory(sessionId);
     if (!updates) {
@@ -1781,6 +1808,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
             target,
             forwardHistory,
             upstreamComplete: false,
+            ...(forwardHistory ? { replayCounter: new ReplayCounter() } : {}),
             deferred: [],
           }
         : { kind: "resume" };

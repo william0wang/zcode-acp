@@ -56,6 +56,42 @@ function roleOf(update: Wire): MessageRole {
     : "assistant";
 }
 
+interface FoldState {
+  count: number;
+  lastRole?: MessageRole;
+  lastPart?: PartKind;
+}
+
+interface FoldStep {
+  message: number;
+  startsTurn: boolean;
+}
+
+/** Apply one frame to the same fold used by store slicing. */
+function advanceFold(update: Wire, index: number, state: FoldState): FoldStep {
+  const part = partOf(update);
+  if (part === null) return { message: state.count - 1, startsTurn: false };
+
+  const role = roleOf(update);
+  // A user frame opens a turn only when it opens a message. Consecutive user
+  // frames — `/compact` sent right before the next prompt, two prompts with no
+  // reply between — are one bubble to a client.
+  const startsTurn = role === "user" && index > 0 && state.lastRole !== "user";
+  if (part === "tool") {
+    // A tool row joins the trailing assistant message only when that
+    // message's last part is a tool; after text it opens a new one.
+    if (state.lastRole !== "assistant" || state.lastPart !== "tool") {
+      state.count += 1;
+      state.lastRole = "assistant";
+    }
+  } else if (state.lastRole !== role) {
+    state.count += 1;
+    state.lastRole = role;
+  }
+  state.lastPart = part;
+  return { message: state.count - 1, startsTurn };
+}
+
 interface Folding {
   /** Messages a client builds from the whole store. */
   count: number;
@@ -67,38 +103,38 @@ interface Folding {
 
 /** Fold frames into messages exactly as the client's `apply_one` does. */
 function fold(updates: Wire[]): Folding {
+  const state: FoldState = { count: 0 };
   const messageOf: number[] = [];
   const turnStarts: number[] = updates.length > 0 ? [0] : [];
-  let count = 0;
-  let lastRole: MessageRole | undefined;
-  let lastPart: PartKind | undefined;
   updates.forEach((update, index) => {
-    const part = partOf(update);
-    if (part === null) {
-      messageOf.push(count - 1);
-      return;
-    }
-    const role = roleOf(update);
-    // A user frame opens a turn only when it opens a message. Consecutive user
-    // frames — `/compact` sent right before the next prompt, two prompts with
-    // no reply between — are ONE bubble to a client, and a slice that opened
-    // at the second would cut that bubble in two.
-    if (role === "user" && index > 0 && lastRole !== "user") turnStarts.push(index);
-    if (part === "tool") {
-      // A tool row joins the trailing assistant message only when that
-      // message's last part is a tool; after text it opens a new one.
-      if (lastRole !== "assistant" || lastPart !== "tool") {
-        count += 1;
-        lastRole = "assistant";
-      }
-    } else if (lastRole !== role) {
-      count += 1;
-      lastRole = role;
-    }
-    lastPart = part;
-    messageOf.push(count - 1);
+    const step = advanceFold(update, index, state);
+    messageOf.push(step.message);
+    if (step.startsTurn) turnStarts.push(index);
   });
-  return { count, messageOf, turnStarts };
+  return { count: state.count, messageOf, turnStarts };
+}
+
+/** The message and turn totals of a complete upstream replay. */
+export interface ReplayCounts {
+  totalMessages: number;
+  totalTurns: number;
+}
+
+/** Incrementally folds a replay without retaining its frames as a private store. */
+export class ReplayCounter {
+  private readonly state: FoldState = { count: 0 };
+  private frameCount = 0;
+  private totalTurns = 0;
+
+  observe(update: Record<string, unknown>): void {
+    const index = this.frameCount++;
+    if (index === 0) this.totalTurns = 1;
+    if (advanceFold(update, index, this.state).startsTurn) this.totalTurns += 1;
+  }
+
+  summary(): ReplayCounts {
+    return { totalMessages: this.state.count, totalTurns: this.totalTurns };
+  }
 }
 
 /** The greatest turn start at or before `pos` (0 when none — starts include 0). */
