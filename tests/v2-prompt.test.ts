@@ -24,7 +24,9 @@ import {
   resendPendingInteractions,
 } from "../src/handlers/server-requests.js";
 import { messages } from "../src/i18n.js";
+import { isClosedSessionId } from "../src/closed-sessions.js";
 import { faceOf } from "../src/remote/client-handle.js";
+import { retireSession, setForceSettleMsForTests } from "../src/remote/session-close-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import { lookupPromptKey } from "../src/v2/prompt-keys.js";
 import {
@@ -81,6 +83,7 @@ interface FakeOptions {
 
 function fakeBackend(opts: FakeOptions = {}) {
   const calls: string[] = [];
+  const sends: string[] = [];
   const v4Commands: Array<{ type: string; payload: Record<string, unknown>; commandId: unknown }> =
     [];
   const log: ZcodeEvent[] = [];
@@ -171,7 +174,7 @@ function fakeBackend(opts: FakeOptions = {}) {
           return { error: { message: `unhandled ${method}` } };
       }
     },
-    send: () => undefined,
+    send: (method: string) => sends.push(method),
     pollServerRequests: () => pendingRequests.splice(0),
     requeueServerRequests: (reqs: ServerRequest[]) => pendingRequests.unshift(...reqs),
     sendReply: (id: number, result: unknown) => replies.push({ id, result }),
@@ -186,6 +189,7 @@ function fakeBackend(opts: FakeOptions = {}) {
   return {
     backend,
     calls,
+    sends,
     v4Commands,
     replies,
     push,
@@ -258,6 +262,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setForceSettleMsForTests(3_000);
   vi.unstubAllEnvs();
   resetV4TrackerForTests();
 });
@@ -2049,6 +2054,62 @@ describe("v2 backend-owned turns", () => {
 });
 
 describe("v2 session/close", () => {
+  it("rechecks holders after the force-settle window before retiring", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    const first = await attachedClient(server);
+    await connectV2(server);
+    const firstHandle = server.clients.v2Handles()[0]!;
+    const secondHandle = server.clients.v2Handles()[1]!;
+    const forget = vi.spyOn(server.v2, "forget");
+    server.markSessionActive(SESSION);
+    server.pendingTurns.set("running", { zcodeSid: ZSID, cancelled: false });
+    setForceSettleMsForTests(150);
+
+    const closing = first.request("session/close", { sessionId: SESSION });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const resume = server.clients.beginV2Resume(secondHandle, SESSION, {
+      matchesSession: (sid) => server.sessionAliases(sid).includes(SESSION),
+      parentOf: () => undefined,
+      replay: false,
+    });
+    expect(resume).not.toBeNull();
+
+    const response = await closing;
+    expect(response.result).toEqual({});
+    expect(server.clients.holdersOf([SESSION])).toEqual([secondHandle]);
+    expect(fake.calls).not.toContain("session/close");
+    expect(server.sessionSummaries.has(SESSION)).toBe(true);
+    expect(server.discoveryRetiredAt.has(SESSION)).toBe(false);
+    expect(isClosedSessionId(SESSION)).toBe(false);
+    expect(isClosedSessionId(ZSID)).toBe(false);
+    expect(firstHandle.closed.has(SESSION)).toBe(true);
+    expect(forget).not.toHaveBeenCalled();
+    await resume!.finish();
+  });
+
+  it("keeps explicit remote force close unconditional while a holder attaches", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    await attachedClient(server);
+    await connectV2(server);
+    const secondHandle = server.clients.v2Handles()[1]!;
+    server.markSessionActive(SESSION);
+    server.pendingTurns.set("running", { zcodeSid: ZSID, cancelled: false });
+    setForceSettleMsForTests(150);
+
+    const closing = retireSession(server, SESSION, { force: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    secondHandle.attached.add(SESSION);
+
+    const outcome = await closing;
+    expect(outcome).toMatchObject({ aliases: expect.arrayContaining([SESSION]) });
+    expect(fake.sends).toContain("session/close");
+    expect(server.sessionSummaries.has(SESSION)).toBe(false);
+    expect(server.discoveryRetiredAt.has(SESSION)).toBe(true);
+    expect(isClosedSessionId(SESSION)).toBe(true);
+  });
+
   it("stops the work only when no other connection holds the conversation", async () => {
     const fake = fakeBackend();
     const server = setup(fake.backend);

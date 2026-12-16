@@ -463,7 +463,10 @@ export async function closeSessionV2(
     log(`session/close [v2]: ${acpSid.slice(0, 8)} still held by ${others.length} connection(s)`);
     return {};
   }
-  const outcome = await retireSession(server, acpSid, { force: true });
+  const outcome = await retireSession(server, acpSid, {
+    force: true,
+    shouldRetire: () => server.clients.holdersOf(aliases).length === 0,
+  });
   if ("error" in outcome) return {};
   const zcodeSid = server.resolveSid(acpSid);
   if (zcodeSid) {
