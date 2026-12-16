@@ -444,6 +444,31 @@ clocks: an agent that reports no tool `in_progress` (unmeasured for `agy
 acp`) keeps its whole wall time as `llmMs`, and an agent that sends its own
 idle `state_update` gets the clocks on the prompt result alone.
 
+**4.2.1 bundle audit (2026-12-16 — desktop `4.2.1.11467`, CLI `0.18.4`;
+public source checkout still at v4.2.0 `82a618d4`; pin added, bundle-audited,
+no protocol drift)**: bundle-only update (upstream `git ls-remote` still has
+only the `v4.0.0` tag and `main` at `82a618d4`). Audited against the installed
+bundle vs the 4.2.0 source baseline: all 113 literal names of
+`zcodeProtocolMethods` present; all 180 slash literals across the
+`zcode-protocol` / `zcode-protocol-v4` source present; every 4.2-only marker
+present (`repetition_loop`, `managed-worktree`, `listSessionSubagents`,
+`workspace_file_change_summary`, `activityAvatarDismissed`, `latestFileChanges`,
+`v4/telemetry/turn-failure`, `discontinuous`, `replacementKind`,
+`applyResumedSubagentSpawned`) and the bridge-depended runtime invariants
+(`requiresClientRequestSigning`, `enc:v2:os` / `enc:v2:env`,
+`oauth:linked_bigmodel` / `zai_cn`, `node:sea`, deferred persistence, compact
+outcomes, `agentAlwaysBackgroundEnabled`, `goal_rewind_requires_atomic_target_restore`)
+unchanged. Provider table revision 53 (sha256 `a62f7b29…`, 295,214 bytes),
+`zcode.cjs` 16,198,741 bytes sha256 `9241ffb1…`. Live probe (hermetic HOME,
+Node 24.24.0, empty env, `.zcode/scratch/catalog-probe-420.mjs`):
+`verified:true`, `bound:true`, `pin=match`, `preloadRan:false`; the fixture
+tree returned `account:bigmodel-individual-coding-plan\GLM-5.4` (current,
+reasoningLevel max) / `GLM-5.3` / `GLM-5.3-Flash`, and a fresh bridge's first
+`session/new` carried the same model select; `session` / `session_entry` /
+`session_input` / `session_runtime_presence` 0 rows in `db.sqlite`; 5.7 s.
+Under Bun 1.4.5 the resolver picks the same Node, `verified:true`,
+`bound:true`, `pin=match`.
+
 **4.2.0 bundle audit + the Bun-hosted catalog probe (2026-12-09 — desktop
 `4.2.0.11320`, CLI `0.18.3`; source checkout at v4.2.0 `82a618d4`; pin added,
 probe interpreter gate fixed; bundle-audited + live probed, no protocol

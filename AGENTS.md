@@ -22,11 +22,10 @@ ZCode went open source (Apache-2.0): a local checkout lives at
 `~/Develop/NoBackup/ZCode` (remote `github.com/zai-org/ZCode`; checkout synced
 to source root **v4.2.0** — commit `82a618d4`, one sync commit on 2026-12-07,
 audited 2026-12-08 — see docs/BACKLOG.md). The bridge runs
-desktop **4.2.0** (build `4.2.0.11320`, on this machine since 2026-12-07 and
-bundle-audited 2026-12-09; the CLI self-reports 0.18.3; `zcode.cjs` sha256
-`cef22d5b…`, matching the catalog-probe pin in
-`src/config/deferred-probe-capability.ts`; the 4.1.2 pin `4d21a0e0…`, the
-4.0.0 pin `0de95ddd…` and the 3.18.2 pin `08726b5e…` stay for rollbacks). The 3.18.x audit found the protocol surface purely additive EXCEPT
+desktop **4.2.1** (build `4.2.1.11467`, installed 2026-12-14 and
+bundle-audited 2026-12-16; the CLI self-reports 0.18.4; `zcode.cjs` sha256
+`9241ffb1…`, matching the catalog-probe pin in
+`src/config/deferred-probe-capability.ts`; the 4.2.0 pin and earlier stay for rollbacks). The 3.18.x audit found the protocol surface purely additive EXCEPT
 that ADR-0031's "no physical delete path" premise is gone: upstream added a
 v4-only permanent-deletion face
 (`storage/sessionData/*`, `bootstrap/src/zcode-protocol/session-data/
@@ -47,7 +46,9 @@ two 4.0 Gotchas below), and the v4.2.0 source sync (2026-12-08 — the V3
 schema byte-identical, everything else additive; four bridge items aligned —
 see the 4.2 Gotchas below), and the 4.2.0 bundle audit (2026-12-09 — no
 protocol drift; the missing pin and the Bun-host interpreter gate of the
-catalog probe, see the Gotcha after the #491 one); the bundle
+catalog probe, see the Gotcha after the #491 one), and the 4.2.1 bundle
+audit (2026-12-16 — bundle-only, no source tag yet; no protocol drift,
+pin added); the bundle
 recipe in docs/BACKLOG.md "Verification method" remains the way to re-prove a
 note against the binary. The agent runtime is under `apps/zcode-cli/packages/core/`;
 `packages/zcode-server-cli` is only a thin CLI shell. **Read the source BEFORE
