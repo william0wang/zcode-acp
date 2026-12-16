@@ -372,6 +372,89 @@ describe("session/new (relay face)", () => {
     expect((await resume()).result.availableCommands).toEqual([]);
   });
 
+  it("harvests the command menu an open, resume or fork answer carries itself", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const start = { cwd: WORKSPACE };
+    const command = (name: string) => ({
+      name,
+      description: `Run ${name}`,
+      input: { hint: "argument" },
+    });
+    const projected = (name: string) => ({
+      ...command(name),
+      type: "command",
+      input: { hint: "argument", type: "text" },
+    });
+
+    // An engine that answers the menu in the response and never announces an
+    // `available_commands_update` still fills the client's `/` menu.
+    upstream.responders.set("session/new", () => ({
+      ok: true,
+      result: { sessionId: "answer-only", availableCommands: [command("from-answer")] },
+    }));
+    const created = await client.request("session/new", start);
+    expect(created.result.availableCommands).toEqual([projected("from-answer")]);
+
+    // A resume that reaches the upstream (the relay holds nothing for the
+    // session yet) harvests the answer's own list the same way.
+    upstream.responders.set("session/resume", () => ({
+      ok: true,
+      result: { sessionId: "answer-resume", availableCommands: [command("resumed")] },
+    }));
+    const resumed = await client.request("session/resume", {
+      ...start,
+      sessionId: "answer-resume",
+    });
+    expect(resumed.result.availableCommands).toEqual([projected("resumed")]);
+
+    upstream.responders.set("session/fork", () => ({
+      ok: true,
+      result: { sessionId: "answer-fork", availableCommands: [command("forked")] },
+    }));
+    const forked = await client.request("session/fork", {
+      ...start,
+      sessionId: "answer-resume",
+      cursorId: null,
+    });
+    expect(forked.result.availableCommands).toEqual([projected("forked")]);
+
+    // A later `available_commands_update` still updates what the answers seeded.
+    upstream.push("answer-only", {
+      sessionUpdate: "available_commands_update",
+      availableCommands: [command("later")],
+    });
+    const reattached = await client.request("session/resume", {
+      ...start,
+      sessionId: "answer-only",
+    });
+    expect(reattached.result.availableCommands).toEqual([projected("later")]);
+  });
+
+  it("lets a command frame that raced the answer win over the answer's own list", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    // The upstream announced the menu while the resume was in flight; its
+    // answer still carries an older copy of it.
+    upstream.responders.set("session/resume", () => {
+      upstream.push("raced", {
+        sessionUpdate: "available_commands_update",
+        availableCommands: [{ name: "live", description: "Live", input: { hint: "a" } }],
+      });
+      return {
+        ok: true,
+        result: {
+          sessionId: "raced",
+          availableCommands: [{ name: "stale", description: "Stale", input: { hint: "a" } }],
+        },
+      };
+    });
+    const resumed = await client.request("session/resume", { cwd: WORKSPACE, sessionId: "raced" });
+    expect(resumed.result.availableCommands).toEqual([
+      { name: "live", description: "Live", type: "command", input: { hint: "a", type: "text" } },
+    ]);
+  });
+
   it("creates upstream with the workspace and the client's MCP servers in v1 shape", async () => {
     const { relay, upstream } = await startRelay();
     const client = await connect(relay);

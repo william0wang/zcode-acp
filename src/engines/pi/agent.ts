@@ -1514,10 +1514,12 @@ export class PiAgent {
 
   /**
    * Announce the command list through `available_commands_update` — the
-   * channel clients build their `/` menu from (a relay answers its own
-   * `session/new` with an empty `availableCommands`, so the result field is
-   * not enough). Timed, never inline: the notification must land after the
-   * response has gone out (see COMMANDS_DELAYS_MS).
+   * channel ACP clients build their `/` menu from, and the only one that
+   * carries later changes (a relay's open answers now also harvest the
+   * result field, but nothing re-reads it once the session is live). Timed,
+   * never inline: the notification must land after the response has gone
+   * out, so a relay that harvested the answer's own list still sees this
+   * override it (see COMMANDS_DELAYS_MS).
    */
   private scheduleCommands(session: PiSession): void {
     this.clearCommands(session);
