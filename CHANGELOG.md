@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.117.0](https://github.com/william0wang/zcode-acp/compare/v0.116.6...v0.117.0) (2026-12-16)
+
+
+### Features
+
+* compile the bridge in place and launch the desktop app ([#562](https://github.com/william0wang/zcode-acp/issues/562)) ([4b0c833](https://github.com/william0wang/zcode-acp/commit/4b0c8336f6a0732328069d65c274be74d0868f0e))
+
 ## [0.116.6](https://github.com/william0wang/zcode-acp/compare/v0.116.5...v0.116.6) (2026-12-16)
 
 
