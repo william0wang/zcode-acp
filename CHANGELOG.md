@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.118.1](https://github.com/william0wang/zcode-acp/compare/v0.118.0...v0.118.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **config:** pin the 4.2.1 desktop bundle for the catalog probe ([#566](https://github.com/william0wang/zcode-acp/issues/566)) ([071b649](https://github.com/william0wang/zcode-acp/commit/071b64951af245e6e112ad490989094f6bc782cc))
+
 ## [0.118.0](https://github.com/william0wang/zcode-acp/compare/v0.117.0...v0.118.0) (2026-12-16)
 
 
