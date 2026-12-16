@@ -29,7 +29,7 @@ ACP 内嵌资源会保留传入的内容：文本直接包含在提示词中，P
 
 ## 环境要求
 
-- **Node.js ≥ 22**（桥接层用 `node:sqlite` 同步 tasks-index；ZCode CLI 运行时需要 Node ≥ 22.16——CLI 0.18.4 会读取 `DatabaseSync#isTransaction`，Node 22.15 及更早版本没有）
+- **Node.js ≥ 24**（桥接层用 `node:sqlite` 同步 tasks-index；ZCode CLI 运行时需要 Node ≥ 22.16——CLI 0.18.4 会读取 `DatabaseSync#isTransaction`，Node 22.15 及更早版本没有）
 - ZCode CLI：从桌面应用内置路径自动发现，或位于 `PATH` 上，或通过 `ZCODE_BIN` 指定（见下文）
 - ZCode 凭证位于 `~/.zcode/v2/config.json`（由 ZCode App 创建）
 
@@ -115,7 +115,7 @@ bridge 和 hub 默认运行在 Node 上。如果检测到 Bun **>= 1.4**（`~/.b
 
 `bun install -g` 和 `pnpm add -g` 默认不执行包的安装脚本，要先放行（`bun pm -g trust zcode-acp-server`、`pnpm approve -g --all`）。放行之前，bridge 的第一次启动会在后台编译（见下文），之后的每次启动都运行这个可执行文件。pnpm 即使放行了也一样：它在一个随后会被改名移走的临时目录里执行脚本，那次编译出来的产物不会被找到。
 
-这只是优化，绝不是前提条件。触发编译的安装或构建会等它完成（Mac 上约 3 秒，最多 60 秒），但绝不会因它失败；没有 Bun 时什么都不编译。如果启动时仍然找不到可执行文件（安装时跳过了脚本、构建失败），就在后台为下一次启动编译，本次照旧按原方式运行——没有任何一次启动会等编译。构建失败会记一天，起不来的可执行文件会被丢弃，这两种情况下解释执行路径照常服务。每个版本各有一条缓存（按代码指纹区分），被替换掉的旧版本会在下一次构建成功时清除。可执行文件旁边仍需要一个真实的 Node 或 Bun，用于少数必须从磁盘读取的部分（TUI 的 Martty、系统钥匙串读取）；`zcode` 后端照旧运行在 Node 上。
+这只是优化，绝不是前提条件。触发编译的安装或构建会等它完成（Mac 上约 3 秒，最多 60 秒），但绝不会因它失败；没有 Bun 时什么都不编译。如果启动时仍然找不到可执行文件（安装时跳过了脚本、构建失败），就在后台为下一次启动编译，本次照旧按原方式运行——没有任何一次启动会等编译。构建失败会记一天，起不来的可执行文件会被丢弃，这两种情况下解释执行路径照常服务。每个版本各有一条缓存（按代码指纹区分），被替换掉的旧版本会在下一次构建成功时清除。可执行文件旁边仍需要一个真实的 Node 或 Bun，用于少数必须从磁盘读取的部分（系统钥匙串读取）；`zcode` 后端照旧运行在 Node 上。
 
 ```jsonc
 "env": { "ZCODE_ACP_COMPILE": "0" } // 从不编译，也不运行可执行文件
@@ -258,9 +258,9 @@ pnpm format      # prettier on src/
 
 CI 会在每次 push 和 pull request 时运行 `typecheck`、`lint`、`build` 和 `test` —— 推送前请在本地跑一遍（见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
 
-> **提示（Node 版本管理）**：本项目通过根目录的 `.node-version` 锁定 Node 22，
+> **提示（Node 版本管理）**：本项目通过根目录的 `.node-version` 锁定 Node 24，
 > 推荐配合 [fnm](https://github.com/Schniz/fnm) 或 [nvm](https://github.com/nvm-sh/nvm)
-> 使用 —— 进入目录即自动切换到 Node 22。pnpm 的版本由本地环境（corepack）管理。
+> 使用 —— 进入目录即自动切换到 Node 24。pnpm 的版本由本地环境（corepack）管理。
 
 ## 架构
 

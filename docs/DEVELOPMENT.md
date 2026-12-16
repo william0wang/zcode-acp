@@ -4,7 +4,7 @@
 
 ### Requirements
 
-- Node.js >= 22 (requires `node:sqlite` support)
+- Node.js >= 24 (requires `node:sqlite` support)
 - pnpm (package manager)
 - ZCode CLI >= 0.14.8
 
