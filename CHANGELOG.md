@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.118.0](https://github.com/william0wang/zcode-acp/compare/v0.117.0...v0.118.0) (2026-12-16)
+
+
+### Features
+
+* move the Node runtime floor to 24 ([#564](https://github.com/william0wang/zcode-acp/issues/564)) ([b2327c4](https://github.com/william0wang/zcode-acp/commit/b2327c44031e066dc5ccc938977c2b900722bd93))
+
 ## [0.117.0](https://github.com/william0wang/zcode-acp/compare/v0.116.6...v0.117.0) (2026-12-16)
 
 
