@@ -34,7 +34,8 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import { isArchivedSession } from "../archive-store.js";
+import { readArchiveFlags } from "../archive-store.js";
+import { ZCODE_KIND } from "../engines/registry.js";
 import { listSessions } from "../handlers/session.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { workflowActivityBySession } from "../settings/workflow.js";
@@ -152,6 +153,8 @@ export async function listZcodeHistory(
   // when the gate is off or the journal read degrades.
   const activity = await workflowActivityBySession(server);
 
+  const isArchived = page.length > 0 ? readArchiveFlags(ZCODE_KIND) : undefined;
+
   // The flags stay in the row shape but are constant false: a conversation
   // that was live or running was filtered out above and never reaches a page.
   return {
@@ -162,7 +165,8 @@ export async function listZcodeHistory(
         live: false as const,
         running: false as const,
         // Archived conversations stay listed here, flagged (ADR-0039 B9).
-        archived: isArchivedSession(s.sessionId),
+        archived:
+          typeof s.sessionId === "string" && s.sessionId.length > 0 && isArchived!(s.sessionId),
         ...(act ? { workflowActivity: act } : {}),
       };
     }),
