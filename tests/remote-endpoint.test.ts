@@ -296,11 +296,18 @@ describe("remote endpoint", () => {
     const app2 = acp
       .agent({ name: "t2" })
       .onRequest("initialize", (ctx) => server2.initialize(ctx.params));
-    const second = await startRemoteEndpoint(server2, app2, testConfig(hub.port, 18600));
+    // Start the second scan at first!.port so probe 0 is guaranteed taken even
+    // if 18600 was transiently occupied, and assert an upward scan into the
+    // probe window rather than first!.port + 1 (which the host OS or parallel
+    // processes may already hold).
+    const second = await startRemoteEndpoint(server2, app2, testConfig(hub.port, first!.port));
     expect(second).not.toBeNull();
     trackStop(() => second!.stop());
 
-    expect(second!.port).toBe(first!.port + 1);
+    expect(second!.port).toBeGreaterThan(first!.port);
+    expect(second!.port).toBeLessThan(first!.port + 100);
+    const status = await fetch(`http://127.0.0.1:${second!.port}/status`);
+    expect(status.ok).toBe(true);
   });
 });
 
