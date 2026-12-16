@@ -281,6 +281,7 @@ export async function releaseV4Conversation(
   const sub = subscriptions.get(zcodeSid);
   states.delete(zcodeSid);
   nudgeAt.delete(zcodeSid);
+  runReleaseHooks(zcodeSid);
   if (!sub || !sub.subscriptionId) return;
   subscriptions.delete(zcodeSid);
   const backend = server.backend;
@@ -320,6 +321,29 @@ export function isV4ForegroundActive(zcodeSid: string): boolean {
 }
 
 /**
+ * Hooks run when a session's v4 state is released or cleared — per-session
+ * observers that must not outlive the session's v4 face (the `_zcode/*`
+ * frame consumers and their noted state register here at import time, so
+ * this module stays free of an import back-edge into them).
+ */
+const releaseHooks = new Set<(zcodeSid?: string) => void>();
+
+/** Register a hook that runs whenever a session's v4 state is dropped. */
+export function onV4StateReleased(hook: (zcodeSid?: string) => void): void {
+  releaseHooks.add(hook);
+}
+
+function runReleaseHooks(zcodeSid?: string): void {
+  for (const hook of releaseHooks) {
+    try {
+      hook(zcodeSid);
+    } catch (e) {
+      warn(`v4 state release hook failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+}
+
+/**
  * Drop cached v4 conversation state when a backend respawns (omit `zcodeSid`)
  * or a session runtime is unloaded/closed (pass `zcodeSid`). Prevents stale
  * `control.phase: "running"` from surviving a respawn or HTTP close.
@@ -331,12 +355,14 @@ export function clearV4ConversationState(zcodeSid?: string): void {
     subscribing.clear();
     fragments.clear();
     nudgeAt.clear();
+    runReleaseHooks();
     return;
   }
   states.delete(zcodeSid);
   subscriptions.delete(zcodeSid);
   subscribing.delete(zcodeSid);
   nudgeAt.delete(zcodeSid);
+  runReleaseHooks(zcodeSid);
 }
 
 /** Test seam: drop all tracker state. */

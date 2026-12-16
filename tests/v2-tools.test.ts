@@ -13,9 +13,10 @@ import {
   clearV4ConversationState,
   conversationOf,
   nudgeV4QueueDrain,
+  releaseV4Conversation,
   resetV4TrackerForTests,
 } from "../src/v2/queue.js";
-import { resetToolsForTests } from "../src/v2/tools.js";
+import { resetToolsForTests, v4ObservationForTests } from "../src/v2/tools.js";
 import { connectV2 } from "./v2-helpers.js";
 
 // The bridge opens the OAuth URL in its own browser when no client takes the
@@ -941,4 +942,103 @@ describe("v2 pendingBackgroundWork", () => {
       tasks: [],
     });
   });
+});
+describe("v4 observation release (0019-B): a closed session leaves nothing behind", () => {
+  /** Attach, land a turn header, and return the fixture. */
+  async function observeTurnHeader() {
+    const { server, backend, client } = await setup({
+      // The backend acks every subscribe with a subscription id — without it
+      // releaseV4Conversation has nothing to unsubscribe and re-attachment
+      // would (wrongly) see the session as still subscribed.
+      answers: {
+        "v4/conversation/subscribe": () => ({ ack: { subscriptionId: "sub_1" } }),
+      },
+      onSubscribe: (b) => b.onV4Frame?.(snapshot({ queue: { items: [], autoDrain: true } })),
+    });
+    server.wireBackendHooks(server.backend!);
+    await client.request("_zcode/queue/get", { sessionId: SESSION });
+    const header = {
+      rowId: 9,
+      kind: "turnHeader",
+      entityId: "turn_9",
+      fileChanges: { additions: 12, deletions: 3, files: 2 },
+    };
+    backend.onV4Frame?.({
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: { kind: "deltas", deltas: [{ op: "row.upserted", row: header }] },
+      },
+    });
+    await vi.waitFor(() => expect(client.updateKinds(SESSION)).toContain("_zcode_turn_summary"));
+    expect(v4ObservationForTests(ZSID)).toMatchObject({
+      observed: true,
+      summaries: [{ rowId: 9, entityId: "turn_9" }],
+    });
+    return { server, backend, client };
+  }
+
+  /**
+   * Release, then verify the registries are empty, then re-attach and verify
+   * exactly ONE fresh consumer: the release must have unsubscribed the old
+   * frame consumer too — a stale registration plus a re-registered one would
+   * push every summary twice.
+   */
+  async function expectReleaseThenCleanReattach(
+    release: (fixture: Awaited<ReturnType<typeof observeTurnHeader>>) => Promise<void> | void,
+  ) {
+    const fixture = await observeTurnHeader();
+    const { backend, client } = fixture;
+
+    await release(fixture);
+
+    // The observation is gone: the registry entries and the noted headers
+    // with them (a closed session must not keep them resident).
+    expect(v4ObservationForTests(ZSID)).toMatchObject({ observed: false, summaries: [] });
+    expect(conversationOf(ZSID)).toBeUndefined();
+
+    // Re-entering (the next queue read re-attaches) observes afresh.
+    await client.request("_zcode/queue/get", { sessionId: SESSION });
+    expect(v4ObservationForTests(ZSID).observed).toBe(true);
+    backend.onV4Frame?.({
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 11,
+                kind: "turnHeader",
+                entityId: "turn_11",
+                fileChanges: { files: 1 },
+              },
+            },
+          ],
+        },
+      },
+    });
+    await vi.waitFor(() =>
+      expect(client.updateKinds(SESSION).filter((k) => k === "_zcode_turn_summary")).toHaveLength(
+        2,
+      ),
+    );
+  }
+
+  it("releaseV4Conversation drops the session's observation and re-observes cleanly", async () => {
+    await expectReleaseThenCleanReattach(({ server }) => releaseV4Conversation(server, ZSID));
+  }, 10_000);
+
+  it("clearV4ConversationState(zcodeSid) drops the session's observation and re-observes cleanly", async () => {
+    await expectReleaseThenCleanReattach(() => clearV4ConversationState(ZSID));
+  }, 10_000);
+
+  it("clearV4ConversationState() (backend respawn) drops every session's observation", async () => {
+    const fixture = await observeTurnHeader();
+    clearV4ConversationState();
+    expect(v4ObservationForTests(ZSID)).toMatchObject({ observed: false, summaries: [] });
+    // Re-entering observes afresh after the global drop too.
+    await fixture.client.request("_zcode/queue/get", { sessionId: SESSION });
+    expect(v4ObservationForTests(ZSID).observed).toBe(true);
+  }, 10_000);
 });

@@ -30,7 +30,13 @@ import { log } from "../utils.js";
 import type { CommandList } from "./app.js";
 import { commandList } from "./ops.js";
 import { projectConfigOption } from "./project.js";
-import { conversationOf, ensureV4Conversation, onV4Frames, revisionSource } from "./queue.js";
+import {
+  conversationOf,
+  ensureV4Conversation,
+  onV4Frames,
+  onV4StateReleased,
+  revisionSource,
+} from "./queue.js";
 import { sendV4Command, sendV4Query, type V4Ack } from "./commands.js";
 import { emitV2, emitV2Private } from "./state.js";
 
@@ -142,10 +148,12 @@ function noteTurnHeader(zcodeSid: string, row: unknown): TurnHeaderSummary | nul
 
 /** Register the queue/turn-summary consumers for a session's v4 topic (idempotent). */
 const observed = new Set<string>();
+/** The registered consumers' unsubscribe handles, by session (release drops them). */
+const observers = new Map<string, () => void>();
 export function observeV4Conversation(server: ZcodeAcpServer, zcodeSid: string): void {
   if (observed.has(zcodeSid)) return;
   observed.add(zcodeSid);
-  onV4Frames(zcodeSid, (frame) => {
+  const stop = onV4Frames(zcodeSid, (frame) => {
     const payload = (frame as { frame?: { payload?: Record<string, unknown> } })?.frame?.payload;
     if (!payload) return;
     if (payload.kind === "snapshot") {
@@ -179,7 +187,30 @@ export function observeV4Conversation(server: ZcodeAcpServer, zcodeSid: string):
     }
     if (queueTouched) void notifyQueueChanged(server, zcodeSid).catch(() => undefined);
   });
+  observers.set(zcodeSid, stop);
 }
+
+/**
+ * Drop a session's v4 observation: the frame consumer is unregistered and the
+ * noted turn headers go with it (a closed session must not leave its
+ * consumer and summaries resident; omit `zcodeSid` to drop every session —
+ * the backend-respawn face of `clearV4ConversationState`). Wired into the
+ * tracker's release paths through `onV4StateReleased` at import time.
+ */
+function releaseV4Observation(zcodeSid?: string): void {
+  if (zcodeSid === undefined) {
+    for (const stop of observers.values()) stop();
+    observers.clear();
+    observed.clear();
+    turnHeaders.clear();
+    return;
+  }
+  observers.get(zcodeSid)?.();
+  observers.delete(zcodeSid);
+  observed.delete(zcodeSid);
+  turnHeaders.delete(zcodeSid);
+}
+onV4StateReleased(releaseV4Observation);
 
 /**
  * `_zcode/turn_summaries {sessionId}`: the file-change summaries of the
@@ -652,11 +683,21 @@ function finishMcpAuth(
 
 /** Test seam. */
 export function resetToolsForTests(): void {
-  observed.clear();
-  turnHeaders.clear();
+  releaseV4Observation();
   pendingMcpAuths.clear();
   predictionInFlight.clear();
   predictionWaiting.clear();
+}
+
+/** Test seam: whether the session's v4 observation is registered and what it noted. */
+export function v4ObservationForTests(zcodeSid: string): {
+  observed: boolean;
+  summaries: TurnHeaderSummary[];
+} {
+  return {
+    observed: observed.has(zcodeSid),
+    summaries: [...(turnHeaders.get(zcodeSid)?.values() ?? [])].sort((a, b) => a.rowId - b.rowId),
+  };
 }
 
 // ---------------------------------------------------------------------------
