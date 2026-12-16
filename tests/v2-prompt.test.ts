@@ -2078,7 +2078,7 @@ describe("v2 session/close", () => {
     const response = await closing;
     expect(response.result).toEqual({});
     expect(server.clients.holdersOf([SESSION])).toEqual([secondHandle]);
-    expect(fake.calls).not.toContain("session/close");
+    expect(fake.sends).not.toContain("session/close");
     expect(server.sessionSummaries.has(SESSION)).toBe(true);
     expect(server.discoveryRetiredAt.has(SESSION)).toBe(false);
     expect(isClosedSessionId(SESSION)).toBe(false);
