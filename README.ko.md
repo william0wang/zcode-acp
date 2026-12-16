@@ -13,7 +13,7 @@
 
 - **에디터 네이티브 경험** - 스트리밍 diff, 권한 프롬프트, 플랜 모드가 Zed / JetBrains 자체 에이전트 패널에서 동작합니다. 별도 터미널을 나란히 띄울 필요가 없습니다.
 - **재구현이 아닌 공식 하네스** - 실제 `zcode app-server`를 구동하므로 네이티브 도구, 스킬, MCP, 슬래시 커맨드, 자동 압축, 세션 재개/포크를 모두 쓸 수 있습니다.
-- **에디터 밖에서도 확장** - 대화형 터미널 채팅(`zcode-acp`, [Martty](https://github.com/openma-ai/Martty) 기반 TUI, SSH 환경 지원), 같은 세션에 대한 모바일/웹 접속(`zcode-acp-remote`), 선택적 쓰기 전용 샌드박스를 제공합니다. 자격 증명은 `~/.zcode`에 그대로 유지됩니다.
+- **에디터 밖에서도 확장** - 네이티브 데스크톱 워크벤치(터미널에서 `zcode-acp` 실행), 같은 세션에 대한 모바일/웹 접속(`zcode-acp-remote`), 선택적 쓰기 전용 샌드박스를 제공합니다. 자격 증명은 `~/.zcode`에 그대로 유지됩니다.
 
 실제 ZCode 클라이언트를 구동하므로 기존 GLM Coding Plan이 그대로 적용됩니다. 현재 플랜 혜택(150% 쿼터 보너스, 일반 API 대비 우선 라우팅)과 정액제 요금 구조도 공식 앱과 동일합니다. 에디터 설정에 별도 API 키를 넣을 필요도 없습니다.
 
@@ -98,7 +98,6 @@ zcode-acp agents
 
 - 사용하기 전에 해당 에이전트에 로그인하세요 — 브리지는 인증을 대신 처리하지 않습니다. Pi는 따로 설치해야 합니다(`npm i -g @earendil-works/pi-coding-agent`). 모델도 구성되어 있어야 합니다(`pi auth login` 또는 provider API 키).
 - 스레드에 메시지가 하나도 없을 때만 엔진을 바꿀 수 있습니다.
-- 터미널 TUI(`zcode-acp`)는 계속 ZCode 엔진만 실행합니다.
 
 ### 런타임: Bun (선택 사항, 메모리 절감)
 
@@ -182,7 +181,7 @@ AppImage는 고정 경로가 없으므로 마운트(`--appimage-mount`)한 뒤 `
 
 T3 Code처럼 마지막 어시스턴트 메시지를 최종 응답으로 표시하는 클라이언트에서는 `session.showCompletionStatus`를 `false`(또는 `ZCODE_ACP_SHOW_COMPLETION_STATUS=0`)로 설정하세요. 이렇게 하면 정상 완료/캐시 상태 줄이 생략되어 실제 답변이 그대로 표시됩니다. 오류 및 취소 경고는 계속 표시됩니다. 구조화된 사용량 업데이트와 프롬프트 응답의 사용량 정보도 유지됩니다.
 
-의도적으로 파일 설정에서 제외된 항목: 프로세스별 내부 전달 변수(`ZCODE_ACP_RESUME_SESSION`, `ZCODE_ACP_REMOTE_ORIGIN`, `ZCODE_ACP_REMOTE_PIN_CWD`, `ZCODE_ACP_TUI_CLI_PID`)와 시작 시점 부트스트랩 변수(`ZCODE_BIN`, `ZCODE_NODE`, `ZCODE_HOME`, `ZCODE_PROVIDER`, `ZCODE_MODEL`, `ZCODE_DISALLOWED_TOOLS`)는 실행별 상태를 담거나 설정 파일을 읽기 전에 한 번만 해석되기 때문입니다.
+의도적으로 파일 설정에서 제외된 항목: 프로세스별 내부 전달 변수(`ZCODE_ACP_REMOTE_ORIGIN`, `ZCODE_ACP_REMOTE_PIN_CWD`)와 시작 시점 부트스트랩 변수(`ZCODE_BIN`, `ZCODE_NODE`, `ZCODE_HOME`, `ZCODE_PROVIDER`, `ZCODE_MODEL`, `ZCODE_DISALLOWED_TOOLS`)는 실행별 상태를 담거나 설정 파일을 읽기 전에 한 번만 해석되기 때문입니다.
 
 ## 환경 변수
 
@@ -222,7 +221,7 @@ T3 Code처럼 마지막 어시스턴트 메시지를 최종 응답으로 표시�
 
 ## 통합 CLI (`zcode-acp`)
 
-명령 하나로 모든 기능을 다룹니다: 대화형 터미널 채팅 TUI(`zcode-acp`, Martty 기반), 플랜 쿼터 카드(`zcode-acp quota`, GLM + Opencode Go + Ollama Cloud), 원격 hub 데몬(`zcode-acp hub`), 에디터가 실행하는 stdio 서버(`zcode-acp server`), 그리고 엔진 표와 에디터별 설정(`zcode-acp agents`). TUI 단축키 및 쿼터 설정: [docs/CLI.md](docs/CLI.md).
+명령 하나로 모든 기능을 다룹니다: 데스크톱 앱 런처(맨 `zcode-acp`), 플랜 쿼터 카드(`zcode-acp quota`, GLM + Opencode Go + Ollama Cloud), 원격 hub 데몬(`zcode-acp hub`), 에디터가 실행하는 stdio 서버(`zcode-acp server`), 그리고 엔진 표와 에디터별 설정(`zcode-acp agents`). 쿼터 설정: [docs/CLI.md](docs/CLI.md).
 
 ## 수동 Coding Plan 계정 설정
 
@@ -295,7 +294,7 @@ CI는 모든 push와 pull request에서 `typecheck`, `lint`, `build`, `test`를 
 - [설정 옵션](docs/CONFIG-OPTIONS.md) - configOptions, 모델 값 인코딩, `_meta.zcode` 프로바이더 메타데이터 (ACP 클라이언트 가이드)
 - [샌드박스](docs/SANDBOX.md) - 샌드박스 전체 매뉴얼 (스위치, 화이트리스트, 팝업, 검증)
 - [원격 접속](docs/REMOTE.md) - hub, 디스커버리 API, 터널, 원격 세션 생성
-- [통합 CLI](docs/CLI.md) - 대화형 TUI, 쿼터 카드, hub/server 하위 명령
+- [통합 CLI](docs/CLI.md) - 데스크톱 앱 런처, 쿼터 카드, hub/server 하위 명령
 - [원격 클라이언트](docs/REMOTE-CLIENTS.md) - 원격 접속 연동 계약 (디스커버리, 전송, 복구)
 - [리플레이 가이드](docs/REPLAY-GUIDE.md) - tail 리플레이 기반 클라이언트 UI 구축
 - [개발 가이드](docs/DEVELOPMENT.md) - 로컬 개발, 디버깅, 확장 메서드 추가

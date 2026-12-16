@@ -78,8 +78,6 @@ const RELAY_UPSTREAM_CAPABILITIES: BackendCapabilities = Object.freeze({
   workflowCommands: false,
   workflowRoutes: false,
   backendRestart: false,
-  bootResumeHandshake: false,
-  quota: false,
 });
 
 /** Default wait for one upstream call; a prompt turn gets its own, much larger, bound. */

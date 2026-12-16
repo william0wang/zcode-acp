@@ -452,17 +452,6 @@ export async function startBridgeEndpoint(
   let unexpectedStatus: number | null = null;
   let spawnThrottledUntil = 0;
 
-  // The incubated TUI tree this bridge belongs to (ZCODE_ACP_TUI_CLI_PID —
-  // the .command script's $$, exec'd into the CLI): lets the hub's instance
-  // shutdown tear the whole window down, not just this leaf bridge. Serve
-  // origin only — an editor bridge inheriting the var from a TUI-launched
-  // shell must never name another tree.
-  const tuiPidRaw = Number.parseInt((process.env.ZCODE_ACP_TUI_CLI_PID ?? "").trim(), 10);
-  const tuiPid =
-    config.origin === "serve" && Number.isInteger(tuiPidRaw) && tuiPidRaw > 1
-      ? tuiPidRaw
-      : undefined;
-
   // Read ONCE, at startup: this is the code this process is running, and it
   // must not drift if a rebuild lands while the bridge lives — that drift is
   // exactly what the hub's reuse check needs to see.
@@ -494,7 +483,6 @@ export async function startBridgeEndpoint(
       queuedPurgeBackendGeneration: target.queuedPurgeGeneration?.(),
       purgeLiveSessionIds: target.collectPurgeLiveSessionIds?.(),
     }),
-    ...(tuiPid !== undefined ? { tuiPid } : {}),
     // Hub-incubation correlation (ADR-0016/0017): the hub generates a nonce
     // per spawn and matches its registration poll against it — several
     // incubations can race for one workspace, and without this one's poll

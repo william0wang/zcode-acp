@@ -135,7 +135,7 @@ export interface QuotaResumeEntry {
    * In-flight fire claim (cross-process single-flight). Written under the
    * settings file lock by {@link claimFire}; every normal mutation (updateEntry
    * / reschedule / markGaveUp) clears it. Without it, two bridges of the same
-   * workspace (editor + serve/TUI) could both resume one run — a money-level
+   * workspace (editor + serve) could both resume one run — a money-level
    * double execution.
    */
   firing?: { pid: number; at: number };

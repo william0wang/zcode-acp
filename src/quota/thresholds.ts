@@ -5,11 +5,10 @@
  * refresh DISCOVERING the first crossing (never level-triggered, precision
  * explicitly not required).
  *
- * Every fresh `queryQuota()` fetch funnels through here (the martty dock
- * refresher's 60s cadence + turn-end forceRefresh, the hub's dock cache,
- * `/quota`, the settings REST routes), so wherever quota data materializes,
- * thresholds are watched. A drop below 60 re-arms the tiers (new window,
- * reset card, weekly rollover).
+ * Every fresh `queryQuota()` fetch funnels through here (the hub's quota and
+ * dock caches, `/quota`, the settings REST routes), so wherever quota data
+ * materializes, thresholds are watched. A drop below 60 re-arms the tiers (new
+ * window, reset card, weekly rollover).
  *
  * The per-key highest-notified tier is PERSISTED next to the user config
  * (`quota-push-state.json`) under the SHARED FILE LOCK, re-read from disk on
@@ -152,8 +151,8 @@ export async function checkQuotaThresholds(result: QuotaResult): Promise<void> {
       if (!persisted) toPush.length = 0;
     });
   } catch (e) {
-    // Lock timeout or IO failure — skip this round; the next funnel (the dock
-    // refresher's 60s cadence) retries with the same crossing.
+    // Lock timeout or IO failure — skip this round; the next quota fetch
+    // retries with the same crossing.
     warn(`quota-thresholds: check failed (${e instanceof Error ? e.message : String(e)})`);
     return;
   }

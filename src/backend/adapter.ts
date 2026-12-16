@@ -79,14 +79,6 @@ export interface BackendCapabilities {
   workflowRoutes: boolean;
   /** POST /settings/backend/restart (backend respawn orchestration). */
   backendRestart: boolean;
-  /** Martty boot-resume banner handshake (DSH_TUI_AUTOPROMPT arming). */
-  bootResumeHandshake: boolean;
-  /**
-   * GLM Coding Plan quota surfaces (dock refresher + pseudo-option). The
-   * /quota command and account/usage_stats get their own per-backend wiring
-   * with the dsh port (dsh pins quota to Opencode Go per ADR-0023).
-   */
-  quota: boolean;
 }
 
 /** zcode: every value-add surface available. */
@@ -107,8 +99,6 @@ const ZCODE_CAPABILITIES: BackendCapabilities = Object.freeze({
   workflowCommands: true,
   workflowRoutes: true,
   backendRestart: true,
-  bootResumeHandshake: true,
-  quota: true,
 });
 
 /**
@@ -135,8 +125,6 @@ const DSH_CAPABILITIES: BackendCapabilities = Object.freeze({
   workflowCommands: false,
   workflowRoutes: false,
   backendRestart: false,
-  bootResumeHandshake: false,
-  quota: false,
 });
 
 /** Capability table for a backend kind (pure — no adapter instance needed). */

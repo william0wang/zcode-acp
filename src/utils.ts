@@ -280,7 +280,7 @@ export function warn(msg: string): void {
  * connection in a fresh AgentContext, so the wrappers never compare equal —
  * `connectionContext` is the SDK's per-connection root (public at runtime,
  * @internal in the typings, hence the cast). `ctx.client` from a handler is
- * one such wrapper; two requests from the same editor/TUI/app share the root.
+ * one such wrapper; two requests from the same editor/app share the root.
  */
 export function clientConnectionRoot(client?: unknown): unknown {
   return (client as { connectionContext?: unknown } | undefined)?.connectionContext;

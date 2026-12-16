@@ -47,7 +47,7 @@ function sendJson(res: ServerResponse, code: number, body: Record<string, unknow
   res.end(payload);
 }
 
-/** Grace before the bridge exits itself when the TUI group signal missed. */
+/** Grace before the bridge exits itself (hard-exit backstop). */
 const SELF_EXIT_MS = 1_500;
 
 /**
@@ -85,24 +85,18 @@ async function readCloseBody(req: IncomingMessage): Promise<unknown> {
 
 /**
  * Should closing a session TERMINATE this bridge? Only for remote-incubated
- * instances (ZCODE_ACP_REMOTE_ORIGIN=serve, ADR-0016): their CLI was spawned
- * for exactly this conversation, so the last close ends it — the TUI window's
- * whole process tree (cli → martty → bridge) via one group signal, or a plain
- * self-exit for the headless serve bridge (pulling its idle exit forward).
- * Editor-origin bridges return null and keep the retire-only semantics.
- * Pure — exported for unit tests.
+ * instances (ZCODE_ACP_REMOTE_ORIGIN=serve, ADR-0016): their bridge was
+ * spawned for this project, so the last close ends it — a plain self-exit
+ * pulling its idle exit forward. Editor-origin bridges return null and keep
+ * the retire-only semantics. Pure — exported for unit tests.
  */
 export function serveTerminateDecision(
   advertisedCount: number,
-  env: { ZCODE_ACP_REMOTE_ORIGIN?: string; ZCODE_ACP_TUI_CLI_PID?: string } = process.env,
+  env: { ZCODE_ACP_REMOTE_ORIGIN?: string } = process.env,
 ): ServeTerminateDecision | null {
   if ((env.ZCODE_ACP_REMOTE_ORIGIN ?? "").trim() !== "serve") return null;
   if (advertisedCount > 0) return { terminate: false };
-  const pid = Number.parseInt((env.ZCODE_ACP_TUI_CLI_PID ?? "").trim(), 10);
-  return {
-    terminate: true,
-    ...(Number.isInteger(pid) && pid > 0 ? { tuiPgid: pid } : {}),
-  };
+  return { terminate: true };
 }
 
 /**
@@ -118,63 +112,18 @@ function advertisedSessionCount(server: ZcodeAcpServer): number {
 }
 
 /**
- * Pids to SIGTERM directly when tearing down an incubated TUI tree: the
- * incubated CLI (ZCODE_ACP_TUI_CLI_PID — tui.ts forwards its SIGTERM to the
- * martty child and exits clean) and this bridge's parent (the TUI host
- * driving this bridge's stdio). Deduped; pid 1 excluded. Pure — for tests.
- */
-export function tuiTeardownPids(tuiPgid: number, ppid: number): number[] {
-  const out: number[] = [];
-  for (const pid of [tuiPgid, ppid]) {
-    if (Number.isInteger(pid) && pid > 1 && !out.includes(pid)) out.push(pid);
-  }
-  return out;
-}
-
-/**
- * Tear the incubated CLI down AFTER the close response flushed (the phone
- * must get its 200 before the bridge dies). The group SIGTERM covers every
- * descendant at once — but ONLY when the terminal made the script a session
- * leader (Terminal.app, -e-style terminals). Ghostty's AppleScript tab and
- * Warp's URI tab run the script inside the terminal app's own session: the
- * group ESRCHs (verified live 2026-09-08 — kill(-pid) failed while the pid
- * was alive), and without the direct pid signals only this bridge died,
- * leaving the window on a dead-agent error page. martty converts SIGTERM to
- * an orderly exit, restores the TTY, the tree ends with exit code 0, and each
- * terminal's own close-on-exit pref takes the window. The self-exit timer is
- * the fallback for the headless serve bridge and for launch paths where both
- * signal forms miss.
+ * Tear this bridge down AFTER the close response flushed (the client must get
+ * its 200 before the bridge dies). The self-exit goes through the orderly path:
+ * signalling ourselves runs the index.ts SIGTERM handler (unregister with the
+ * hub, reap the backend group) — a bare process.exit(0) left the hub serving a
+ * corpse row for up to its 30s heartbeat TTL and the desktop's ladder dialing
+ * the dead id until the probe pruned it (2026-10-28), and it skipped the
+ * backend teardown the orderly shutdown owns. The hard exit stays as the
+ * backstop for a wedged orderly path (bounded like the unregister).
  */
 function terminateAfterFlush(decision: ServeTerminateDecision, res: ServerResponse): void {
   const run = () => {
-    if (decision.tuiPgid !== undefined) {
-      try {
-        process.kill(-decision.tuiPgid, "SIGTERM");
-        log(`remote: last session closed — SIGTERM to TUI process group ${decision.tuiPgid}`);
-      } catch (e) {
-        log(
-          `remote: TUI group signal failed ` +
-            `(${e instanceof Error ? e.message : String(e)}) — signalling the tree pids directly`,
-        );
-      }
-      // Direct signals for terminals that run the script without a new
-      // session (see above); harmless duplicates when the group signal landed.
-      for (const pid of tuiTeardownPids(decision.tuiPgid, process.ppid)) {
-        try {
-          process.kill(pid, "SIGTERM");
-          log(`remote: last session closed — SIGTERM to TUI pid ${pid}`);
-        } catch {
-          // already gone — the self-exit below still ends this bridge
-        }
-      }
-    }
-    // Self-exit through the orderly path: signalling ourselves runs the
-    // index.ts SIGTERM handler (unregister with the hub, reap the backend
-    // group) — a bare process.exit(0) left the hub serving a corpse row for
-    // up to its 30s heartbeat TTL and the desktop's ladder dialing the dead
-    // id until the probe pruned it (2026-10-28), and it skipped the backend
-    // teardown the orderly shutdown owns. The hard exit stays as the
-    // backstop for a wedged orderly path (bounded like the unregister).
+    if (!decision.terminate) return;
     setTimeout(() => {
       process.kill(process.pid, "SIGTERM");
       setTimeout(() => process.exit(0), SELF_EXIT_MS).unref();
@@ -300,16 +249,16 @@ export async function announceSessionClosed(
   outcome: RetireOutcome,
 ): Promise<void> {
   if (outcome.terminate === null) return;
-  // Serve-origin only: the incubated window's conversation was retired.
-  // $/zcode/session_closed lets its martty quit cleanly (last tab) or drop
-  // the session's tab; editor-origin bridges stay silent — a remote retire
+  // Serve-origin only: the incubated bridge's conversation was retired.
+  // $/zcode/session_closed lets attached clients drop the session's tab;
+  // editor-origin bridges stay silent — a remote retire
   // must never close a window the user launched themselves (ADR-0006's
   // self-heal: a touched session reappears). One copy PER session alias:
   // clients route by payload sessionId, and a client may hold the
   // conversation under a different acpSid. Awaited BEFORE the response so
   // it flushes before the terminate path's signals — racedNotify caps the
   // wait per client, so this cannot hang the close. Clients that don't
-  // know the method (old martty, editors) ignore it.
+  // know the method ignore it.
   await Promise.all(
     outcome.aliases.map((sid) =>
       server.clients.notifyEach("$/zcode/session_closed", () => ({ sessionId: sid })),

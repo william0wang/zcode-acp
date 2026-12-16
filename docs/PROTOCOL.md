@@ -475,8 +475,8 @@ a persisted USER message upstream, so the bridge mirrors
 while one is live, and from the session-scoped background listener otherwise
 (gated on `pendingTurns`, so the two paths never double-echo). Clients that
 STEERED via `_session/steering` are excluded from the echo
-(`steerEchoSuppressedRoots` — they render the injected text locally, e.g.
-martty keeps its Send Now cell, and would see it twice); backend-internal
+(`steerEchoSuppressedRoots` — such a client renders the injected text
+locally and would otherwise see it twice); backend-internal
 guides (plan-approval feedback, workflow refine) have no steering client and
 echo to everyone. `turn.steerQueued`
 feeds the steer-swallow guard (a send accepted mid-generation is queued and
@@ -610,22 +610,19 @@ User input request (ExitPlanMode / AskUserQuestion).
 ZCode `interaction/*` requests are routed to different ACP interaction
 mechanisms. Each request type has its OWN gate:
 
-| Request type                                                  |       Routing when the gate is OPEN        |      Routing when the gate is CLOSED      | Gate                               |
-| ------------------------------------------------------------- | :----------------------------------------: | :---------------------------------------: | :--------------------------------- |
-| Tool auth (`interaction/requestPermission`)                   |        `session/request_permission`        |       `session/request_permission`        | none (always the same path)        |
-| ExitPlanMode (`interaction/requestUserInput` + plan_approval) | `elicitation/create` (approve/reject form) |       `session/request_permission`        | `server.hasMarttyClient()`         |
-| AskUserQuestion (`interaction/requestUserInput`)              |     `elicitation/create` (single form)     | per-question `session/request_permission` | `server.supportsElicitationForm()` |
+| Request type                                                  |   Routing when the gate is OPEN    |      Routing when the gate is CLOSED      | Gate                               |
+| ------------------------------------------------------------- | :--------------------------------: | :---------------------------------------: | :--------------------------------- |
+| Tool auth (`interaction/requestPermission`)                   |    `session/request_permission`    |       `session/request_permission`        | none (always the same path)        |
+| ExitPlanMode (`interaction/requestUserInput` + plan_approval) |    `session/request_permission`    |       `session/request_permission`        | none (always request_permission)   |
+| AskUserQuestion (`interaction/requestUserInput`)              | `elicitation/create` (single form) | per-question `session/request_permission` | `server.supportsElicitationForm()` |
 
 **Capability detection**: AskUserQuestion keys on
 `clientCapabilities.elicitation.form` (detected at `initialize` via
 `server.supportsElicitationForm()`) — structured input is the correct
-elicitation use for any form-capable client. ExitPlanMode keys on
-`server.hasMarttyClient()` instead: martty's request_permission overlay draws
-only the title, so the plan needs the form's scrollable detail pane — while
-editors render `toolCall.content` as full markdown (Zed: `MarkdownElement`,
-code blocks and links) and draw form descriptions as plain text, so the form
-would downgrade them. Zed ≥1.12 declares `elicitation.form`, which is why the
-gate keys on the client kind, not the capability.
+elicitation use for any form-capable client. ExitPlanMode always goes through
+`session/request_permission`: editors render `toolCall.content` as full
+markdown (Zed: `MarkdownElement`, code blocks and links) while form
+descriptions are plain text.
 
 **Reconnect resend**: interaction requests are one-shot and raced across the
 clients connected when they fire (first response wins). A client that was
@@ -687,14 +684,9 @@ that question without cancelling the form.
 }
 ```
 
-**ExitPlanMode elicitation form** — sent only when a martty TUI is attached
-(`server.hasMarttyClient()`); everyone else gets `session/request_permission`
-with the plan in `toolCall.content`. The form carries the COMPLETE plan
-markdown as the `approval` field's `description` (martty renders it in a
-scrollable detail pane); the decision itself is a required approve/reject enum.
-An `accept` whose `content.approval` is `"approve"` maps to the zcode accept
-(`answer_0: "approve"`); a `reject`/`cancel` action, or `"reject"` in the
-field, maps to a plain decline.
+**ExitPlanMode** always uses `session/request_permission` with the plan in
+`toolCall.content`; clients render that markdown in their own popup. There is
+no separate elicitation form for plan approval.
 
 ```json
 {
@@ -1177,8 +1169,8 @@ desktop app over the same session store).
 The bridge's session-scoped `SessionTitleListener` (registered alongside the
 background-task listener) adopts `generated` and `custom` pushes — updating
 `sessionTitles` for every ACP alias of the conversation, the session summary,
-the tasks-index, the martty terminal tab title, and broadcasting an ACP
-`session_info_update` to attached clients per alias.
+the tasks-index, and broadcasting an ACP `session_info_update` to attached
+clients per alias.
 
 Auto naming happens **exactly once**: the first-prompt provisional seed may be
 replaced by the first `generated` push (`server.autoTitleFinalized` freezes the

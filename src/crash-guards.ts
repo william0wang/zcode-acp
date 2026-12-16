@@ -1,12 +1,12 @@
 /**
  * Process-level crash guards + a diagnostic on-disk log for the bridge.
  *
- * The bridge is a LONG-LIVED process hosted inside an editor extension host,
- * a martty TUI, or a hub incubation — when it dies, the whole window dies
- * with it and its stderr vanishes with the terminal (observed 2026-09-23: a
- * bun-hosted bridge died ~25ms after issuing session/create in a fresh
- * workspace; the backend saw its stdin close, shut down, and martty exited —
- * and NOTHING remained to say why the bridge died). Two layers fix both
+ * The bridge is a LONG-LIVED process hosted inside an editor extension host
+ * or a hub incubation — when it dies, the whole window dies with it and its
+ * stderr vanishes with the terminal (observed 2026-09-23: a bun-hosted bridge
+ * died ~25ms after issuing session/create in a fresh workspace; the backend
+ * saw its stdin close, shut down, and nothing remained to say why the bridge
+ * died). Two layers fix both
  * halves:
  *
  * 1. `unhandledRejection` / `uncaughtException` handlers that WARN instead of
@@ -51,7 +51,7 @@ function diaryFile(now = new Date()): string {
   return path.join(diaryDir(), `zcode-acp-${day}.log`);
 }
 
-/** Diary enabled? Tests run under a hermetic HOME; guard via env like TUI. */
+/** Diary enabled? Tests run under a hermetic HOME; guard via env. */
 function diaryEnabled(): boolean {
   return !process.env.VITEST;
 }
@@ -169,7 +169,7 @@ export function installCrashGuards(): void {
 
   process.on("uncaughtException", (err) => {
     if (isStdoutPipeBreak(err)) {
-      // The ACP client is gone (window closed / TUI exited). Staying alive
+      // The ACP client is gone (window closed). Staying alive
       // would just leak the process and its hub registration.
       appendDiary(`exiting: stdout pipe closed (${describeError(err)})`);
       process.exit(0);

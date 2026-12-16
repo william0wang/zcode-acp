@@ -79,17 +79,12 @@ export const HOST_CLIENT_NAME = "zcode-acp-host";
 /**
  * Per-role state of the host that a hosted relay must not inherit: each names
  * a job of the process that received it, and in a child it would make the
- * relay act as its host's twin (re-register as a TUI's serve bridge, resume
- * the host's boot session, signal the host's window on close).
+ * relay act as its host's twin (re-register as the host's serve bridge).
  */
 const HOST_ONLY_ENV: readonly string[] = [
   "ZCODE_ACP_REMOTE_ORIGIN",
   "ZCODE_ACP_REMOTE_PIN_CWD",
-  "ZCODE_ACP_RESUME_SESSION",
-  "ZCODE_ACP_BOOT_CREATE_SESSION",
   "ZCODE_ACP_SPAWN_NONCE",
-  "ZCODE_ACP_TUI_CLI_PID",
-  "ZCODE_ACP_TAB_TITLE",
 ];
 
 /** The environment a hosted relay runs in: the host's, minus its per-role state, plus the hosted mark. */

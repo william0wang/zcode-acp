@@ -18,7 +18,7 @@ import path from "node:path";
 declare const __ZCODE_ACP_STANDALONE__: string | undefined;
 
 export interface StandaloneInfo {
-  /** The package this executable was compiled from: it still holds dist/, assets/ and node_modules/. */
+  /** The package this executable was compiled from: it still holds dist/ and node_modules/. */
   sourceRoot: string;
   /**
    * Content fingerprint of what the bundle was built from — the dist and the
@@ -106,7 +106,7 @@ export function standaloneIsStale(): boolean {
 
 /**
  * The package file `rootRelative` names (from the package root: `dist/cli.js`,
- * `assets/...`, `package.json`). `ordinary` is where an ordinary run finds it;
+ * `package.json`). `ordinary` is where an ordinary run finds it;
  * inside an executable — whose module URLs point nowhere — it is the same file
  * of the package the executable was compiled from.
  */

@@ -9,7 +9,6 @@ import { describe, expect, it, vi } from "vitest";
 
 import { trackConnections, trackV2Connections } from "../src/remote/broadcast.js";
 import { faceOf } from "../src/remote/client-handle.js";
-import { initializeClientName } from "../src/remote/hub-server.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import { buildProtocolRouter, buildV1App, type ProtocolFaces } from "../src/index.js";
 import { clientConnectionRoot, AGENT_INFO } from "../src/utils.js";
@@ -85,7 +84,7 @@ const V2_INITIALIZE = {
 
 // The committed pre-V2 app (zcode-acp-app <= 0.46.x): no clientInfo, the V1
 // capability spelling. Installed builds keep sending it after the bridge
-// upgrades; the bundled TUI and external editors share the face.
+// upgrades; external editors and product clients share the face.
 const LEGACY_APP_INITIALIZE = {
   protocolVersion: 1,
   clientCapabilities: { elicitation: { form: true } },
@@ -307,34 +306,5 @@ describe("protocol router", () => {
     const newer = connect(faces(server));
     const future = await newer.request("initialize", { ...V2_INITIALIZE, protocolVersion: 3 });
     expect(future.result).toMatchObject({ protocolVersion: 2 });
-  });
-});
-
-describe("hub initializeClientName", () => {
-  const frame = (params: unknown) =>
-    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params });
-
-  it("reads the client name off a V1 (clientInfo) and a V2 (info) initialize alike", () => {
-    expect(
-      initializeClientName(frame({ protocolVersion: 1, clientInfo: { name: "martty" } })),
-    ).toBe("martty");
-    expect(
-      initializeClientName(
-        frame({ protocolVersion: 2, info: { name: "zcode-acp-remote-desktop", version: "1" } }),
-      ),
-    ).toBe("zcode-acp-remote-desktop");
-    // A V2 frame with both spellings prefers `info`.
-    expect(
-      initializeClientName(
-        frame({ protocolVersion: 2, info: { name: "v2" }, clientInfo: { name: "v1" } }),
-      ),
-    ).toBe("v2");
-  });
-
-  it("answers empty without a name, null for another method, undefined when unparseable", () => {
-    expect(initializeClientName(frame({ protocolVersion: 2, info: { version: "1" } }))).toBe("");
-    expect(initializeClientName(frame({ protocolVersion: 1 }))).toBe("");
-    expect(initializeClientName(JSON.stringify({ id: 1, method: "session/new" }))).toBeNull();
-    expect(initializeClientName("{not json")).toBeUndefined();
   });
 });

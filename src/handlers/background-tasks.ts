@@ -1279,7 +1279,7 @@ export class BackgroundTaskListener implements EventListener {
    * Emit a synthetic `bg_*` card update. For subagent tasks, V1 clients that
    * advertised `clientCapabilities.subagents` already receive native
    * `subagent_update` + mirrored child transcripts and suppress the duplicate
-   * `[background]` tool card; non-advertising V1 clients (Martty, older
+   * `[background]` tool card; non-advertising V1 clients (older
    * editors) and V2 clients keep the card unchanged.
    */
   private notifyBgCard(task: TrackedTask, update: acp.SessionUpdate): Promise<boolean> {

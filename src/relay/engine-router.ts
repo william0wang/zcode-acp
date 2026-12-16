@@ -47,7 +47,6 @@ import {
   type EngineProfile,
   type EngineRegistry,
 } from "../engines/registry.js";
-import { TURN_STATE_METHODS } from "../handlers/io.js";
 import {
   compositeEngineSessionId,
   engineAliasOf,
@@ -180,10 +179,6 @@ function errorMessage(error: unknown): string {
 function commandList(update: Frame): Frame[] {
   const list = update["availableCommands"];
   return Array.isArray(list) ? (list as Frame[]) : [];
-}
-
-function isMartty(clientName: string): boolean {
-  return clientName.toLowerCase().includes("martty");
 }
 
 /**
@@ -550,8 +545,8 @@ export class EngineRouter {
     this.clientCapabilities =
       capabilities && typeof capabilities === "object" ? (capabilities as Frame) : {};
     // Offered to ACP v1 editors only: product clients speak V2 and choose an
-    // engine when they create a thread, and the TUI has its own commands.
-    this.commandsAllowed = typeof version === "number" && version < 2 && !isMartty(this.clientName);
+    // engine when they create a thread.
+    this.commandsAllowed = typeof version === "number" && version < 2;
     log(
       `engine router: client ${this.clientName || "unknown"}, protocol v${String(version)} — commands ${this.commandsAllowed ? "on" : "off"}`,
     );
@@ -1295,14 +1290,11 @@ export class EngineRouter {
     // From here until the outcome, the thread's other frames wait (`moving`).
     this.moving.add(outerId);
     const settled = this.exclusive(outerId, start).finally(() => this.moving.delete(outerId));
-    const done = (): void => this.settleTurn(outerId);
     void settled.then(
       () => {
-        done();
         this.pushToEditor({ jsonrpc: "2.0", id: frame.id, result: { stopReason: "end_turn" } });
       },
       (e) => {
-        done();
         warn(`engine router: /engine command failed — ${errorMessage(e)}`);
         this.pushToEditor({
           jsonrpc: "2.0",
@@ -1315,17 +1307,7 @@ export class EngineRouter {
 
   /** Why a typed command does nothing on this connection. */
   private notOffered(): string {
-    return isMartty(this.clientName)
-      ? "Switching engines is not offered in the terminal — start the thread in an editor."
-      : "Switching engines is available in ACP v1 editors only.";
-  }
-
-  /** Martty tracks a turn by the bridge's running notifications: a prompt answered here must end one. */
-  private settleTurn(outerId: string): void {
-    if (!isMartty(this.clientName)) return;
-    for (const method of TURN_STATE_METHODS) {
-      this.pushToEditor({ jsonrpc: "2.0", method, params: { sessionId: outerId, running: false } });
-    }
+    return "Switching engines is available in ACP v1 editors only.";
   }
 
   private labelOf(kind: string): string {

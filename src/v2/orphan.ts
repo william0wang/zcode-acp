@@ -25,7 +25,6 @@ import { emitSessionTurnState, reportInsertedUserMessage } from "../handlers/io.
 import { fetchMessagesSinceAnchor, historyReadFailed, TURN_READ } from "../handlers/replay.js";
 import { messages } from "../i18n.js";
 import { pushSettled, pushSourceLabel } from "../push/push.js";
-import { forceRefreshQuota } from "../quota/live.js";
 import type { PendingTurn, ZcodeAcpServer } from "../server.js";
 import type { ProjectionDiffer } from "../translators/index.js";
 import { log, warn } from "../utils.js";
@@ -223,7 +222,6 @@ export async function runOrphanTurn(
     if (backend && listener) backend.unregisterEventListener(zcodeSid, listener);
     server.pendingTurns.delete(requestId);
     if (!server.wasDiscoveryRetiredSince(acpSid, startedAt)) server.markSessionActive(acpSid);
-    void forceRefreshQuota();
     const stillBusy =
       [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
       server.foreignActiveTurns.has(zcodeSid);

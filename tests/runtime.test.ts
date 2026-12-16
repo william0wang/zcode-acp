@@ -114,7 +114,6 @@ import {
   type ChildLaunch,
 } from "../src/runtime.js";
 import { setStandaloneForTests, type StandaloneInfo } from "../src/standalone.js";
-import { agentLaunch, buildTuiArgs } from "../src/tui.js";
 
 const FP = "1".repeat(64);
 const NEXT_FP = "2".repeat(64);
@@ -291,39 +290,6 @@ describe("compiledExecutable", () => {
   });
 });
 
-describe("the agent launch the TUI hands Martty", () => {
-  it("is the dist's CLI entry — never the executable's place in the cache, which a window outlives", () => {
-    installExecutable();
-    const agent = agentLaunch();
-    expect(agent.command).not.toBe(compiledExecutable());
-    expect(agent).toEqual(diskCliLaunch("server"));
-    // what Martty reads, and keeps for its window's whole life
-    expect(buildTuiArgs(agent)).toEqual([
-      "--agent",
-      process.execPath,
-      "--agent-arg",
-      expect.stringMatching(/[/\\]cli\.js$/u),
-      "--agent-arg",
-      "server",
-    ]);
-  });
-
-  it("is the source package's dist entry under a real interpreter, inside an executable", () => {
-    asExecutable();
-    const bun = installBun();
-    expect(buildTuiArgs(agentLaunch())).toEqual([
-      "--agent",
-      bun,
-      "--agent-arg",
-      "--smol",
-      "--agent-arg",
-      path.join(source, "dist", "cli.js"),
-      "--agent-arg",
-      "server",
-    ]);
-  });
-});
-
 describe("packageLaunch (a dist on disk)", () => {
   it("goes to the executable for an entry, with the entry's own arguments", () => {
     const binary = installExecutable();
@@ -408,7 +374,7 @@ describe("inside a compiled executable", () => {
     asExecutable({ launcher: { command: "/gone/bun", preArgs: ["--smol"] } });
     const node = installNode();
     expect(plainRuntime()).toEqual({ command: node, preArgs: [] });
-    // what stands on it: Martty's wrapper, the pi adapter, the OS-keyring read
+    // what stands on it: the pi adapter, the OS-keyring read
     expect(ownInterpreterLaunch("/p/wrapper.js")).toEqual({
       command: node,
       args: ["/p/wrapper.js"],
@@ -439,7 +405,7 @@ describe("inside a compiled executable", () => {
       JSON.stringify({ fingerprint: NEXT_FP }),
     );
     const cliJs = path.join(source, "dist", "cli.js");
-    // a hub's respawn, a serve bridge it starts, the agent a TUI runs
+    // a hub's respawn and a serve bridge it starts
     expect(packageLaunch(path.join("/p", "dist", "bin", "hub.js"))).toEqual({
       command: bun,
       args: ["--smol", cliJs, "hub"],

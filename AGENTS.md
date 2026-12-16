@@ -13,7 +13,7 @@ methods and streams events back as ACP `session/update` notifications.
 | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `~/Develop/tools/zcode-acp-server` | This bridge — the coordinator                                                                                                                                                                                                                            |
 | `~/Develop/tools/zcode-acp-app`    | The mobile app (npm package `zcode-acp-remote`). Its cross-repo requirement specs + ADRs live in that repo's `.zcode/docs/` (e.g. `workflow-parity-backend-requirements.md`, `push-backend-requirements.md`) — read specs from there, not from this repo |
-| `~/Develop/tools/zcode-acp-martty` | Source of the Rust `martty` TUI (this bridge's CLI frontend dependency)                                                                                                                                                                                  |
+| `~/Develop/tools/zcode-acp-martty` | Retired Martty TUI source (no longer a dependency; the desktop app replaced it)                                                                                                                                                                          |
 | `~/Develop/NoBackup/ZCode`         | Open-source ZCode upstream (see the next section)                                                                                                                                                                                                        |
 
 ## ZCode upstream source (open-sourced 2026-09)
@@ -208,12 +208,9 @@ src/
 ├── compiled.ts           The in-place build and its cache (<zcode home>/v2/acp-compiled/)
 ├── standalone.ts         What a compiled executable knows about itself (the one build-time constant)
 ├── cli.ts                Unified CLI entry (`zcode-acp`): subcommand dispatch
-│                         (bare invocation → Martty TUI) (ADR-0007, ADR-0020)
-├── tui.ts                Martty launcher: spawn `martty --agent <node|bun>
-│                         --agent-arg <dist/cli.js> --agent-arg server` (npm
-│                         dep `martty`, bundled per-platform Rust TUI);
-│                         `tui --check` wraps `martty --check-runtime` for CI
-│                         smoke
+│                         (bare invocation → desktop app launcher) (ADR-0007, ADR-0020)
+├── desktop-app.ts        Launches the ZCode ACP desktop workbench (probes
+│                         platform install paths, `ZCODE_ACP_APP_PATH` override)
 └── bin/
     ├── hub.ts            Hub daemon entry (`zcode-acp hub`; spawned by absolute path)
     └── quota.ts          Quota cards entry (`zcode-acp quota`)
@@ -509,9 +506,9 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     line as a `notice` (`info` on success, `warning` on an early stop; live
     only — it enters neither the reply nor the history) to V2 connections
     and V1 advertisers, and the `turninfo_` `agent_message_chunk` to everyone
-    else. martty, Paseo and zcode-acp-app advertise neither (checked
-    2026-11-30), so their screens are unchanged, and the on/off gate
-    (`showCompletionStatus() ?? hasMarttyClient()`) is untouched by the form.
+    else. Paseo and zcode-acp-app advertise neither (checked 2026-11-30), so
+    their screens are unchanged, and the on/off gate
+    (`showCompletionStatus() ?? false`) is untouched by the form.
   - **The compaction lifecycle is ONE module for both faces**
     (`handlers/compaction.ts`). Every entry path (/compact, the ACP method,
     auto-compact, the goal loop) shares the same in-flight RPC and
@@ -982,21 +979,18 @@ __ZCODE_ACP_STANDALONE__`, read only in src/standalone.ts:
     to `<source>/dist/cli.js`. A Bun-hosted dist first hop therefore starts no
     build but DOES take an existing executable, or that hand-back would
     spend its whole life on the dist (a hub restarts rarely).
-  - **Nor is the executable's path HANDED to a process that keeps it**
-    (adversary finding 2026-12-12): Martty holds its agent's argv for the
-    window's whole life and restarts the agent from it (`RuntimeExited` → the
-    next prompt, `app.rs`), so `src/tui.ts` gives it the dist's CLI entry
-    under a real interpreter (`agentLaunch` → `diskCliLaunch("server")`), not
-    `packageLaunch`'s executable — an upgrade sweeps that path under a window
-    that then could no longer restart its agent. Each of Martty's spawns hands
-    over to the executable of the day and is replaced, so no interpreter stays
-    parked. The cache root is resolved ABSOLUTE for the same reason
-    (`cacheEnv`): a relative `ZCODE_HOME` put a relative path on the serve
-    bridges the hub spawns in the workspace's directory. Left as is, on
-    purpose: `forgetCompiled` drops on ENOENT / EACCES / EPERM / ENOEXEC, so a
-    refusal that belongs to ONE caller's sandbox (a profile denying exec of
-    the cache path — this repo's own allows exec) costs every launch the
-    executable for a day (interpreted, as before the feature); and the bound
+  - **Nor is the executable's path HANDED to a process that keeps it** — the
+    retired Martty TUI used to keep its agent's argv for the window's whole
+    life; the desktop app replaced it, and the same rule stands for any future
+    long-lived launcher. Each spawn hands over to the executable of the day and
+    is replaced, so no interpreter stays parked. The cache root is resolved
+    ABSOLUTE for the same reason (`cacheEnv`): a relative `ZCODE_HOME` put a
+    relative path on the serve bridges the hub spawns in the workspace's
+    directory. Left as is, on purpose: `forgetCompiled` drops on ENOENT /
+    EACCES / EPERM / ENOEXEC, so a refusal that belongs to ONE caller's
+    sandbox (a profile denying exec of the cache path — this repo's own allows
+    exec) costs every launch the executable for a day (interpreted, as before
+    the feature); and the bound
     of `compileInChild` kills the `__compile` child alone — a `bun build` that
     hangs may outlive it, and its partial is the next build's to drop.
   - **An executable names its own path only while its dist has not moved on**
@@ -1351,12 +1345,11 @@ __ZCODE_ACP_STANDALONE__`, read only in src/standalone.ts:
   2026-12-09: no vitest file runs under Bun at all, even started safely, so a
   Bun host is verified by a targeted probe under a closed HOME, never by the
   suite);
-  the same setup DELETES `ZCODE_ACP_REMOTE_ORIGIN` /
-  `ZCODE_ACP_TUI_CLI_PID`, because a vitest run started from inside an
-  incubated TUI inherits them and the session-close endpoint would signal the
-  REAL window's process tree from a test (observed live 2026-09-08 — the run
-  killed its own host window). Keep new tests store-safe by default and don't
-  bypass the setup file.
+  the same setup DELETES `ZCODE_ACP_REMOTE_ORIGIN`, because a vitest run
+  started from inside an incubated bridge inherits it and the session-close
+  endpoint would signal the REAL process tree from a test (observed live
+  2026-09-08 — the run killed its own host window). Keep new tests store-safe
+  by default and don't bypass the setup file.
 - **The bridge's data root has a MIDDLE rung: `ZCODE_DATA_BASE_DIR`** (source
   2026-12-08, v4.2.0): `zcodeHomeDirFor` (utils.ts) resolves `ZCODE_HOME` >
   `$ZCODE_DATA_BASE_DIR/.zcode` > `~/.zcode` — the backend's own order for the
@@ -1714,38 +1707,18 @@ generation, revision, lastError}` with states unloaded/starting/ready/
   instance" gesture resurrected through the same hole; a wedged or
   unreachable bridge falls back to hub-side stamps + the durable record on
   the advertised spelling.
-- **User-level TUI env does NOT reach hub-incubated windows by itself — two
-  gates, both must pass** (observed 2026-09-21: `DSH_TUI_STATS=tokens,context`
-  exported in the user's shell never filtered the composer dock in a
-  hub-incubated CLI window — every segment still rendered). Gate 1: the
-  terminal shell inherits launchd's environment, NOT the hub's and NOT the
-  user's interactive shell, so `terminalTuiScript` (hub-server.ts) re-exports
-  an allowlist — `ZCODE_ACP_*` plus `MARTTY_PASSTHROUGH_ENV`
-  (`DSH_TUI_AUTOPROMPT`, `DSH_TUI_STATS`); martty's INTERNAL vars
-  (`DSH_TUI_ATTACH_TOKEN`, `DSH_TUI_FORCE_TCP`) must never widen the list.
-  Gate 2: the hub is a detached daemon whose birth env predates most shell
-  exports, so the env value alone goes stale on every hub rebirth — the same
-  lesson as the terminal prefs. `incubateServe` therefore resolves the value
-  live per incubation through `tuiStatsSegments` (settings.ts: user config
-  `tui.stats` > `DSH_TUI_STATS` env), and `runTui` injects the same resolved
-  value into its martty spawn so a direct `zcode-acp` launch honors a
-  file-only setup. New user-facing martty env knobs must be added to
-  `MARTTY_PASSTHROUGH_ENV` AND resolved through a settings.ts accessor —
-  an env-only knob silently works from a shell and fails from every
-  hub-opened window.
 - **Login-shell env completion must be NON-INTERACTIVE, and its PATH must be
   unioned — never caller-wins** (`src/remote/login-shell-env.ts`,
   `envWithLoginShell`; wired at the hub spawn `endpoint.ts`, the hub's
   per-incubation env `hub-server.ts`, and the backend spawn `server.ts`).
   Observed 2026-09-23 (#242, released 0.47.2): the probe shipped as
-  `zsh -ilc 'env -0'`, and every hub-incubated CLI window froze COMPLETELY —
-  no keyboard, no mouse, not just "messages queued" (the whole TUI; a manual
-  session resume then aborted too — one root cause, same fix). (a) The shell
-  must not be interactive: `-i` arms job control / zle / prompt / terminal
-  modes inside a process that only wants a value back, and it runs INSIDE a
-  live TUI window's process tree (martty → bridge), where that is exactly
-  wrong — several rc tools (compinit, autosuggestions, orbstack) assume a
-  terminal it does not have. Use a login shell that sources the rc explicitly
+  `zsh -ilc 'env -0'`, and every hub-incubated serve bridge froze COMPLETELY —
+  a manual session resume aborted too — one root cause, same fix. (a) The
+  shell must not be interactive: `-i` arms job control / zle / prompt /
+  terminal modes inside a process that only wants a value back, and it runs
+  INSIDE a live bridge's process tree, where that is exactly wrong — several
+  rc tools (compinit, autosuggestions, orbstack) assume a terminal it does
+  not have. Use a login shell that sources the rc explicitly
   (`. "$HOME/.zshrc"` guarded by `[ -r ]`, then `env -0`): the toolchain paths
   live in `~/.zshrc` (interactive-only), so it is sourced EXPLICITLY, which
   gets every path with none of the interactive state (`zsh -lc` alone loses
@@ -1756,100 +1729,25 @@ generation, revision, lastError}` with states unloaded/starting/ready/
   unrelated vars (JAVA_HOME, PROMPT, mise session state). Non-env names are
   rejected (an rc that prints to stdout would glue noise onto the first
   record). (c) Do NOT force a `cwd` on the backend spawn (the reverted half of
-  #242): the directory already arrives by INHERITANCE — the TUI `.command`
-  script `cd`s before exec (terminalTuiScript) and the headless serve spawn
-  passes `cwd` (defaultSpawnServe) — and one backend process serves EVERY
-  session, so a single `projectCwd()` is both redundant and wrong for
+  #242): the directory already arrives by INHERITANCE — the headless serve
+  spawn passes `cwd` (defaultSpawnServe) — and one backend process serves
+  EVERY session, so a single `projectCwd()` is both redundant and wrong for
   multi-session cases.
+- **The embedded Martty TUI is RETIRED; the desktop app replaced it**: bare
+  `zcode-acp` launches the ZCode ACP desktop workbench (`src/desktop-app.ts`,
+  probing platform install paths; `ZCODE_ACP_APP_PATH` overrides), falling
+  back to the stdio server without a TTY. `tui`/`repl` subcommands, the
+  `martty` dependency, hub terminal incubation scripts, quota dock refresher
+  and tab-title logic are gone. Do not reintroduce TUI-specific gates.
 - **User remote prefs live in `~/.config/zcode-acp/config.json`, NOT env**:
   the hub is a detached daemon that idle-exits (~10 min) and is re-spawned by
   whichever bridge needs it next, so its birth env rotates between
   GUI-launched editors (no shell vars) and interactive shells — env-carried
-  preferences (terminal app!) drifted with every hub rebirth. Precedence per
-  field: config file (`remote.*`, XDG aware) → env var → default; env stays a
-  full fallback so existing setups keep working. Terminal prefs are re-read
-  LIVE at every incubation (`remoteTerminalPrefs`); token/ports apply when the
-  hub is next (re)born. Per-process plumbing (`ZCODE_ACP_REMOTE_ORIGIN`,
-  `_PIN_CWD`, `ZCODE_ACP_RESUME_SESSION`) is deliberately env-only — per-role
-  state, never file-configurable. The TUI script's env embedding is still
-  load-bearing for file-less setups (the .command shell sources no rc).
-- **Warp CAN be driven programmatically — don't regress it to "unsupported"**:
-  it refuses `.command` files (warpdotdev/warp#1917) and its `warp` CLI is
-  agent-only, but its URI scheme EXECUTES a script: `open -a Warp
-"warp://action/new_tab?path=<script>"` opens the script as a new tab in
-  Warp's default mode and runs it (source: warp's open-source
-  app/src/uri/mod.rs → open_file; verified on 0.2026.09.02). That is the
-  `warpUri` launcher in hub-server.ts; Preview = `warppreview://` + the
-  "Warp Preview" bundle. #1917/#3959 describe only the missing .command/CLI
-  paths, which made Warp look impossible for a long time.
-- **The interactive CLI is Martty, a dependency — never hand-roll UI here**
-  (ADR-0020): bare `zcode-acp` spawns `martty --agent <node|bun>` with
-  `--agent-arg <dist/cli.js> --agent-arg server` (src/tui.ts — the dist
-  entry, never the compiled executable's cache path: Martty keeps this argv
-  for its window's whole life and restarts its agent from it); the in-house
-  Ink REPL was deleted wholesale.
-  Martty folds chunk-delta replay (`user_message_chunk`/`agent_message_chunk`)
-  only when the updates arrive AFTER the response on a load/resume path it
-  initiated (complete user_message/agent_message updates never fold — verified
-  0.2.35; this holds for the boot `session/new` interception too — chunks
-  post-response DO fold). Martty STEERS through `_session/steering` (its
-  `steer_route` picks SessionSteering whenever the bridge's initialize
-  advertises `_meta.steering.supported`; Send Now / Ctrl+X) and keeps its own
-  pending cell as the rendering of an injected steer (`steer_ext_deferred`:
-  injected/startedNewTurn → the agent owns it, the cell stays; anything else
-  → hide + client-side requeue). The bridge's steer-drain echo
-  (`echoSteeredInputs`) therefore EXCLUDES the steering client's connection
-  root (`steerEchoSuppressedRoots`, recorded by the steering handler on an
-  accepted ack) — an unconditional echo would double-render in martty.
-  Martty's welcome banner, however, paints INSTEAD of
-  the transcript (`ui.rs draw_chat`) and only dives on submitted text, so a
-  boot-resumed TUI showed its replayed history only after the user's first
-  message. Fix (bridge-side, no upstream dependency): the hub incubates resume
-  TUIs with `DSH_TUI_AUTOPROMPT=BOOT_RESUME_TRIGGER` ("resume session" — plain
-  text on purpose: `/` would hit martty's slash dispatch before agent caps are
-  known, `!` runs a local shell). Martty auto-submits it at boot — banner dives
-  immediately, the text queues until the bind — and `runPrompt` answers it with
-  a one-line ack and `end_turn` (no model turn); the ack MUST emit
-  `$/zcode/turnState { running: false }` before returning, or martty remains
-  stuck in `RunState::Running` and queues all subsequent user prompts
-  indefinitely ("remote-launched CLI unresponsive to input", observed
-  2026-09-23; slash-command early returns and compact-busy share the same
-  running:false settlement). The one-shot is scoped to the
-  booting CONNECTION (`connectionContext` identity, like the prompt-echo
-  exclusion): a phone app attached to the same bridge during the boot window
-  and prompting first must not spend or disarm it — a global "first prompt"
-  flag let the app's prompt race ahead and the trigger LEAKED TO THE MODEL as
-  a real prompt (observed live; the backend record showed both "hi" and
-  "resume session" as user messages). Only the same connection submitting
-  something else first disarms (the auto-submit was lost). The ARM side must
-  be per-connection too (2026-09-23, mobile create/resume): both arming
-  sites gated on the STICKY `isMarttyClient`, so after the TUI's initialize
-  the PHONE's create-bind claim ALSO passed the gate and re-pointed the arm
-  at itself, and a phone winning the boot-resume env race armed NOTHING —
-  either way the TUI's auto-submit missed the ack and reached the model.
-  Arms now gate on `marttyConnectionRoots` (the per-connection set), plus a
-  first-prompt fallback: a martty connection's FIRST prompt equal to the
-  trigger acks even unarmed (`connectionPromptSeen`, non-martty never
-  matches — the app typing the same words is real input). `marttyClientSeen`
-  (sticky) replaces clientName for martty gating — clientName is
-  last-write-wins across multi-client attaches and an app's initialize can
-  land between the TUI's initialize and its session/new. Its `/resume` prefers
-  session/resume (no replay by ACP design), so `resumeSession` pushes a 200-message turn-aligned chunk tail
-  deferred past the response via `setImmediate`, gated on
-  `clientInfo.name` ≈ martty — editors replay via session/load themselves and
-  would double-render. Martty passes its full env to the spawned agent, which
-  is how ZCODE_ACP_RESUME_SESSION reaches the bridge. `zcode-acp tui --check`
-  (= `martty --check-runtime` over the built bridge) is the CI smoke.
-- **Martty never sets a terminal title — the bridge does it (OSC 0 via
-  /dev/tty)**: martty's binary contains no SetTitle/OSC sequence, so a
-  CLI-launched or hub-incubated window otherwise stays named after the command
-  ("node"). `src/terminal-title.ts` refreshes the tab at every title lifecycle
-  point (session/new fallback = project dir name, first-prompt auto-title,
-  adoptStoredTitle on resume/load, remote rename). Do NOT remove the two
-  guards: the `marttyClientSeen` gate (a Zed extension host launched from a
-  shell HAS a controlling tty — writing there hijacks an unrelated terminal)
-  and the `process.env.VITEST` no-op in `ttyTitleIo` (a local vitest run
-  shares the developer's real terminal; titles would flash during tests).
+  preferences drifted with every hub rebirth. Precedence per field: config
+  file (`remote.*`, XDG aware) → env var → default; env stays a full fallback
+  so existing setups keep working. Token/ports apply when the hub is next
+  (re)born. Per-process plumbing (`ZCODE_ACP_REMOTE_ORIGIN`, `_PIN_CWD`) is
+  deliberately env-only — per-role state, never file-configurable.
 - **`session/stop` was IGNORED by the Aug-28 0.16.5 build; 0.16.9 FIXED it —
   keep the dual stop anyway** (source 2026-09-21: `sendPrompt` now registers
   `record.activeAbortController` synchronously at accept,
@@ -2807,9 +2705,9 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
     dropped: it reaches it as one line of text (`compactionNotice` — the
     notice itself to a `session.notices` advertiser, an agent message to
     anyone else, no summary). An engine that reports rows sends no notice, so
-    dropped, the compaction went by silently on every editor (martty, Zed)
-    where the pi adapter's notices had shown it — the first cut's test pinned
-    "the editor heard nothing". A cursor has no text to give and is dropped.
+    dropped, the compaction went by silently on every editor (Zed) where the
+    pi adapter's notices had shown it — the first cut's test pinned "the
+    editor heard nothing". A cursor has no text to give and is dropped.
   - An upstream's `elicitation/create` is asked of the connections that
     declared `elicitation.form` alone (`RelayInteractions`; a V1 connection's
     word is recorded at its `initialize`). Clients attached and none able: the
@@ -2838,9 +2736,8 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
     Windows, a Node older than 22.15 — leaves that Node parked beside every
     relay). Its env is
     `hostedRelayEnv`: the host's per-role vars (`ZCODE_ACP_REMOTE_ORIGIN`,
-    `_REMOTE_PIN_CWD`, `ZCODE_ACP_RESUME_SESSION`, `_BOOT_CREATE_SESSION`,
-    `_SPAWN_NONCE`, `_TUI_CLI_PID`, `_TAB_TITLE`) are stripped or the child
-    acts as its host's twin; the handshake declares the EDITOR's own
+    `_REMOTE_PIN_CWD`, `_SPAWN_NONCE`) are stripped or the child acts as its
+    host's twin; the handshake declares the EDITOR's own
     `clientCapabilities`, so the relay asks the host for files, terminals and
     notices as it would an editor.
   - **A thread leaves ZCode only while KNOWN empty**: a `session/new` answer
@@ -2913,11 +2810,8 @@ true})`). That path answers `unknown` for an untouched lazy placeholder,
   - The list merge widens the FIRST page only (3 s budget per engine, a 10
     min start cooldown a list respects and a command bypasses); a failed start
     also takes that engine out of every fresh thread's menu. Commands are
-    offered on V1 non-martty connections only, and a typed command on martty
-    is answered AND settled with `$/zcode/turnState` + `_zcode/turnState`
-    `running:false` — without it martty stays in `RunState::Running`
-    (tests/engine-router.test.ts: a fake ZCode engine over `duplex()` and
-    fake relay processes through `spawnRelay`).
+    offered on V1 connections only (tests/engine-router.test.ts: a fake ZCode
+    engine over `duplex()` and fake relay processes through `spawnRelay`).
 - **A supported engine is BUILT IN — `custom:<id>` is the owner's own
   extension point, never the way an engine ships (owner, 2026-12-06)**: dsh
   (DeepSeek Harness) rides the relay as the built-in `dsh` kind (`DSH_KIND`,

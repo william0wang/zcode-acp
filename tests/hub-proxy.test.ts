@@ -1,8 +1,7 @@
 /**
  * Hub proxy integration tests — the WS byte proxy, remote session-create
- * incubation (ADR-0014), project session history (ADR-0015), terminal-TUI
- * resume/create incubation (ADR-0017), and the terminal launch/script
- * resolution (ADR-0016) those incubations build on.
+ * incubation (ADR-0014), project session history (ADR-0015), and resume/create
+ * incubation (ADR-0017).
  */
 
 import { spawn } from "node:child_process";
@@ -30,13 +29,7 @@ vi.mock("../src/tasks-index.js", () => ({
   isTaskDeleted: isTaskDeletedMock,
 }));
 
-import {
-  DESKTOP_CLIENT_NAME,
-  resolveTerminalLaunch,
-  sanitizeTabTitle,
-  startHub,
-  type HubHandle,
-} from "../src/remote/hub-server.js";
+import { startHub, type HubHandle } from "../src/remote/hub-server.js";
 import { isClosedSessionId } from "../src/closed-sessions.js";
 import { zcodeHomeDir } from "../src/utils.js";
 
@@ -298,8 +291,7 @@ describe("hub remote session-create (ADR-0014)", () => {
   let spawnCalls: Array<{
     cwd: string;
     env: NodeJS.ProcessEnv;
-    kind: "tui" | "serve";
-    launch?: unknown;
+    backendKind?: string;
   }>;
   let spawnCount: number;
 
@@ -318,12 +310,7 @@ describe("hub remote session-create (ADR-0014)", () => {
   });
 
   function spawnServeSpy() {
-    return (opts: {
-      cwd: string;
-      env: NodeJS.ProcessEnv;
-      kind: "tui" | "serve";
-      launch?: unknown;
-    }) => {
+    return (opts: { cwd: string; env: NodeJS.ProcessEnv; backendKind?: string }) => {
       spawnCount++;
       spawnCalls.push(opts);
       return fakeChild as unknown as import("node:child_process").ChildProcess;
@@ -362,14 +349,10 @@ describe("hub remote session-create (ADR-0014)", () => {
   });
 
   it("spawns a serve bridge in the project cwd and returns its instance once registered", async () => {
-    // Simulate a hub born inside a TUI tree: the foreign CLI pid rides
-    // process.env and the incubation must strip it (see assertion below).
-    process.env.ZCODE_ACP_TUI_CLI_PID = "999999";
-    // Same for an exported engine choice (ADR-0040): the hub decides which
-    // engine an incubated bridge serves, never the shell it was born from.
+    // An exported engine choice (ADR-0040): the hub decides which engine an
+    // incubated bridge serves, never the shell it was born from.
     process.env.ZCODE_ACP_BACKEND = "antigravity";
     const hub = await startTestHub({ spawnServe: spawnServeSpy() });
-    delete process.env.ZCODE_ACP_TUI_CLI_PID;
     delete process.env.ZCODE_ACP_BACKEND;
     const pending = fetch(`http://127.0.0.1:${hub.port}/api/instances`, {
       method: "POST",
@@ -380,21 +363,12 @@ describe("hub remote session-create (ADR-0014)", () => {
     await new Promise((r) => setTimeout(r, 400));
     expect(spawnCount).toBe(1);
     expect(spawnCalls[0]!.cwd).toBe(PROJECT);
-    // Session-create incubates a VISIBLE terminal TUI (ADR-0016); the stub
-    // stands in for whichever surface the platform picked.
-    expect(spawnCalls[0]!.kind).toBe("tui");
     expect(spawnCalls[0]!.env.ZCODE_ACP_REMOTE).toBe("1");
     expect(spawnCalls[0]!.env.ZCODE_ACP_REMOTE_TOKEN).toBe(TOKEN);
     // ADR-0016 ENV: register as the project's serve bridge + pin session
     // roots to the project cwd (ADR-0014 whitelist semantics).
     expect(spawnCalls[0]!.env.ZCODE_ACP_REMOTE_ORIGIN).toBe("serve");
     expect(spawnCalls[0]!.env.ZCODE_ACP_REMOTE_PIN_CWD).toBe("1");
-    // Tab title default: no conversation to name, so the project names it.
-    expect(spawnCalls[0]!.env.ZCODE_ACP_TAB_TITLE).toBe("demo");
-    // The TUI CLI pid is process-tree-local: a hub born inside one TUI tree
-    // must not pass a foreign pid to bridges it incubates (a headless serve
-    // bridge would SIGTERM that unrelated tree on its last session close).
-    expect(spawnCalls[0]!.env.ZCODE_ACP_TUI_CLI_PID).toBeUndefined();
     expect(spawnCalls[0]!.env.ZCODE_ACP_BACKEND).toBeUndefined();
     await registerServeBridge(hub, PROJECT);
     const res = await pending;
@@ -423,17 +397,10 @@ describe("hub remote session-create (ADR-0014)", () => {
     expect(rb.status).toBe(200);
     expect(await ra.json()).toEqual({ id: `serve-${PROJECT}`, reused: false });
     expect(await rb.json()).toEqual({ id: `serve-${PROJECT}`, reused: false });
-    // Settled incubation is gone, and create never reuses: the next POST
-    // incubates a second window of its own (nonce-paired, so the answer is
-    // the new registration, not the bridge above).
+    // Settled incubation is gone; the registered bridge answers the next POST.
     const next = post();
-    await new Promise((r) => setTimeout(r, 400));
-    expect(spawnCount).toBe(2);
-    await registerServeBridge(hub, PROJECT, {
-      id: "serve-window-2",
-      nonce: spawnCalls[1]!.env.ZCODE_ACP_SPAWN_NONCE,
-    });
-    expect(await (await next).json()).toEqual({ id: "serve-window-2", reused: false });
+    expect(await (await next).json()).toEqual({ id: `serve-${PROJECT}`, reused: true });
+    expect(spawnCount).toBe(1);
   });
 
   it("dedupes across path spellings: a symlinked row matches the resolved registration", async () => {
@@ -624,11 +591,9 @@ describe("hub project session history (ADR-0015)", () => {
 
   it("incubates a serve bridge when none is live, then reuses it", async () => {
     const bridge = await startSessionsBridge();
-    let seenKind: "tui" | "serve" | null = null;
     const hub = await startTestHub({
-      spawnServe: (opts: { cwd: string; env: NodeJS.ProcessEnv; kind: "tui" | "serve" }) => {
+      spawnServe: (opts: { cwd: string; env: NodeJS.ProcessEnv }) => {
         spawnCount++;
-        seenKind = opts.kind;
         // The spawned bridge registers itself moments after boot.
         void fetch(`http://127.0.0.1:${hub.port}/api/register`, {
           method: "POST",
@@ -654,8 +619,6 @@ describe("hub project session history (ADR-0015)", () => {
     expect(body.instance).toEqual({ id: `serve-${PROJECT}`, origin: "serve" });
     expect(body.sessions).toEqual(STORE);
     expect(spawnCount).toBe(1);
-    // A background listing must not pop a terminal window — detached serve only.
-    expect(seenKind).toBe("serve");
 
     // A second listing joins the now-registered bridge — no second spawn.
     expect((await fetch(url, { headers: auth })).status).toBe(200);
@@ -663,7 +626,7 @@ describe("hub project session history (ADR-0015)", () => {
   });
 });
 
-describe("hub terminal-TUI session resume (ADR-0017)", () => {
+describe("hub session resume (ADR-0017)", () => {
   const PROJECT = "/Users/dev/Develop/demo";
   const auth = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" };
 
@@ -693,8 +656,7 @@ describe("hub terminal-TUI session resume (ADR-0017)", () => {
   let spawnCalls: Array<{
     cwd: string;
     env: NodeJS.ProcessEnv;
-    kind: "tui" | "serve";
-    launch?: unknown;
+    backendKind?: string;
   }>;
 
   beforeEach(() => {
@@ -713,8 +675,7 @@ describe("hub terminal-TUI session resume (ADR-0017)", () => {
   function spawnServeSpy(): (opts: {
     cwd: string;
     env: NodeJS.ProcessEnv;
-    kind: "tui" | "serve";
-    launch?: unknown;
+    backendKind?: string;
   }) => import("node:child_process").ChildProcess | null {
     return (opts) => {
       spawnCalls.push(opts);
@@ -818,25 +779,21 @@ describe("hub terminal-TUI session resume (ADR-0017)", () => {
     expect(autoAgain.status).toBe(409);
 
     // User intent (the default — older clients send none) passes the gate
-    // and incubates the resume as before.
-    const user = post(hub, { workspacePath: PROJECT, sessionId: "sess_closed" });
-    await new Promise((r) => setTimeout(r, 400)); // one poll tick
-    expect(spawnCalls).toHaveLength(1);
-    expect(spawnCalls[0]!.env.ZCODE_ACP_RESUME_SESSION).toBe("sess_closed");
-    await registerServeBridge(hub, "resume-repl", spawnCalls[0]!.env.ZCODE_ACP_SPAWN_NONCE);
-    expect((await user).status).toBe(200);
+    // and reuses the workspace's live serve bridge.
+    const user = await post(hub, { workspacePath: PROJECT, sessionId: "sess_closed" });
+    expect(user.status).toBe(200);
+    expect(await user.json()).toEqual({ id: "holder", reused: true });
+    expect(spawnCalls).toHaveLength(0);
 
     // The stone is gone: an AUTO resume is honest again (the ladder may
     // re-incubate a session the user reopened on purpose).
-    const afterReopen = post(hub, {
+    const afterReopen = await post(hub, {
       workspacePath: PROJECT,
       sessionId: "sess_closed",
       intent: "auto",
     });
-    await new Promise((r) => setTimeout(r, 400));
-    expect(spawnCalls).toHaveLength(2);
-    await registerServeBridge(hub, "resume-repl-2", spawnCalls[1]!.env.ZCODE_ACP_SPAWN_NONCE);
-    expect((await afterReopen).status).toBe(200);
+    expect(afterReopen.status).toBe(200);
+    expect(spawnCalls).toHaveLength(0);
   });
 
   it("relays archive and unarchive: an archived conversation is retired here, an unarchived one is free again", async () => {
@@ -907,15 +864,13 @@ describe("hub terminal-TUI session resume (ADR-0017)", () => {
     expect(unarchived.status).toBe(200);
     expect(relayed.at(-1)).toBe("/sessions/sess_old/unarchive");
     // No stone outlives the reopened conversation: an AUTO resume passes.
-    const reopened = post(hub, {
+    const reopened = await post(hub, {
       workspacePath: PROJECT,
       sessionId: "sess_old",
       intent: "auto",
     });
-    await new Promise((r) => setTimeout(r, 400)); // one poll tick
-    expect(spawnCalls).toHaveLength(1);
-    await registerServeBridge(hub, "resume-unarch", spawnCalls[0]!.env.ZCODE_ACP_SPAWN_NONCE);
-    expect((await reopened).status).toBe(200);
+    expect(reopened.status).toBe(200);
+    expect(spawnCalls).toHaveLength(0);
   });
 
   it("tombstones EVERY spelling of the closed conversation, not just the URL's", async () => {
@@ -986,20 +941,15 @@ describe("hub terminal-TUI session resume (ADR-0017)", () => {
 
     // A user resume under the alias revives the whole group: the backend
     // spelling is honest again for autos too.
-    const user = post(hub, { workspacePath: PROJECT, sessionId: "acp-alias-1" });
-    await new Promise((r) => setTimeout(r, 400)); // one poll tick
-    expect(spawnCalls).toHaveLength(1);
-    await registerServeBridge(hub, "resume-repl", spawnCalls[0]!.env.ZCODE_ACP_SPAWN_NONCE);
-    expect((await user).status).toBe(200);
-    const auto = post(hub, {
+    const user = await post(hub, { workspacePath: PROJECT, sessionId: "acp-alias-1" });
+    expect(user.status).toBe(200);
+    const auto = await post(hub, {
       workspacePath: PROJECT,
       sessionId: "sess_backend_1",
       intent: "auto",
     });
-    await new Promise((r) => setTimeout(r, 400));
-    expect(spawnCalls).toHaveLength(2);
-    await registerServeBridge(hub, "resume-repl-2", spawnCalls[1]!.env.ZCODE_ACP_SPAWN_NONCE);
-    expect((await auto).status).toBe(200);
+    expect(auto.status).toBe(200);
+    expect(spawnCalls).toHaveLength(0);
   });
 
   it("shutdown retires every advertised session before the kill (ADR-0006 hardening)", async () => {
@@ -1088,7 +1038,7 @@ describe("hub terminal-TUI session resume (ADR-0017)", () => {
     const user = post(hub, { workspacePath: PROJECT, sessionId: "sess_backend_a" });
     await new Promise((r) => setTimeout(r, 400)); // one poll tick
     expect(spawnCalls).toHaveLength(1);
-    await registerServeBridge(hub, "resume-repl", spawnCalls[0]!.env.ZCODE_ACP_SPAWN_NONCE);
+    await registerServeBridge(hub, "resume-bridge", spawnCalls[0]!.env.ZCODE_ACP_SPAWN_NONCE);
     expect((await user).status).toBe(200);
   });
 
@@ -1128,7 +1078,7 @@ describe("hub terminal-TUI session resume (ADR-0017)", () => {
   });
 });
 
-describe("hub terminal-TUI session create (session binding + slow-window fallback)", () => {
+describe("hub session create (reuse + headless incubation)", () => {
   const PROJECT = "/Users/dev/Develop/demo";
   const auth = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" };
   const post = (hub: HubHandle, body: Record<string, unknown>): Promise<Response> =>
@@ -1142,8 +1092,7 @@ describe("hub terminal-TUI session create (session binding + slow-window fallbac
   let spawnCalls: Array<{
     cwd: string;
     env: NodeJS.ProcessEnv;
-    kind: "tui" | "serve";
-    launch?: unknown;
+    backendKind?: string;
   }>;
 
   beforeEach(() => {
@@ -1158,23 +1107,13 @@ describe("hub terminal-TUI session create (session binding + slow-window fallbac
     spawnCalls = [];
   });
 
-  function spawnServeSpy(
-    /** When set, its return decides opened (child) vs failed launch (null). */
-    respond?: (opts: {
-      cwd: string;
-      env: NodeJS.ProcessEnv;
-      kind: "tui" | "serve";
-      launch?: unknown;
-    }) => import("node:child_process").ChildProcess | null,
-  ): (opts: {
+  function spawnServeSpy(): (opts: {
     cwd: string;
     env: NodeJS.ProcessEnv;
-    kind: "tui" | "serve";
-    launch?: unknown;
+    backendKind?: string;
   }) => import("node:child_process").ChildProcess | null {
     return (opts) => {
       spawnCalls.push(opts);
-      if (respond) return respond(opts);
       return fakeChild as unknown as import("node:child_process").ChildProcess;
     };
   }
@@ -1197,260 +1136,24 @@ describe("hub terminal-TUI session create (session binding + slow-window fallbac
     expect(res.ok).toBe(true);
   }
 
-  it("answers a slow-to-register create with the live serve bridge instead of a 502", async () => {
-    // P3: the 20s registration budget 502'd the POST and every App retry
-    // incubated ANOTHER window (the observed placeholder storm). A live
-    // headless serve bridge takes over the attach; the late window registers
-    // on its own and is merely closable.
-    const hub = await startTestHub({ spawnServe: spawnServeSpy(), tuiRegisterTimeoutMs: 700 });
-    await registerServeBridge(hub, "listing-serve"); // the listing's headless bridge
+  it("answers session-create with the workspace's live serve bridge", async () => {
+    const hub = await startTestHub({ spawnServe: spawnServeSpy() });
+    await registerServeBridge(hub, "listing-serve"); // the listing's serve bridge
     const res = await post(hub, { workspacePath: PROJECT });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ id: "listing-serve", reused: true });
+    expect(spawnCalls).toHaveLength(0);
   });
 
-  it("rescues headlessly only once after every terminal preference failed", async () => {
-    const launches = [{ kind: "openApp", app: "Ghostty" }];
-    const hub = await startTestHub({
-      spawnServe: spawnServeSpy(),
-      tuiRegisterTimeoutMs: 500,
-      terminalLaunches: launches as never,
-    });
-    const pending = post(hub, { workspacePath: PROJECT });
-    // First timeout: list exhausted → headless rescue (2nd spawn, kind serve).
-    await new Promise((r) => setTimeout(r, 700));
-    expect(spawnCalls).toHaveLength(2);
-    expect(spawnCalls[1]!.kind).toBe("serve");
-    // Rescue registers → answered; the incubation is settled, so no third
-    // spawn even though the rescue's own budget also expires unanswered.
-    await registerServeBridge(hub, "rescued", spawnCalls[1]!.env.ZCODE_ACP_SPAWN_NONCE);
-    const res = await pending;
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ id: "rescued", reused: false });
-    await new Promise((r) => setTimeout(r, 700));
-    expect(spawnCalls).toHaveLength(2);
-  });
-});
-
-describe("hub Desktop Presence (ADR-0016 amendment)", () => {
-  const PROJECT = "/Users/dev/Develop/demo";
-  const auth = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" };
-  const post = (
-    hub: HubHandle,
-    body: Record<string, unknown>,
-    headers: Record<string, string> = {},
-  ): Promise<Response> =>
-    fetch(`http://127.0.0.1:${hub.port}/api/instances`, {
-      method: "POST",
-      headers: { ...auth, ...headers },
-      body: JSON.stringify(body),
-    });
-  let fakeChild: EventEmitter & { pid: number; exitCode: number | null; signalCode: string | null };
-  let spawnCalls: Array<{
-    cwd: string;
-    env: NodeJS.ProcessEnv;
-    kind: "tui" | "serve";
-    launch?: unknown;
-  }>;
-
-  beforeEach(() => {
-    listKnownWorkspacesMock.mockReset();
-    listKnownWorkspacesMock.mockResolvedValue([
-      { workspacePath: PROJECT, sessions: 3, lastActive: 1234 },
-    ]);
-    fakeChild = new EventEmitter() as typeof fakeChild;
-    fakeChild.pid = 4242;
-    fakeChild.exitCode = null;
-    fakeChild.signalCode = null;
-    spawnCalls = [];
-  });
-
-  function spawnServeSpy() {
-    return (opts: {
-      cwd: string;
-      env: NodeJS.ProcessEnv;
-      kind: "tui" | "serve";
-      launch?: unknown;
-    }) => {
-      spawnCalls.push(opts);
-      return fakeChild as unknown as import("node:child_process").ChildProcess;
-    };
-  }
-
-  async function registerServeBridge(hub: HubHandle, id: string, nonce?: string): Promise<void> {
-    const res = await fetch(`http://127.0.0.1:${hub.port}/api/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(
-        registerBody({
-          id,
-          workspace: PROJECT,
-          origin: "serve",
-          port: BASE_PORT + 50,
-          pid: 4242,
-          ...(nonce ? { nonce } : {}),
-        }),
-      ),
-    });
-    expect(res.ok).toBe(true);
-  }
-
-  /** Echo bridge as the attach target — the hub dials it on every WS upgrade. */
-  function startEchoBridge(): Promise<{ server: WebSocketServer; port: number }> {
-    return new Promise((resolve) => {
-      const server = new WebSocketServer({ port: 0, host: "127.0.0.1" }, () => {
-        const addr = server.address();
-        resolve({ server, port: typeof addr === "object" && addr ? addr.port : 0 });
-      });
-      server.on("connection", (ws) => {
-        ws.on("message", (data) => ws.send(data));
-      });
-    });
-  }
-
-  /**
-   * Attach a hub WS client and run its `initialize` — the frame the presence
-   * watcher peeks at. Resolves once the initialize made the full round trip
-   * (the echo bridge returns it), which guarantees the hub has seen it.
-   */
-  async function connectClient(hub: HubHandle, clientInfo?: { name: string }): Promise<WebSocket> {
-    const client = track(
-      new WebSocket(`ws://127.0.0.1:${hub.port}/acp?instance=inst-1&token=${TOKEN}`),
-      (ws) =>
-        new Promise<void>((resolve) => {
-          if (ws.readyState === WebSocket.CLOSED) {
-            resolve();
-            return;
-          }
-          ws.close();
-          ws.once("close", () => resolve());
-        }),
-    );
-    await withTimeout(
-      new Promise<void>((resolve, reject) => {
-        client.once("open", () => resolve());
-        client.once("error", (e) => reject(e));
-      }),
-      3000,
-      "ws open",
-    );
-    const echoed = withTimeout(
-      new Promise<void>((resolve) => client.once("message", () => resolve())),
-      3000,
-      "initialize echo",
-    );
-    client.send(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: 1,
-          clientCapabilities: {},
-          ...(clientInfo ? { clientInfo } : {}),
-        },
-      }),
-    );
-    await echoed;
-    return client;
-  }
-
-  it("incubates session-create headlessly while a desktop client is connected", async () => {
+  it("spawns a headless serve bridge and waits for its nonce-paired registration", async () => {
     const hub = await startTestHub({ spawnServe: spawnServeSpy() });
-    const echo = track(
-      await startEchoBridge(),
-      ({ server }) => new Promise<void>((resolve) => server.close(() => resolve())),
-    );
-    await fetch(`http://127.0.0.1:${hub.port}/api/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(registerBody({ port: echo.port })),
-    });
-    await connectClient(hub, { name: DESKTOP_CLIENT_NAME });
-
-    const pending = post(hub, { workspacePath: PROJECT });
-    await new Promise((r) => setTimeout(r, 400)); // one poll tick
-    // Desktop Presence: no terminal attempt at all — the FIRST spawn is the
-    // detached headless serve form (the exhausted-preference-list fallback
-    // shape, same as ZCODE_ACP_HUB_TERMINAL=0).
-    expect(spawnCalls).toHaveLength(1);
-    expect(spawnCalls[0]!.kind).toBe("serve");
-    expect(spawnCalls[0]!.launch).toBeUndefined();
-    // NO boot handshake on a headless spawn. A serve bridge does NOT ignore
-    // these: the binding is per-bridge and permanent
-    // (server.bootCreateBindSession), and Desktop Presence reuses this same
-    // bridge for every later create — so an armed bind made each later
-    // connection's first session/new return the conversation that was
-    // already open, and the desktop app could not start a new session at all
-    // while one existed (observed 2026-11-04).
-    expect(spawnCalls[0]!.env.ZCODE_ACP_BOOT_CREATE_SESSION).toBeUndefined();
-    expect(spawnCalls[0]!.env.ZCODE_ACP_RESUME_SESSION).toBeUndefined();
-    expect(spawnCalls[0]!.env.DSH_TUI_AUTOPROMPT).toBeUndefined();
-    await registerServeBridge(hub, "serve-headless", spawnCalls[0]!.env.ZCODE_ACP_SPAWN_NONCE);
-    const res = await pending;
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ id: "serve-headless", reused: false });
-  });
-
-  /** The desktop app's discovery poll: GET /api/instances stamped with its identity. */
-  const desktopPoll = (hub: HubHandle, token = TOKEN): Promise<Response> =>
-    fetch(`http://127.0.0.1:${hub.port}/api/instances`, {
-      headers: { Authorization: `Bearer ${token}`, "x-zcode-client": DESKTOP_CLIENT_NAME },
-    });
-
-  it("an unauthorized stamped call is not presence", async () => {
-    // The header is a UX hint, the token is the boundary: a bare header on
-    // the network must not be able to suppress the user's windows.
-    const hub = await startTestHub({ spawnServe: spawnServeSpy() });
-    expect((await desktopPoll(hub, "wrong-token")).status).toBe(401);
-
     const pending = post(hub, { workspacePath: PROJECT });
     await new Promise((r) => setTimeout(r, 400)); // one poll tick
     expect(spawnCalls).toHaveLength(1);
-    expect(spawnCalls[0]!.kind).toBe("tui");
-    await registerServeBridge(hub, "w-unauth", spawnCalls[0]!.env.ZCODE_ACP_SPAWN_NONCE);
-    expect((await pending).status).toBe(200);
-  });
-});
-
-describe("tab title sanitization", () => {
-  it("strips control chars (no OSC/CSI injection), collapses whitespace, caps length", () => {
-    // An ESC in a model-generated summary would otherwise inject terminal
-    // sequences through the tab-title printf.
-    expect(sanitizeTabTitle("Fix\u001b]0;evil\u0007 tab")).toBe("Fix ]0;evil tab");
-    expect(sanitizeTabTitle(" a \n\t b ")).toBe("a b");
-    expect(sanitizeTabTitle("x".repeat(120))).toHaveLength(80);
-  });
-});
-
-describe("terminal launch resolution (ADR-0016)", () => {
-  it("maps Warp onto its URI-scheme launcher (new_tab executes the script)", () => {
-    expect(resolveTerminalLaunch({}, { app: "Warp" }).launch).toEqual({
-      kind: "warpUri",
-      app: "Warp",
-      scheme: "warp",
-    });
-    // Preview channel: different app bundle AND scheme.
-    expect(resolveTerminalLaunch({}, { app: "Warp Preview" }).launch).toEqual({
-      kind: "warpUri",
-      app: "Warp Preview",
-      scheme: "warppreview",
-    });
-  });
-
-  it("passes unknown apps through to open -a and defaults to Terminal.app", () => {
-    expect(resolveTerminalLaunch({}, { app: "MyTerm" }).launch).toEqual({
-      kind: "openApp",
-      app: "MyTerm",
-    });
-    expect(resolveTerminalLaunch({}, {}).launch).toEqual({ kind: "openApp", app: "Terminal" });
-    // The hub is a background process — its own env has no terminal, and
-    // TERM_PROGRAM (at best an accident of how the hub was launched) is
-    // never consulted.
-    expect(resolveTerminalLaunch({ TERM_PROGRAM: "iTerm.app" }, {}).launch).toEqual({
-      kind: "openApp",
-      app: "Terminal",
-    });
+    await registerServeBridge(hub, "serve-new", spawnCalls[0]!.env.ZCODE_ACP_SPAWN_NONCE);
+    const res = await pending;
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ id: "serve-new", reused: false });
   });
 });
 
@@ -1492,10 +1195,10 @@ describe("remote projectRoots widening + GET /api/fs/list (browse-and-create)", 
     fakeChild.pid = 4242;
     fakeChild.exitCode = null;
     fakeChild.signalCode = null;
-    const spawns: Array<{ cwd: string; kind: string; env: NodeJS.ProcessEnv }> = [];
+    const spawns: Array<{ cwd: string; backendKind?: string; env: NodeJS.ProcessEnv }> = [];
     const hub = await startTestHub({
       spawnServe: (opts) => {
-        spawns.push(opts as { cwd: string; kind: string; env: NodeJS.ProcessEnv });
+        spawns.push(opts as { cwd: string; backendKind?: string; env: NodeJS.ProcessEnv });
         return fakeChild as unknown as import("node:child_process").ChildProcess;
       },
     });
@@ -1507,7 +1210,6 @@ describe("remote projectRoots widening + GET /api/fs/list (browse-and-create)", 
     await new Promise((r) => setTimeout(r, 400)); // one poll tick
     expect(spawns).toHaveLength(1);
     expect(spawns[0]!.cwd).toBe(target);
-    expect(spawns[0]!.kind).toBe("tui");
     const reg = await fetch(`http://127.0.0.1:${hub.port}/api/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1567,10 +1269,10 @@ describe("remote projectRoots widening + GET /api/fs/list (browse-and-create)", 
     );
     await new Promise<void>((r) => bridge.listen(0, "127.0.0.1", () => r()));
     const bridgePort = (bridge.address() as { port: number }).port;
-    const spawns: Array<{ cwd: string; kind: string }> = [];
+    const spawns: Array<{ cwd: string; backendKind?: string }> = [];
     const hub = await startTestHub({
       spawnServe: (opts) => {
-        spawns.push(opts as { cwd: string; kind: string });
+        spawns.push(opts as { cwd: string; backendKind?: string });
         // The spawned bridge registers itself moments after boot.
         void fetch(`http://127.0.0.1:${hub.port}/api/register`, {
           method: "POST",
@@ -1603,7 +1305,6 @@ describe("remote projectRoots widening + GET /api/fs/list (browse-and-create)", 
     // listable, and a background listing stays headless.
     expect(spawns).toHaveLength(1);
     expect(spawns[0]!.cwd).toBe(target);
-    expect(spawns[0]!.kind).toBe("serve");
   });
 
   it("GET /api/projects/sessions still refuses dirs outside every root and vanished paths", async () => {
@@ -1647,7 +1348,7 @@ describe("hub stale-bridge reuse (new work never lands on old code)", () => {
   const desktop = (hub: HubHandle, body: Record<string, unknown>): Promise<Response> =>
     fetch(`http://127.0.0.1:${hub.port}/api/instances`, {
       method: "POST",
-      headers: { ...auth, "x-zcode-client": DESKTOP_CLIENT_NAME },
+      headers: auth,
       body: JSON.stringify(body),
     });
 
@@ -1655,8 +1356,7 @@ describe("hub stale-bridge reuse (new work never lands on old code)", () => {
   let spawnCalls: Array<{
     cwd: string;
     env: NodeJS.ProcessEnv;
-    kind: "tui" | "serve";
-    launch?: unknown;
+    backendKind?: string;
   }>;
   /** Fake dist: `code-fingerprint.json` + one .js whose mtime is the "build". */
   let distDir: string;
@@ -1686,7 +1386,7 @@ describe("hub stale-bridge reuse (new work never lands on old code)", () => {
   }
 
   function spawnServeSpy() {
-    return (opts: { cwd: string; env: NodeJS.ProcessEnv; kind: "tui" | "serve" }) => {
+    return (opts: { cwd: string; env: NodeJS.ProcessEnv }) => {
       spawnCalls.push(opts);
       return fakeChild as unknown as import("node:child_process").ChildProcess;
     };
@@ -1731,7 +1431,6 @@ describe("hub stale-bridge reuse (new work never lands on old code)", () => {
     const pending = desktop(hub, { workspacePath: PROJECT });
     await new Promise((r) => setTimeout(r, 400)); // one poll tick
     expect(spawnCalls).toHaveLength(1);
-    expect(spawnCalls[0]!.kind).toBe("serve");
     await register(hub, "serve-fresh", {
       codeFingerprint: "current",
       nonce: spawnCalls[0]!.env.ZCODE_ACP_SPAWN_NONCE,

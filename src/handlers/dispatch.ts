@@ -429,11 +429,10 @@ async function dispatchTerminalUpdate(
  * verbatim as a warning-flavored line. Distinct messageId (chunkMsgId
  * prefix) so editors keep it a separate message from the reply text.
  *
- * The success line ships only where it has a home: the Martty TUI (its
- * timeline expects it) or an explicit config/env opt-in. Editor clients that
- * render only the last assistant message of a turn — or fold everything but
- * it — would bury the real reply behind this line (observed in T3 Code,
- * pingdotgg/t3code#18080), so the default for them is off.
+ * The success line ships only on an explicit config/env opt-in. Editor clients
+ * that render only the last assistant message of a turn — or fold everything
+ * but it — would bury the real reply behind this line (observed in T3 Code,
+ * pingdotgg/t3code#18080), so the default is off.
  */
 async function dispatchTurnInfo(
   server: ZcodeAcpServer,
@@ -442,7 +441,7 @@ async function dispatchTurnInfo(
   ev: Extract<InternalEvent, { kind: "TurnInfo" }>,
   chunkMsgId: string,
 ): Promise<void> {
-  const statusLineOn = showCompletionStatus() ?? server.hasMarttyClient();
+  const statusLineOn = showCompletionStatus() ?? false;
   if (ev.resultType === "success" && !statusLineOn) return;
   const m = messages();
   let line: string;

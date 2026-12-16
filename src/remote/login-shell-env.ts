@@ -4,7 +4,7 @@
  * A bridge started from an editor (Zed, JetBrains) inherits launchd's
  * environment — a bare PATH with no version managers in it. The hub is a
  * detached daemon spawned by that bridge, so it inherits the same, and every
- * process IT spawns (a terminal TUI window, a serve bridge, the zcode backend)
+ * process IT spawns (a serve bridge, the zcode backend)
  * inherits it again. The result is that a session opened from a phone cannot
  * find `pnpm`, `cargo`, `java` or anything else the user's interactive shell
  * provides, even though the same command works perfectly in a terminal.
@@ -19,7 +19,7 @@
  * modes — inside a process that merely wants a value back, and several of the
  * user's own rc tools (compinit, autosuggestions, syntax-highlighting, orbstack)
  * are written for a terminal it does not have. This probe runs inside a
- * terminal-owning process tree (a martty window's bridge), so an interactive
+ * long-lived bridge process tree, so an interactive
  * child is exactly the wrong thing to start there. The rc file that carries the
  * toolchain paths (`~/.zshrc`) is sourced EXPLICITLY instead, which is all the
  * paths need and none of the interactive state.
@@ -50,7 +50,7 @@ import { log, warn } from "../utils.js";
 const execFileAsync = promisify(execFile);
 
 /** Vars we never take from the login shell — they are per-process plumbing. */
-const PINNED_PREFIXES = ["ZCODE_ACP_", "DSH_TUI_", "MARTTY_"] as const;
+const PINNED_PREFIXES = ["ZCODE_ACP_"] as const;
 
 /** A POSIX env var name: rejects rc stdout noise glued onto a record. */
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -109,7 +109,7 @@ function unionPath(shellPath: string | undefined, callerPath: string | undefined
  * unioned: a bridge launched by an editor inherits launchd's bare PATH, and if
  * that bare value simply won, the user's toolchain dirs would never be added —
  * which is the entire point of this probe. Process-plumbing vars
- * (`ZCODE_ACP_*`, `DSH_TUI_*`, `MARTTY_*`) are never taken from the login
+ * (`ZCODE_ACP_*`) are never taken from the login
  * shell: they describe THIS process tree, and a stale copy in the user's rc
  * would hijack a spawned session into the wrong origin.
  */
@@ -190,8 +190,8 @@ async function probe(): Promise<NodeJS.ProcessEnv | null> {
     const shell = process.env.SHELL?.trim() || "/bin/zsh";
     // -l (login) for the profile, -c for the one command; the interactive rc is
     // sourced by the command itself (see probeCommand). Never -i: the child
-    // must not arm interactive/terminal machinery inside a live TUI's process
-    // tree. `env -0` prints NUL-separated records.
+    // must not arm interactive/terminal machinery inside a live bridge's
+    // process tree. `env -0` prints NUL-separated records.
     const { stdout } = await execFileAsync(shell, ["-l", "-c", probeCommand(shell)], {
       encoding: "buffer", // keep stdout a Buffer: the records are NUL-split
       timeout: 10_000,

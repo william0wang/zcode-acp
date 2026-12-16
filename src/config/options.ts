@@ -13,7 +13,6 @@
 import { readFileSync } from "node:fs";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 
-import { backendCapabilities } from "../backend/adapter.js";
 import type { ZcodeCreateResult, ZcodeReadResult } from "../backend/types.js";
 import { recordModelChoice } from "../lazy-sessions.js";
 import {
@@ -855,8 +854,8 @@ export function modelContextWindow(providerId: string, modelId: string): number 
  * The context-gauge denominator (`usage_update.size`): the local ladder above,
  * else the size the backend reported (the CLI's projection seeds a hardcoded
  * 200K until its first usage event). Every emission site goes through here —
- * initial usage, turn-time deltas, the post-switch refresh, the TUI's boot
- * reading — so the gauge cannot flip-flop between sources.
+ * initial usage, turn-time deltas, the post-switch refresh — so the gauge
+ * cannot flip-flop between sources.
  */
 export function usageWindowSize(
   providerId: string,
@@ -1304,13 +1303,11 @@ export function pendingThoughtProjection(): {
  *  the `mode` item instead of advertising a guessed fallback — the other
  *  options still carry everything they can present.
  *
- *  `receiverRoot` is the clientConnectionRoot of the client the array is
- *  delivered to — the quota pseudo-option is appended only for martty
- *  connections (ADR-0021). */
+ */
 export async function buildConfigOptions(
   server: ZcodeAcpServer,
   zcodeSid: string | null,
-  receiverRoot?: unknown,
+  _receiverRoot?: unknown,
   input: ModeSyncInput = {},
 ): Promise<acp.SessionConfigOption[]> {
   let currentProviderId = "";
@@ -1549,26 +1546,6 @@ export async function buildConfigOptions(
     };
   }
 
-  // Read-only quota pseudo-option (ADR-0021): martty-only, no category (never
-  // lands in a settings menu), string type per the probe-verified shape — the
-  // SDK's union stops at select/boolean, so the cast carries the agent-owned
-  // extension through typecheck. `set_config_option` on it is a no-op.
-  // Gated on the RECEIVER's connection identity, not process state — a
-  // non-martty client must never see the spec-external string option.
-  if (
-    backendCapabilities(server.backendKind).quota &&
-    server.quotaDock &&
-    receiverRoot !== undefined &&
-    server.marttyConnectionRoots.has(receiverRoot)
-  ) {
-    options.push({
-      id: "quota",
-      name: "GLM Coding Plan quota",
-      title: "GLM Coding Plan quota",
-      type: "string",
-      currentValue: server.quotaDock,
-    } as unknown as acp.SessionConfigOption);
-  }
   return options;
 }
 

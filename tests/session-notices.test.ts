@@ -154,8 +154,8 @@ describe("V1 session.notices gate", () => {
   });
 
   it("still sends no success line where the status line is off", async () => {
-    // No explicit preference ("" = unset) and no martty connection: the
-    // editor default. The form change must not turn the line on.
+    // No explicit preference ("" = unset): the editor default. The form
+    // change must not turn the line on.
     vi.stubEnv("ZCODE_ACP_SHOW_COMPLETION_STATUS", "");
     const server = setup();
     const plain = fakeClient(server);

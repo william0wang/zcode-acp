@@ -170,8 +170,7 @@ interface CommandOutcome {
  * `detached` plus an ignored stdin also leave the CLI WITHOUT a controlling
  * terminal, and that must stay: not logged in, its print mode reports
  * "cannot complete interactive login" and exits — with a terminal it would
- * start one (a prompt, a browser) from a bridge that may be running inside a
- * TUI window.
+ * start one (a prompt, a browser) from a background bridge.
  */
 function runUsageCommand(
   command: string,

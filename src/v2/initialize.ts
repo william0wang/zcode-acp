@@ -53,8 +53,8 @@ export function v2AgentCapabilities(): v2.AgentCapabilities {
 
 /**
  * Handle `initialize` on the V2 face: record the client's name and
- * capabilities on its handle, then answer. `server.clientName` and the martty
- * gates stay V1-only — a V2 connection never takes part in them.
+ * capabilities on its handle, then answer. `server.clientName` stays V1-only —
+ * a V2 connection never takes part in it.
  */
 export function initializeV2(
   server: ZcodeAcpServer,

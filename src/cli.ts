@@ -2,10 +2,9 @@
 
 /**
  * Unified CLI entry (`zcode-acp`). Every operational surface is a subcommand;
- * bare invocation opens the interactive Martty TUI (ADR-0020). See docs/adr
- * 0007 for why the old `zcode-acp-hub` / `zcode-quota` bins were folded in
- * here and why `zcode-acp-server` remains as a bin alias pointing at this
- * same file.
+ * bare invocation launches the ZCode ACP desktop app. See docs/adr 0007 for
+ * why the old `zcode-acp-hub` / `zcode-quota` bins were folded in here and
+ * why `zcode-acp-server` remains as a bin alias pointing at this same file.
  *
  * The legacy alias is detected via argv[0]: npm/pnpm install bin names as
  * symlinks, so both `zcode-acp` and `zcode-acp-server` resolve to dist/cli.js
@@ -30,7 +29,7 @@ export type Invocation =
   | { kind: "doctor" }
   | { kind: "agents" }
   | { kind: "help" }
-  | { kind: "tui"; explicit: boolean; check: boolean }
+  | { kind: "app" }
   | { kind: "server"; backend?: string }
   | { kind: "serve"; backend?: string }
   | { kind: "hub" }
@@ -70,24 +69,12 @@ export function parseBackendArg(argv: readonly string[]): ParsedBackend {
  *
  * `invokedAs` is basename(argv[1]); `zcode-acp-server` means we were spawned
  * by an editor config that expects the bridge to speak ACP on stdio with no
- * subcommand prefix. Bare `zcode-acp` opens the interactive Martty TUI;
- * `repl` stays accepted as the old spelling of `tui`.
+ * subcommand prefix. Bare `zcode-acp` launches the desktop app.
  */
 export function resolveInvocation(invokedAs: string, argv: readonly string[]): Invocation {
   if (invokedAs === "zcode-acp-server") return { kind: "server" };
   const sub = argv[0];
-  if (sub === undefined) return { kind: "tui", explicit: false, check: false };
-  if (sub === "repl" || sub === "tui") {
-    // The TUI runs the ZCode engine only: Martty speaks for one engine, and
-    // the interactive surface is the ZCode Bridge's (ADR-0020).
-    if (parseBackendArg(argv.slice(1)).backend !== undefined) {
-      return {
-        kind: "error",
-        message: "the TUI runs the ZCode engine only — --backend applies to server and serve",
-      };
-    }
-    return { kind: "tui", explicit: true, check: argv.slice(1).includes("--check") };
-  }
+  if (sub === undefined) return { kind: "app" };
   if (sub === "-h" || sub === "--help" || sub === "help") {
     return { kind: "help" };
   }
@@ -116,14 +103,12 @@ export function resolveInvocation(invokedAs: string, argv: readonly string[]): I
 const HELP_TEXT = `Usage: zcode-acp [command] [options]
 
 The single entry point for every zcode-acp-server surface. Bare invocation
-opens the interactive Martty TUI (agent chat in this terminal).
+launches the ZCode ACP desktop app (or falls back to the stdio bridge when
+stdin is not a terminal).
 
 Commands:
-  (none) | tui       Interactive agent chat (Martty TUI): stream output,
-                      tool rows, model picker, session resume. /exit quits.
-                      'tui --check' runs a headless wiring check and exits.
-                      Deprecated: kept as is, no new features (ZCode engine
-                      only).
+  (none)            Launch the ZCode ACP desktop app. Set ZCODE_ACP_APP_PATH
+                    to point at a non-standard install.
   doctor            Show read-only model catalog pin diagnostics.
   agents            Show every engine with its readiness, and the editor
                     configuration that reaches each one (paste it yourself).
@@ -153,7 +138,7 @@ Options for server | serve:
                     the agent first — the bridge orchestrates no auth.
 
 Examples:
-  zcode-acp                                # chat interactively in this repo
+  zcode-acp                                # launch the desktop app
   zcode-acp quota -w                       # live usage monitor
   zcode-acp agents                         # engine table + editor configs
   zcode-acp server                         # stdio bridge (for testing)
@@ -206,7 +191,8 @@ async function main(): Promise<void> {
     invocation.kind !== "unknown" &&
     invocation.kind !== "setup" &&
     invocation.kind !== "doctor" &&
-    invocation.kind !== "agents"
+    invocation.kind !== "agents" &&
+    invocation.kind !== "app"
   ) {
     if (await handOver(process.argv[1] ?? "", process.argv.slice(2))) return;
   }
@@ -224,19 +210,14 @@ async function main(): Promise<void> {
     case "help":
       process.stdout.write(HELP_TEXT + "\n");
       return;
-    case "tui": {
-      const { checkTuiRuntime, runTui } = await import("./tui.js");
-      if (invocation.check) {
-        process.exitCode = (await checkTuiRuntime()) ? 0 : 1;
-        return;
-      }
+    case "app": {
       if (process.stdin.isTTY && process.stdout.isTTY) {
-        await runTui();
+        const { launchDesktopApp } = await import("./desktop-app.js");
+        const launched = await launchDesktopApp();
+        if (launched.ok) return;
+        process.stderr.write(launched.message + "\n");
+        process.exit(launched.reason === "not-installed" ? 2 : 1);
         return;
-      }
-      if (invocation.explicit) {
-        process.stderr.write("zcode-acp: interactive TUI needs a TTY — run it from a terminal.\n");
-        process.exit(2);
       }
       // Bare invocation without a TTY falls back to the stdio server: on
       // Windows npm shims spawn `node ...\dist\cli.js`, so argv[0] loses the

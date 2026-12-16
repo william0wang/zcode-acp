@@ -2,7 +2,7 @@
  * Runtime launcher: which interpreter — or which executable — runs this
  * package's own processes, and how one launch hands over to it.
  *
- * Preference, for every long-lived process (bridge, hub, serve, TUI agent):
+ * Preference, for every long-lived process (bridge, hub, serve, desktop app):
  *
  *   1. The executable compiled in place from this very dist (src/compiled.ts):
  *      one bundle serves every entry and nothing is resolved from disk at
@@ -266,7 +266,7 @@ let plainMemo: RuntimeLaunch | null | undefined;
 
 /**
  * A real interpreter for the files that must be read from disk even inside
- * an executable (Martty's wrapper, the pi adapter, the OS-keyring read, a
+ * an executable (the pi adapter, the OS-keyring read, a
  * dist entry it hands a launch to). The choice an ordinary launch makes: a
  * Bun >= 1.4 on this machine, else the interpreter that started the
  * executable's first launch while it is still installed, else a Node on the
@@ -320,7 +320,7 @@ export function packageLaunch(jsFile: string, ...rest: string[]): ChildLaunch {
 
 /**
  * A file of this package that is NOT an entry the executable can stand in
- * for (Martty's Node wrapper, the pi adapter): it is read from disk under a
+ * for (the pi adapter): it is read from disk under a
  * real interpreter. An ordinary run uses this process's own, with no flags;
  * an executable has none and answers {@link plainRuntime} — null when the
  * machine holds no interpreter left, and the caller must say so.

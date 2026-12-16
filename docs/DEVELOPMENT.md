@@ -31,8 +31,8 @@ otherwise), then pokes a RUNNING local hub (`POST /api/upgrade`): the hub
 compares its frozen fingerprint / version / dist mtimes against the disk and
 restarts itself onto the fresh build — that executable included — when it
 judges the disk newer; no manual hub restart after a rebuild. Long-lived
-bridge processes (editor hosts, TUI windows) still keep the old code until
-closed.
+bridge processes (editor hosts, the desktop app) still keep the old code
+until closed.
 
 ### Test
 

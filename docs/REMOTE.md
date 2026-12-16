@@ -23,7 +23,7 @@ Zed ──────── stdio ───────────────
 Remote access is opt-in and requires a token (the endpoint is expected to sit
 behind a public tunnel, so "loopback-only" is never a safe assumption). The
 authoritative source is the global user config file — every bridge, the hub
-daemon and hub-spawned terminal windows read the same file, so behaviour does
+daemon and hub-spawned serve bridges read the same file, so behaviour does
 not depend on which process happened to spawn what:
 
 `~/.config/zcode-acp/config.json` (`$XDG_CONFIG_HOME` aware):
@@ -35,8 +35,7 @@ not depend on which process happened to spawn what:
     "token": "<a-long-random-secret>",
     "hubPort": 8377,
     "hubHost": "127.0.0.1",
-    "bridgePort": 8378,
-    "terminal": { "app": "iTerm" }
+    "bridgePort": 8378
   }
 }
 ```
@@ -44,15 +43,13 @@ not depend on which process happened to spawn what:
 All fields are optional. Precedence per field: **config file → environment
 variable → built-in default.** The env vars (`ZCODE_ACP_REMOTE`,
 `ZCODE_ACP_REMOTE_TOKEN`, `ZCODE_ACP_HUB_PORT`, `ZCODE_ACP_HUB_HOST`,
-`ZCODE_ACP_REMOTE_PORT`, `ZCODE_ACP_HUB_TERMINAL*`) keep their semantics and
-fill any gap the file leaves, so existing env-only setups keep working.
+`ZCODE_ACP_REMOTE_PORT`) keep their semantics and fill any gap the file
+leaves, so existing env-only setups keep working.
 
 Why a file: the hub is a detached daemon that idle-exits (~10 min) and is
 re-spawned by whichever bridge needs it next — its birth env rotates between
 GUI-launched editors (no shell vars) and interactive shells, so env-carried
-preferences drifted with every rebirth. Terminal preferences are re-read
-live at every remote incubation: edit the file, the next session-create uses
-it, no hub restart. Token/port changes apply when the hub is next (re)born —
+preferences drifted with every rebirth. Token/port changes apply when the hub is next (re)born —
 rotate while no hub is running, or kill it and let the next bridge re-spawn.
 
 A self-upgrade restart is the one rebirth that keeps discovery intact: the
@@ -84,8 +81,8 @@ on demand. Each bridge registers every 10s as a heartbeat and drops out of
 discovery ~30s after it stops. **Sandbox inheritance is self-healed:** a hub
 born inside the Seatbelt wrap (a sandboxed backend spawned it — marked via
 `ZCODE_ACP_SANDBOX_ACTIVE`) relaunches itself through launchd, outside the
-sandbox, before binding; inside the sandbox macOS would refuse its opening of
-the visible session terminal (TCC), breaking remote session-create.
+sandbox, before binding; inside the sandbox the hub would be unable to spawn
+unrestricted serve bridges for remote session-create.
 
 **Discovery API** (for client authors; fields are additive-only):
 
@@ -121,36 +118,13 @@ expanded, read live from the config file with the
 `ZCODE_ACP_PROJECT_ROOTS` path-list as the env fallback): any existing
 subdirectory under a configured root is accepted too, powering the mobile
 app's browse-and-create flow. Unconfigured, the known list alone stays the
-whitelist. On create the hub incubates a VISIBLE
-interactive TUI window in the machine's terminal (ADR-0016 as amended by
-ADR-0020, macOS; headless/SSH, `remote.terminal.enabled: false` in the config
-file, or `ZCODE_ACP_HUB_TERMINAL=0` falls back to the detached headless
-`zcode-acp serve`); its bridge registers back within seconds (budget ~20s)
-and is reachable like any other instance. The hub itself is a background
-process with no terminal, so nothing is auto-detected: the target terminal
-resolves as `remote.terminal.command` → `remote.terminal.app` from the config
-file (re-read live at every incubation; the `ZCODE_ACP_HUB_TERMINAL_COMMAND`
-→ `ZCODE_ACP_HUB_TERMINAL_APP` env vars fill in when the file is silent —
-built-in launch recipes for Terminal, iTerm, WezTerm, kitty, Alacritty,
-Ghostty; other names pass through to `open -a`) → plain Terminal.app. Warp
-refuses `.command` files, so `terminal.app: "warp"` (or `"warp-preview"`)
-instead opens `warp://action/new_tab?path=<script>` — its URI scheme executes
-the script as a new tab in Warp's default mode (app/src/uri/mod.rs →
-open_file). Hyper stays unsupported (no programmatic command execution,
-vercel/hyper#3677).
-Create NEVER reuses a live serve-origin instance (ADR-0016 as amended) —
-every create incubates its own window, and identical concurrent requests
-join the same in-flight spawn. Desktop Presence (app ADR-0010) inverts this
-while the ZCode ACP desktop app is present — a proxied connection initialized
-as `zcode-acp-remote-desktop`, an HTTP call stamped `x-zcode-client`, or such
-a call within the last 45s (the app's 15s discovery poll): no window opens
-for any client, create and resume answer with the workspace's live
-serve-origin instance (`reused: true`), and only a workspace without one
-spawns, headless. A
-terminal-TUI instance lives while its window lives; the headless fallback
-exits ~10 minutes after the last client detaches and the last turn
-finishes. Session roots are pinned to the project cwd in both surfaces
-regardless of what a client sends.
+whitelist. On create the hub reuses a live serve-origin bridge for the
+workspace when one exists (`reused: true`); otherwise it incubates a detached
+headless `zcode-acp serve` whose bridge registers back within seconds (budget
+~20s) and is reachable like any other instance. Identical concurrent requests
+join the same in-flight spawn. A serve instance exits ~10 minutes after the
+last client detaches and the last turn finishes. Session roots are pinned to
+the project cwd regardless of what a client sends.
 
 **Remote session-resume** (ADR-0015). Remote clients can also reopen a
 PREVIOUS conversation of a project — including closed ones no bridge
@@ -215,11 +189,10 @@ editor uses — attaching by id joins the conversation's live notification
 stream, and the hub dedupes sessions shared by several bridges of the same
 project.
 
-**The local TUI used to be a hub client too** (ADR-0018, removed with the
-in-house REPL by ADR-0020). The Martty TUI boots its own bridge per window
-and does not merge hub-live sessions into its picker; watching a session
-driven from another client stays a remote-App capability (the hub's WS proxy
-and the `/api` surface are unchanged).
+**The retired local TUI used to be a hub client too** (ADR-0018, removed with
+the in-house REPL by ADR-0020, then retired in favour of the desktop app).
+Watching a session driven from another client stays a remote-App capability
+(the hub's WS proxy and the `/api` surface are unchanged).
 
 Auth is `Authorization: Bearer <token>` or `?token=` (browsers cannot set WS
 headers); `/api/*` sends `Access-Control-Allow-Origin: *` — the token is the

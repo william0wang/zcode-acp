@@ -4,7 +4,7 @@
  * `server.clients.broadcast()` into session/resume / session/load /
  * session/load_earlier) made every OTHER attached client append the whole
  * history at the bottom of its transcript — the "replay disorder" report
- * (editor + TUI + app sharing one bridge through the hub). Live turn updates
+ * (editor + app sharing one bridge through the hub). Live turn updates
  * keep fanning out via prompt()'s broadcast cx.
  */
 

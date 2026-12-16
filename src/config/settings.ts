@@ -58,7 +58,7 @@ export function initialSessionMode(env: NodeJS.ProcessEnv = process.env): string
  * Successful turn-end status as assistant text; warnings are unaffected.
  * Resolves the EXPLICIT preference only — config file first, then env.
  * `undefined` means no explicit preference, so the caller applies the
- * client default (TUI clients keep the line, editor clients do not).
+ * default (off for editors).
  */
 export function showCompletionStatus(env: NodeJS.ProcessEnv = process.env): boolean | undefined {
   const file = loadUserConfig(env).session?.showCompletionStatus;
@@ -121,20 +121,6 @@ export function debugEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const file = loadUserConfig(env).debug;
   if (file !== undefined) return file;
   return env.ZCODE_ACP_DEBUG === "1";
-}
-
-/**
- * TUI stats-dock segment filter (martty's DSH_TUI_STATS vocabulary). The
- * file value wins over the env var: the hub daemon that incubates TUI
- * windows is long-lived and detached, so its birth env predates most shell
- * exports — an env-only preference silently stops reaching every window the
- * hub opens afterwards. Undefined = martty's default (full dock).
- */
-export function tuiStatsSegments(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const file = loadUserConfig(env).tui?.stats;
-  if (file !== undefined) return file;
-  const raw = env.DSH_TUI_STATS;
-  return raw !== undefined ? raw : undefined;
 }
 
 /**

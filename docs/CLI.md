@@ -3,48 +3,28 @@
 Every surface of this package is available under one command — `zcode-acp` —
 installed alongside the `zcode-acp-server` bin your editor configures.
 
-## Interactive TUI
+## Desktop app launcher
 
-Bare `zcode-acp` opens an interactive terminal chat against this same bridge,
-powered by [Martty](https://github.com/openma-ai/Martty) — a terminal-native
-ACP client bundled as a dependency (ADR-0020). The in-house Ink REPL it
-replaced was removed entirely; the CLI surface is Martty + this bridge, on
-every platform including Windows.
+Bare `zcode-acp` launches the ZCode ACP desktop app (the gpui workbench from
+the `zcode-acp-app` repo), native on macOS, Linux and Windows. The embedded
+Martty terminal TUI was retired; the desktop app replaced it.
 
 ```bash
-zcode-acp            # chat in this directory
-zcode-acp tui        # same thing, explicit
+zcode-acp            # launch the desktop app (on a TTY)
 ```
 
-The TUI is a full ACP client: streaming output with markdown rendering, tool
-rows that expand/collapse on click, a model picker (`Ctrl-P`), queueing
-(`enter` queues, `Ctrl-Enter` steers the running turn), `!` shell escapes,
-themes (`Ctrl-T`), and native mouse support (wheel scroll, click-select,
-drag-copy). `/resume` lists this project's previous conversations (from the
-bridge's `session/list`) and loads one; `/new` starts fresh. Keys: `esc`
-interrupts a turn and clears the draft, `Ctrl-C` clears then quits, `↑`
-recalls history. `/help` inside the TUI lists everything.
-
-Two Martty behaviors worth knowing:
-
-- **Resumed sessions keep their context but not their on-screen history.**
-  A fresh TUI boot starts a new `session/new`, and `/resume` uses ACP
-  `session/resume` — which by protocol design carries no message history —
-  so attaching to a session created elsewhere (the editor, the phone app, a
-  previous remote window) starts a visually empty transcript (the status
-  line notes `resumed <id> — previous transcript was not replayed`). The
-  conversation itself is live: your next prompt runs with the full history
-  in the backend.
-- **Sessions persist in the ZCode backend** like every other client of this
-  bridge — close the TUI any time; the conversation stays available to your
-  editor and to `/resume`.
+The launcher probes the standard install locations per platform
+(`/Applications/ZCode-acp.app` and `~/Applications/ZCode-acp.app` on macOS;
+`~/.local/bin/ZCode-acp`, `/usr/local/bin/ZCode-acp`, `/opt/ZCode-acp/ZCode-acp`
+on Linux; `%LOCALAPPDATA%\Programs\ZCode ACP\ZCode-acp.exe` and
+`%ProgramFiles%\ZCode ACP\ZCode-acp.exe` on Windows). Set
+`ZCODE_ACP_APP_PATH` to point at a non-standard install. When the app is not
+installed, `zcode-acp` prints the expected locations, the build scripts, and
+the headless subcommands, then exits non-zero.
 
 Without a TTY (pipes, Windows editor shims — where the bin name is lost from
 `argv`), bare `zcode-acp` falls back to the stdio server, so editor configs
-pointing at either bin name keep working. Ask for the TUI explicitly with
-`zcode-acp tui`; without a TTY that errors instead of falling back.
-`zcode-acp tui --check` runs a headless wiring check (spawn + initialize
-handshake) — that is what CI smoke-tests.
+pointing at either bin name keep working.
 
 ## Quota cards
 
@@ -117,10 +97,13 @@ reports integer percents but never expires and needs no browser):
   value, plus the `wrk_…` workspace id from the console URL, into any of the
   three merged sources (highest precedence first):
   ```json
-  { "quota": {
+  {
+    "quota": {
       "opencodeGoWorkspaceId": "wrk_your_workspace_id",
       "opencodeGoAuthCookie": "Fe26.2**your_cookie_value",
-      "opencodeGoSessionToken": "st_your_session_token" } }
+      "opencodeGoSessionToken": "st_your_session_token"
+    }
+  }
   ```
   ```bash
   export OPENCODE_GO_WORKSPACE_ID="wrk_your_workspace_id"
@@ -160,9 +143,9 @@ spend ÷ the plan's monthly credit (`/api/me` → `Plan`; credits from
 ollama.com/pricing: Pro $60, Max $300, Team $1000 — unknown plans show the
 spend line only, no bar) and shows a spend detail line
 (`$1.57 of $60 · 246 req (30d)`) under the bars. The monthly reset is derived
-from the `/api/me` billing period end or — on new credit plans, which return
-only a `CreatedAt` — the next subscription-day anniversary. Without a key,
-the default mode silently skips the Ollama section; `zcode-acp quota oc`
+from the `/api/me`billing period end or — on new credit plans, which return
+only a`CreatedAt`— the next subscription-day anniversary. Without a key,
+the default mode silently skips the Ollama section;`zcode-acp quota oc`
 without a key prints a setup hint.
 
 ## Hub and server subcommands
@@ -179,7 +162,7 @@ the same flag applies to `serve`, and `ZCODE_ACP_BACKEND` is its env spelling.
 configuration that reaches each one — the Universal Entry (`zcode-acp server`,
 one configuration for every engine, switched in a thread with
 `/engine:<short>` before its first message) and one entry per engine. It
-prints and never edits an editor's settings; the terminal TUI runs the ZCode
+prints and never edits an editor's settings; the desktop app runs the ZCode
 engine only.
 
 ## Upgrading from 0.11

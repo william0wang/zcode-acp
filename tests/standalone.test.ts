@@ -109,8 +109,8 @@ describe("inside a compiled executable", () => {
     expect(packageFile("dist/cli.js", "file:///$bunfs/root/cli.js")).toBe(
       path.join(source, "dist", "cli.js"),
     );
-    expect(packageFile("assets/martty-plugins/quota-dock/plugin.json", "")).toBe(
-      path.join(source, "assets", "martty-plugins", "quota-dock", "plugin.json"),
+    expect(packageFile("scripts/postinstall.mjs", "")).toBe(
+      path.join(source, "scripts", "postinstall.mjs"),
     );
     expect(packageRequireAnchor()).toBe(path.join(source, "package.json"));
   });
