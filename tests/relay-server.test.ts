@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { messages } from "../src/i18n.js";
 import { createFileHandler } from "../src/remote/file-endpoint.js";
 import { AcpRelayServer } from "../src/relay/server.js";
+import { withFileLock } from "../src/settings/file-lock.js";
 import type { UpstreamResult } from "../src/relay/upstream.js";
 import {
   answer,
@@ -864,6 +865,110 @@ describe("session/prompt (relay face)", () => {
       releases[0](DONE);
       await relay.shutdown();
     } finally {
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("a keyed prompt cancelled while waiting for the durable lock is not inserted", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "relay-prompt-cancel-lock-test-"));
+    vi.stubEnv("ZCODE_HOME", home);
+    const lockPath = path.join(home, "v2", "acp-relay-prompt-keys.json");
+    let releaseHolder!: () => void;
+    let lockAcquired!: () => void;
+    const acquired = new Promise<void>((resolve) => (lockAcquired = resolve));
+    const holder = withFileLock(lockPath, async () => {
+      lockAcquired();
+      await new Promise<void>((resolve) => (releaseHolder = resolve));
+    });
+    await acquired;
+
+    try {
+      const { relay, upstream } = await startRelay();
+      const client = await connect(relay);
+      const sid = await newSession(client, upstream, "cancel-during-idempotency-lock");
+      const params = { sessionId: sid, prompt: text("hello"), idempotencyKey: "cancel-key" };
+      const firstRequest = client.request("session/prompt", params);
+      const duplicateRequest = client.request("session/prompt", params);
+      const flights = (relay as unknown as { promptKeys: Map<string, unknown> }).promptKeys;
+      await until(() => expect(flights.size).toBe(1));
+      await client.send({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: sid },
+      });
+      releaseHolder();
+      await holder;
+
+      const cancelled = await firstRequest;
+      expect(cancelled.error).toMatchObject({
+        code: -32603,
+        data: { type: "relay_prompt_failed", reasonCode: "cancelledBeforeInsertion" },
+      });
+      expect((await duplicateRequest).error).toEqual(cancelled.error);
+      expect(upstream.methods()).not.toContain("session/prompt");
+
+      const releases = holdPrompts(upstream);
+      const retried = await client.request("session/prompt", params);
+      expect(retried.error).toBeUndefined();
+      await until(() =>
+        expect(upstream.methods().filter((method) => method === "session/prompt")).toHaveLength(1),
+      );
+      releases[0](DONE);
+      await relay.shutdown();
+    } finally {
+      releaseHolder();
+      await holder.catch(() => undefined);
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["session close", "sessionClosed"],
+    ["relay shutdown", "relayShutdown"],
+  ])("%s cancels a keyed prompt waiting for the durable lock", async (operation, reasonCode) => {
+    const home = await mkdtemp(path.join(tmpdir(), "relay-prompt-close-lock-test-"));
+    vi.stubEnv("ZCODE_HOME", home);
+    const lockPath = path.join(home, "v2", "acp-relay-prompt-keys.json");
+    let releaseHolder!: () => void;
+    let lockAcquired!: () => void;
+    const acquired = new Promise<void>((resolve) => (lockAcquired = resolve));
+    const holder = withFileLock(lockPath, async () => {
+      lockAcquired();
+      await new Promise<void>((resolve) => (releaseHolder = resolve));
+    });
+    await acquired;
+
+    try {
+      const { relay, upstream } = await startRelay();
+      const client = await connect(relay);
+      const sid = await newSession(client, upstream, `close-${operation}`);
+      const request = client.request("session/prompt", {
+        sessionId: sid,
+        prompt: text("hello"),
+        idempotencyKey: "close-key",
+      });
+      const flights = (relay as unknown as { promptKeys: Map<string, unknown> }).promptKeys;
+      await until(() => expect(flights.size).toBe(1));
+
+      if (operation === "session close") {
+        expect((await client.request("session/close", { sessionId: sid })).error).toBeUndefined();
+      } else {
+        await relay.shutdown();
+      }
+      releaseHolder();
+      await holder;
+
+      expect((await request).error).toMatchObject({
+        code: -32603,
+        data: { type: "relay_prompt_failed", reasonCode },
+      });
+      expect(upstream.methods()).not.toContain("session/prompt");
+      if (operation !== "relay shutdown") await relay.shutdown();
+    } finally {
+      releaseHolder();
+      await holder.catch(() => undefined);
       vi.unstubAllEnvs();
       await rm(home, { recursive: true, force: true });
     }

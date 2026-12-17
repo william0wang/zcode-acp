@@ -90,9 +90,10 @@ function persist(table: Table): void {
 export async function getOrCreateRelayPromptResponse(
   scope: string,
   key: string,
-  create: () => v2.PromptResponse,
-): Promise<v2.PromptResponse> {
+  create: () => v2.PromptResponse | undefined,
+): Promise<v2.PromptResponse | undefined> {
   let response: v2.PromptResponse | undefined;
+  let createAttempted = false;
   try {
     await withFileLock(storePath(), async () => {
       // Re-read inside the lock so concurrent bridges observe and merge the latest key table.
@@ -101,7 +102,9 @@ export async function getOrCreateRelayPromptResponse(
       response = keys[key];
       if (response) return;
 
+      createAttempted = true;
       response = create();
+      if (!response) return;
       keys[key] = response;
       const names = Object.keys(keys);
       for (const stale of names.slice(0, Math.max(0, names.length - KEYS_PER_SESSION))) {
@@ -114,8 +117,11 @@ export async function getOrCreateRelayPromptResponse(
     warn(
       `relay-prompt-keys: store write failed (${error instanceof Error ? error.message : String(error)})`,
     );
+    if (createAttempted && response === undefined) throw error;
   }
+  if (createAttempted) return response;
+  if (response) return response;
   // If storage or locking failed, still honor this request; the documented
   // best-effort durability means a later retry can be treated as new.
-  return response ?? create();
+  return create();
 }

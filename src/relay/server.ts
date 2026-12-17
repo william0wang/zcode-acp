@@ -96,8 +96,19 @@ type SessionMutationOutcome<T> =
   | { ok: false; httpStatus: number; httpMessage: string; rpcError: RequestError };
 
 interface PromptKeyFlight {
-  promise: Promise<v2.PromptResponse>;
+  sessionId: string;
+  promise?: Promise<v2.PromptResponse | undefined>;
   settled: boolean;
+  inserted: boolean;
+  cancelled: boolean;
+  cancellationReason: string;
+}
+
+function cancelledPromptError(reason: string): RequestError {
+  return new RequestError(-32603, "prompt was cancelled before insertion", {
+    type: "relay_prompt_failed",
+    reasonCode: reason,
+  });
 }
 
 interface OpeningUpdates {
@@ -495,6 +506,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
 
   /** Answer nothing more and reap the upstream process group. */
   async shutdown(): Promise<void> {
+    this.cancelPendingPromptFlights(undefined, "relayShutdown");
     this.interactions.cancelAll();
     this.configOptions.clear();
     this.availableCommands.clear();
@@ -1102,6 +1114,8 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     if (!this.known.has(sessionId) && !this.live.has(sessionId)) return { error: "unknown" };
     const running = this.queue.isRunning(sessionId);
     if (running && !opts.force) return { error: "running" };
+    this.retired.add(sessionId);
+    this.cancelPendingPromptFlights(sessionId, "sessionClosed");
     if (running) {
       // Retired from here on: the unwinding turn's frames reach nobody, and a
       // prompt caught before it left for the upstream is never sent.
@@ -1975,20 +1989,31 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     if (!key) return this.insertPrompt(sessionId, params.prompt);
 
     const pending = this.promptKeys.get(key);
-    if (pending) return pending.promise;
+    if (pending) {
+      const response = await pending.promise;
+      if (!response) throw cancelledPromptError(pending.cancellationReason);
+      return response;
+    }
 
     const idempotencyKey = params.idempotencyKey as string;
     const scope = JSON.stringify([this.backendKind, path.resolve(this.workspace), sessionId]);
     const flight: PromptKeyFlight = {
-      promise: getOrCreateRelayPromptResponse(scope, idempotencyKey, () =>
-        this.insertPrompt(sessionId, params.prompt),
-      ),
+      sessionId,
       settled: false,
+      inserted: false,
+      cancelled: false,
+      cancellationReason: "cancelledBeforeInsertion",
     };
     this.promptKeys.set(key, flight);
+    flight.promise = getOrCreateRelayPromptResponse(scope, idempotencyKey, () => {
+      if (flight.cancelled) return undefined;
+      flight.inserted = true;
+      return this.insertPrompt(sessionId, params.prompt);
+    });
     try {
       const response = await flight.promise;
       flight.settled = true;
+      if (!response) throw cancelledPromptError(flight.cancellationReason);
       while (this.promptKeys.size > MAX_PROMPT_KEYS) {
         const oldestSettled = [...this.promptKeys].find(([, value]) => value.settled)?.[0];
         if (oldestSettled === undefined) break;
@@ -1996,8 +2021,18 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       }
       return response;
     } catch (error) {
-      this.promptKeys.delete(key);
+      if (this.promptKeys.get(key) === flight) this.promptKeys.delete(key);
+      if (flight.cancelled) throw cancelledPromptError(flight.cancellationReason);
       throw error;
+    }
+  }
+
+  private cancelPendingPromptFlights(sessionId: string | undefined, reason: string): void {
+    for (const flight of this.promptKeys.values()) {
+      if (sessionId !== undefined && flight.sessionId !== sessionId) continue;
+      if (flight.inserted || flight.settled) continue;
+      flight.cancelled = true;
+      flight.cancellationReason = reason;
     }
   }
 
@@ -2020,6 +2055,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   private cancel(sessionId: string): void {
     noteUserActivity(this);
     if (!this.known.has(sessionId)) return;
+    this.cancelPendingPromptFlights(sessionId, "cancelledBeforeInsertion");
     // Only a prompt that left for the agent can be stopped there; one caught
     // earlier is flagged and never sent. The relay's own compaction is not
     // stopped at all: a cancelled summary is worth nothing and the next turn
