@@ -197,7 +197,11 @@ export abstract class JsonRpcChild implements BackendAdapter {
       // warn()) — never stdout, which is the ACP JSON-RPC stream.
       stdio: ["pipe", "pipe", "pipe"],
       env: opts.env,
-      detached: true, // own process group → kill(-pid) reaps the whole tree
+      // POSIX: own process group → kill(-pid) reaps the whole tree. Windows has no
+      // process groups (close() and the watchdog use taskkill /T), and detached
+      // there means "no console" — every console child the backend starts would
+      // then pop a new visible console window. Inherit our (hidden) console instead.
+      detached: process.platform !== "win32",
       windowsHide: process.platform === "win32", // headless GUI-bridge child: suppress the console flash
     });
     // Spawn failures (ENOENT when the CLI can't be resolved) arrive here
