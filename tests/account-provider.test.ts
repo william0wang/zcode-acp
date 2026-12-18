@@ -653,6 +653,19 @@ describe("standalone CLI Coding Plan OAuth", () => {
     expect(oauthProjectTokenFamilyFor(zai)).toBe("zai");
   });
 
+  it("finds the plan with no built-in table to read (a PATH install, no desktop bundle)", () => {
+    // Nothing is derived for a bin link, so a machine without the desktop
+    // app has no table: the official pair the shipped table carries stands in.
+    const missing = path.join(root, "config", "provider", "missing.json");
+    builtinProviderEnv.mockReturnValue({ ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: missing });
+    process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = missing;
+    writeCredentialStore(standalone);
+    expect(readBuiltinTable()).toBeNull();
+    expect(zcodeCredentialsPresent()).toBe(true);
+    expect(authenticate({ methodId: "zcode-credentials" })).toEqual({});
+    expect(oauthProjectTokenFamilyFor(zai)).toBe("zai");
+  });
+
   it.each([
     ["a bare login", { "oauth:zai:access_token": "login-jwt" }],
     ["a missing access token", { ...standalone, "oauth:zai:access_token": "" }],

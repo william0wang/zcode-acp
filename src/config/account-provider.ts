@@ -412,11 +412,26 @@ function entitledBuiltinProviders(): Set<string> {
   return out;
 }
 
-/** ZCode CLI writes the provider identity and auth source after resolving the plan at login. */
-function standaloneOAuthCodingPlanFamily(): CodingPlanFamily | undefined {
-  const store = readCredentialStoreSync();
-  const matches: CodingPlanFamily[] = [];
-  for (const rule of readBuiltinTable()?.table.config?.providerConfigRules?.providerRules ?? []) {
+/**
+ * The official individual coding plans for a machine whose built-in table the
+ * bridge cannot find (a PATH install without the desktop bundle —
+ * `builtinProviderEnv` derives nothing from a bin link): the two rules the
+ * shipped table carries, under the provider ids the CLI records a login.
+ */
+const FROZEN_CODING_PLAN_PROVIDERS: ReadonlyArray<{
+  providerId: string;
+  family: CodingPlanFamily;
+}> = [
+  { providerId: "account:zai-individual-coding-plan", family: "zai" },
+  { providerId: "account:bigmodel-individual-coding-plan", family: "bigmodel" },
+];
+
+/** The table's individual coding-plan rules; the frozen official pair when no table is found. */
+function standaloneCodingPlanProviders(): Array<{ providerId: string; family: CodingPlanFamily }> {
+  const rules = readBuiltinTable()?.table.config?.providerConfigRules?.providerRules;
+  if (!rules) return [...FROZEN_CODING_PLAN_PROVIDERS];
+  const out: Array<{ providerId: string; family: CodingPlanFamily }> = [];
+  for (const rule of rules) {
     const access = rule.config?.access;
     const family = access?.accountType;
     if (
@@ -426,7 +441,17 @@ function standaloneOAuthCodingPlanFamily(): CodingPlanFamily | undefined {
       !isCodingPlanFamily(family)
     )
       continue;
-    const key = `account-provider:${rule.providerId}`;
+    out.push({ providerId: rule.providerId, family });
+  }
+  return out;
+}
+
+/** ZCode CLI writes the provider identity and auth source after resolving the plan at login. */
+function standaloneOAuthCodingPlanFamily(): CodingPlanFamily | undefined {
+  const store = readCredentialStoreSync();
+  const matches: CodingPlanFamily[] = [];
+  for (const { providerId, family } of standaloneCodingPlanProviders()) {
+    const key = `account-provider:${providerId}`;
     if (store[`${key}:auth-source`] !== "oauth" || !store[`${key}:identity`]?.trim()) continue;
     if (codingPlanLoginToken(store, family)) matches.push(family);
   }
