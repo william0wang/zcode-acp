@@ -264,7 +264,14 @@ export function zcodeBridgeTarget(server: ZcodeAcpServer): RemoteBridgeTarget {
     workspaceLabel: () => server.workspaceLabel(),
     collectAdvertisedSessions: () => collectSessions(server),
     collectSessionStatuses: () => collectStatus(server).sessions,
-    closeSession: (sessionId, opts) => retireSession(server, sessionId, opts),
+    closeSession: async (sessionId, opts) => {
+      const outcome = await retireSession(server, sessionId, opts);
+      if ("error" in outcome) {
+        if (outcome.error === "held") return { error: "running" };
+        return { error: outcome.error };
+      }
+      return outcome;
+    },
     archiveSession: (sessionId, archive) => archiveZcodeSession(server, sessionId, archive),
     listHistorySessions: (query) => listZcodeHistory(server, query),
     renameSession: (sessionId, title) => renameZcodeSession(server, sessionId, title),

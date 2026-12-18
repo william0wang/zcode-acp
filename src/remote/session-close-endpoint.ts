@@ -145,8 +145,8 @@ function terminateAfterFlush(decision: ServeTerminateDecision, res: ServerRespon
 export async function retireSession(
   server: ZcodeAcpServer,
   sessionId: string,
-  opts: { force: boolean },
-): Promise<RetireOutcome | { error: "unknown" | "running" }> {
+  opts: { force: boolean; shouldRetire?: () => boolean },
+): Promise<RetireOutcome | { error: "unknown" | "running" | "held" }> {
   // An empty REMOTE-created placeholder (no turn yet) has no summary but IS
   // advertised by discovery — it must be closable too, or it blocks the
   // last-close CLI termination forever (advertisedSessionCount never drops).
@@ -195,6 +195,10 @@ export async function retireSession(
       await sleep(50);
     }
   }
+  // V2 close is conditional on having no other holder. Recheck after the
+  // force-settle await and before any retirement side effect; HTTP force close
+  // intentionally omits this guard (ADR-0006).
+  if (opts.shouldRetire && !opts.shouldRetire()) return { error: "held" };
   // Retire from discovery AND stamp the retirement: a turn that outlives the
   // force-settle bound settles after this point, and its terminal activity
   // must not re-advertise the conversation (the desktop's vanished-then-
