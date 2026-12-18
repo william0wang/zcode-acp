@@ -66,7 +66,7 @@ interface FakeOptions {
   beforeSubscribeReply?: () => Promise<void> | undefined;
   beforeSendAck?: () => Promise<void>;
   /** Events pushed synchronously when the prompt's session/send is accepted. */
-  onSend?: (content: string) => ZcodeEvent[];
+  onSend?: (content: string, inputId?: string) => ZcodeEvent[];
   messages?: () => ZcodeMessage[];
   /** Backend → bridge requests served once, after the prompt's send is accepted. */
   serverRequests?: ServerRequest[];
@@ -146,7 +146,13 @@ function fakeBackend(opts: FakeOptions = {}) {
           if (opts.sendError) return { error: opts.sendError };
           if (opts.beforeSendAck) await opts.beforeSendAck();
           pendingRequests.push(...(opts.serverRequests ?? []));
-          if (opts.onSend) push(opts.onSend(params.content as string));
+          if (opts.onSend)
+            push(
+              opts.onSend(
+                params.content as string,
+                typeof params.inputId === "string" ? params.inputId : undefined,
+              ),
+            );
           return { result: { accepted: true } };
         }
         case "v4/conversation/subscribe":
@@ -503,15 +509,20 @@ describe("v2 session/prompt on an idle session", () => {
     expect(response.result).toMatchObject({ messageId: "msg_joined" });
   });
 
-  it("skips a different turn input and adopts the submitted input when it starts", async () => {
+  it("skips a same-text background turn and adopts the submitted input when it starts", async () => {
     const fake = fakeBackend({
-      onSend: () => [
+      onSend: (_content, inputId) => [
         fake.ev("turn.started", "background", {
           messageId: "msg_background",
-          input: "other input",
+          inputId: "background-input",
+          input: "hello",
           inputSource: "background_task",
         }),
-        fake.ev("turn.started", "T1", { messageId: "msg_prompt", input: "hello" }),
+        fake.ev("turn.started", "T1", {
+          messageId: "msg_prompt",
+          inputId,
+          input: "hello",
+        }),
         fake.ev("turn.completed", "T1", { resultType: "success" }),
       ],
     });
@@ -1157,7 +1168,9 @@ describe("v2 session/prompt on a running session", () => {
     server.noteTurnStarted(ZSID, {
       turnId: "background",
       messageId: "msg_background",
-      input: "another input",
+      inputId: "background-input",
+      input: "follow \n up",
+      inputSource: "background_task",
     });
     let settled = false;
     void responsePromise.then(() => {
@@ -1169,6 +1182,7 @@ describe("v2 session/prompt on a running session", () => {
     server.noteTurnStarted(ZSID, {
       turnId: "prompt",
       messageId: "msg_follow_up",
+      inputId: fake.v4Commands[0]!.commandId as string,
       input: "follow \n up",
     });
     const response = await responsePromise;

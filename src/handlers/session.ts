@@ -2275,6 +2275,8 @@ export interface PromptRunOptions {
   v4Send?: V4PromptSend;
   /** Keyed V2 prompts verify their session identity before materializing it. */
   ensureSession?: () => Promise<string>;
+  /** Client submission identity carried through to `turn.started.inputId` on V2. */
+  inputId?: string;
   /** The v4 delivery outcome (a queued or guided input starts no turn here). */
   onDelivery?: (delivery: "started" | "queued" | "guided") => void;
   /** This prompt was cancelled without a backend accepting its input. */
@@ -2644,10 +2646,12 @@ export async function runOneTurn(
       // confirmation that the model is really gone.
       const SEND_MODEL_REPAIRS = 1;
       let sendRepairs = 0;
-      const sendParams =
-        attachments.length > 0
-          ? { sessionId: zcodeSid, content: sendText, attachments }
-          : { sessionId: zcodeSid, content: sendText };
+      const sendParams = {
+        sessionId: zcodeSid,
+        content: sendText,
+        ...(turn.face === "v2" && turn.inputId ? { inputId: turn.inputId } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
+      };
       const sendT0 = Date.now();
       let sendAttempt = 0;
       let queuedNoticeSent = false;
@@ -2662,7 +2666,13 @@ export async function runOneTurn(
           void stopBackendTurn(server, zcodeSid, turn);
           return { stopReason: "cancelled" };
         }
-        const outcome = await submitV4Prompt(server, zcodeSid, sendText, opts.v4Send);
+        const outcome = await submitV4Prompt(
+          server,
+          zcodeSid,
+          sendText,
+          opts.v4Send,
+          turn.face === "v2" ? turn.inputId : undefined,
+        );
         if (outcome.kind !== "started") {
           opts.onDelivery?.(outcome.kind);
           return {
@@ -3287,6 +3297,7 @@ async function runPrompt(
     zcodeSid,
     cancelled: false,
     ...(opts.face ? { face: opts.face } : {}),
+    ...(opts.inputId ? { inputId: opts.inputId } : {}),
     ...(opts.onTurnStarted
       ? {
           onTurnStarted: (started: TurnStartedInfo) => {
@@ -3294,11 +3305,16 @@ async function runPrompt(
             // its own turn. Adopt a persisted id only when the reported input
             // matches the text this pipeline actually submitted.
             if (opts.face === "v2") {
-              if (started.input === undefined) {
-                opts.onTurnStarted?.({ ...started, messageId: undefined });
-                return;
+              if (started.inputSource && started.inputSource !== "user_prompt") return;
+              if (turn.inputId && started.inputId !== undefined) {
+                if (started.inputId !== turn.inputId) return;
+              } else {
+                if (started.input === undefined) {
+                  opts.onTurnStarted?.({ ...started, messageId: undefined });
+                  return;
+                }
+                if (started.input !== sendText) return;
               }
-              if (started.input !== sendText) return;
             }
             opts.onTurnStarted?.(started);
           },
@@ -5585,6 +5601,10 @@ export async function runEventTurn(
         messageId:
           typeof startedPayload["messageId"] === "string"
             ? (startedPayload["messageId"] as string)
+            : undefined,
+        inputId:
+          typeof startedPayload["inputId"] === "string"
+            ? (startedPayload["inputId"] as string)
             : undefined,
         input:
           typeof startedPayload["input"] === "string"

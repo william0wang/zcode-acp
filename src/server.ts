@@ -155,6 +155,8 @@ export interface PendingTurn {
    * whole held chain `running` (ADR-0034). Unset means V1.
    */
   face?: "v1" | "v2";
+  /** Client submission identity used to match the backend's `turn.started`. */
+  inputId?: string;
   /**
    * Called once this turn's own `turn.started` passed the attribution gate:
    * the backend's persisted user message id and text live on that event (the
@@ -175,6 +177,7 @@ export interface PendingTurn {
 export interface TurnStartedInfo {
   turnId: string;
   messageId?: string;
+  inputId?: string;
   input?: string;
   inputSource?: string;
   foregroundExecutionId?: string;
