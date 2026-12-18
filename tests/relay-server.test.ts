@@ -1540,6 +1540,36 @@ describe("session/resume replay contract (relay face)", () => {
     ]);
   });
 
+  it("restores the current snapshot after a failed resume of a session the connection closed", async () => {
+    const { relay, upstream } = await startNoStoreRelay();
+    const client = await connect(relay);
+    refuse(upstream, "session/load", { code: -32000, message: "load refused" });
+    // A closed view drops every later session/update of that session.
+    await client.request("session/close", { sessionId: "s1" });
+    const before = client.sessionUpdates("s1").length;
+
+    const response = await client.request("session/resume", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      replayFrom: { type: "_zcode_tail", limit: 30 },
+    });
+
+    expect(response.error).toMatchObject({ code: -32000, message: "load refused" });
+    expect(
+      client
+        .sessionUpdates("s1")
+        .slice(before)
+        .map((entry) => entry.update),
+    ).toEqual([
+      {
+        sessionUpdate: "state_update",
+        state: "_zcode_loading",
+        loading: { stage: "resume" },
+      },
+      { sessionUpdate: "state_update", state: "idle" },
+    ]);
+  });
+
   it("serves the clients' _zcode_tail attach from the engine's store", async () => {
     const { relay, upstream } = await startRelay();
     const client = await connect(relay);
