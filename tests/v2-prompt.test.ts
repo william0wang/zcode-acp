@@ -2088,6 +2088,40 @@ describe("v2 session/close", () => {
     await resume!.finish();
   });
 
+  it("sees a holder that attaches under the backend id in the settle window", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    const first = await attachedClient(server);
+    await connectV2(server);
+    const secondHandle = server.clients.v2Handles()[1]!;
+    const forget = vi.spyOn(server.v2, "forget");
+    server.markSessionActive(SESSION);
+    server.pendingTurns.set("running", { zcodeSid: ZSID, cancelled: false });
+    setForceSettleMsForTests(150);
+
+    const closing = first.request("session/close", { sessionId: SESSION });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // A resume is held under the id its client quoted — here the backend's —
+    // before the bridge maps that spelling to the conversation.
+    expect(server.sessionAliases(SESSION)).not.toContain(ZSID);
+    const resume = server.clients.beginV2Resume(secondHandle, ZSID, {
+      matchesSession: (sid) => sid === ZSID,
+      parentOf: () => undefined,
+      replay: false,
+    });
+    expect(resume).not.toBeNull();
+
+    const response = await closing;
+    expect(response.result).toEqual({});
+    expect(server.clients.holdersOf([SESSION, ZSID])).toEqual([secondHandle]);
+    expect(fake.sends).not.toContain("session/close");
+    expect(server.sessionSummaries.has(SESSION)).toBe(true);
+    expect(isClosedSessionId(SESSION)).toBe(false);
+    expect(isClosedSessionId(ZSID)).toBe(false);
+    expect(forget).not.toHaveBeenCalled();
+    await resume!.finish();
+  });
+
   it("keeps explicit remote force close unconditional while a holder attaches", async () => {
     const fake = fakeBackend();
     const server = setup(fake.backend);
