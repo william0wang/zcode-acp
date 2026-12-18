@@ -271,10 +271,15 @@ async function submitPrompt(
   if (bridgeTurnRunning && zcodeSid) {
     // A loop owns the session: the v4 command alone carries the input. The
     // waiter is armed BEFORE the command — the turn can start at once.
-    const started = server.waitForTurnStarted(zcodeSid, INSERTED_TIMEOUT_MS);
+    const expectedInput = textOf(params.prompt);
+    const started = server.waitForTurnStarted(
+      zcodeSid,
+      INSERTED_TIMEOUT_MS,
+      (info) => info.input === expectedInput,
+    );
     let outcome;
     try {
-      outcome = await submitV4Prompt(server, zcodeSid, textOf(params.prompt), meta);
+      outcome = await submitV4Prompt(server, zcodeSid, expectedInput, meta);
     } catch (e) {
       started.cancel();
       throw e;

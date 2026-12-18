@@ -3287,7 +3287,23 @@ async function runPrompt(
     zcodeSid,
     cancelled: false,
     ...(opts.face ? { face: opts.face } : {}),
-    ...(opts.onTurnStarted ? { onTurnStarted: opts.onTurnStarted } : {}),
+    ...(opts.onTurnStarted
+      ? {
+          onTurnStarted: (started: TurnStartedInfo) => {
+            // A backend-owned turn can start between this prompt's send and
+            // its own turn. Adopt a persisted id only when the reported input
+            // matches the text this pipeline actually submitted.
+            if (opts.face === "v2") {
+              if (started.input === undefined) {
+                opts.onTurnStarted?.({ ...started, messageId: undefined });
+                return;
+              }
+              if (started.input !== sendText) return;
+            }
+            opts.onTurnStarted?.(started);
+          },
+        }
+      : {}),
   };
   // True when this send cancelled another in-flight prompt (preempt/stop).
   // Drives the turn-attribution gate: only a preempted prompt can see leftover
