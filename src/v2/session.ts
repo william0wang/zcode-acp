@@ -465,7 +465,15 @@ export async function closeSessionV2(
   }
   const outcome = await retireSession(server, acpSid, {
     force: true,
-    shouldRetire: () => server.clients.holdersOf(aliases).length === 0,
+    // The spellings as they stand at the recheck: a connection attaching in
+    // the settle window is held under the id it quoted — the backend's, a
+    // fresh alias — before the bridge maps it to this conversation.
+    shouldRetire: () => {
+      const zcodeSid = server.resolveSid(acpSid);
+      const live = new Set(server.sessionAliases(acpSid));
+      if (zcodeSid) live.add(zcodeSid);
+      return server.clients.holdersOf([...live]).length === 0;
+    },
   });
   if ("error" in outcome) return {};
   const zcodeSid = server.resolveSid(acpSid);
