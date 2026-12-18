@@ -131,22 +131,44 @@ export function renderToolOutput(output: unknown): string {
 }
 
 /**
- * Extract a Bash exit code from a result payload. Reads `perf.exitCode`
- * (integer); falls back to inferring 1 on `success:false`, else 0. For error
- * payloads with no usable dict, returns 1 when `isError`.
+ * ZCode's command outcome can fail even when the outer tool result succeeds.
  */
+export function bashResultOutcome(resultPayload: unknown, isError = false) {
+  const obj = (
+    resultPayload && typeof resultPayload === "object" && !Array.isArray(resultPayload)
+      ? resultPayload
+      : {}
+  ) as {
+    success?: unknown;
+    perf?: {
+      exitCode?: unknown;
+      detail?: {
+        kind?: unknown;
+        command?: { exitCode?: unknown; timedOut?: unknown; status?: unknown };
+      };
+    };
+  };
+  const detail = obj.perf?.detail;
+  const command = detail?.kind === "command" ? detail.command : undefined;
+  const nestedCode = command?.exitCode;
+  const legacyCode = obj.perf?.exitCode;
+  const code =
+    typeof nestedCode === "number" && Number.isInteger(nestedCode)
+      ? nestedCode
+      : typeof legacyCode === "number" && Number.isInteger(legacyCode)
+        ? legacyCode
+        : undefined;
+  const failed =
+    isError ||
+    obj.success === false ||
+    command?.timedOut === true ||
+    command?.status === "failed" ||
+    (code !== undefined && code !== 0);
+  return { exitCode: code ?? (failed ? 1 : 0), failed };
+}
+
 export function extractExitCode(resultPayload: unknown, isError = false): number {
-  if (resultPayload && typeof resultPayload === "object" && !Array.isArray(resultPayload)) {
-    const obj = resultPayload as Record<string, unknown>;
-    const perf = obj["perf"] as Record<string, unknown> | undefined;
-    if (perf && typeof perf["exitCode"] === "number") {
-      return perf["exitCode"] as number;
-    }
-    if (obj["success"] === false) return 1;
-    return 0;
-  }
-  if (isError) return 1;
-  return 0;
+  return bashResultOutcome(resultPayload, isError).exitCode;
 }
 
 /**
