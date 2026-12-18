@@ -10,6 +10,19 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+/** `which node` is answered here, so the Node candidates can be told apart. */
+const fake = vi.hoisted(() => ({ whichNode: "/fake/bin/node" }));
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  const real = actual.execFileSync as (...args: unknown[]) => unknown;
+  return {
+    ...actual,
+    execFileSync: (file: string, args: readonly string[], ...rest: unknown[]) =>
+      file === "which" && args[0] === "node" ? `${fake.whichNode}\n` : real(file, args, ...rest),
+  };
+});
+
 import { candidateNodeBinaries } from "../src/backend/resolve.js";
 import { readCodeFingerprint } from "../src/remote/code-fingerprint.js";
 import {
