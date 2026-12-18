@@ -7,6 +7,18 @@ import path from "node:path";
 import { beforeEach, expect, it, onTestFinished, vi } from "vitest";
 
 const archiveReads = vi.hoisted(() => ({ count: 0 }));
+const listSessionsHook = vi.hoisted(() => ({
+  override: null as
+    | null
+    | (() => Promise<{
+        sessions: Array<{
+          sessionId: string;
+          cwd: string;
+          title?: string;
+          updatedAt?: string | null;
+        }>;
+      }>),
+}));
 
 vi.mock("node:fs", async (getOriginal) => {
   const original = await getOriginal<typeof import("node:fs")>();
@@ -21,6 +33,19 @@ vi.mock("node:fs", async (getOriginal) => {
         archiveReads.count += 1;
       }
       return (original.readFileSync as (...args: unknown[]) => unknown)(file, ...rest);
+    },
+  };
+});
+
+vi.mock("../src/handlers/session.js", async (getOriginal) => {
+  const original = await getOriginal<typeof import("../src/handlers/session.js")>();
+  return {
+    ...original,
+    listSessions(...args: Parameters<typeof original.listSessions>) {
+      if (listSessionsHook.override) {
+        return listSessionsHook.override() as ReturnType<typeof original.listSessions>;
+      }
+      return original.listSessions(...args);
     },
   };
 });
@@ -48,6 +73,7 @@ function writeRawArchiveStore(content: string): void {
 beforeEach(() => {
   rmSync(archiveStoreFile(), { force: true });
   archiveReads.count = 0;
+  listSessionsHook.override = null;
 });
 
 function historyFixture() {
@@ -223,4 +249,104 @@ it("preserves empty ID behavior, corrupt store fallback, and skips reading on an
   expect(empty.sessions).toEqual([]);
   expect(empty.nextCursor).toBeNull();
   expect(archiveReads.count).toBe(0);
+});
+
+it("pre-parses updatedAt once per resumable row instead of inside sort comparisons", async () => {
+  const { server } = historyFixture();
+  const endpoint = await bootHistory(server);
+  const parseSpy = vi.spyOn(Date, "parse");
+  onTestFinished(() => parseSpy.mockRestore());
+
+  parseSpy.mockClear();
+  const page1 = await fetchPage(endpoint, 10);
+  expect(page1.sessions).toHaveLength(10);
+  expect(page1.nextCursor).not.toBeNull();
+  expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(52);
+
+  parseSpy.mockClear();
+  const page2 = await fetchPage(endpoint, 10, page1.nextCursor);
+  expect(page2.sessions).toHaveLength(10);
+  expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(52);
+});
+
+it("sorts tied and invalid/missing updatedAt deterministically across composite and bare cursors", async () => {
+  const tiedIso = "2026-12-15T08:00:00.000Z";
+  const tiedMs = Date.parse(tiedIso);
+  const newerIso = "2026-12-15T09:00:00.000Z";
+  const newerMs = Date.parse(newerIso);
+
+  const syntheticRows: Array<{
+    sessionId: string;
+    cwd: string;
+    title?: string;
+    updatedAt?: string | null;
+  }> = [
+    // Mix order deliberately so sorting must arrange everything cleanly.
+    { sessionId: "inv-b", cwd: WORKSPACE, updatedAt: "not-a-date" },
+    { sessionId: "tied-05", cwd: WORKSPACE, updatedAt: tiedIso },
+    { sessionId: "inv-d", cwd: WORKSPACE, updatedAt: undefined },
+    { sessionId: "newer-a", cwd: WORKSPACE, updatedAt: newerIso },
+    { sessionId: "inv-a", cwd: WORKSPACE, updatedAt: "" },
+    { sessionId: "inv-c", cwd: WORKSPACE, updatedAt: null },
+    ...Array.from({ length: 24 }, (_, i) => ({
+      sessionId: `tied-${String(i === 5 ? 24 : i).padStart(2, "0")}`,
+      cwd: WORKSPACE,
+      updatedAt: tiedIso,
+    })),
+  ];
+
+  listSessionsHook.override = async () => ({ sessions: syntheticRows });
+  const server = new ZcodeAcpServer();
+  onTestFinished(() => server.dispose());
+  server.sessionCwds.set("project", WORKSPACE);
+  const endpoint = await bootHistory(server);
+
+  // Expected total order: newer-a, then tied-24..tied-00 (descending ID), then inv-d..inv-a (all 0ms, descending ID).
+  const expectedIds = [
+    "newer-a",
+    ...Array.from({ length: 25 }, (_, i) => `tied-${String(24 - i).padStart(2, "0")}`),
+    "inv-d",
+    "inv-c",
+    "inv-b",
+    "inv-a",
+  ];
+
+  const collected: string[] = [];
+  let cursor: BridgeHistoryPage["nextCursor"] = null;
+  let pages = 0;
+  do {
+    const page = await fetchPage(endpoint, 7, cursor);
+    collected.push(...page.sessions.map((s) => s.sessionId));
+    cursor = page.nextCursor;
+    pages += 1;
+    // Page 1 ends inside the tied millisecond; page 4 ends inside the 0ms invalid/missing group.
+    if (pages === 1) {
+      expect(page.nextCursor).toEqual({ before: tiedMs, beforeId: "tied-19" });
+    }
+    if (pages === 4) {
+      expect(page.nextCursor).toEqual({ before: 0, beforeId: "inv-c" });
+    }
+  } while (cursor !== null);
+
+  expect(collected).toEqual(expectedIds);
+
+  // Bare ?before=<ms> without beforeId conservatively drops rows tied at that millisecond.
+  const bareUrl = new URL(endpoint);
+  bareUrl.searchParams.set("limit", "10");
+  bareUrl.searchParams.set("before", String(tiedMs));
+  const bareResp = await fetch(bareUrl);
+  expect(bareResp.status).toBe(200);
+  const barePage = (await bareResp.json()) as BridgeHistoryPage;
+  expect(barePage.sessions.map((s) => s.sessionId)).toEqual(["inv-d", "inv-c", "inv-b", "inv-a"]);
+  expect(barePage.nextCursor).toBeNull();
+
+  // Bare ?before=<newerMs> skips newer-a and starts at tied-24.
+  const bareNewerUrl = new URL(endpoint);
+  bareNewerUrl.searchParams.set("limit", "2");
+  bareNewerUrl.searchParams.set("before", String(newerMs));
+  const bareNewerResp = await fetch(bareNewerUrl);
+  expect(bareNewerResp.status).toBe(200);
+  const bareNewerPage = (await bareNewerResp.json()) as BridgeHistoryPage;
+  expect(bareNewerPage.sessions.map((s) => s.sessionId)).toEqual(["tied-24", "tied-23"]);
+  expect(bareNewerPage.nextCursor).toEqual({ before: tiedMs, beforeId: "tied-23" });
 });

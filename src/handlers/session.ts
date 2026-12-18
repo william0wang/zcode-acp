@@ -1293,56 +1293,63 @@ export async function listSessions(
     title: s.title,
     updatedAt: toIso(s.updatedAt),
   }));
-  // Tombstone filter (upstream deleteTask semantics): sessions the user
-  // deleted or archived stay hidden from EVERY listing — ACP session/list
-  // and the /sessions history endpoint. Silent
-  // best-effort: no index / read failure → list unfiltered.
+  // Tombstone filter & user-rename overlay (upstream deleteTask + rename
+  // semantics): sessions the user deleted or archived stay hidden from EVERY
+  // listing, a fully invisible workspace revives BEFORE the filter is read
+  // (ADR-0031 amendment + #376 probeGone), and durable `title_overridden`
+  // titles win over lagging backend titles ("改名被弹回").
+  //
+  // Single-open read path (`readListingTaskIndex`) avoids repeated SQLite
+  // open/close cycles on the common path; if a test suite partially mocks
+  // `../tasks-index.js` without that export (vitest factories throw on
+  // undefined exports), fall back to the individual exports so each partial
+  // mock still exercises its own surface without failing the listing.
+  const workspacePath = listCwd && listCwd !== "/" ? listCwd : undefined;
+  const probeGone = workspacePath
+    ? (ids: string[]) => server.probeGoneBackendSessions(ids)
+    : undefined;
+  let hidden: Set<string> | undefined;
+  let renamed: Map<string, string> | undefined;
+  let consolidated = false;
   try {
-    // Listing a workspace's sessions is itself "the project is open": a fully
-    // invisible (project-deleted) workspace revives BEFORE the filter is
-    // read — the CLI/editor /resume picker must never come back empty just
-    // because the remote App deleted the project (ADR-0031 amendment).
-    // AWAITED so this very listing sees the revived rows. Own catch: a
-    // partially mocked tasks-index (vitest factories throw on undefined
-    // exports) must only skip the revival, never the filter below.
-    if (listCwd && listCwd !== "/") {
-      try {
-        const { reviveTombstonesOnActivity } = await import("../tasks-index.js");
-        // probeGone (#376): before a mass revival, ids the backend can no
-        // longer serve (physically deleted upstream / soft-deleted) retire
-        // instead of resurrecting. The backend is alive in this scope (it just
-        // answered the listing); a probe failure answers empty → blind
-        // revival, the pre-#376 behavior.
-        await reviveTombstonesOnActivity({
-          workspacePath: listCwd,
-          probeGone: (ids) => server.probeGoneBackendSessions(ids),
-        });
-      } catch {
-        // revival unavailable — filter as-is.
-      }
+    const tasksIndex = await import("../tasks-index.js");
+    if (typeof tasksIndex.readListingTaskIndex === "function") {
+      consolidated = true;
+      ({ hidden, overriddenTitles: renamed } = await tasksIndex.readListingTaskIndex({
+        workspacePath,
+        probeGone,
+      }));
     }
-    const { hiddenTaskIds } = await import("../tasks-index.js");
-    const hidden = await hiddenTaskIds();
-    if (hidden.size > 0) sessions = sessions.filter((s) => !hidden.has(s.sessionId));
   } catch {
-    // tasks-index unavailable — show everything.
+    // Partial test mocks throw on reading an unmocked export; fall back below.
   }
-  // User renames are the title truth: the backend store can lag the v4
-  // renameSession command (an idle session cold-resumes first), so overlay
-  // the durable `title_overridden` titles — a rename must be visible in
-  // every read the moment it returns, or the client's next list pull flips
-  // the fresh title back to the stale one ("改名被弹回"). Own try (a partially
-  // mocked tasks-index must only skip the overlay, never fail the listing).
-  try {
-    const { overriddenTaskTitles } = await import("../tasks-index.js");
-    const renamed = await overriddenTaskTitles();
-    if (renamed.size > 0) {
-      sessions = sessions.map((s) =>
-        renamed.has(s.sessionId) ? { ...s, title: renamed.get(s.sessionId) } : s,
-      );
+  if (!consolidated) {
+    try {
+      if (workspacePath) {
+        try {
+          const { reviveTombstonesOnActivity } = await import("../tasks-index.js");
+          await reviveTombstonesOnActivity({ workspacePath, probeGone });
+        } catch {
+          // revival unavailable — filter as-is.
+        }
+      }
+      const { hiddenTaskIds } = await import("../tasks-index.js");
+      hidden = await hiddenTaskIds();
+    } catch {
+      // tasks-index unavailable — show everything.
     }
-  } catch {
-    // overlay unavailable — backend titles as-is.
+    try {
+      const { overriddenTaskTitles } = await import("../tasks-index.js");
+      renamed = await overriddenTaskTitles();
+    } catch {
+      // overlay unavailable — backend titles as-is.
+    }
+  }
+  if (hidden && hidden.size > 0) sessions = sessions.filter((s) => !hidden.has(s.sessionId));
+  if (renamed && renamed.size > 0) {
+    sessions = sessions.map((s) =>
+      renamed.has(s.sessionId) ? { ...s, title: renamed.get(s.sessionId) } : s,
+    );
   }
   log(`session/list → ${sessions.length} sessions`);
   return { sessions };

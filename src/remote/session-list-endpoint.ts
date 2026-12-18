@@ -118,34 +118,45 @@ export async function listZcodeHistory(
   // Executing conversations are not resumable history: this bridge's live
   // sessions (discovery membership, hasActivity-gated) and its in-flight
   // turns are excluded BEFORE sorting and windowing, so pages stay dense and
-  // every cursor keeps naming the exact next row.
+  // every cursor keeps naming the exact next row. Pre-parse `updatedAtMs` once
+  // per candidate (Schwartzian transform) and apply the cursor predicate before
+  // sorting so `Date.parse` runs O(N) instead of O(N log N).
   const live = liveZcodeSids(server);
-  const resumable = sessions.filter((s) => !live.has(s.sessionId));
+  const before = query.before;
+  const beforeId = query.beforeId;
+  const candidates: Array<{ session: (typeof sessions)[number]; updatedAtMs: number }> = [];
+  for (const s of sessions) {
+    if (live.has(s.sessionId)) continue;
+    const ms = updatedAtMs(s.updatedAt);
+    if (before !== undefined) {
+      if (ms !== before) {
+        if (!(ms < before)) continue;
+      } else if (beforeId === undefined || !(s.sessionId < beforeId)) {
+        // Tied with the cursor row: keep only ids strictly after it in the
+        // (descending) id order. Without beforeId (hand-rolled query) tied
+        // rows are conservatively dropped — our own cursor always names it.
+        continue;
+      }
+    }
+    candidates.push({ session: s, updatedAtMs: ms });
+  }
   // Newest first; the id tiebreak makes the order total, and the composite
   // cursor names the exact last row, so pages never repeat or skip rows —
   // even when a single millisecond holds more rows than a page.
-  const sorted = [...resumable].sort(
+  candidates.sort(
     (a, b) =>
-      updatedAtMs(b.updatedAt) - updatedAtMs(a.updatedAt) ||
-      (a.sessionId > b.sessionId ? -1 : a.sessionId < b.sessionId ? 1 : 0),
+      b.updatedAtMs - a.updatedAtMs ||
+      (a.session.sessionId > b.session.sessionId
+        ? -1
+        : a.session.sessionId < b.session.sessionId
+          ? 1
+          : 0),
   );
-  const before = query.before;
-  const filtered =
-    before === undefined
-      ? sorted
-      : sorted.filter((s) => {
-          const t = updatedAtMs(s.updatedAt);
-          if (t !== before) return t < before;
-          // Tied with the cursor row: keep only ids strictly after it in the
-          // (descending) id order. Without beforeId (hand-rolled query) tied
-          // rows are conservatively dropped — our own cursor always names it.
-          return query.beforeId !== undefined && s.sessionId < query.beforeId;
-        });
-  const page = filtered.slice(0, query.limit);
+  const page = candidates.slice(0, query.limit);
   const lastRow = page.length > 0 ? page[page.length - 1]! : undefined;
   const nextCursor =
-    filtered.length > query.limit && lastRow
-      ? { before: updatedAtMs(lastRow.updatedAt), beforeId: lastRow.sessionId }
+    candidates.length > query.limit && lastRow
+      ? { before: lastRow.updatedAtMs, beforeId: lastRow.session.sessionId }
       : null;
 
   // Desktop task-row parity: a history row carries its workflow activity
@@ -158,7 +169,7 @@ export async function listZcodeHistory(
   // The flags stay in the row shape but are constant false: a conversation
   // that was live or running was filtered out above and never reaches a page.
   return {
-    sessions: page.map((s) => {
+    sessions: page.map(({ session: s }) => {
       const act = activity.get(s.sessionId);
       return {
         ...s,
