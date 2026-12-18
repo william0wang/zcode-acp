@@ -1433,6 +1433,23 @@ describe("session/resume replay contract (relay face)", () => {
     };
   }
 
+  async function startNoStoreRelay(): Promise<{ relay: AcpRelayServer; upstream: FakeUpstream }> {
+    const upstream = new FakeUpstream();
+    const relay = new AcpRelayServer(
+      {
+        ...PROFILE,
+        kind: "custom:replay-test",
+        label: "Replay test",
+        shortName: "replay-test",
+        builtin: false,
+      },
+      WORKSPACE,
+      async () => upstream,
+    );
+    await relay.start({ env: {} });
+    return { relay, upstream };
+  }
+
   /** One turn: a user row, a reply chunk, and (optionally) a tool card. */
   const turn = (n: number, tool = false): Array<Record<string, unknown>> => [
     { sessionUpdate: "user_message_chunk", content: { type: "text", text: `question ${n}` } },
@@ -1450,6 +1467,78 @@ describe("session/resume replay contract (relay face)", () => {
         ]
       : []),
   ];
+
+  it("reports full upstream replay metadata without creating a history cursor", async () => {
+    const { relay, upstream } = await startNoStoreRelay();
+    const client = await connect(relay);
+    expect(relay.history).toBeUndefined();
+    upstream.responders.set("session/load", () => {
+      for (const update of [...turn(1), ...turn(2)]) upstream.push("s1", update);
+      return { ok: true, result: {} };
+    });
+
+    const response = await client.request("session/resume", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      replayFrom: { type: "_zcode_tail", limit: 1 },
+    });
+
+    expect(response.error).toBeUndefined();
+    const meta = (response.result as { _meta: { zcode: { replayMeta: Record<string, unknown> } } })
+      ._meta.zcode.replayMeta;
+    expect(meta).toMatchObject({
+      hasMore: false,
+      lastMessageId: null,
+      replayedMessages: 4,
+      replayedTurns: 2,
+      totalMessages: 4,
+      totalTurns: 2,
+    });
+    expect(meta).not.toHaveProperty("cursor");
+    expect(client.sessionUpdates("s1").map((entry) => entry.update.sessionUpdate)).toEqual([
+      "state_update",
+      "user_message_chunk",
+      "agent_thought_chunk",
+      "agent_message_chunk",
+      "user_message_chunk",
+      "agent_thought_chunk",
+      "agent_message_chunk",
+      "replay_complete",
+      "state_update",
+    ]);
+    expect(client.sessionUpdates("s1")[0]?.update).toMatchObject({ state: "_zcode_loading" });
+    expect(client.sessionUpdates("s1").at(-1)?.update).toMatchObject({ state: "idle" });
+
+    const earlier = await client.request("_zcode/session/load_earlier", {
+      sessionId: "s1",
+      before: "not-a-store-cursor",
+      limit: 50,
+    });
+    expect(earlier.error).toMatchObject({ code: -32601 });
+  });
+
+  it("restores the current snapshot after an upstream replay fails", async () => {
+    const { relay, upstream } = await startNoStoreRelay();
+    const client = await connect(relay);
+    expect(relay.history).toBeUndefined();
+    refuse(upstream, "session/load", { code: -32000, message: "load refused" });
+
+    const response = await client.request("session/resume", {
+      sessionId: "s1",
+      cwd: WORKSPACE,
+      replayFrom: { type: "_zcode_tail", limit: 30 },
+    });
+
+    expect(response.error).toMatchObject({ code: -32000, message: "load refused" });
+    expect(client.sessionUpdates("s1").map((entry) => entry.update)).toEqual([
+      {
+        sessionUpdate: "state_update",
+        state: "_zcode_loading",
+        loading: { stage: "resume" },
+      },
+      { sessionUpdate: "state_update", state: "idle" },
+    ]);
+  });
 
   it("serves the clients' _zcode_tail attach from the engine's store", async () => {
     const { relay, upstream } = await startRelay();
