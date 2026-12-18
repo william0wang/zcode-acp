@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.118.3](https://github.com/william0wang/zcode-acp/compare/v0.118.2...v0.118.3) (2026-12-18)
+
+
+### Bug Fixes
+
+* preserve Bash command exit code and failure status ([#580](https://github.com/william0wang/zcode-acp/issues/580)) ([9a01d49](https://github.com/william0wang/zcode-acp/commit/9a01d49ed12da8a22f7b50b6d39f07dec7a8c56a))
+* **relay:** persist prompt idempotency across restarts ([#579](https://github.com/william0wang/zcode-acp/issues/579)) ([ec4a937](https://github.com/william0wang/zcode-acp/commit/ec4a937dafa9fe8fc29361447e4516590fbff90c))
+
 ## [0.118.2](https://github.com/william0wang/zcode-acp/compare/v0.118.1...v0.118.2) (2026-12-18)
 
 
