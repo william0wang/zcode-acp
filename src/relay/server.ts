@@ -20,6 +20,8 @@
  * locally), or serve the ZCode-only surfaces (workflows, rewind, settings).
  */
 
+import path from "node:path";
+
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
@@ -71,6 +73,7 @@ import {
   type StoredSlice,
 } from "./history-slice.js";
 import { RelayInteractions } from "./interactions.js";
+import { getOrCreateRelayPromptResponse } from "./prompt-keys.js";
 import { BridgeQueue, type ItemOutcome, type PromptJob } from "./queue.js";
 import { RelaySessionList } from "./session-list.js";
 import { RelayState, type TurnToken } from "./state.js";
@@ -91,6 +94,22 @@ type RelayReplayMeta = Omit<StoredReplayMeta, "cursor"> & { cursor?: string };
 type SessionMutationOutcome<T> =
   | { ok: true; result: T }
   | { ok: false; httpStatus: number; httpMessage: string; rpcError: RequestError };
+
+interface PromptKeyFlight {
+  sessionId: string;
+  promise?: Promise<v2.PromptResponse | undefined>;
+  settled: boolean;
+  inserted: boolean;
+  cancelled: boolean;
+  cancellationReason: string;
+}
+
+function cancelledPromptError(reason: string): RequestError {
+  return new RequestError(-32603, "prompt was cancelled before insertion", {
+    type: "relay_prompt_failed",
+    reasonCode: reason,
+  });
+}
 
 interface OpeningUpdates {
   target: AnyClientContext;
@@ -119,7 +138,7 @@ const OPENING_POLL_MS = 20;
 /** Grace for a cancelled turn to settle before the upstream close. */
 const CLOSE_SETTLE_MS = 3_000;
 const OPENING_WAIT_MS = RESUME_TIMEOUT_MS + CLOSE_SETTLE_MS;
-/** Idempotency keys remembered per bridge (retried prompts only). */
+/** Idempotency responses retained in memory per relay (durable keys are capped per session). */
 const MAX_PROMPT_KEYS = 200;
 
 function wire(value: unknown): Wire {
@@ -338,8 +357,8 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   private readonly compacted = new Map<string, { threshold: number; postUsed: number }>();
   /** One upstream open owns the session until its load or store replay is complete. */
   private readonly sessionOpenings = new Map<string, SessionOpening>();
-  /** `session/prompt` idempotency keys: a retried prompt is not run twice. */
-  private readonly promptKeys = new Map<string, v2.PromptResponse>();
+  /** `session/prompt` idempotency flights, scoped to this engine/workspace/session. */
+  private readonly promptKeys = new Map<string, PromptKeyFlight>();
   /** Connections that introduced themselves as the hosting process (`HOST_CLIENT_NAME`). */
   private readonly hostRoots = new WeakSet<object>();
   /**
@@ -487,6 +506,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
 
   /** Answer nothing more and reap the upstream process group. */
   async shutdown(): Promise<void> {
+    this.cancelPendingPromptFlights(undefined, "relayShutdown");
     this.interactions.cancelAll();
     this.configOptions.clear();
     this.availableCommands.clear();
@@ -1094,6 +1114,8 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     if (!this.known.has(sessionId) && !this.live.has(sessionId)) return { error: "unknown" };
     const running = this.queue.isRunning(sessionId);
     if (running && !opts.force) return { error: "running" };
+    this.retired.add(sessionId);
+    this.cancelPendingPromptFlights(sessionId, "sessionClosed");
     if (running) {
       // Retired from here on: the unwinding turn's frames reach nobody, and a
       // prompt caught before it left for the upstream is never sent.
@@ -1951,47 +1973,89 @@ export class AcpRelayServer implements RemoteBridgeTarget {
    * runs when the Bridge Queue reaches it, and its progress arrives as
    * `state_update` snapshots.
    */
-  private prompt(params: v2.PromptRequest): v2.PromptResponse {
+  private async prompt(params: v2.PromptRequest): Promise<v2.PromptResponse> {
     const sessionId = params.sessionId;
     this.admitPrompt(sessionId, params.prompt);
     noteUserActivity(this);
     const key =
       typeof params.idempotencyKey === "string" && params.idempotencyKey
-        ? `${sessionId}\u0000${params.idempotencyKey}`
+        ? JSON.stringify([
+            this.backendKind,
+            path.resolve(this.workspace),
+            sessionId,
+            params.idempotencyKey,
+          ])
         : undefined;
-    if (key) {
-      // The same answer as the first time, `_meta` included.
-      const remembered = this.promptKeys.get(key);
-      if (remembered) return remembered;
+    if (!key) return this.insertPrompt(sessionId, params.prompt);
+
+    const pending = this.promptKeys.get(key);
+    if (pending) {
+      const response = await pending.promise;
+      if (!response) throw cancelledPromptError(pending.cancellationReason);
+      return response;
     }
 
+    const idempotencyKey = params.idempotencyKey as string;
+    const scope = JSON.stringify([this.backendKind, path.resolve(this.workspace), sessionId]);
+    const flight: PromptKeyFlight = {
+      sessionId,
+      settled: false,
+      inserted: false,
+      cancelled: false,
+      cancellationReason: "cancelledBeforeInsertion",
+    };
+    this.promptKeys.set(key, flight);
+    flight.promise = getOrCreateRelayPromptResponse(scope, idempotencyKey, () => {
+      if (flight.cancelled) return undefined;
+      flight.inserted = true;
+      return this.insertPrompt(sessionId, params.prompt);
+    });
+    try {
+      const response = await flight.promise;
+      flight.settled = true;
+      if (!response) throw cancelledPromptError(flight.cancellationReason);
+      while (this.promptKeys.size > MAX_PROMPT_KEYS) {
+        const oldestSettled = [...this.promptKeys].find(([, value]) => value.settled)?.[0];
+        if (oldestSettled === undefined) break;
+        this.promptKeys.delete(oldestSettled);
+      }
+      return response;
+    } catch (error) {
+      if (this.promptKeys.get(key) === flight) this.promptKeys.delete(key);
+      if (flight.cancelled) throw cancelledPromptError(flight.cancellationReason);
+      throw error;
+    }
+  }
+
+  private cancelPendingPromptFlights(sessionId: string | undefined, reason: string): void {
+    for (const flight of this.promptKeys.values()) {
+      if (sessionId !== undefined && flight.sessionId !== sessionId) continue;
+      if (flight.inserted || flight.settled) continue;
+      flight.cancelled = true;
+      flight.cancellationReason = reason;
+    }
+  }
+
+  private insertPrompt(sessionId: string, prompt: unknown[]): v2.PromptResponse {
     this.markActive(sessionId);
-    const accepted = this.queue.submit(sessionId, params.prompt);
-    const response: v2.PromptResponse = {
+    const accepted = this.queue.submit(sessionId, prompt);
+    return {
       messageId: accepted.messageId,
       _meta: {
         zcode: {
           delivery: accepted.delivery,
           ...(accepted.position ? { position: accepted.position } : {}),
-          // The id the queue shows the waiting prompt under.
           ...(accepted.delivery === "queued" ? { queueItemId: accepted.messageId } : {}),
         },
       },
     };
-    if (key) {
-      if (this.promptKeys.size >= MAX_PROMPT_KEYS) {
-        const oldest = this.promptKeys.keys().next().value;
-        if (oldest !== undefined) this.promptKeys.delete(oldest);
-      }
-      this.promptKeys.set(key, response);
-    }
-    return response;
   }
 
   /** `session/cancel`: drop what never ran, stop what runs, unblock its asks. */
   private cancel(sessionId: string): void {
     noteUserActivity(this);
     if (!this.known.has(sessionId)) return;
+    this.cancelPendingPromptFlights(sessionId, "cancelledBeforeInsertion");
     // Only a prompt that left for the agent can be stopped there; one caught
     // earlier is flagged and never sent. The relay's own compaction is not
     // stopped at all: a cancelled summary is worth nothing and the next turn
@@ -2282,7 +2346,6 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       )
       .onRequest("session/prompt", (ctx) => this.promptV1(ctx.params, ctx.client, ctx.signal))
       .onNotification("session/cancel", (ctx) => this.cancel(ctx.params.sessionId))
-      .onRequest("session/list", async (ctx) => this.listSessionsV1(ctx.params))
       .onRequest("session/close", (ctx) => this.closeV1(ctx.params.sessionId, ctx.client))
       .onRequest("session/set_mode", async (ctx) => {
         const result = await this.requireUpstream().call("session/set_mode", ctx.params);
@@ -2296,6 +2359,9 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         return result.result as acp.SetSessionConfigOptionResponse;
       });
     const caps = this.capabilities;
+    if (caps?.session.list) {
+      app.onRequest("session/list", async (ctx) => this.listSessionsV1(ctx.params));
+    }
     // The close is the relay's own (it retires here and tells the upstream
     // when the upstream can), so it is served whatever the engine declares.
     if (caps?.loadSession) {
@@ -2315,18 +2381,15 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     }
     if (caps?.session.title) {
       app.onRequest("session/set_title", async (ctx) => {
-        const upstream = this.requireUpstream();
-        const result = await upstream.call("session/set_title", ctx.params);
-        if (!result.ok) throw toRequestError(result.error);
-        this.requireMutationUpstream(upstream);
-        this.rememberRenamedSession(ctx.params.sessionId, ctx.params.title);
-        return { title: ctx.params.title } as acp.SetSessionTitleResponse;
+        const outcome = await this.renameUpstreamSession(ctx.params.sessionId, ctx.params.title);
+        if (!outcome.ok) throw outcome.rpcError;
+        return outcome.result as acp.SetSessionTitleResponse;
       });
     }
     if (caps?.session.delete) {
       app.onRequest("session/delete", async (ctx) => {
         const outcome = await this.deleteUpstreamSession(ctx.params.sessionId);
-        if (!outcome.ok) throw new RequestError(outcome.httpStatus, outcome.httpMessage);
+        if (!outcome.ok) throw outcome.rpcError;
         return {};
       });
     }
