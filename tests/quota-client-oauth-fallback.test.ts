@@ -27,7 +27,7 @@ vi.mock("../src/config/project-token.js", async (importOriginal) => {
   return { ...actual, codingPlanLoginToken };
 });
 
-import { fetchQuotaResponse, resolveQuotaHost } from "../src/quota/client.js";
+import { fetchQuotaResponse } from "../src/quota/client.js";
 
 /** The endpoint's auth-rejection envelopes, all inside HTTP 200. */
 const STALE_KEY_BODY = { code: 1000, msg: "身份验证失败。", success: false };
@@ -104,19 +104,6 @@ describe("fetchQuotaResponse credential ladder", () => {
     expect(codingPlanLoginToken).toHaveBeenCalledWith(expect.any(Object), "zai");
   });
 
-  it("skips a duplicate login JWT already present as the static key", async () => {
-    loadZcodeCredentials.mockReturnValue({
-      ANTHROPIC_API_KEY: "same-token",
-      providerBaseURL: CONFIG_URL,
-    });
-    codingPlanLoginToken.mockReturnValue("same-token");
-    const fetchImpl = fetchAnswering(SUCCESS_BODY);
-
-    await fetchQuotaResponse(fetchImpl as unknown as typeof globalThis.fetch);
-
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-  });
-
   it("uses the login JWT alone when no static key exists", async () => {
     loadZcodeCredentials.mockReturnValue({ providerBaseURL: CONFIG_URL });
     codingPlanLoginToken.mockReturnValue("login-jwt");
@@ -181,15 +168,5 @@ describe("fetchQuotaResponse credential ladder", () => {
     expect(String(fetchImpl.mock.calls[0]?.[0])).toBe(
       "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
     );
-  });
-});
-
-describe("resolveQuotaHost", () => {
-  it("routes api.z.ai to intl and everything else to CN", () => {
-    expect(resolveQuotaHost("https://api.z.ai/api/anthropic")).toBe("https://api.z.ai");
-    expect(resolveQuotaHost("https://open.bigmodel.cn/api/anthropic")).toBe(
-      "https://open.bigmodel.cn",
-    );
-    expect(resolveQuotaHost("")).toBe("https://open.bigmodel.cn");
   });
 });

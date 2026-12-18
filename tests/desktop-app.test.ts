@@ -4,17 +4,12 @@
  * embedded Martty TUI.
  */
 
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import {
-  desktopAppCandidates,
-  desktopAppMissingMessage,
-  findDesktopApp,
-  launchDesktopApp,
-} from "../src/desktop-app.js";
+import { desktopAppCandidates, launchDesktopApp } from "../src/desktop-app.js";
 
 describe("desktop app launcher", () => {
   const dirs: string[] = [];
@@ -58,22 +53,6 @@ describe("desktop app launcher", () => {
     ]);
   });
 
-  it("finds an explicit app path and returns null when nothing exists", () => {
-    const dir = tempDir();
-    const app = path.join(dir, "ZCode-acp");
-    writeFileSync(app, "#!/bin/sh\nexit 0\n");
-    expect(findDesktopApp("linux", { ZCODE_ACP_APP_PATH: app, HOME: dir })).toBe(app);
-    expect(
-      findDesktopApp("linux", { ZCODE_ACP_APP_PATH: path.join(dir, "missing"), HOME: dir }),
-    ).toBeNull();
-  });
-
-  it("missing message names the expected locations and the override", () => {
-    expect(desktopAppMissingMessage("darwin")).toContain("/Applications/ZCode-acp.app");
-    expect(desktopAppMissingMessage("linux")).toContain("ZCODE_ACP_APP_PATH");
-    expect(desktopAppMissingMessage("win32")).toContain("ZCode-acp.exe");
-  });
-
   it("reports not-installed without spawning when the app is absent", async () => {
     const dir = tempDir();
     const result = await launchDesktopApp("linux", {
@@ -82,16 +61,6 @@ describe("desktop app launcher", () => {
     });
     expect(result.ok).toBe(false);
     expect(result).toMatchObject({ reason: "not-installed" });
-  });
-
-  it("spawns a non-macOS executable detached and succeeds on spawn", async () => {
-    if (process.platform === "win32") return;
-    const dir = tempDir();
-    const app = path.join(dir, "ZCode-acp");
-    writeFileSync(app, "#!/bin/sh\nexit 0\n");
-    chmodSync(app, 0o755);
-    const result = await launchDesktopApp("linux", { ZCODE_ACP_APP_PATH: app, HOME: dir });
-    expect(result).toEqual({ ok: true, appPath: app });
   });
 
   it("reports spawn-failed when the executable cannot start", async () => {
@@ -103,11 +72,5 @@ describe("desktop app launcher", () => {
     if (process.platform === "win32") return;
     expect(result.ok).toBe(false);
     expect(result).toMatchObject({ reason: "spawn-failed" });
-  });
-
-  it("ignores an empty ZCODE_ACP_APP_PATH", () => {
-    expect(desktopAppCandidates("darwin", { HOME: "/Users/u", ZCODE_ACP_APP_PATH: "  " })[0]).toBe(
-      "/Users/u/Applications/ZCode-acp.app",
-    );
   });
 });

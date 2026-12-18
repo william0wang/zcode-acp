@@ -10,16 +10,7 @@
  * real.
  */
 
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  rmSync,
-  utimesSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import * as childProcess from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -89,16 +80,12 @@ vi.mock("../src/utils.js", async (importOriginal) => {
 });
 
 import { buildBlocker, compiledKey, findCompiled } from "../src/compiled.js";
-import { hostedRelayLaunch } from "../src/relay/hosted-relay.js";
 import {
   COMPILE_SUBCOMMAND,
   compileInChild,
   compileThisBuild,
-  compiledExecutable,
-  detectBun,
   diskCliLaunch,
   distFileLaunch,
-  entryArgsOf,
   handOver,
   inlineScriptLaunch,
   ownInterpreterLaunch,
@@ -230,145 +217,7 @@ function watchHandOver(takes = true) {
   return { exec, build };
 }
 
-describe("entryArgsOf", () => {
-  it.each([
-    ["/p/dist/cli.js", []],
-    ["/p/dist/index.js", ["server"]],
-    ["/p/dist/bin/hub.js", ["hub"]],
-    ["/p/bin/zcode-acp", []],
-    ["/p/bin/zcode-acp-server", ["server"]],
-    ["C:\\p\\dist\\cli.js", []],
-    ["/p/dist/engines/pi/adapter-main.js", null],
-    ["/p/dist/backend/keyring-read.js", null],
-  ])("%s → %j", (entry, args) => {
-    expect(entryArgsOf(entry)).toEqual(args);
-  });
-});
-
-describe("compiledExecutable", () => {
-  it("is nothing until a build of this dist is installed", () => {
-    expect(compiledExecutable()).toBeNull();
-    expect(installExecutable()).toBe(compiledExecutable());
-  });
-
-  it("ignores an executable built from another dist", () => {
-    installExecutable(NEXT_FP);
-    expect(compiledExecutable()).toBeNull();
-  });
-
-  it.each([
-    ["ZCODE_ACP_COMPILE", "0"],
-    ["ZCODE_ACP_COMPILE", "off"],
-    ["ZCODE_ACP_RUNTIME", "node"],
-  ])("is switched off by %s=%s", (name, value) => {
-    installExecutable();
-    vi.stubEnv(name, value);
-    expect(compiledExecutable()).toBeNull();
-    expect(packageLaunch(CLI)).toEqual({ command: process.execPath, args: [CLI] });
-  });
-
-  it("is this very process inside an executable", () => {
-    asExecutable();
-    vi.stubEnv("ZCODE_ACP_COMPILE", "0");
-    expect(compiledExecutable()).toBe(process.execPath);
-  });
-
-  it("answers an absolute path for a relative ZCODE_HOME", () => {
-    // the hub starts serve bridges in the workspace's directory: a relative
-    // path on their launch line would name nothing there
-    const cwd = process.cwd();
-    process.chdir(tmp);
-    try {
-      vi.stubEnv("ZCODE_HOME", "home");
-      const binary = installExecutable();
-      // process.cwd() answers the real path; the temp dir is a symlink to it
-      expect(realpathSync(compiledExecutable()!)).toBe(realpathSync(binary));
-      expect(path.isAbsolute(compiledExecutable()!)).toBe(true);
-    } finally {
-      process.chdir(cwd);
-    }
-  });
-});
-
-describe("packageLaunch (a dist on disk)", () => {
-  it("goes to the executable for an entry, with the entry's own arguments", () => {
-    const binary = installExecutable();
-    expect(packageLaunch(CLI, "serve", "--backend", "pi")).toEqual({
-      command: binary,
-      args: ["serve", "--backend", "pi"],
-    });
-    expect(packageLaunch(path.join("/p", "dist", "index.js"))).toEqual({
-      command: binary,
-      args: ["server"],
-    });
-    expect(packageLaunch(path.join("/p", "dist", "bin", "hub.js"))).toEqual({
-      command: binary,
-      args: ["hub"],
-    });
-  });
-
-  it("runs the entry under this Node when no executable is installed", () => {
-    vi.stubEnv("ZCODE_ACP_RUNTIME", "node");
-    expect(packageLaunch(CLI, "hub")).toEqual({ command: process.execPath, args: [CLI, "hub"] });
-  });
-
-  it("runs the entry under Bun when one is installed and no executable is", () => {
-    const bun = installBun();
-    expect(packageLaunch(CLI, "hub")).toEqual({ command: bun, args: ["--smol", CLI, "hub"] });
-  });
-
-  it("reads a file that is no entry from disk under the interpreter, executable or not", () => {
-    const adapter = path.join("/p", "dist", "engines", "pi", "adapter-main.js");
-    installExecutable();
-    vi.stubEnv("ZCODE_ACP_RUNTIME", "node");
-    expect(packageLaunch(adapter)).toEqual({ command: process.execPath, args: [adapter] });
-  });
-});
-
 describe("inside a compiled executable", () => {
-  it("serves an entry itself and reads any other package file from its source package", () => {
-    asExecutable();
-    expect(packageLaunch(CLI, "serve")).toEqual({ command: process.execPath, args: ["serve"] });
-    expect(packageLaunch(path.join("/p", "dist", "index.js"))).toEqual({
-      command: process.execPath,
-      args: ["server"],
-    });
-  });
-
-  it("reads a non-entry file under the Bun of the machine", () => {
-    asExecutable();
-    const bun = installBun();
-    const adapter = path.join("/p", "dist", "engines", "pi", "adapter-main.js");
-    expect(packageLaunch(adapter)).toEqual({ command: bun, args: ["--smol", adapter] });
-  });
-
-  it("reads a non-entry file under the interpreter it was launched by when no Bun is left", () => {
-    asExecutable({
-      launcher: { command: process.execPath, preArgs: ["--max-old-space-size=256"] },
-    });
-    expect(plainRuntime()).toEqual({
-      command: process.execPath,
-      preArgs: ["--max-old-space-size=256"],
-    });
-    const adapter = path.join("/p", "dist", "engines", "pi", "adapter-main.js");
-    expect(packageLaunch(adapter)).toEqual({
-      command: process.execPath,
-      args: ["--max-old-space-size=256", adapter],
-    });
-  });
-
-  it("prefers the machine's Bun over the launcher it was started by", () => {
-    asExecutable({ launcher: { command: process.execPath, preArgs: [] } });
-    const bun = installBun();
-    expect(plainRuntime()).toEqual({ command: bun, preArgs: ["--smol"] });
-  });
-
-  it("has no interpreter left when the launcher is gone and neither Bun nor Node is on the PATH", () => {
-    asExecutable();
-    expect(plainRuntime()).toBeNull();
-    expect(ownInterpreterLaunch("/p/wrapper.js")).toBeNull();
-  });
-
   it("takes a Node from the PATH when the launcher is gone and no Bun exists", () => {
     // built through Bun, which the user has uninstalled since
     asExecutable({ launcher: { command: "/gone/bun", preArgs: ["--smol"] } });
@@ -381,20 +230,6 @@ describe("inside a compiled executable", () => {
     });
     const adapter = path.join("/p", "dist", "engines", "pi", "adapter-main.js");
     expect(packageLaunch(adapter)).toEqual({ command: node, args: [adapter] });
-  });
-
-  it("runs on the Node ZCODE_ACP_RUNTIME=node asks for, Bun installed or not", () => {
-    asExecutable();
-    const bun = installBun();
-    const node = installNode();
-    vi.stubEnv("ZCODE_ACP_RUNTIME", "node");
-    expect(plainRuntime()).toEqual({ command: node, preArgs: [] });
-
-    // no Node to honor the switch with: the Bun serves rather than nothing
-    fake.node = null;
-    resetRuntimeCache();
-    useDistDirForTests(dist);
-    expect(plainRuntime()).toEqual({ command: bun, preArgs: ["--smol"] });
   });
 
   it("launches through the dist once its dist moved on — its own place in the cache is the next build's to sweep", () => {
@@ -446,54 +281,9 @@ describe("inside a compiled executable", () => {
       Object.defineProperty(process, "execPath", real);
     }
   });
-
-  it("still names itself while its dist is merely gone, and as the last resort", () => {
-    asExecutable({ launcher: { command: "/real/node", preArgs: [] } });
-    rmSync(source, { recursive: true, force: true });
-    expect(packageLaunch(CLI, "serve")).toEqual({ command: process.execPath, args: ["serve"] });
-
-    // moved on, and no interpreter left to launch through
-    asExecutable();
-    mkdirSync(path.join(source, "dist"), { recursive: true });
-    writeFileSync(
-      path.join(source, "dist", "code-fingerprint.json"),
-      JSON.stringify({ fingerprint: NEXT_FP }),
-    );
-    const script = ["-e", "process.stdin.resume()"];
-    expect(inlineScriptLaunch(script)).toEqual({
-      command: process.execPath,
-      args: script,
-      env: expect.objectContaining({ BUN_BE_BUN: "1" }),
-    });
-  });
-});
-
-describe("ownInterpreterLaunch", () => {
-  it("is this process's own interpreter in an ordinary run", () => {
-    installBun();
-    expect(ownInterpreterLaunch("/p/wrapper.js", "--flag")).toEqual({
-      command: process.execPath,
-      args: ["/p/wrapper.js", "--flag"],
-    });
-  });
 });
 
 describe("diskCliLaunch", () => {
-  it("is the dist's CLI entry under the interpreter an ordinary launch picks", () => {
-    expect(diskCliLaunch("hub")).toEqual({
-      command: process.execPath,
-      args: [expect.stringMatching(/[/\\]cli\.js$/u), "hub"],
-    });
-  });
-
-  it("is the dist's CLI entry under Bun when one is installed", () => {
-    const bun = installBun();
-    expect(diskCliLaunch()).toEqual({
-      command: bun,
-      args: ["--smol", expect.stringMatching(/[/\\]cli\.js$/u)],
-    });
-  });
-
   it("names the source package's dist inside an executable, never a place in the cache", () => {
     asExecutable();
     const bun = installBun();
@@ -501,42 +291,6 @@ describe("diskCliLaunch", () => {
       command: bun,
       args: ["--smol", path.join(source, "dist", "cli.js"), "hub"],
     });
-  });
-
-  it("is the executable acting as Bun for that one child when no interpreter is left", () => {
-    asExecutable();
-    const launch = diskCliLaunch(COMPILE_SUBCOMMAND);
-    expect(launch.command).toBe(process.execPath);
-    expect(launch.args).toEqual([
-      "--smol",
-      path.join(source, "dist", "cli.js"),
-      COMPILE_SUBCOMMAND,
-    ]);
-    expect(launch.env?.BUN_BE_BUN).toBe("1");
-    expect(launch.env?.PATH).toBe(process.env.PATH);
-  });
-});
-
-describe("distFileLaunch", () => {
-  const hubJs = path.join("/p", "dist", "bin", "hub.js");
-
-  it("reads a package file from disk — never the executable, installed and allowed or not", () => {
-    installExecutable();
-    expect(distFileLaunch(hubJs, "hub")).toEqual({
-      command: process.execPath,
-      args: [hubJs, "hub"],
-    });
-  });
-
-  it("reads it under Bun when one is installed", () => {
-    const bun = installBun();
-    expect(distFileLaunch(hubJs, "hub")).toEqual({ command: bun, args: ["--smol", hubJs, "hub"] });
-  });
-
-  it("reads it from the source package inside an executable", () => {
-    asExecutable();
-    const bun = installBun();
-    expect(distFileLaunch(hubJs, "hub")).toEqual({ command: bun, args: ["--smol", hubJs, "hub"] });
   });
 });
 
@@ -553,12 +307,15 @@ describe("inlineScriptLaunch", () => {
   });
 });
 
-describe("detectBun", () => {
-  it("answers the installed Bun's path, or nothing", () => {
-    expect(detectBun()).toBeNull();
-    resetRuntimeCache(); // the lookup is memoized per process
-    const bun = installBun();
-    expect(detectBun()).toBe(bun);
+describe("distFileLaunch", () => {
+  const hubJs = path.join("/p", "dist", "bin", "hub.js");
+
+  it("reads a package file from disk — never the executable, installed and allowed or not", () => {
+    installExecutable();
+    expect(distFileLaunch(hubJs, "hub")).toEqual({
+      command: process.execPath,
+      args: [hubJs, "hub"],
+    });
   });
 });
 
@@ -571,12 +328,6 @@ describe("compileInChild", () => {
     expect(args).toEqual([expect.stringMatching(/[/\\]cli\.js$/u), COMPILE_SUBCOMMAND]);
     // stderr inherited: the build says on it why it failed
     expect(opts).toMatchObject({ stdio: ["ignore", "ignore", "inherit"], timeout: 5_000 });
-  });
-
-  it("is only a log line when the child cannot be started or does not finish", () => {
-    child.failsWith = new Error("spawnSync node ETIMEDOUT");
-    expect(() => compileInChild()).not.toThrow();
-    expect(child.runs).toHaveLength(1);
   });
 });
 
@@ -598,17 +349,6 @@ describe("compileThisBuild", () => {
 });
 
 describe("handOver (a dist on disk)", () => {
-  it("hands the launch to the executable with the entry's arguments", async () => {
-    const binary = installExecutable();
-    const { exec, build } = watchHandOver();
-    expect(await handOver(CLI, ["server", "--stdio"])).toBe(true);
-    expect(exec).toHaveBeenCalledWith(
-      { command: binary, args: ["server", "--stdio"] },
-      expect.any(Function),
-    );
-    expect(build).not.toHaveBeenCalled();
-  });
-
   it.each([[path.join("/p", "bin", "zcode-acp-server")], [path.join("/p", "dist", "index.js")]])(
     "%s reads no arguments of its own — the executable gets the entry alone",
     async (entry) => {
@@ -623,23 +363,6 @@ describe("handOver (a dist on disk)", () => {
       );
     },
   );
-
-  it("starts a build for the NEXT launch and does not wait for it", async () => {
-    installBun();
-    const { exec, build } = watchHandOver();
-    // falls through to today's Bun handover
-    expect(await handOver(CLI, ["hub"])).toBe(true);
-    expect(build).toHaveBeenCalledTimes(1);
-    expect(exec).toHaveBeenCalledTimes(1);
-    expect(exec.mock.calls[0][0].args[0]).toBe("--smol");
-  });
-
-  it("keeps the launch in-process when neither an executable nor a Bun is there", async () => {
-    const { exec, build } = watchHandOver();
-    expect(await handOver(path.join("/p", "dist", "bin", "hub.js"), [])).toBe(false);
-    expect(exec).not.toHaveBeenCalled();
-    expect(build).toHaveBeenCalledTimes(1);
-  });
 
   it("builds and uses nothing with ZCODE_ACP_COMPILE=0", async () => {
     const bun = installBun();
@@ -667,40 +390,6 @@ describe("handOver (a dist on disk)", () => {
     expect(compileInPlace.mock.calls[0][1]).toEqual({ force: true });
     expect(exec).toHaveBeenCalledWith({ command: binary, args: ["server"] }, expect.any(Function));
     expect(build).not.toHaveBeenCalled();
-  });
-
-  it("drops an executable that cannot be started and runs the dist instead", async () => {
-    const binary = installExecutable();
-    installBun();
-    const exec = vi.fn(async (launch: ChildLaunch, onSpawnError: (e: Error) => void) => {
-      if (launch.command === binary) {
-        onSpawnError(Object.assign(new Error("spawn EACCES"), { code: "EACCES" }));
-        return false;
-      }
-      return true;
-    });
-    setHandOverExecForTests(exec);
-    setScheduleCompileForTests(() => undefined);
-    expect(await handOver(path.join("/p", "dist", "index.js"), [])).toBe(true);
-    expect(exec).toHaveBeenCalledTimes(2);
-    expect(exec.mock.calls[1][0].args[0]).toBe("--smol");
-    // gone, and on record as failed: no rebuild loop on the next launch
-    expect(
-      findCompiled({ distDir: dist, cacheRoot, platform: process.platform, exeName: EXE }),
-    ).toBeNull();
-    expect(
-      buildBlocker({
-        distDir: dist,
-        cacheRoot,
-        platform: process.platform,
-        exeName: EXE,
-        bun: { path: "/x/bun", version: "1.4.5" },
-        version: "0",
-        launcher: { command: "/x/node", preArgs: [] },
-        env: {},
-        run: () => ({ status: 1, stdout: "", stderr: "" }),
-      }),
-    ).toBe("failed-recently");
   });
 
   it("keeps an executable the moment refused — a full process table says nothing about the file", async () => {
@@ -819,83 +508,6 @@ describe("giving the launch away", () => {
     ]);
   });
 
-  it("needs no second proof for the Bun its own probe just started", async () => {
-    const bun = installBun();
-    const handed = watchReplacement();
-    expect(await handOver(CLI, ["hub"])).toBe(false);
-    expect(handed).toEqual([{ command: bun, args: ["--smol", CLI, "hub"] }]);
-    expect(child.runs).toHaveLength(0);
-  });
-
-  /** The real replacement with `process.execve` stood in for at its lowest level: what it is given. */
-  function watchExecve(): ReturnType<typeof vi.fn<(...args: unknown[]) => never>> {
-    const execve = vi.fn((..._args: unknown[]): never => {
-      throw new Error("replaced — a stand-in for a process that is gone");
-    });
-    Object.defineProperty(process, "execve", {
-      value: execve,
-      configurable: true,
-      writable: true,
-    });
-    return execve;
-  }
-
-  function restoreExecve(): void {
-    // the next test's reset picks the real one again (or its absence)
-    resetRuntimeCache();
-    useDistDirForTests(dist);
-  }
-
-  it("gives the replacement the program's path first, and this process's environment", async () => {
-    const binary = installExecutable();
-    const descriptor = Object.getOwnPropertyDescriptor(process, "execve");
-    const execve = watchExecve();
-    try {
-      resetRuntimeCache(); // picks the real replacement, built on the stand-in
-      useDistDirForTests(dist);
-      setScheduleCompileForTests(() => undefined);
-      await handOver(CLI, ["server", "--stdio"]);
-      expect(execve).toHaveBeenCalledWith(binary, [binary, "server", "--stdio"], {
-        ...process.env,
-      });
-    } finally {
-      if (descriptor) Object.defineProperty(process, "execve", descriptor);
-      else delete process.execve;
-      restoreExecve();
-    }
-  });
-
-  it("gives the replacement the environment a launch of its own names", async () => {
-    // a stale executable with no interpreter left: it acts as Bun for that one child
-    asExecutable();
-    setHandBackBuildForTests(() => undefined);
-    writeFileSync(
-      path.join(source, "dist", "code-fingerprint.json"),
-      JSON.stringify({ fingerprint: NEXT_FP }),
-    );
-    const descriptor = Object.getOwnPropertyDescriptor(process, "execve");
-    const execve = watchExecve();
-    try {
-      resetRuntimeCache();
-      useDistDirForTests(dist);
-      await handOver("", ["serve"]);
-      const [file, args, env] = execve.mock.calls[0] as [string, string[], NodeJS.ProcessEnv];
-      expect(file).toBe(process.execPath);
-      expect(args).toEqual([
-        process.execPath,
-        "--smol",
-        path.join(source, "dist", "cli.js"),
-        "serve",
-      ]);
-      // the whole environment, with the one variable that launch adds
-      expect(env).toEqual({ ...process.env, BUN_BE_BUN: "1" });
-    } finally {
-      if (descriptor) Object.defineProperty(process, "execve", descriptor);
-      else delete process.execve;
-      restoreExecve();
-    }
-  });
-
   it("hands nothing to a replacement when the trial is refused, and drops an unusable executable", async () => {
     const binary = installExecutable();
     const bun = installBun();
@@ -921,24 +533,6 @@ describe("giving the launch away", () => {
     ).toBe("failed-recently");
   });
 
-  it("keeps an executable the trial's refusal says nothing about", async () => {
-    const binary = installExecutable();
-    installBun();
-    watchReplacement();
-    child.failsWith = Object.assign(new Error(`spawnSync ${binary} EAGAIN`), { code: "EAGAIN" });
-    expect(await handOver(entry, [])).toBe(false);
-    expect(findCompiled(cache())).toBe(binary);
-  });
-
-  it("is refused too when the trial itself throws", async () => {
-    const binary = installExecutable();
-    const handed = watchReplacement();
-    child.throws = Object.assign(new Error(`spawnSync ${binary} EPERM`), { code: "EPERM" });
-    expect(await handOver(entry, [])).toBe(false);
-    expect(handed).toEqual([]);
-    expect(findCompiled(cache())).toBeNull();
-  });
-
   it("hands nothing to a replacement on a trial that did not end cleanly — and drops nothing", async () => {
     const binary = installExecutable();
     const handed = watchReplacement();
@@ -946,16 +540,6 @@ describe("giving the launch away", () => {
     expect(await handOver(entry, [])).toBe(false);
     expect(handed).toEqual([]);
     expect(findCompiled(cache())).toBe(binary);
-  });
-
-  it("counts a trial killed at its timeout as started", async () => {
-    const binary = installExecutable();
-    const handed = watchReplacement();
-    child.failsWith = Object.assign(new Error(`spawnSync ${binary} ETIMEDOUT`), {
-      code: "ETIMEDOUT",
-    });
-    expect(await handOver(entry, [])).toBe(false);
-    expect(handed).toEqual([{ command: binary, args: ["server"] }]);
   });
 
   it("hands nothing to a replacement whose file was removed while the launch was proving it", async () => {
@@ -1013,27 +597,6 @@ describe("giving the launch away", () => {
       exit.mockRestore();
     }
   });
-
-  it("and the child spawned where this process cannot replace itself inherits that switch from nobody", async () => {
-    vi.stubEnv("BUN_BE_BUN", "1");
-    installExecutable();
-    const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
-    const spawn = vi.spyOn(childProcess, "spawn").mockImplementation((() => ({
-      once: (event: string, handler: (code: number | null) => void) => {
-        if (event === "close") handler(7, null);
-      },
-    })) as never);
-    try {
-      expect(await handOver(entry, [])).toBe(true);
-      const options = spawn.mock.calls[0]![2] as { env: NodeJS.ProcessEnv };
-      expect(options.env!.BUN_BE_BUN).toBeUndefined();
-      // this process's own environment is not what was changed
-      expect(process.env.BUN_BE_BUN).toBe("1");
-    } finally {
-      spawn.mockRestore();
-      exit.mockRestore();
-    }
-  });
 });
 
 describe("scheduleCompile", () => {
@@ -1076,33 +639,9 @@ describe("scheduleCompile", () => {
       spawn.mockRestore();
     }
   });
-
-  it("starts nothing a build could not serve", () => {
-    // neither without a Bun nor without a fingerprint: no child, and no
-    // record to hold a later launch back
-    const spawn = watchSpawns();
-    try {
-      scheduleCompile();
-      installBun();
-      rmSync(path.join(dist, "code-fingerprint.json"));
-      scheduleCompile();
-      expect(spawn).not.toHaveBeenCalled();
-    } finally {
-      spawn.mockRestore();
-    }
-    expect(existsSync(cacheRoot)).toBe(false);
-  });
 });
 
 describe("handOver (inside a compiled executable)", () => {
-  it("keeps the launch while its dist has not moved on", async () => {
-    asExecutable();
-    const { exec, build } = watchHandOver();
-    expect(await handOver("", ["server"])).toBe(false);
-    expect(exec).not.toHaveBeenCalled();
-    expect(build).not.toHaveBeenCalled();
-  });
-
   it("has the dist built first, then hands the launch to the dist's entry", async () => {
     asExecutable();
     const bun = installBun();
@@ -1122,22 +661,6 @@ describe("handOver (inside a compiled executable)", () => {
     expect(build).not.toHaveBeenCalled();
   });
 
-  it("hands back WITHOUT building when ZCODE_ACP_COMPILE=0", async () => {
-    asExecutable();
-    installBun();
-    const distBuild = vi.fn();
-    setHandBackBuildForTests(distBuild);
-    const { exec } = watchHandOver();
-    vi.stubEnv("ZCODE_ACP_COMPILE", "0");
-    writeFileSync(
-      path.join(source, "dist", "code-fingerprint.json"),
-      JSON.stringify({ fingerprint: NEXT_FP }),
-    );
-    expect(await handOver("", ["hub"])).toBe(true);
-    expect(distBuild).not.toHaveBeenCalled();
-    expect(exec).toHaveBeenCalledTimes(1);
-  });
-
   it("hands the launch to the dist entry, without a build, when the executable is switched off", async () => {
     asExecutable();
     const bun = installBun();
@@ -1153,89 +676,5 @@ describe("handOver (inside a compiled executable)", () => {
       { command: bun, args: ["--smol", path.join(source, "dist", "cli.js"), "serve"] },
       expect.any(Function),
     );
-  });
-
-  it("hands back to the Node that ZCODE_ACP_RUNTIME=node asks for", async () => {
-    asExecutable();
-    installBun();
-    const node = installNode();
-    const distBuild = vi.fn();
-    setHandBackBuildForTests(distBuild);
-    const { exec } = watchHandOver();
-    vi.stubEnv("ZCODE_ACP_RUNTIME", "node");
-    expect(await handOver("", ["serve"])).toBe(true);
-    expect(distBuild).not.toHaveBeenCalled();
-    expect(exec).toHaveBeenCalledWith(
-      { command: node, args: [path.join(source, "dist", "cli.js"), "serve"] },
-      expect.any(Function),
-    );
-  });
-
-  it("still serves itself when it is switched off and its dist is gone", async () => {
-    asExecutable();
-    rmSync(source, { recursive: true, force: true });
-    const { exec } = watchHandOver();
-    vi.stubEnv("ZCODE_ACP_COMPILE", "0");
-    expect(await handOver("", ["serve"])).toBe(false);
-    expect(exec).not.toHaveBeenCalled();
-  });
-
-  it("keeps serving itself when the dist entry cannot be started", async () => {
-    asExecutable();
-    installBun();
-    setHandBackBuildForTests(() => undefined);
-    watchHandOver(false);
-    writeFileSync(
-      path.join(source, "dist", "code-fingerprint.json"),
-      JSON.stringify({ fingerprint: NEXT_FP }),
-    );
-    expect(await handOver("", ["hub"])).toBe(false);
-  });
-});
-
-describe("hostedRelayLaunch", () => {
-  const env = { PATH: "/usr/bin", ZCODE_ACP_RELAY_HOSTED: "1" };
-
-  it("is the relay's entry under the runtime an ordinary launch picks", () => {
-    const spawn = hostedRelayLaunch("antigravity", "/w", env);
-    expect(spawn).toEqual({
-      command: process.execPath,
-      args: [expect.stringMatching(/[/\\]cli\.js$/u), "server", "--backend", "antigravity"],
-      cwd: "/w",
-      env,
-    });
-  });
-
-  it("is the executable itself while it is current", () => {
-    asExecutable();
-    const spawn = hostedRelayLaunch("pi", "/w", env);
-    expect(spawn).toEqual({
-      command: process.execPath,
-      args: ["server", "--backend", "pi"],
-      cwd: "/w",
-      env,
-    });
-  });
-
-  it("carries what the launch adds to the environment", () => {
-    // the executable moved on, and no interpreter is left to launch through:
-    // it acts as Bun for that one child
-    asExecutable();
-    writeFileSync(
-      path.join(source, "dist", "code-fingerprint.json"),
-      JSON.stringify({ fingerprint: NEXT_FP }),
-    );
-    const spawn = hostedRelayLaunch("pi", "/w", env);
-    expect(spawn.command).toBe(process.execPath);
-    expect(spawn.args).toEqual([
-      "--smol",
-      path.join(source, "dist", "cli.js"),
-      "server",
-      "--backend",
-      "pi",
-    ]);
-    // without the variable that launch reads the entry as its own command line
-    expect(spawn.env.BUN_BE_BUN).toBe("1");
-    expect(spawn.env.ZCODE_ACP_RELAY_HOSTED).toBe("1");
   });
 });

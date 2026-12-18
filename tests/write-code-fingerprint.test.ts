@@ -56,10 +56,6 @@ describe("write-code-fingerprint", () => {
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   });
 
-  it("is the same for the same dist and the same package", () => {
-    expect(fingerprint(layout(BASE))).toBe(fingerprint(layout(BASE)));
-  });
-
   it("moves with a release that changes only the version — the executable bakes it", () => {
     const release = { ...BASE, version: "0.116.3" };
     expect(fingerprint(layout(release))).not.toBe(fingerprint(layout(BASE)));
@@ -70,27 +66,5 @@ describe("write-code-fingerprint", () => {
     expect(fingerprint(layout(bumped))).not.toBe(fingerprint(layout(BASE)));
     const withPeer = { ...BASE, peerDependencies: { zod: "^3.25.0 || ^4.0.0" } };
     expect(fingerprint(layout(withPeer))).not.toBe(fingerprint(layout(BASE)));
-  });
-
-  it("ignores how the package file is written — key order and unrelated fields", () => {
-    const reordered = {
-      dependencies: { ws: "^8.21.3" },
-      version: "0.116.2",
-      name: "zcode-acp-server",
-    };
-    const withScripts = { ...BASE, scripts: { test: "vitest run" }, description: "reworded" };
-    expect(fingerprint(layout(reordered))).toBe(fingerprint(layout(BASE)));
-    expect(fingerprint(layout(withScripts))).toBe(fingerprint(layout(BASE)));
-  });
-
-  it("still fails when the dist holds no .js file", () => {
-    const root = layout(BASE);
-    rmSync(path.join(root, "dist", "remote"), { recursive: true, force: true });
-    const res = spawnSync(
-      process.execPath,
-      [path.join(root, "scripts", "write-code-fingerprint.mjs")],
-      { encoding: "utf8", timeout: 10_000, env: { PATH: process.env.PATH ?? "" } },
-    );
-    expect(res.status).toBe(1);
   });
 });

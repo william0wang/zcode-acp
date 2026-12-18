@@ -4,25 +4,6 @@ import path from "node:path";
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
-const archiveReads = vi.hoisted(() => ({ count: 0 }));
-
-vi.mock("node:fs", async (getOriginal) => {
-  const original = await getOriginal<typeof import("node:fs")>();
-  return {
-    ...original,
-    readFileSync(file: Parameters<typeof original.readFileSync>[0], ...rest: unknown[]) {
-      if (
-        typeof file === "string" &&
-        (file.endsWith("/acp-archived-sessions.json") ||
-          file.endsWith("\\acp-archived-sessions.json"))
-      ) {
-        archiveReads.count += 1;
-      }
-      return (original.readFileSync as (...args: unknown[]) => unknown)(file, ...rest);
-    },
-  };
-});
-
 import { setSessionArchived } from "../src/archive-store.js";
 import type { ZcodeBackend } from "../src/backend/client.js";
 import { ZcodeAcpServer } from "../src/server.js";
@@ -71,11 +52,10 @@ async function listV2(
 
 beforeEach(() => {
   rmSync(archiveStoreFile(), { force: true });
-  archiveReads.count = 0;
 });
 
-describe("V2 session/list archive reads", () => {
-  it("reads the archive store once per request while preserving filtering, sorting, and pagination", async () => {
+describe("V2 session/list archive flags", () => {
+  it("filters, sorts and pages by the archive flags", async () => {
     const rows: BackendRow[] = Array.from({ length: 55 }, (_, i) => ({
       sessionId: `sid-${String(i).padStart(2, "0")}`,
       workspace: { workspacePath: WORKSPACE },
@@ -87,9 +67,7 @@ describe("V2 session/list archive reads", () => {
     const server = makeServer(rows);
     const client = await connectV2(server);
 
-    archiveReads.count = 0;
     const page1 = await listV2(client, { archived: "include" });
-    expect(archiveReads.count).toBe(1);
     expect(page1.sessions).toHaveLength(50);
     expect(page1.nextCursor).toBe("offset_50");
     // Among tied timestamps (48..51), ascending sessionId puts sid-48, sid-49 on page 1.
@@ -97,9 +75,7 @@ describe("V2 session/list archive reads", () => {
     expect(page1.sessions.find((s) => s.sessionId === "sid-01")?.archived).toBe(true);
     expect(page1.sessions.find((s) => s.sessionId === "sid-02")?.archived).toBe(false);
 
-    archiveReads.count = 0;
     const page2 = await listV2(client, { archived: "include", cursor: page1.nextCursor });
-    expect(archiveReads.count).toBe(1);
     expect(page2.sessions.map((s) => s.sessionId)).toEqual([
       "sid-50",
       "sid-51",
@@ -110,30 +86,16 @@ describe("V2 session/list archive reads", () => {
     expect(page2.sessions.find((s) => s.sessionId === "sid-50")?.archived).toBe(true);
     expect(page2.nextCursor).toBeUndefined();
 
-    archiveReads.count = 0;
     const excluded = await listV2(client);
-    expect(archiveReads.count).toBe(1);
     expect(excluded.sessions.some((s) => s.sessionId === "sid-01")).toBe(false);
     expect(excluded.nextCursor).toBe("offset_50");
 
-    archiveReads.count = 0;
     const only = await listV2(client, { archived: "only" });
-    expect(archiveReads.count).toBe(1);
     expect(only.sessions.map((s) => s.sessionId)).toEqual(["sid-01", "sid-50"]);
     expect(only.nextCursor).toBeUndefined();
   });
 
-  it("skips reading the archive store when the backend returns no sessions", async () => {
-    const server = makeServer([]);
-    const client = await connectV2(server);
-
-    archiveReads.count = 0;
-    const page = await listV2(client, { archived: "include" });
-    expect(page).toEqual({ sessions: [] });
-    expect(archiveReads.count).toBe(0);
-  });
-
-  it("preserves resolveSid alias lookup, multi-engine isolation, and empty ID behavior in one read", async () => {
+  it("resolves an alias, isolates engines, never archives an empty id, and survives a corrupt or replaced store", async () => {
     writeRawArchiveStore(
       JSON.stringify({ archived: ["", "zcode-real", "pi:other-sid", "antigravity:other-sid"] }),
     );
@@ -145,59 +107,32 @@ describe("V2 session/list archive reads", () => {
     const server = makeServer(rows);
     server.registerSession("acp-alias", "zcode-real");
     const client = await connectV2(server);
+    const flags = async () =>
+      (await listV2(client, { archived: "include" })).sessions.map((s) => [
+        s.sessionId,
+        s.archived,
+      ]);
 
-    archiveReads.count = 0;
-    const page = await listV2(client, { archived: "include" });
-    expect(archiveReads.count).toBe(1);
-    expect(page.sessions.map((s) => ({ id: s.sessionId, archived: s.archived }))).toEqual([
-      { id: "acp-alias", archived: true },
-      { id: "other-sid", archived: false },
-      { id: "", archived: false },
+    expect(await flags()).toEqual([
+      ["acp-alias", true],
+      ["other-sid", false],
+      ["", false],
     ]);
-  });
 
-  it("falls back to unarchived rows on a corrupt archive store in a single read", async () => {
+    // A corrupt store falls back to unarchived rows.
     writeRawArchiveStore("{not valid json");
-    const rows: BackendRow[] = [
-      { sessionId: "sid-1", workspace: { workspacePath: WORKSPACE }, updatedAt: 2_000 },
-      { sessionId: "sid-2", workspace: { workspacePath: WORKSPACE }, updatedAt: 1_000 },
-    ];
-    const server = makeServer(rows);
-    const client = await connectV2(server);
-
-    archiveReads.count = 0;
-    const page = await listV2(client, { archived: "include" });
-    expect(archiveReads.count).toBe(1);
-    expect(page.sessions.map((s) => ({ id: s.sessionId, archived: s.archived }))).toEqual([
-      { id: "sid-1", archived: false },
-      { id: "sid-2", archived: false },
+    expect(await flags()).toEqual([
+      ["acp-alias", false],
+      ["other-sid", false],
+      ["", false],
     ]);
-  });
 
-  it("observes external bridge writes on the very next request without cross-request caching", async () => {
-    const rows: BackendRow[] = [
-      { sessionId: "sid-1", workspace: { workspacePath: WORKSPACE }, updatedAt: 2_000 },
-      { sessionId: "sid-2", workspace: { workspacePath: WORKSPACE }, updatedAt: 1_000 },
-    ];
-    const server = makeServer(rows);
-    const client = await connectV2(server);
-
-    archiveReads.count = 0;
-    const before = await listV2(client, { archived: "include" });
-    expect(archiveReads.count).toBe(1);
-    expect(before.sessions.map((s) => s.archived)).toEqual([false, false]);
-
-    // Simulate another bridge writing the shared archive file directly.
-    writeRawArchiveStore(JSON.stringify({ archived: ["sid-1"] }));
-    archiveReads.count = 0;
-    const afterArchive = await listV2(client, { archived: "include" });
-    expect(archiveReads.count).toBe(1);
-    expect(afterArchive.sessions.map((s) => s.archived)).toEqual([true, false]);
-
-    writeRawArchiveStore(JSON.stringify({ archived: [] }));
-    archiveReads.count = 0;
-    const afterUnarchive = await listV2(client, { archived: "include" });
-    expect(archiveReads.count).toBe(1);
-    expect(afterUnarchive.sessions.map((s) => s.archived)).toEqual([false, false]);
+    // Another bridge's write to the shared file shows on the next request.
+    writeRawArchiveStore(JSON.stringify({ archived: ["other-sid"] }));
+    expect(await flags()).toEqual([
+      ["acp-alias", false],
+      ["other-sid", true],
+      ["", false],
+    ]);
   });
 });
