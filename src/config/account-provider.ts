@@ -412,11 +412,33 @@ function entitledBuiltinProviders(): Set<string> {
   return out;
 }
 
+/** ZCode CLI writes the provider identity and auth source after resolving the plan at login. */
+function standaloneOAuthCodingPlanFamily(): CodingPlanFamily | undefined {
+  const store = readCredentialStoreSync();
+  const matches: CodingPlanFamily[] = [];
+  for (const rule of readBuiltinTable()?.table.config?.providerConfigRules?.providerRules ?? []) {
+    const access = rule.config?.access;
+    const family = access?.accountType;
+    if (
+      access?.type !== "zhipu-account" ||
+      access.mode !== "individual-coding-plan" ||
+      !family ||
+      !isCodingPlanFamily(family)
+    )
+      continue;
+    const key = `account-provider:${rule.providerId}`;
+    if (store[`${key}:auth-source`] !== "oauth" || !store[`${key}:identity`]?.trim()) continue;
+    if (codingPlanLoginToken(store, family)) matches.push(family);
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 /**
  * Coding-plan families whose 3.15+ desktop connection is an active OAuth
  * individual coding plan (`setting.json` `providerFamilyConnectionSelections`
  * + an `oauth:<family>:access_token` in the credential store, not switched to
- * `apiKey` mode in `modelProviderFamilyModes`).
+ * `apiKey` mode in `modelProviderFamilyModes`). On a CLI-only install, use
+ * the standalone connection when it identifies a single plan.
  */
 function oauthSelectedCodingPlanFamilies(
   credsDir = path.dirname(ZCODE_CREDS_PATH),
@@ -435,8 +457,12 @@ function oauthSelectedCodingPlanFamilies(
       if (!isCodingPlanFamily(family) || !hasOAuthLogin(family)) continue;
       out.add(family);
     }
-  } catch {
-    // setting.json absent (headless-only) — nothing to infer
+  } catch (error) {
+    // A malformed or unreadable Desktop preference may contain an explicit selection.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      const family = standaloneOAuthCodingPlanFamily();
+      if (family) out.add(family);
+    }
   }
   return out;
 }
