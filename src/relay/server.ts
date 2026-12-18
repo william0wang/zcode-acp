@@ -1655,8 +1655,11 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         // already holds too: the connection must not count as a holder of a
         // conversation its request failed on (closeFromClient would read it
         // as one and keep the session alive with nobody on it).
-        restoreView();
+        // The snapshot goes first: restoreView() re-closes a view this
+        // connection had closed, and a closed view drops session/update — the
+        // requester would be left in the loading state the open announced.
         await notifySnapshot(this.state.snapshot(sessionId));
+        restoreView();
         throw thrown;
       } finally {
         this.finishOpening(sessionId, opening, result?.ok ?? false, closedForAuto);
@@ -1683,8 +1686,8 @@ export class AcpRelayServer implements RemoteBridgeTarget {
           this.live.delete(sessionId);
           if (wasRetired || closedForAuto) this.retired.add(sessionId);
         }
+        await notifySnapshot(this.state.snapshot(sessionId)); // before restoreView(), as above
         restoreView();
-        await notifySnapshot(this.state.snapshot(sessionId));
         throw toRequestError(result.error);
       }
     } else if (slice) {
