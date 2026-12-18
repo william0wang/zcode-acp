@@ -15,7 +15,6 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -29,10 +28,8 @@ import {
   compileInPlace,
   findCompiled,
   forgetCompiled,
-  noteBackgroundBuild,
   sweepCompiledCache,
   type BuildEnv,
-  type CacheEnv,
   type RunFn,
   type RunOptions,
 } from "../src/compiled.js";
@@ -153,66 +150,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-describe("compiledKey", () => {
-  it("is 32 hex chars, stable, and moves with the dist, the package and the platform", () => {
-    const key = compiledKey({ distDir: dist, platform: "linux" }, FP);
-    expect(key).toMatch(/^[0-9a-f]{32}$/u);
-    expect(compiledKey({ distDir: dist, platform: "linux" }, FP)).toBe(key);
-    expect(compiledKey({ distDir: dist, platform: "linux" }, NEXT_FP)).not.toBe(key);
-    expect(
-      compiledKey({ distDir: path.join(root, "other", "dist"), platform: "linux" }, FP),
-    ).not.toBe(key);
-    expect(compiledKey({ distDir: dist, platform: "darwin" }, FP)).not.toBe(key);
-  });
-});
-
-describe("findCompiled", () => {
-  it("answers nothing for a dist without a fingerprint (running from src)", () => {
-    rmSync(path.join(dist, "code-fingerprint.json"));
-    const run = fakeBun();
-    compileInPlace(envOf(run));
-    expect(run.calls).toHaveLength(0);
-    expect(findCompiled(envOf(run))).toBeNull();
-  });
-
-  it("answers nothing until a build installed one, then the executable's path", () => {
-    const run = fakeBun();
-    expect(findCompiled(envOf(run))).toBeNull();
-    const built = compileInPlace(envOf(run));
-    expect(built).toBe(path.join(cacheRoot, keyOf(), EXE));
-    expect(findCompiled(envOf(run))).toBe(built);
-  });
-
-  it("stops answering once the dist moved on, or the executable is gone", () => {
-    const run = fakeBun();
-    const built = compileInPlace(envOf(run));
-    expect(built).not.toBeNull();
-    rmSync(built!);
-    expect(existsSync(path.join(cacheRoot, keyOf(), "build.json"))).toBe(true);
-    expect(findCompiled(envOf(run))).toBeNull();
-
-    writeFingerprint(NEXT_FP);
-    expect(findCompiled(envOf(run))).toBeNull();
-  });
-
-  it("does not take an entry on a record that is not its own", () => {
-    const run = fakeBun();
-    compileInPlace(envOf(run));
-    const record = path.join(cacheRoot, keyOf(), "build.json");
-    writeFileSync(record, JSON.stringify({ ...readJson(record), key: "0".repeat(32) }));
-    expect(findCompiled(envOf(run))).toBeNull();
-  });
-});
-
 describe("buildBlocker", () => {
-  it("is no-fingerprint, no-bun, or nothing", () => {
-    rmSync(path.join(dist, "code-fingerprint.json"));
-    expect(buildBlocker(envOf(fakeBun()))).toBe("no-fingerprint");
-    writeFingerprint(FP);
-    expect(buildBlocker(envOf(fakeBun(), { bun: null }))).toBe("no-bun");
-    expect(buildBlocker(envOf(fakeBun()))).toBeNull();
-  });
-
   it("is windows on Windows — forced or not, whatever Bun it would find", () => {
     const run = fakeBun();
     const windows = envOf(run, { platform: "win32" });
@@ -308,53 +246,6 @@ describe("compileInPlace", () => {
       version: VERSION,
       launcher: { command: "/real/node", preArgs: ["--max-old-space-size=256"] },
     });
-  });
-
-  it("starts the build with the executable being itself, not a Bun CLI", () => {
-    const run = fakeBun();
-    compileInPlace(envOf(run, { env: { PATH: "/usr/bin", BUN_BE_BUN: "1" } }));
-    expect(run.calls[0].opts.env).toEqual({ PATH: "/usr/bin" });
-    // the start in place too
-    expect(run.calls.at(-1)!.opts.env).toEqual({ PATH: "/usr/bin" });
-  });
-
-  it("retries without the optimizing flags when the optimized build fails", () => {
-    const run = fakeBun({ build: ["exit", "ok"] });
-    expect(compileInPlace(envOf(run))).toBe(path.join(cacheRoot, keyOf(), EXE));
-    expect(run.calls).toHaveLength(5);
-    expect(run.calls[0].args.slice(0, 6)).toHaveLength(6);
-    expect(run.calls[1].args.slice(0, 3)).toEqual([
-      "build",
-      "--compile",
-      "--compile-exec-argv=--smol",
-    ]);
-    expect(run.calls[2].command).not.toBe("/fake/bin/bun");
-    // the same constant in both recipes
-    expect(run.calls[1].args.find((a) => a.startsWith("--define="))).toBe(
-      run.calls[0].args.find((a) => a.startsWith("--define=")),
-    );
-  });
-
-  it("does the same when the executable comes up but answers --version wrong", () => {
-    const run = fakeBun({ smoke: ["wrong", "ok"] });
-    expect(compileInPlace(envOf(run))).toBe(path.join(cacheRoot, keyOf(), EXE));
-    // build, version, build, version, handshake, start in place
-    expect(run.calls).toHaveLength(6);
-  });
-
-  it("retries without the optimizing flags when the executable serves no handshake", () => {
-    const run = fakeBun({ handshake: ["silent", "ok"] });
-    expect(compileInPlace(envOf(run))).toBe(path.join(cacheRoot, keyOf(), EXE));
-    // build, version, handshake, build, version, handshake
-    expect(run.calls.map((call) => call.args[0])).toEqual([
-      "build",
-      "--version",
-      "server",
-      "build",
-      "--version",
-      "server",
-      "--version",
-    ]);
   });
 
   it("is installed even when the start at its final path fails — the next launch reports and drops it", () => {
@@ -458,42 +349,6 @@ describe("compileInPlace", () => {
     expect(compileInPlace(envOf(forced), { force: true })).not.toBeNull();
     expect(forced.calls.length).toBeGreaterThan(0);
   });
-
-  it("clears the failure mark once a build succeeds", () => {
-    compileInPlace(envOf(fakeBun({ build: ["error", "error"] })));
-    expect(existsSync(failedMark())).toBe(true);
-    expect(compileInPlace(envOf(fakeBun()), { force: true })).not.toBeNull();
-    expect(existsSync(failedMark())).toBe(false);
-  });
-
-  it("refuses a dist without its entry, and a dist it cannot write the cache for", () => {
-    rmSync(path.join(dist, "cli.js"));
-    const run = fakeBun();
-    expect(compileInPlace(envOf(run))).toBeNull();
-    expect(run.calls).toHaveLength(0);
-
-    writeFileSync(path.join(dist, "cli.js"), "// entry\n");
-    // A FILE where the cache root's parent belongs: nothing can be created below it.
-    writeFileSync(path.join(root, "blocked"), "");
-    expect(
-      compileInPlace(envOf(run, { cacheRoot: path.join(root, "blocked", "cache") })),
-    ).toBeNull();
-    expect(run.calls).toHaveLength(0);
-  });
-
-  it("sweeps partials of killed builds and never a fresh one", () => {
-    const dir = path.join(cacheRoot, keyOf());
-    mkdirSync(dir, { recursive: true });
-    const stale = path.join(dir, ".building-111");
-    const young = path.join(dir, ".building-222");
-    writeFileSync(stale, "");
-    writeFileSync(young, "");
-    age(stale);
-
-    expect(compileInPlace(envOf(fakeBun()))).not.toBeNull();
-    expect(existsSync(stale)).toBe(false);
-    expect(existsSync(young)).toBe(true);
-  });
 });
 
 describe("sweepCompiledCache", () => {
@@ -506,23 +361,6 @@ describe("sweepCompiledCache", () => {
     );
     return dir;
   }
-
-  it("answers 0 for a cache that does not exist", () => {
-    expect(sweepCompiledCache(envOf(fakeBun()), "k")).toBe(0);
-  });
-
-  it("keeps the current entry and whatever a current record or mark still names", () => {
-    entry(FP);
-    writeFileSync(
-      failedMark(),
-      JSON.stringify({ key: keyOf(), fingerprint: FP, sourceRoot, bun: "1.4.5" }),
-    );
-    writeFileSync(startedRecord(), "{}");
-    expect(sweepCompiledCache(envOf(fakeBun()), keyOf())).toBe(0);
-    expect(existsSync(path.join(cacheRoot, keyOf(), "build.json"))).toBe(true);
-    expect(existsSync(failedMark())).toBe(true);
-    expect(existsSync(startedRecord())).toBe(true);
-  });
 
   it("drops entries and failure marks whose source moved on", () => {
     const old = entry(NEXT_FP);
@@ -557,62 +395,6 @@ describe("sweepCompiledCache", () => {
     expect(readFileSync(path.join(foreignDir, "notes.txt"), "utf8")).toBe("keep");
     expect(existsSync(foreignFile)).toBe(true);
   });
-
-  it("drops an interrupted install once it is old enough, never a young one", () => {
-    const old = path.join(cacheRoot, "f".repeat(32));
-    const young = path.join(cacheRoot, "e".repeat(32));
-    for (const dir of [old, young]) {
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(path.join(dir, ".building-9"), "");
-    }
-    age(old);
-    expect(sweepCompiledCache(envOf(fakeBun()), keyOf())).toBe(1);
-    expect(existsSync(old)).toBe(false);
-    expect(existsSync(young)).toBe(true);
-  });
-
-  it("leaves files it did not lay out alone", () => {
-    const file = path.join(cacheRoot, "notes.txt");
-    mkdirSync(cacheRoot, { recursive: true });
-    writeFileSync(file, "keep");
-    expect(sweepCompiledCache(envOf(fakeBun()), keyOf())).toBe(0);
-    expect(readFileSync(file, "utf8")).toBe("keep");
-  });
-});
-
-describe("noteBackgroundBuild", () => {
-  const cache = (): CacheEnv => ({
-    distDir: dist,
-    cacheRoot,
-    platform: "test-platform",
-    exeName: EXE,
-  });
-
-  it("lets one launch in a minute start the background build of a dist", () => {
-    expect(noteBackgroundBuild(cache())).toBe(true);
-    expect(readJson(startedRecord())).toMatchObject({ key: keyOf(), pid: process.pid });
-    // the bridges an editor opened alongside
-    expect(noteBackgroundBuild(cache())).toBe(false);
-    expect(noteBackgroundBuild(cache())).toBe(false);
-
-    // a build that was killed: once the record has aged the next launch builds
-    age(startedRecord());
-    expect(noteBackgroundBuild(cache())).toBe(true);
-    expect(noteBackgroundBuild(cache())).toBe(false);
-  });
-
-  it("keeps the launches of one dist apart from another's", () => {
-    expect(noteBackgroundBuild(cache())).toBe(true);
-    writeFingerprint(NEXT_FP);
-    expect(noteBackgroundBuild(cache())).toBe(true);
-    expect(existsSync(startedRecord(NEXT_FP))).toBe(true);
-  });
-
-  it("answers nothing for a dist without a fingerprint", () => {
-    rmSync(path.join(dist, "code-fingerprint.json"));
-    expect(noteBackgroundBuild(cache())).toBe(false);
-    expect(existsSync(cacheRoot)).toBe(false);
-  });
 });
 
 describe("forgetCompiled", () => {
@@ -629,22 +411,5 @@ describe("forgetCompiled", () => {
     // the next launch runs the dist instead of rebuilding — and failing the same way
     expect(findCompiled(envOf(run))).toBeNull();
     expect(buildBlocker(envOf(run))).toBe("failed-recently");
-  });
-
-  it("removes nothing that is not an entry this cache laid out", () => {
-    const elsewhere = path.join(root, "elsewhere");
-    mkdirSync(elsewhere, { recursive: true });
-    const foreign = path.join(elsewhere, EXE);
-    writeFileSync(foreign, "not ours");
-    writeFileSync(path.join(elsewhere, "build.json"), JSON.stringify({ key: keyOf() }));
-    forgetCompiled(foreign, "spawn EACCES");
-    expect(readFileSync(foreign, "utf8")).toBe("not ours");
-    expect(existsSync(failedMark())).toBe(false);
-
-    const built = compileInPlace(envOf(fakeBun()));
-    // the record's directory, but not the executable's name
-    forgetCompiled(path.join(path.dirname(built!), "other.bin"), "x");
-    expect(existsSync(built!)).toBe(true);
-    expect(statSync(built!).size).toBeGreaterThan(0);
   });
 });

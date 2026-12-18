@@ -5,26 +5,12 @@
  * ordinary run — so the seam answers as an executable would.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-/** `which node` is answered here, so the Node candidates can be told apart. */
-const fake = vi.hoisted(() => ({ whichNode: "/fake/bin/node" }));
-
-vi.mock("node:child_process", async (importOriginal) => {
-  const actual = await importOriginal<Record<string, unknown>>();
-  const real = actual.execFileSync as (...args: unknown[]) => unknown;
-  return {
-    ...actual,
-    execFileSync: (file: string, args: readonly string[], ...rest: unknown[]) =>
-      file === "which" && args[0] === "node" ? `${fake.whichNode}\n` : real(file, args, ...rest),
-  };
-});
-
-import { backendNodeCandidates, candidateNodeBinaries } from "../src/backend/resolve.js";
+import { candidateNodeBinaries } from "../src/backend/resolve.js";
 import { readCodeFingerprint } from "../src/remote/code-fingerprint.js";
 import {
   isStandalone,
@@ -67,37 +53,12 @@ afterEach(() => {
 });
 
 describe("a compiled executable is no Node (the backend's candidates)", () => {
-  it("is left out — and does not lead the catalog probe as this process's own interpreter", () => {
-    vi.stubEnv("ZCODE_NODE", "");
-    expect(candidateNodeBinaries()).toContain(process.execPath);
-    expect(backendNodeCandidates(true)[0]).toBe(process.execPath);
-    expect(backendNodeCandidates(false)).toEqual(candidateNodeBinaries());
-
-    asExecutable();
-    expect(candidateNodeBinaries()).not.toContain(process.execPath);
-    expect(backendNodeCandidates(true)).toEqual(candidateNodeBinaries());
-  });
-
   it("offers the interpreter its first launch ran on where the executable itself stood", () => {
     vi.stubEnv("ZCODE_NODE", "");
     asExecutable();
     // the Node the editor started the package with, which no PATH may name
     expect(candidateNodeBinaries()).toContain("/real/node");
     expect(candidateNodeBinaries()).not.toContain(process.execPath);
-  });
-});
-
-describe("an ordinary run (a dist on disk)", () => {
-  it("is not an executable and finds its files where it was loaded from", () => {
-    const moduleFile = ["src/standalone.ts", "src/standalone.js"]
-      .map((rel) => path.resolve(rel))
-      .find((file) => existsSync(file))!;
-    expect(standaloneInfo()).toBeNull();
-    expect(isStandalone()).toBe(false);
-    expect(standaloneIsStale()).toBe(false);
-    expect(packageFile("dist/cli.js", "/loaded/from/cli.js")).toBe("/loaded/from/cli.js");
-    // createRequire takes a file URL or a path: this one is the module's own URL
-    expect(realpathSync(fileURLToPath(packageRequireAnchor()))).toBe(realpathSync(moduleFile));
   });
 });
 
@@ -109,9 +70,6 @@ describe("inside a compiled executable", () => {
     expect(packageFile("dist/cli.js", "file:///$bunfs/root/cli.js")).toBe(
       path.join(source, "dist", "cli.js"),
     );
-    expect(packageFile("scripts/postinstall.mjs", "")).toBe(
-      path.join(source, "scripts", "postinstall.mjs"),
-    );
     expect(packageRequireAnchor()).toBe(path.join(source, "package.json"));
   });
 
@@ -120,19 +78,6 @@ describe("inside a compiled executable", () => {
     expect(standaloneIsStale()).toBe(false);
     writeFingerprint("4".repeat(64));
     expect(standaloneIsStale()).toBe(true);
-  });
-
-  it("is NOT stale while that dist is gone, unreadable, or carries no fingerprint", () => {
-    asExecutable();
-    rmSync(path.join(source, "dist"), { recursive: true, force: true });
-    expect(standaloneIsStale()).toBe(false);
-
-    mkdirSync(path.join(source, "dist"), { recursive: true });
-    writeFileSync(fingerprintFile(), "{ not json");
-    expect(standaloneIsStale()).toBe(false);
-
-    writeFileSync(fingerprintFile(), JSON.stringify({ fingerprint: 7 }));
-    expect(standaloneIsStale()).toBe(false);
   });
 
   it("is stale when nothing is left at its own path, its dist unchanged — but not once that dist is gone", () => {

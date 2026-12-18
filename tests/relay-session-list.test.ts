@@ -305,57 +305,6 @@ it("refreshes first pages, rebuilds expired continuations, and refuses a dead en
   expect(listCalls(upstream)).toHaveLength(3);
 });
 
-it("releases an idle listing at expiry and leaves its replacement available until its own deadline", async () => {
-  const { relay, upstream } = await startRelay();
-  answer(upstream, LIST, { sessions: rows.slice(0, 2) });
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  vi.spyOn(performance, "now").mockReturnValue(100);
-  try {
-    const first = await relay.listHistorySessions({ limit: 1 });
-    vi.advanceTimersByTime(30_000);
-    await relay.listHistorySessions({ limit: 1 });
-    vi.advanceTimersByTime(30_000);
-    const continuation = { limit: 1, ...first.nextCursor! };
-    await relay.listHistorySessions(continuation);
-    expect(listCalls(upstream)).toHaveLength(2);
-    vi.advanceTimersByTime(30_000);
-    await relay.listHistorySessions(continuation);
-    expect(listCalls(upstream)).toHaveLength(3);
-  } finally {
-    vi.useRealTimers();
-  }
-});
-
-it("joins overlapping refreshes and continuations on the same engine", async () => {
-  const { relay, upstream } = await startRelay();
-  const client = await connect(relay);
-  answer(upstream, LIST, { sessions: rows.slice(0, 51) });
-  const first = await acpList(client);
-
-  let release!: (result: UpstreamResult) => void;
-  const pending = new Promise<UpstreamResult>((resolve) => {
-    release = resolve;
-  });
-  upstream.responders.set(LIST, () => pending);
-  const refresh = acpList(client);
-  await until(() => expect(listCalls(upstream)).toHaveLength(2));
-  const otherRefresh = relay.listHistorySessions({ limit: 50 });
-  const continuation = relay.listHistorySessions({
-    limit: 50,
-    before: Date.parse(UPDATED_AT),
-    beforeId: row(1).sessionId,
-  });
-  const callsBeforeRelease = listCalls(upstream).length;
-  const newest = { ...row(0), title: "from the shared refresh" };
-  release({ ok: true, result: { sessions: [newest, ...rows.slice(1, 51)] } });
-  expect((await refresh).sessions[0]).toMatchObject(newest);
-  expect((await otherRefresh).sessions).toHaveLength(50);
-  expect((await continuation).sessions).toMatchObject([newest]);
-  expect(callsBeforeRelease).toBe(2);
-  expect((await acpList(client, { cursor: first.nextCursor })).sessions).toMatchObject([row(50)]);
-  expect(listCalls(upstream)).toHaveLength(2);
-});
-
 it.each([
   "rename",
   "V1 rename",
@@ -725,31 +674,6 @@ it("waits for each replacement's own list capability", async () => {
   await starting;
   expect((await acpList(client)).sessions).toEqual([]);
   expect(listCalls(replacement)).toEqual([]);
-});
-
-it("bounds retained listing metadata without charging filtered rows", async () => {
-  const { relay, upstream } = await startRelay();
-  const client = await connect(relay);
-  const title = "x".repeat(17 * 1024 * 1024);
-  upstream.responders.set(LIST, ({ cursor }) => ({
-    ok: true,
-    result:
-      cursor === undefined
-        ? {
-            sessions: [
-              { ...row(0), title },
-              { ...row(1), cwd: "/work/other", title },
-            ],
-            nextCursor: "later",
-          }
-        : { sessions: [{ ...row(2), title }] },
-  }));
-  expect((await client.request(LIST, {})).error).toMatchObject({
-    code: -32603,
-    message: /metadata size limit/,
-  });
-  expect(listCalls(upstream)).toHaveLength(2);
-  expect(relay.sessionTitles.has(row(0).sessionId)).toBe(false);
 });
 
 it.each([

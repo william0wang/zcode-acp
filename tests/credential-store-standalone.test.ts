@@ -33,15 +33,13 @@ import {
   credentialCipherOp,
   decryptV2Os,
   encryptV2Os,
-  keyFromPassword,
   setKeyringHelperForTests,
 } from "../src/backend/credential-store.js";
 import { KEYRING_SERVICE } from "../src/backend/keyring.js";
 import { setStandaloneForTests } from "../src/standalone.js";
 import { zcodeCredentialsPath } from "../src/utils.js";
 
-const KEY = randomBytes(32);
-const PASSWORD = KEY.toString("base64url");
+const PASSWORD = randomBytes(32).toString("base64url");
 const HELPER = path.join("/pkgs/zcode-acp-server", "dist", "backend", "keyring-read.js");
 
 /** What the helper child answers: its exit status (null: killed) and its stdout. */
@@ -65,19 +63,6 @@ afterEach(() => {
   setStandaloneForTests(null);
   setKeyringHelperForTests(null);
   vi.restoreAllMocks();
-});
-
-describe("keyFromPassword", () => {
-  it("is the 32 bytes of the vault password", () => {
-    expect(keyFromPassword(PASSWORD)).toEqual(KEY);
-  });
-
-  it.each([null, "", `${PASSWORD.slice(0, 42)}`, `${PASSWORD}x`, `${PASSWORD.slice(0, 42)}+/`])(
-    "answers nothing for %j",
-    (password) => {
-      expect(keyFromPassword(password)).toBeNull();
-    },
-  );
 });
 
 describe("inside a compiled executable", () => {

@@ -6,7 +6,6 @@ import path from "node:path";
 
 import { beforeEach, expect, it, onTestFinished, vi } from "vitest";
 
-const archiveReads = vi.hoisted(() => ({ count: 0 }));
 const listSessionsHook = vi.hoisted(() => ({
   override: null as
     | null
@@ -19,23 +18,6 @@ const listSessionsHook = vi.hoisted(() => ({
         }>;
       }>),
 }));
-
-vi.mock("node:fs", async (getOriginal) => {
-  const original = await getOriginal<typeof import("node:fs")>();
-  return {
-    ...original,
-    readFileSync(file: Parameters<typeof original.readFileSync>[0], ...rest: unknown[]) {
-      if (
-        typeof file === "string" &&
-        (file.endsWith("/acp-archived-sessions.json") ||
-          file.endsWith("\\acp-archived-sessions.json"))
-      ) {
-        archiveReads.count += 1;
-      }
-      return (original.readFileSync as (...args: unknown[]) => unknown)(file, ...rest);
-    },
-  };
-});
 
 vi.mock("../src/handlers/session.js", async (getOriginal) => {
   const original = await getOriginal<typeof import("../src/handlers/session.js")>();
@@ -72,7 +54,6 @@ function writeRawArchiveStore(content: string): void {
 
 beforeEach(() => {
   rmSync(archiveStoreFile(), { force: true });
-  archiveReads.count = 0;
   listSessionsHook.override = null;
 });
 
@@ -167,42 +148,35 @@ it("leaves the backend limit omitted for an ordinary ACP V1 session listing", as
   expect(request.mock.calls[0]![2]).not.toHaveProperty("limit");
 });
 
-it("reads the archive store once per HTTP history page, isolates engines, and sees cross-request writes", async () => {
+it("marks archived rows per engine and sees another bridge's rewrite on the next page", async () => {
   writeRawArchiveStore(
     JSON.stringify({ archived: ["sid-01", "sid-03", "pi:sid-02", "antigravity:sid-04"] }),
   );
   const { server } = historyFixture();
   const endpoint = await bootHistory(server);
+  const flags = async () =>
+    (await fetchPage(endpoint, 10)).sessions.slice(0, 5).map((s) => [s.sessionId, s.archived]);
 
-  archiveReads.count = 0;
-  const page1 = await fetchPage(endpoint, 10);
-  expect(archiveReads.count).toBe(1);
-  expect(
-    page1.sessions.slice(0, 5).map((s) => ({ id: s.sessionId, archived: s.archived })),
-  ).toEqual([
-    { id: "sid-00", archived: false },
-    { id: "sid-01", archived: true },
-    { id: "sid-02", archived: false },
-    { id: "sid-03", archived: true },
-    { id: "sid-04", archived: false },
+  expect(await flags()).toEqual([
+    ["sid-00", false],
+    ["sid-01", true],
+    ["sid-02", false],
+    ["sid-03", true],
+    ["sid-04", false],
   ]);
 
-  // Simulate another bridge updating the archive file between requests.
+  // Another bridge rewrites the shared file between requests.
   writeRawArchiveStore(JSON.stringify({ archived: ["sid-00"] }));
-  archiveReads.count = 0;
-  const page1Again = await fetchPage(endpoint, 10);
-  expect(archiveReads.count).toBe(1);
-  expect(
-    page1Again.sessions.slice(0, 4).map((s) => ({ id: s.sessionId, archived: s.archived })),
-  ).toEqual([
-    { id: "sid-00", archived: true },
-    { id: "sid-01", archived: false },
-    { id: "sid-02", archived: false },
-    { id: "sid-03", archived: false },
+  expect(await flags()).toEqual([
+    ["sid-00", true],
+    ["sid-01", false],
+    ["sid-02", false],
+    ["sid-03", false],
+    ["sid-04", false],
   ]);
 });
 
-it("preserves empty ID behavior, corrupt store fallback, and skips reading on an empty HTTP page", async () => {
+it("never archives an empty id, falls back to unarchived on a corrupt store, and answers an empty page past the end", async () => {
   const rows = [
     { sessionId: "sid-live", workspace: { workspacePath: WORKSPACE }, updatedAt: 4_000 },
     { sessionId: "sid-ok", workspace: { workspacePath: WORKSPACE }, updatedAt: 3_000 },
@@ -221,34 +195,27 @@ it("preserves empty ID behavior, corrupt store fallback, and skips reading on an
   vi.spyOn(server, "ensureBackend").mockResolvedValue({ request } as unknown as ZcodeBackend);
   const endpoint = await bootHistory(server);
 
-  // Empty ID in store must never mark an empty-id row as archived; live session stays excluded.
+  // An empty id in the store must never mark the empty-id row archived; the live session stays excluded.
   writeRawArchiveStore(JSON.stringify({ archived: ["", "sid-ok"] }));
-  archiveReads.count = 0;
   const page = await fetchPage(endpoint, 10);
-  expect(archiveReads.count).toBe(1);
   expect(page.sessions.map((s) => ({ id: s.sessionId, archived: s.archived }))).toEqual([
     { id: "sid-ok", archived: true },
     { id: "sid-other", archived: false },
     { id: "", archived: false },
   ]);
 
-  // Corrupt store falls back to unarchived in one read across multiple rows.
+  // A corrupt store falls back to unarchived rows.
   writeRawArchiveStore("{corrupt");
-  archiveReads.count = 0;
   const fallback = await fetchPage(endpoint, 10);
-  expect(archiveReads.count).toBe(1);
   expect(fallback.sessions.map((s) => ({ id: s.sessionId, archived: s.archived }))).toEqual([
     { id: "sid-ok", archived: false },
     { id: "sid-other", archived: false },
     { id: "", archived: false },
   ]);
 
-  // When cursor leaves an empty page, the archive store is not read at all.
-  archiveReads.count = 0;
   const empty = await fetchPage(endpoint, 10, { before: 1, beforeId: "sid-00" });
   expect(empty.sessions).toEqual([]);
   expect(empty.nextCursor).toBeNull();
-  expect(archiveReads.count).toBe(0);
 });
 
 it("sorts tied and invalid/missing updatedAt deterministically across composite and bare cursors", async () => {

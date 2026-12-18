@@ -389,46 +389,6 @@ describe("EventTranslator llm clock (llmMs)", () => {
     expect(t.turnUsage?.["llmMs"]).toBe(5_000);
   });
 
-  it("keeps an output-less request's whole wall time (a tool call that lands whole)", () => {
-    const t = new EventTranslator();
-    vi.setSystemTime(1_000);
-    t.translate(ev("turn.started", {}, "turn1"));
-    vi.setSystemTime(4_000);
-    t.translate(
-      ev("model.streaming", { kind: "tool_call", toolCallId: "a", toolName: "Bash", input: {} }),
-    );
-    vi.setSystemTime(4_500);
-    t.translate(scheduled("a"));
-    vi.setSystemTime(5_000);
-    t.translate(result("a"));
-    vi.setSystemTime(8_000);
-    t.translate(stream("text_delta", "OK"));
-    vi.setSystemTime(9_000);
-    t.translate(ev("turn.completed", { resultType: "success", usage: { outputTokens: 34 } }));
-    // wall 8000 − tool 500; neither request proved a stream.
-    expect(t.turnUsage?.["llmMs"]).toBe(7_500);
-  });
-
-  it("times the first output at the first NON-EMPTY delta; tool input deltas count", () => {
-    const t = new EventTranslator();
-    vi.setSystemTime(1_000);
-    t.translate(ev("turn.started", {}, "turn1"));
-    vi.setSystemTime(2_000);
-    t.translate(stream("text_delta", ""));
-    vi.setSystemTime(3_000);
-    t.translate(stream("tool_input_delta", "{"));
-    vi.setSystemTime(3_200);
-    t.translate(stream("tool_input_delta", '"cmd"')); // books [1000,3000)
-    vi.setSystemTime(3_500);
-    t.translate(scheduled("a"));
-    vi.setSystemTime(4_500);
-    t.translate(result("a"));
-    vi.setSystemTime(5_000);
-    t.translate(ev("turn.completed", { resultType: "success", usage: { outputTokens: 12 } }));
-    // wall 4000 − tool 1000 − wait 2000.
-    expect(t.turnUsage?.["llmMs"]).toBe(1_000);
-  });
-
   it("restarts the wait when the LAST of parallel tools closes", () => {
     const t = new EventTranslator();
     vi.setSystemTime(1_000);

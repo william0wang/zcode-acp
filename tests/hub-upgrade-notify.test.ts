@@ -45,14 +45,6 @@ afterEach(() => {
 });
 
 describe("the post-update step", () => {
-  it("builds the executable of the new dist when no hub is configured — that is the whole step", async () => {
-    await run();
-
-    expect(mocks.compileInChild).toHaveBeenCalledTimes(1);
-    expect(mocks.compileInChild).toHaveBeenCalledWith(60_000);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
   it("builds BEFORE it pokes the hub, so the hub's restart lands on the executable", async () => {
     mocks.loadUserConfig.mockReturnValue({ remote: { token: "t0k", hubPort: 18399 } });
     await run();

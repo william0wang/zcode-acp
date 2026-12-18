@@ -11,12 +11,12 @@ import {
 import { type PurgeTaskSnapshot, verifyUniqueTaskWorkspace } from "../src/tasks-index.js";
 import { ZCODE_CREDS_PATH } from "../src/utils.js";
 
-export const { DatabaseSync } = createRequire(import.meta.url)(
+const { DatabaseSync } = createRequire(import.meta.url)(
   "node:sqlite",
 ) as typeof import("node:sqlite");
 export const indexPath = path.join(path.dirname(ZCODE_CREDS_PATH), "tasks-index.sqlite");
 export const sidecarPath = path.join(path.dirname(indexPath), "acp-purge-queue.sqlite");
-export const archivePath = path.join(path.dirname(indexPath), "acp-archived-sessions.json");
+const archivePath = path.join(path.dirname(indexPath), "acp-archived-sessions.json");
 export const workspace = process.cwd();
 
 export function sqlite<T>(file: string, action: (db: SQLite) => T): T {

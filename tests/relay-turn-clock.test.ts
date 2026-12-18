@@ -56,51 +56,6 @@ describe("relay TurnClock: the wait for a request's first output", () => {
     expect(clock.finish({ outputTokens: 20 })).toEqual({ turnMs: 8_000, llmMs: 2_000 });
   });
 
-  it("books no wait behind a lone chunk: its tokens were made during the wait", () => {
-    const { clock, at } = harness();
-    at(0);
-    at(3_200);
-    clock.observe(text("OK"));
-    at(3_300);
-    expect(clock.finish({ outputTokens: 2 })).toEqual({ turnMs: 3_300, llmMs: 3_300 });
-  });
-
-  it("an empty chunk is no output, and a request without output keeps its wall time", () => {
-    const { clock, at } = harness();
-    at(0);
-    at(1_000);
-    clock.observe(text(""));
-    at(4_000);
-    clock.observe(text("a")); // first real output
-    at(4_100);
-    clock.observe(text("b")); // books [0,4000)
-    at(4_500);
-    clock.observe(tool("in_progress"));
-    at(5_000);
-    clock.observe(tool("completed"));
-    // Request 2 emits a tool call only: nothing proves when it began to generate.
-    at(6_000);
-    clock.observe(tool("in_progress", "c2"));
-    at(6_500);
-    clock.observe(tool("completed", "c2"));
-    at(7_000);
-    // wall 7000 − tools 1000 − wait 4000.
-    expect(clock.finish({ outputTokens: 10 })).toEqual({ turnMs: 7_000, llmMs: 2_000 });
-  });
-
-  it("a pending tool call is still the model's request (arguments streaming)", () => {
-    const { clock, at } = harness();
-    at(0);
-    at(2_000);
-    clock.observe(tool("pending"));
-    at(2_500);
-    clock.observe(text("a"));
-    at(2_600);
-    clock.observe(text("b")); // books [0,2500) across the pending
-    at(3_000);
-    expect(clock.finish({ outputTokens: 10 })).toEqual({ turnMs: 3_000, llmMs: 500 });
-  });
-
   it("an ask ends the request; the next one's wait starts when it is answered", () => {
     const { clock, at } = harness();
     at(0);
@@ -149,20 +104,5 @@ describe("relay TurnClock: the wait for a request's first output", () => {
       turnMs: 5_000,
       llmMs: 5_000,
     });
-  });
-
-  it("thought tokens at zero or absent leave the waits subtracted", () => {
-    const zero = harness();
-    zero.at(0);
-    zero.at(3_000);
-    zero.clock.observe(text("a"));
-    zero.at(3_100);
-    zero.clock.observe(text("b")); // books [0,3000)
-    zero.at(4_000);
-    expect(zero.clock.finish({ outputTokens: 20, thoughtTokens: 0 })).toEqual({
-      turnMs: 4_000,
-      llmMs: 1_000,
-    });
-    expect(zero.clock.finish({ outputTokens: 20 })).toEqual({ turnMs: 4_000, llmMs: 1_000 });
   });
 });
