@@ -634,6 +634,58 @@ describe("authenticate (#344)", () => {
   });
 });
 
+describe("standalone CLI Coding Plan OAuth", () => {
+  const zai = "account:zai-individual-coding-plan";
+  const standalone = {
+    "oauth:zai:access_token": "login-jwt",
+    [`account-provider:${zai}:identity`]: "standalone-account",
+    [`account-provider:${zai}:auth-source`]: "oauth",
+  };
+
+  it("uses the CLI's individual plan for discovery and request auth without Desktop settings", () => {
+    writeCredentialStore(standalone);
+    expect(authenticate({ methodId: "zcode-credentials" })).toEqual({});
+    expect(buildAccountProviderConfig()!.providers[zai]!.access.entitled).toBe(true);
+    expect(
+      entitledCodingPlanModels().map(({ providerId, modelId }) => [providerId, modelId]),
+    ).toContainEqual(["builtin:zai-coding-plan", "GLM-5.3"]);
+    expect(codingPlanRequestAuthFor(zai)).toBeNull();
+    expect(oauthProjectTokenFamilyFor(zai)).toBe("zai");
+  });
+
+  it.each([
+    ["a bare login", { "oauth:zai:access_token": "login-jwt" }],
+    ["a missing access token", { ...standalone, "oauth:zai:access_token": "" }],
+    ["a manual auth source", { ...standalone, [`account-provider:${zai}:auth-source`]: "manual" }],
+    [
+      "two standalone plans",
+      {
+        ...standalone,
+        "oauth:bigmodel:access_token": "bigmodel-jwt",
+        "account-provider:account:bigmodel-individual-coding-plan:identity": "other-account",
+        "account-provider:account:bigmodel-individual-coding-plan:auth-source": "oauth",
+      },
+    ],
+  ])("keeps the readiness failure with %s", (_name, entries) => {
+    writeCredentialStore(entries);
+    expect(zcodeCredentialsPresent()).toBe(false);
+    expect(oauthProjectTokenFamilyFor(zai)).toBeNull();
+  });
+
+  it("preserves an explicit Desktop connection", () => {
+    writeCredentialStore({ ...standalone, "oauth:bigmodel:access_token": "bigmodel-jwt" });
+    writeFileSync(
+      path.join(dataRoot.value, "setting.json"),
+      JSON.stringify({
+        providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
+      }),
+    );
+    const providers = buildAccountProviderConfig()!.providers;
+    expect(providers[zai]!.access.entitled).toBe(false);
+    expect(providers["account:bigmodel-individual-coding-plan"]!.access.entitled).toBe(true);
+  });
+});
+
 describe("3.15+ desktop layout — OAuth sign-in + providerFamilyConnectionSelections", () => {
   function writeSetting(selections: Record<string, unknown>): void {
     writeFileSync(
