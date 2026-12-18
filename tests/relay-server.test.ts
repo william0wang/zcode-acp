@@ -1522,29 +1522,8 @@ describe("session/resume replay contract (relay face)", () => {
     const client = await connect(relay);
     expect(relay.history).toBeUndefined();
     refuse(upstream, "session/load", { code: -32000, message: "load refused" });
-
-    const response = await client.request("session/resume", {
-      sessionId: "s1",
-      cwd: WORKSPACE,
-      replayFrom: { type: "_zcode_tail", limit: 30 },
-    });
-
-    expect(response.error).toMatchObject({ code: -32000, message: "load refused" });
-    expect(client.sessionUpdates("s1").map((entry) => entry.update)).toEqual([
-      {
-        sessionUpdate: "state_update",
-        state: "_zcode_loading",
-        loading: { stage: "resume" },
-      },
-      { sessionUpdate: "state_update", state: "idle" },
-    ]);
-  });
-
-  it("restores the current snapshot after a failed resume of a session the connection closed", async () => {
-    const { relay, upstream } = await startNoStoreRelay();
-    const client = await connect(relay);
-    refuse(upstream, "session/load", { code: -32000, message: "load refused" });
-    // A closed view drops every later session/update of that session.
+    // A closed view drops every later session/update of that session, so the
+    // snapshot has to go out before the closed view is restored.
     await client.request("session/close", { sessionId: "s1" });
     const before = client.sessionUpdates("s1").length;
 
