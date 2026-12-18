@@ -24,6 +24,7 @@ import {
 import { showCompletionStatus } from "../config/settings.js";
 import { faceOf } from "../remote/client-handle.js";
 import {
+  bashResultOutcome,
   extractExitCode,
   parseSubagentMetadata,
   TOOL_KIND_MAP,
@@ -280,8 +281,11 @@ function dispatchToolCallUpdate(
   ev: Extract<InternalEvent, { kind: "ToolCallUpdate" }>,
 ): Promise<void> {
   const toolName = validToolName(ev.tool) ?? "";
-  const termSupported =
-    server.supportsTerminalOutput() && (toolName === "Bash" || toolName === "bash");
+  const isBash = toolName === "Bash" || toolName === "bash";
+  if (isBash && ev.status === "completed" && bashResultOutcome(ev.rawResult).failed) {
+    ev = { ...ev, status: "failed" };
+  }
+  const termSupported = server.supportsTerminalOutput() && isBash;
 
   if (termSupported) {
     // Background Bash: the `result` event carries the launch acknowledgement

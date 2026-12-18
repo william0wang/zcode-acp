@@ -17,6 +17,7 @@ import type { ZcodeMessage } from "../backend/types.js";
 import { estimateOutputTokens, TURN_RATE_MIN_CLOCK_MS, turnRate } from "../turn-rate.js";
 import { log, warn } from "../utils.js";
 import {
+  bashResultOutcome,
   buildResultContent,
   extractLocations,
   renderToolOutput,
@@ -746,11 +747,12 @@ export class EventTranslator {
         if (newEv) results.push(newEv);
         const resultPayload = payload["result"];
         const tn = this.toolNames.get(callId) ?? "";
+        const failed = (tn === "Bash" || tn === "bash") && bashResultOutcome(resultPayload).failed;
         const ev: InternalEvent = {
           kind: "ToolCallUpdate",
           callId,
           tool: tn,
-          status: "completed",
+          status: failed ? "failed" : "completed",
           output: renderToolOutput(resultPayload),
           rawResult: resultPayload,
           ...(this.backgroundCallIds.has(callId) ? { background: true } : {}),
@@ -776,6 +778,7 @@ export class EventTranslator {
           tool: tn,
           status: "failed",
           output: renderToolOutput(errPayload),
+          ...(tn === "Bash" || tn === "bash" ? { rawResult: errPayload } : {}),
           ...(this.backgroundCallIds.has(callId) ? { background: true } : {}),
         };
         const content = buildResultContent(tn, errPayload, true);
