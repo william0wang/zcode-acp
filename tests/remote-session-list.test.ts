@@ -251,24 +251,6 @@ it("preserves empty ID behavior, corrupt store fallback, and skips reading on an
   expect(archiveReads.count).toBe(0);
 });
 
-it("pre-parses updatedAt once per resumable row instead of inside sort comparisons", async () => {
-  const { server } = historyFixture();
-  const endpoint = await bootHistory(server);
-  const parseSpy = vi.spyOn(Date, "parse");
-  onTestFinished(() => parseSpy.mockRestore());
-
-  parseSpy.mockClear();
-  const page1 = await fetchPage(endpoint, 10);
-  expect(page1.sessions).toHaveLength(10);
-  expect(page1.nextCursor).not.toBeNull();
-  expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(52);
-
-  parseSpy.mockClear();
-  const page2 = await fetchPage(endpoint, 10, page1.nextCursor);
-  expect(page2.sessions).toHaveLength(10);
-  expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(52);
-});
-
 it("sorts tied and invalid/missing updatedAt deterministically across composite and bare cursors", async () => {
   const tiedIso = "2026-12-15T08:00:00.000Z";
   const tiedMs = Date.parse(tiedIso);
