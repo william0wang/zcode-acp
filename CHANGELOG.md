@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.118.2](https://github.com/william0wang/zcode-acp/compare/v0.118.1...v0.118.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* **backend:** don't detach the backend on Windows so its children stop opening console windows ([#571](https://github.com/william0wang/zcode-acp/issues/571)) ([b8e7ef4](https://github.com/william0wang/zcode-acp/commit/b8e7ef4a5da207b6bf2094fe01572ef9b54e7752))
+* **config:** find the standalone coding plan when the built-in table is absent ([#576](https://github.com/william0wang/zcode-acp/issues/576)) ([75179f1](https://github.com/william0wang/zcode-acp/commit/75179f1d96483a49021d2017ce69185cd6da1d55))
+* discover standalone ZCode Coding Plan OAuth ([#572](https://github.com/william0wang/zcode-acp/issues/572)) ([3ed433c](https://github.com/william0wang/zcode-acp/commit/3ed433c45959343faf88f1accf7a73e7066df77f))
+* **relay:** align replay metadata and resume snapshots ([#570](https://github.com/william0wang/zcode-acp/issues/570)) ([cee81d4](https://github.com/william0wang/zcode-acp/commit/cee81d46786ae0cef3b5e9dfa6a6f6bab3e36891))
+* **relay:** send the failed-resume snapshot before the closed view is restored ([#574](https://github.com/william0wang/zcode-acp/issues/574)) ([86539ea](https://github.com/william0wang/zcode-acp/commit/86539ea8257f26c0fb9cb92d89fa3fc9d0c23371))
+* **v2:** recheck close holders under the conversation's live spellings ([#575](https://github.com/william0wang/zcode-acp/issues/575)) ([896d0ee](https://github.com/william0wang/zcode-acp/commit/896d0eed7a355dc6248caa1fbf8e01a4c1ae8cff))
+* **v2:** recheck holders after force-settle before retiring session ([#568](https://github.com/william0wang/zcode-acp/issues/568)) ([c29fbba](https://github.com/william0wang/zcode-acp/commit/c29fbbad4b6b3f2ec579c6018d069f73e8851305))
+
+
+### Performance Improvements
+
+* **history:** consolidate fresh index reads and timestamp parsing ([#569](https://github.com/william0wang/zcode-acp/issues/569)) ([308f3af](https://github.com/william0wang/zcode-acp/commit/308f3afc88ee8af8a9eb1c8db62784420d0e65e8))
+
 ## [0.118.1](https://github.com/william0wang/zcode-acp/compare/v0.118.0...v0.118.1) (2026-12-16)
 
 
