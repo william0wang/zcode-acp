@@ -28,13 +28,14 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   APP_VERSION_ENV,
@@ -42,6 +43,20 @@ import {
   BUILTIN_PROVIDER_ENV,
   PERSONAL_PROVIDER_ENV,
 } from "../src/backend/resolve.js";
+
+// Reproduce a coarse filesystem clock without relying on the speed of the test host.
+const frozenTimes = vi.hoisted(() => new Map<string, { mtimeMs: number; ctimeMs: number }>());
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...fs,
+    statSync(file: string, options?: { bigint?: false }) {
+      const stat = fs.statSync(file, options);
+      const times = frozenTimes.get(file);
+      return times ? Object.assign(stat, times) : stat;
+    },
+  };
+});
 
 const SAVED = {
   ZCODE_APP_VERSION: process.env.ZCODE_APP_VERSION,
@@ -65,6 +80,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  frozenTimes.clear();
   rmSync(scratch, { recursive: true, force: true });
   for (const [k, v] of Object.entries(SAVED)) {
     if (v === undefined) delete process.env[k];
@@ -411,6 +427,33 @@ describe("builtinProviderEnv — the host's refreshed runtime copy", () => {
     utimesSync(active, new Date("2030-01-01T00:00:01Z"), new Date("2030-01-01T00:00:01Z"));
     expect(builtinProviderEnv(entry)[BUILTIN_PROVIDER_ENV]).toBe(active);
   });
+
+  it.each(["active", "bundled"])(
+    "reselects after an equal-size in-place %s rewrite within one clock tick",
+    (side) => {
+      const { bundled, entry } = makeVersionedAppBundle(scratch, "3.18.2", 50);
+      const active = activeTablePath("3.18.2");
+      writeRelease(active, side === "active" ? 47 : 51);
+      const file = side === "active" ? active : bundled;
+      const { mtimeMs, ctimeMs, ino, size } = statSync(file);
+      frozenTimes.set(file, { mtimeMs, ctimeMs });
+      const pick = () => builtinProviderEnv(entry)[BUILTIN_PROVIDER_ENV];
+      expect(pick()).toBe(side === "active" ? bundled : active);
+
+      writeRelease(file, 52);
+      expect(statSync(file)).toMatchObject({ mtimeMs, ctimeMs, ino, size });
+      const expected = side === "active" ? active : bundled;
+      expect(pick()).toBe(expected);
+      const parse = vi.spyOn(JSON, "parse");
+      try {
+        expect(pick()).toBe(expected);
+        expect(parse).not.toHaveBeenCalledWith(releaseJson(52));
+        expect(parse).not.toHaveBeenCalledWith(releaseJson(side === "active" ? 50 : 51));
+      } finally {
+        parse.mockRestore();
+      }
+    },
+  );
 
   it("falls back to the bundle when a tied runtime copy is removed", () => {
     const { bundled, entry } = makeVersionedAppBundle(scratch, "3.18.2", 44);
