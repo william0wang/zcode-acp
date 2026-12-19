@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -21,6 +21,14 @@ afterEach(async () => {
 
 function storePath(): string {
   return path.join(home, "v2", "acp-relay-prompt-keys.json");
+}
+
+async function seedFullScope(): Promise<void> {
+  const scope = Object.fromEntries(
+    Array.from({ length: 200 }, (_, i) => [`key-${i}`, { messageId: `message-${i}` }]),
+  );
+  await mkdir(path.dirname(storePath()));
+  await writeFile(storePath(), JSON.stringify({ scope }));
 }
 
 describe("Relay prompt key persistence", () => {
@@ -93,18 +101,43 @@ describe("Relay prompt key persistence", () => {
     });
   });
 
-  it("evicts the oldest key after the per-session retention limit", async () => {
-    for (let index = 0; index < 201; index++) {
-      await getOrCreateRelayPromptResponse("scope", `key-${index}`, () => ({
-        messageId: `message-${index}`,
-      }));
-    }
+  it("replays a numeric key's full response after rollover without creating another job", async () => {
+    await seedFullScope();
+    const queued = { messageId: "seven", _meta: { zcode: { delivery: "queued" } } };
+    await getOrCreateRelayPromptResponse("scope", "7", () => queued);
+    const create = vi.fn(() => ({ messageId: "unexpected" }));
+    expect(await getOrCreateRelayPromptResponse("scope", "7", create)).toEqual(queued);
+    await getOrCreateRelayPromptResponse("other", "7", () => ({ messageId: "other-seven" }));
+    await getOrCreateRelayPromptResponse("scope", "2", () => ({ messageId: "two" }));
+    await getOrCreateRelayPromptResponse("scope", "$order", () => ({ messageId: "real" }));
 
-    let recreated = false;
-    await getOrCreateRelayPromptResponse("scope", "key-0", () => {
-      recreated = true;
-      return { messageId: "new-message" };
+    expect(await getOrCreateRelayPromptResponse("scope", "7", create)).toEqual(queued);
+    expect(await getOrCreateRelayPromptResponse("scope", "2", create)).toEqual({
+      messageId: "two",
     });
-    expect(recreated).toBe(true);
+    expect(create).not.toHaveBeenCalled();
+    const { scope, other } = JSON.parse(await readFile(storePath(), "utf8"));
+    expect(other["7"]).toEqual({ messageId: "other-seven" });
+    expect(scope["7"]).toEqual(queued);
+    expect(scope.$order).toEqual({ messageId: "real" });
+    expect(scope["key-2"]).toBeUndefined();
+    expect(scope["key-3"]).toEqual({ messageId: "message-3" });
+    const responses = Object.values(scope).filter(
+      (value) => typeof value === "object" && value !== null && "messageId" in value,
+    );
+    expect(responses).toHaveLength(200);
+  });
+
+  it("evicts the oldest key even after a retry and keeps ordinary tables flat", async () => {
+    await seedFullScope();
+    const create = vi.fn(() => ({ messageId: "new-message" }));
+    await getOrCreateRelayPromptResponse("scope", "key-0", create);
+    expect(create).not.toHaveBeenCalled();
+    await getOrCreateRelayPromptResponse("scope", "key-200", create);
+
+    const { scope } = JSON.parse(await readFile(storePath(), "utf8"));
+    expect(Object.keys(scope)).toEqual(Array.from({ length: 200 }, (_, i) => `key-${i + 1}`));
+    await getOrCreateRelayPromptResponse("scope", "key-0", create);
+    expect(create).toHaveBeenCalledTimes(2);
   });
 });

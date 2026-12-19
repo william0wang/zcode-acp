@@ -42,6 +42,63 @@ async function readStore(): Promise<string> {
   }
 }
 
+describe("prompt key retention", () => {
+  function ordinaryKeys(count: number): Record<string, string> {
+    return Object.fromEntries(Array.from({ length: count }, (_, i) => [`key-${i}`, `m-${i}`]));
+  }
+
+  it("keeps numeric keys accepted after a full session across other sessions' writes", async () => {
+    await mkdir(path.dirname(storePath()));
+    await writeFile(storePath(), JSON.stringify({ sess: ordinaryKeys(200) }));
+
+    await rememberPromptKey("sess", "7", "seven");
+    expect(lookupPromptKey("sess", "7")).toBe("seven");
+    expect(lookupPromptKey("sess", "key-0")).toBeUndefined();
+    await rememberPromptKey("other", "7", "other-seven");
+    await rememberPromptKey("sess", "2", "two");
+    await rememberPromptKey("sess", "07", "padded");
+
+    expect(lookupPromptKey("other", "7")).toBe("other-seven");
+    expect(lookupPromptKey("sess", "key-2")).toBeUndefined();
+    expect(lookupPromptKey("sess", "key-3")).toBe("m-3");
+    const { sess } = JSON.parse(await readStore());
+    expect(sess).toMatchObject({ "7": "seven", "2": "two", "07": "padded" });
+    expect(Object.values(sess).filter((value) => typeof value === "string")).toHaveLength(200);
+  });
+
+  it("keeps inherited names and the ordering hint's own name available to callers", async () => {
+    await rememberPromptKey("__proto__", "constructor", "first");
+    await rememberPromptKey("__proto__", "0", "zero");
+    expect(lookupPromptKey("__proto__", "$order")).toBeUndefined();
+    await rememberPromptKey("__proto__", "$order", "real");
+    await rememberPromptKey("__proto__", "__proto__", "last");
+    expect(lookupPromptKey("__proto__", "constructor")).toBe("first");
+    expect(lookupPromptKey("__proto__", "0")).toBe("zero");
+    expect(lookupPromptKey("__proto__", "$order")).toBe("real");
+    expect(lookupPromptKey("__proto__", "__proto__")).toBe("last");
+  });
+
+  it.each([
+    { hint: { 0: "9", 1: "3" }, oldest: "9", retained: "3" },
+    { hint: undefined, oldest: "3", retained: "9" },
+    { hint: { 198: "3", 199: "3" }, oldest: "3", retained: "9" },
+  ])(
+    "evicts $oldest without promoting its replacement, given order hint $hint",
+    async ({ hint, oldest, retained }) => {
+      const sess = { ...ordinaryKeys(198), "9": "m-9", "3": "m-3", $order: hint };
+      await mkdir(path.dirname(storePath()));
+      await writeFile(storePath(), JSON.stringify({ sess }));
+
+      await rememberPromptKey("sess", oldest, "updated");
+      expect(lookupPromptKey("sess", oldest)).toBe("updated");
+      await rememberPromptKey("sess", "next", "new");
+      expect(lookupPromptKey("sess", oldest)).toBeUndefined();
+      expect(lookupPromptKey("sess", retained)).toBe(`m-${retained}`);
+      expect(lookupPromptKey("sess", "key-0")).toBe("m-0");
+    },
+  );
+});
+
 describe("rememberPromptKey cross-writer safety", () => {
   it("keeps every key written by concurrent rememberPromptKey calls", async () => {
     await Promise.all(
