@@ -947,6 +947,8 @@ const RELEASE_KEYS = new Set(["schemaVersion", "revision", "config"]);
 const RELEASE_CONFIG_KEYS = new Set(["providerConfigRules", "modelConfigRules"]);
 
 interface ReleaseStamp {
+  statKey: string;
+  recheck: boolean;
   digest: string;
   /** null when the file is not a valid release envelope. */
   release: ReleaseIdentity | null;
@@ -955,8 +957,18 @@ interface ReleaseStamp {
 const releaseStamps = new Map<string, ReleaseStamp>();
 
 function releaseStamp(file: string): ReleaseStamp | null {
+  const cached = releaseStamps.get(file);
+  let statKey: string;
+  let recheck: boolean;
   let bytes: Buffer;
   try {
+    const now = Date.now();
+    const { ino, size, mtimeMs, ctimeMs } = statSync(file);
+    statKey = `${ino}:${size}:${mtimeMs}:${ctimeMs}`;
+    // A fresh stamp needs one last read after the clock window closes:
+    // the last write in that tick may have happened after our last lookup.
+    if (cached?.statKey === statKey && !cached.recheck) return cached;
+    recheck = Math.abs(now - ctimeMs) < 1000;
     bytes = readFileSync(file);
   } catch {
     releaseStamps.delete(file);
@@ -965,9 +977,8 @@ function releaseStamp(file: string): ReleaseStamp | null {
   // Equal-size in-place writes can share both timestamps and the inode.
   // Hash the same bytes we parse, keeping the canonical hash for release ties.
   const digest = createHash("sha256").update(bytes).digest("hex");
-  const cached = releaseStamps.get(file);
-  if (cached?.digest === digest) return cached;
-  const stamp = { digest, release: parseRelease(bytes) };
+  const release = cached?.digest === digest ? cached.release : parseRelease(bytes);
+  const stamp = { statKey, recheck, digest, release };
   releaseStamps.set(file, stamp);
   return stamp;
 }

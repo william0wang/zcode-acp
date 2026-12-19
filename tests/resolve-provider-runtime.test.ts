@@ -50,6 +50,7 @@ vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs")>();
   return {
     ...fs,
+    readFileSync: vi.fn(fs.readFileSync),
     statSync(file: string, options?: { bigint?: false }) {
       const stat = fs.statSync(file, options);
       const times = frozenTimes.get(file);
@@ -80,6 +81,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   frozenTimes.clear();
   rmSync(scratch, { recursive: true, force: true });
   for (const [k, v] of Object.entries(SAVED)) {
@@ -436,7 +438,9 @@ describe("builtinProviderEnv — the host's refreshed runtime copy", () => {
       writeRelease(active, side === "active" ? 47 : 51);
       const file = side === "active" ? active : bundled;
       const { mtimeMs, ctimeMs, ino, size } = statSync(file);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(ctimeMs);
       frozenTimes.set(file, { mtimeMs, ctimeMs });
+      frozenTimes.set(side === "active" ? bundled : active, { mtimeMs, ctimeMs });
       const pick = () => builtinProviderEnv(entry)[BUILTIN_PROVIDER_ENV];
       expect(pick()).toBe(side === "active" ? bundled : active);
 
@@ -452,6 +456,16 @@ describe("builtinProviderEnv — the host's refreshed runtime copy", () => {
       } finally {
         parse.mockRestore();
       }
+
+      // No lookup observes this last write until the timestamp has settled.
+      writeRelease(file, 49);
+      clock.mockReturnValue(ctimeMs + 1100);
+      const settled = side === "active" ? bundled : active;
+      expect(pick()).toBe(settled);
+      const read = vi.mocked(readFileSync);
+      read.mockClear();
+      for (let i = 0; i < 100; i++) expect(pick()).toBe(settled);
+      expect(read.mock.calls.filter(([p]) => p === active || p === bundled)).toHaveLength(0);
     },
   );
 
