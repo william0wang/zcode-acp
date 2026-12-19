@@ -21,7 +21,6 @@ import {
   readSync,
   realpathSync,
   statSync,
-  type Stats,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -914,9 +913,9 @@ interface ReleaseIdentity {
  * modelConfigRules}}`. The rules inside are left to the backend to validate.
  * null when the file is not such an envelope.
  */
-function readRelease(file: string): ReleaseIdentity | null {
+function parseRelease(bytes: Buffer): ReleaseIdentity | null {
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    const parsed = JSON.parse(bytes.toString("utf8")) as unknown;
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
     const release = parsed as Record<string, unknown>;
     if (Object.keys(release).some((k) => !RELEASE_KEYS.has(k))) return null;
@@ -948,26 +947,38 @@ const RELEASE_KEYS = new Set(["schemaVersion", "revision", "config"]);
 const RELEASE_CONFIG_KEYS = new Set(["providerConfigRules", "modelConfigRules"]);
 
 interface ReleaseStamp {
-  /** ino:size:mtime:ctime — the same identity `readBuiltinTable` memoizes on. */
   statKey: string;
-  /** null when the file is missing or is not a valid release envelope. */
+  recheck: boolean;
+  digest: string;
+  /** null when the file is not a valid release envelope. */
   release: ReleaseIdentity | null;
 }
 
 const releaseStamps = new Map<string, ReleaseStamp>();
 
 function releaseStamp(file: string): ReleaseStamp | null {
-  let st: Stats;
+  const cached = releaseStamps.get(file);
+  let statKey: string;
+  let recheck: boolean;
+  let bytes: Buffer;
   try {
-    st = statSync(file);
+    const now = Date.now();
+    const { ino, size, mtimeMs, ctimeMs } = statSync(file);
+    statKey = `${ino}:${size}:${mtimeMs}:${ctimeMs}`;
+    // A fresh stamp needs one last read after the clock window closes:
+    // the last write in that tick may have happened after our last lookup.
+    if (cached?.statKey === statKey && !cached.recheck) return cached;
+    recheck = Math.abs(now - ctimeMs) < 1000;
+    bytes = readFileSync(file);
   } catch {
     releaseStamps.delete(file);
     return null;
   }
-  const statKey = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
-  const cached = releaseStamps.get(file);
-  if (cached?.statKey === statKey) return cached;
-  const stamp = { statKey, release: readRelease(file) };
+  // Equal-size in-place writes can share both timestamps and the inode.
+  // Hash the same bytes we parse, keeping the canonical hash for release ties.
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  const release = cached?.digest === digest ? cached.release : parseRelease(bytes);
+  const stamp = { statKey, recheck, digest, release };
   releaseStamps.set(file, stamp);
   return stamp;
 }
@@ -1002,7 +1013,7 @@ let newestTablePick: { key: string; file: string } | null = null;
  * its next agent spawn). NOT covered: a bundle strictly newer than the copy,
  * or no copy for the new app version yet — the bundle is handed over there.
  *
- * Memoized on both files' stat identities: `readBuiltinTable` reaches this on
+ * Memoized on both paths and content digests: `readBuiltinTable` reaches this on
  * every model request (the runtime-headers path), and the account snapshot's
  * `basedOnZCodeBuiltinRevision` must hash exactly the path returned here.
  */
@@ -1011,7 +1022,7 @@ function newestBuiltinTable(bundled: string, appVersion: string | null): string 
   if (!active || active === bundled) return bundled;
   const bundledStamp = releaseStamp(bundled);
   const activeStamp = releaseStamp(active);
-  const key = `${bundled}\0${bundledStamp?.statKey}\0${active}\0${activeStamp?.statKey}`;
+  const key = `${bundled}\0${bundledStamp?.digest}\0${active}\0${activeStamp?.digest}`;
   if (newestTablePick?.key === key) return newestTablePick.file;
   const activeRelease = activeStamp?.release ?? null;
   const bundledRelease = bundledStamp?.release ?? null;
