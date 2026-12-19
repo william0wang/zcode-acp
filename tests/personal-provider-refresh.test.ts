@@ -1,20 +1,28 @@
 import { beforeEach, expect, it, vi } from "vitest";
 
 import { readPersonalProviderRules } from "../src/config/account-provider.js";
-import { registryContextWindow } from "../src/config/registry-context-window.js";
+import {
+  registryContextWindow,
+  resetRegistryContextWindowForTests,
+} from "../src/config/registry-context-window.js";
 import { zcodePersonalProviderPath } from "../src/utils.js";
 
+const writtenAt = 1_800_000_000_000;
+const stats = vi.hoisted(() => vi.fn());
+const reads = vi.hoisted(() => vi.fn());
 const onCompile = vi.hoisted(() => vi.fn());
 const files = vi.hoisted(() => new Map<string, string>());
 
 vi.mock("node:fs", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:fs")>()),
   statSync(file: string) {
+    stats(file);
     const data = files.get(file);
     if (data === undefined) throw new Error("missing");
-    return { ino: 1, size: Buffer.byteLength(data), mtimeMs: 2, ctimeMs: 3 };
+    return { ino: 1, size: Buffer.byteLength(data), mtimeMs: 2, ctimeMs: writtenAt };
   },
   readFileSync(file: string) {
+    reads(file);
     const data = files.get(file);
     if (data === undefined) throw new Error("missing");
     return data;
@@ -60,8 +68,14 @@ const windowForModel = () => registryContextWindow("custom", "model");
 beforeEach(() => {
   files.clear();
   vi.stubEnv("ZCODE_HOME", "first");
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(writtenAt);
+  // Observe absence before reusing the same path and metadata in each test.
+  readPersonalProviderRules();
+  resetRegistryContextWindowForTests();
   writeRule("a");
   return () => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
   };
 });
@@ -81,6 +95,8 @@ it("refreshes a memoized window without a separate rules lookup", () => {
 });
 
 it("tracks the personal path even when file metadata matches", () => {
+  expect(windowForModel()).toBe(4096);
+  vi.setSystemTime(writtenAt + 2000);
   expect(windowForModel()).toBe(4096);
   vi.stubEnv("ZCODE_HOME", "second");
   writeRule("b");
@@ -108,4 +124,25 @@ it("skips recompilation on a stable file and refreshes after a direct rules read
   writeRule("b");
   expect(readPersonalProviderRules()[0]?.templateId).toBe("b");
   expect(windowForModel()).toBe(8192);
+});
+
+it("checks once after the collision window even if the edit had no intervening lookup", () => {
+  expect(windowForModel()).toBe(4096);
+  writeRule("b");
+  vi.setSystemTime(writtenAt + 2000);
+  expect(windowForModel()).toBe(8192);
+  expect(readPersonalProviderRules()[0]?.templateId).toBe("b");
+});
+
+it("uses only stat for 100 stable lookups after the final check", () => {
+  expect(windowForModel()).toBe(4096);
+  vi.setSystemTime(writtenAt + 2000);
+  expect(windowForModel()).toBe(4096);
+  stats.mockClear();
+  reads.mockClear();
+  onCompile.mockClear();
+  for (let i = 0; i < 100; i++) expect(windowForModel()).toBe(4096);
+  expect(stats).toHaveBeenCalledTimes(100);
+  expect(reads).not.toHaveBeenCalled();
+  expect(onCompile).not.toHaveBeenCalled();
 });

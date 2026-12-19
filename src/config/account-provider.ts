@@ -355,23 +355,41 @@ export interface PersonalProviderRule {
   };
 }
 
-let personalRulesCache: { key: string; rules: PersonalProviderRule[] } | null = null;
+let personalRulesCache: {
+  statKey: string;
+  key: string;
+  rules: PersonalProviderRule[];
+  recheck: boolean;
+} | null = null;
 
 /**
- * Equal-length edits can preserve every stat field. Hash the same text we
- * parse so callers can reuse the snapshot key without retaining text.
+ * Equal-length edits can share a ctime tick. Check the content for the first
+ * second and once more on the next lookup, then use stat alone. The digest
+ * identifies the exact text parsed without keeping a copy of personal config.
  */
 export function readPersonalProviderSnapshot() {
   const file = zcodePersonalProviderPath();
   try {
+    const now = Date.now();
+    const { ino, size, mtimeMs, ctimeMs } = statSync(file);
+    const statKey = `${file}\0${ino}:${size}:${mtimeMs}:${ctimeMs}`;
+    if (personalRulesCache?.statKey === statKey && !personalRulesCache.recheck) {
+      return personalRulesCache;
+    }
     const text = readFileSync(file, "utf8");
     const key = `${file}\0${createHash("sha256").update(text).digest("hex")}`;
-    if (personalRulesCache?.key !== key) {
+    const recheck = Math.abs(now - ctimeMs) < 1000;
+    if (personalRulesCache?.key === key) {
+      personalRulesCache.statKey = statKey;
+      personalRulesCache.recheck = recheck;
+    } else {
       const parsed = JSON.parse(text) as {
         config?: { providerConfigRules?: { providerRules?: unknown } };
       };
       const rules = parsed.config?.providerConfigRules?.providerRules;
       personalRulesCache = {
+        statKey,
+        recheck,
         key,
         // A hand-edited file can carry any shape; only a list is usable.
         rules: Array.isArray(rules) ? (rules as PersonalProviderRule[]) : [],
