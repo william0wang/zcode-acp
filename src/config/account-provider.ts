@@ -358,16 +358,16 @@ export interface PersonalProviderRule {
 let personalRulesCache: { key: string; rules: PersonalProviderRule[] } | null = null;
 
 /**
- * Personal provider rules, memoized by the same stat key as the builtin table
- * — the runtime-headers path re-reads these before every model request.
+ * Equal-length edits can preserve every stat field. Hash the same text we
+ * parse so callers can reuse the snapshot key without retaining text.
  */
-export function readPersonalProviderRules(): PersonalProviderRule[] {
+export function readPersonalProviderSnapshot() {
   const file = zcodePersonalProviderPath();
   try {
-    const { ino, size, mtimeMs, ctimeMs } = statSync(file);
-    const key = `${file}\0${ino}:${size}:${mtimeMs}:${ctimeMs}`;
+    const text = readFileSync(file, "utf8");
+    const key = `${file}\0${createHash("sha256").update(text).digest("hex")}`;
     if (personalRulesCache?.key !== key) {
-      const parsed = JSON.parse(readFileSync(file, "utf8")) as {
+      const parsed = JSON.parse(text) as {
         config?: { providerConfigRules?: { providerRules?: unknown } };
       };
       const rules = parsed.config?.providerConfigRules?.providerRules;
@@ -377,10 +377,15 @@ export function readPersonalProviderRules(): PersonalProviderRule[] {
         rules: Array.isArray(rules) ? (rules as PersonalProviderRule[]) : [],
       };
     }
-    return personalRulesCache.rules;
+    return personalRulesCache;
   } catch {
-    return []; // absent (pre-3.12 desktop / hermetic HOME) — nothing to add
+    personalRulesCache = null;
+    return null;
   }
+}
+
+export function readPersonalProviderRules(): PersonalProviderRule[] {
+  return readPersonalProviderSnapshot()?.rules ?? [];
 }
 
 /**
