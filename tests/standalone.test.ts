@@ -68,10 +68,19 @@ afterEach(() => {
 describe("a compiled executable is no Node (the backend's candidates)", () => {
   it("offers the interpreter its first launch ran on where the executable itself stood", () => {
     vi.stubEnv("ZCODE_NODE", "");
+    // Windows searches PATH directly instead of calling the mocked "which".
+    if (process.platform === "win32") {
+      fake.whichNode = path.join(source, "node.exe");
+      writeFileSync(fake.whichNode, "");
+      vi.stubEnv("PATH", source);
+      vi.stubEnv("PATHEXT", ".EXE");
+    }
     asExecutable();
+    const candidates = candidateNodeBinaries();
+    expect(candidates).toContain(fake.whichNode);
     // the Node the editor started the package with, which no PATH may name
-    expect(candidateNodeBinaries()).toContain("/real/node");
-    expect(candidateNodeBinaries()).not.toContain(process.execPath);
+    expect(candidates).toContain("/real/node");
+    expect(candidates).not.toContain(process.execPath);
   });
 });
 
