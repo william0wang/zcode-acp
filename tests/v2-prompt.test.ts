@@ -66,7 +66,7 @@ interface FakeOptions {
   beforeSubscribeReply?: () => Promise<void> | undefined;
   beforeSendAck?: () => Promise<void>;
   /** Events pushed synchronously when the prompt's session/send is accepted. */
-  onSend?: (content: string) => ZcodeEvent[];
+  onSend?: (content: string, inputId?: string) => ZcodeEvent[];
   messages?: () => ZcodeMessage[];
   /** Backend → bridge requests served once, after the prompt's send is accepted. */
   serverRequests?: ServerRequest[];
@@ -146,7 +146,13 @@ function fakeBackend(opts: FakeOptions = {}) {
           if (opts.sendError) return { error: opts.sendError };
           if (opts.beforeSendAck) await opts.beforeSendAck();
           pendingRequests.push(...(opts.serverRequests ?? []));
-          if (opts.onSend) push(opts.onSend(params.content as string));
+          if (opts.onSend)
+            push(
+              opts.onSend(
+                params.content as string,
+                typeof params.inputId === "string" ? params.inputId : undefined,
+              ),
+            );
           return { result: { accepted: true } };
         }
         case "v4/conversation/subscribe":
@@ -214,9 +220,13 @@ async function attachedClient(server: ZcodeAcpServer): Promise<TestClient> {
 }
 
 /** One ordinary backend turn: started (with the persisted message id), a reply, completed. */
-function plainTurn(ev: ReturnType<typeof fakeBackend>["ev"], text = "hello reply"): ZcodeEvent[] {
+function plainTurn(
+  ev: ReturnType<typeof fakeBackend>["ev"],
+  text = "hello reply",
+  input = "hello",
+): ZcodeEvent[] {
   return [
-    ev("turn.started", "T1", { messageId: "msg_1", input: "hello", foregroundExecutionId: "fx_1" }),
+    ev("turn.started", "T1", { messageId: "msg_1", input, foregroundExecutionId: "fx_1" }),
     ev("model.streaming", "T1", { kind: "text_delta", delta: text, assistantMessageId: "m_a" }),
     ev("turn.completed", "T1", {
       resultType: "success",
@@ -474,6 +484,109 @@ describe("v2 session/prompt on an idle session", () => {
     expect(fake.v4Commands).toHaveLength(0);
   });
 
+  it("matches the submitted block join and outer trim before adopting the backend message id", async () => {
+    const submitted = "hello \n world";
+    const fake = fakeBackend({
+      onSend: (content) => {
+        expect(content).toBe(submitted);
+        return [
+          fake.ev("turn.started", "T1", { messageId: "msg_joined", input: submitted }),
+          fake.ev("turn.completed", "T1", { resultType: "success" }),
+        ];
+      },
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [
+        { type: "text", text: "  hello " },
+        { type: "text", text: " world  " },
+      ],
+    });
+
+    expect(response.result).toMatchObject({ messageId: "msg_joined" });
+  });
+
+  it("skips same-text background and other user turns before adopting the submitted input", async () => {
+    const fake = fakeBackend({
+      onSend: (_content, inputId) => [
+        fake.ev("turn.started", "background", {
+          messageId: "msg_background",
+          inputId: "background-input",
+          input: "hello",
+          inputSource: "background_task",
+        }),
+        fake.ev("turn.started", "other-user-turn", {
+          messageId: "msg_other_user",
+          inputId: "other-user-input",
+          input: "hello",
+          inputSource: "user_prompt",
+        }),
+        fake.ev("turn.started", "T1", {
+          messageId: "msg_prompt",
+          inputId,
+          input: "hello",
+          inputSource: "user_prompt",
+        }),
+        fake.ev("turn.completed", "T1", { resultType: "success" }),
+      ],
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+      idempotencyKey: "pipeline-input-identity",
+    });
+
+    expect(response.error).toBeUndefined();
+    expect(response.result?.messageId).toBe("msg_prompt");
+    await vi.waitFor(() =>
+      expect(
+        client
+          .sessionUpdates(SESSION)
+          .some(
+            (p) => p.update.sessionUpdate === "user_message" && p.update.messageId === "msg_prompt",
+          ),
+      ).toBe(true),
+    );
+    expect(lookupPromptKey(ZSID, "pipeline-input-identity")).toBe("msg_prompt");
+  });
+
+  it("uses a provisional id when the turn start has no input identity", async () => {
+    const fake = fakeBackend({
+      onSend: () => [
+        fake.ev("turn.started", "T1", { messageId: "msg_unverified" }),
+        fake.ev("turn.completed", "T1", { resultType: "success" }),
+      ],
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+
+    expect(response.error).toBeUndefined();
+    expect(response.result?.messageId).toMatch(/^uprompt_/);
+    expect(response.result?.messageId).not.toBe("msg_unverified");
+    await vi.waitFor(() =>
+      expect(
+        client
+          .sessionUpdates(SESSION)
+          .some(
+            (p) =>
+              p.update.sessionUpdate === "user_message" &&
+              p.update.messageId === response.result?.messageId,
+          ),
+      ).toBe(true),
+    );
+  });
+
   it("offers next-input suggestions once the turn has settled", async () => {
     // The settled turn arms the detached auto-compact first, and its in-flight
     // flag reads as `running` until that check settles — offered synchronously
@@ -562,7 +675,11 @@ describe("v2 session/prompt on an idle session", () => {
     // The turn starts and never completes on its own.
     const fake = fakeBackend({
       onSend: () => [
-        ev("turn.started", "T1", { messageId: "msg_1", foregroundExecutionId: "fx_1" }),
+        ev("turn.started", "T1", {
+          messageId: "msg_1",
+          input: "hello",
+          foregroundExecutionId: "fx_1",
+        }),
       ],
     });
     ev = fake.ev;
@@ -1030,6 +1147,119 @@ describe("native V2 prompt retries", () => {
 });
 
 describe("v2 session/prompt on a running session", () => {
+  it("waits past other turn starts and uses the matching v4 input identity", async () => {
+    const fake = fakeBackend({
+      v4: (type, _payload, envelope) => ({
+        result: {
+          commandId: envelope.commandId,
+          status: "accepted",
+          result: { type: "inputAccepted", delivery: "startNow", inputId: envelope.commandId },
+        },
+      }),
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    server.pendingTurns.set("req-running", { zcodeSid: ZSID, cancelled: false });
+
+    const responsePromise = client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [
+        { type: "text", text: "  follow " },
+        { type: "text", text: " up  " },
+      ],
+      idempotencyKey: "running-input-identity",
+    });
+    await vi.waitFor(() => expect(fake.v4Commands).toHaveLength(1));
+    expect(fake.v4Commands[0]!.payload.text).toBe("follow \n up");
+
+    server.noteTurnStarted(ZSID, {
+      turnId: "background",
+      messageId: "msg_background",
+      inputId: "background-input",
+      input: "follow \n up",
+      inputSource: "background_task",
+    });
+    server.noteTurnStarted(ZSID, {
+      turnId: "other-user-turn",
+      messageId: "msg_other_user",
+      inputId: "other-user-input",
+      input: "follow \n up",
+      inputSource: "user_prompt",
+    });
+    let settled = false;
+    void responsePromise.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    server.noteTurnStarted(ZSID, {
+      turnId: "prompt",
+      messageId: "msg_follow_up",
+      inputId: fake.v4Commands[0]!.commandId as string,
+      input: "follow \n up",
+      inputSource: "user_prompt",
+    });
+    const response = await responsePromise;
+    expect(response.result).toMatchObject({
+      messageId: "msg_follow_up",
+      _meta: { zcode: { delivery: "started" } },
+    });
+    expect(lookupPromptKey(ZSID, "running-input-identity")).toBe("msg_follow_up");
+  });
+
+  it("times out unmatched turn inputs and removes its waiter set", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = fakeBackend({
+        v4: (type, _payload, envelope) => ({
+          result: {
+            commandId: envelope.commandId,
+            status: "accepted",
+            result: { type: "inputAccepted", delivery: "startNow", inputId: envelope.commandId },
+          },
+        }),
+      });
+      const server = setup(fake.backend);
+      const client = await attachedClient(server);
+      server.pendingTurns.set("req-running", { zcodeSid: ZSID, cancelled: false });
+
+      const responsePromise = client.request("session/prompt", {
+        sessionId: SESSION,
+        prompt: [{ type: "text", text: "follow-up" }],
+      });
+      await vi.waitFor(() => expect(fake.v4Commands).toHaveLength(1));
+      server.noteTurnStarted(ZSID, {
+        turnId: "mismatch",
+        messageId: "msg_mismatch",
+        input: "different prompt",
+      });
+      server.noteTurnStarted(ZSID, { turnId: "unverified", messageId: "msg_unverified" });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      const response = await responsePromise;
+      expect(response.error).toBeUndefined();
+      expect(response.result?.messageId).toBe(`uprompt_${fake.v4Commands[0]!.commandId}`);
+      expect(response.result?.messageId).not.toBe("msg_unverified");
+      expect(response.result?.messageId).not.toBe("msg_mismatch");
+      const waiters = (server as unknown as { turnStartedWaiters: Map<string, Set<unknown>> })
+        .turnStartedWaiters;
+      expect(waiters.has(ZSID)).toBe(false);
+
+      const cancelled = server.waitForTurnStarted(
+        ZSID,
+        10_000,
+        (info) => info.input === "expected",
+      );
+      server.noteTurnStarted(ZSID, { turnId: "cancel-mismatch", input: "other" });
+      cancelled.cancel();
+      await expect(cancelled.promise).resolves.toBeNull();
+      expect(waiters.has(ZSID)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("queues through the v4 command and answers with a provisional id", async () => {
     const fake = fakeBackend({
       v4: (type, _payload, envelope) => ({
@@ -1115,7 +1345,7 @@ describe("v2 session/prompt on a paused queue", () => {
   it("runs the shared pipeline with the v4 send and answers with the started turn's message id", async () => {
     const fake = fakeBackend({
       v4: (_type, _payload, envelope, push) => {
-        push(plainTurn(fake.ev, "queued reply"));
+        push(plainTurn(fake.ev, "queued reply", "send now"));
         return {
           result: {
             commandId: envelope.commandId,
@@ -1591,7 +1821,11 @@ describe("v2 backend-owned turns", () => {
     // The turn starts and never completes on its own; the cancel must end it.
     const fake = fakeBackend({
       onSend: () => [
-        ev("turn.started", "T1", { messageId: "msg_1", foregroundExecutionId: "fx_1" }),
+        ev("turn.started", "T1", {
+          messageId: "msg_1",
+          input: "first",
+          foregroundExecutionId: "fx_1",
+        }),
       ],
       v4: (type) => ({ result: { status: "accepted", type } }),
     });

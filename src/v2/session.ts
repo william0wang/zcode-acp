@@ -271,10 +271,18 @@ async function submitPrompt(
   if (bridgeTurnRunning && zcodeSid) {
     // A loop owns the session: the v4 command alone carries the input. The
     // waiter is armed BEFORE the command — the turn can start at once.
-    const started = server.waitForTurnStarted(zcodeSid, INSERTED_TIMEOUT_MS);
+    const expectedInput = textOf(params.prompt);
+    const inputId = randomUUID();
+    const started = server.waitForTurnStarted(
+      zcodeSid,
+      INSERTED_TIMEOUT_MS,
+      (info) =>
+        (info.inputSource === undefined || info.inputSource === "user_prompt") &&
+        (info.inputId === inputId || (info.inputId === undefined && info.input === expectedInput)),
+    );
     let outcome;
     try {
-      outcome = await submitV4Prompt(server, zcodeSid, textOf(params.prompt), meta);
+      outcome = await submitV4Prompt(server, zcodeSid, expectedInput, meta, inputId);
     } catch (e) {
       started.cancel();
       throw e;
@@ -343,6 +351,7 @@ async function runTurnPrompt(
   let delivery: "started" | "queued" | "guided" | undefined;
   const blocks = params.prompt as unknown as acp.ContentBlock[];
   const text = textOf(params.prompt);
+  const inputId = randomUUID();
   const run = prompt(
     server,
     params as unknown as acp.PromptRequest,
@@ -351,6 +360,7 @@ async function runTurnPrompt(
     asClientContext(handle),
     {
       face: "v2",
+      inputId,
       ensureSession,
       ...(v4Send
         ? {

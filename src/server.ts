@@ -155,6 +155,8 @@ export interface PendingTurn {
    * whole held chain `running` (ADR-0034). Unset means V1.
    */
   face?: "v1" | "v2";
+  /** Client submission identity used to match the backend's `turn.started`. */
+  inputId?: string;
   /**
    * Called once this turn's own `turn.started` passed the attribution gate:
    * the backend's persisted user message id and text live on that event (the
@@ -175,6 +177,7 @@ export interface PendingTurn {
 export interface TurnStartedInfo {
   turnId: string;
   messageId?: string;
+  inputId?: string;
   input?: string;
   inputSource?: string;
   foregroundExecutionId?: string;
@@ -1728,24 +1731,33 @@ export class ZcodeAcpServer {
    */
   private readonly turnStartedWaiters = new Map<
     string,
-    Set<{ resolve: (info: TurnStartedInfo | null) => void; timer: ReturnType<typeof setTimeout> }>
+    Set<{
+      resolve: (info: TurnStartedInfo | null) => void;
+      timer: ReturnType<typeof setTimeout>;
+      predicate?: (info: TurnStartedInfo) => boolean;
+    }>
   >();
 
-  /** Resolve every waiter for the session's next turn start. */
+  /** Resolve waiters whose optional input identity matches this turn start. */
   noteTurnStarted(zcodeSid: string, info: TurnStartedInfo): void {
     const waiters = this.turnStartedWaiters.get(zcodeSid);
     if (!waiters || waiters.size === 0) return;
-    this.turnStartedWaiters.delete(zcodeSid);
     for (const waiter of waiters) {
+      if (waiter.predicate && !waiter.predicate(info)) continue;
+      waiters.delete(waiter);
       clearTimeout(waiter.timer);
       waiter.resolve(info);
     }
+    if (waiters.size === 0 && this.turnStartedWaiters.get(zcodeSid) === waiters) {
+      this.turnStartedWaiters.delete(zcodeSid);
+    }
   }
 
-  /** Resolve with the session's next `turn.started`, or null after `timeoutMs` / `cancel()`. */
+  /** Resolve with the session's next matching `turn.started`, or null after `timeoutMs` / `cancel()`. */
   waitForTurnStarted(
     zcodeSid: string,
     timeoutMs: number,
+    predicate?: (info: TurnStartedInfo) => boolean,
   ): { promise: Promise<TurnStartedInfo | null>; cancel: () => void } {
     let waiters = this.turnStartedWaiters.get(zcodeSid);
     if (!waiters) {
@@ -1756,13 +1768,21 @@ export class ZcodeAcpServer {
     type Entry = {
       resolve: (info: TurnStartedInfo | null) => void;
       timer: ReturnType<typeof setTimeout>;
+      predicate?: (info: TurnStartedInfo) => boolean;
     };
     let entry!: Entry;
+    const removeWaiter = (): void => {
+      set.delete(entry);
+      if (set.size === 0 && this.turnStartedWaiters.get(zcodeSid) === set) {
+        this.turnStartedWaiters.delete(zcodeSid);
+      }
+    };
     const promise = new Promise<TurnStartedInfo | null>((resolve) => {
       entry = {
         resolve,
+        ...(predicate ? { predicate } : {}),
         timer: setTimeout(() => {
-          set.delete(entry);
+          removeWaiter();
           resolve(null);
         }, timeoutMs),
       };
@@ -1772,7 +1792,7 @@ export class ZcodeAcpServer {
     return {
       promise,
       cancel: () => {
-        set.delete(entry);
+        removeWaiter();
         clearTimeout(entry.timer);
         entry.resolve(null);
       },
