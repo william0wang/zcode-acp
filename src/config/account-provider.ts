@@ -355,32 +355,55 @@ export interface PersonalProviderRule {
   };
 }
 
-let personalRulesCache: { key: string; rules: PersonalProviderRule[] } | null = null;
+let personalRulesCache: {
+  statKey: string;
+  key: string;
+  rules: PersonalProviderRule[];
+  recheck: boolean;
+} | null = null;
 
 /**
- * Personal provider rules, memoized by the same stat key as the builtin table
- * — the runtime-headers path re-reads these before every model request.
+ * Equal-length edits can share a ctime tick. Check the content for the first
+ * second and once more on the next lookup, then use stat alone. The digest
+ * identifies the exact text parsed without keeping a copy of personal config.
  */
-export function readPersonalProviderRules(): PersonalProviderRule[] {
+export function readPersonalProviderSnapshot() {
   const file = zcodePersonalProviderPath();
   try {
+    const now = Date.now();
     const { ino, size, mtimeMs, ctimeMs } = statSync(file);
-    const key = `${file}\0${ino}:${size}:${mtimeMs}:${ctimeMs}`;
-    if (personalRulesCache?.key !== key) {
-      const parsed = JSON.parse(readFileSync(file, "utf8")) as {
+    const statKey = `${file}\0${ino}:${size}:${mtimeMs}:${ctimeMs}`;
+    if (personalRulesCache?.statKey === statKey && !personalRulesCache.recheck) {
+      return personalRulesCache;
+    }
+    const text = readFileSync(file, "utf8");
+    const key = `${file}\0${createHash("sha256").update(text).digest("hex")}`;
+    const recheck = Math.abs(now - ctimeMs) < 1000;
+    if (personalRulesCache?.key === key) {
+      personalRulesCache.statKey = statKey;
+      personalRulesCache.recheck = recheck;
+    } else {
+      const parsed = JSON.parse(text) as {
         config?: { providerConfigRules?: { providerRules?: unknown } };
       };
       const rules = parsed.config?.providerConfigRules?.providerRules;
       personalRulesCache = {
+        statKey,
+        recheck,
         key,
         // A hand-edited file can carry any shape; only a list is usable.
         rules: Array.isArray(rules) ? (rules as PersonalProviderRule[]) : [],
       };
     }
-    return personalRulesCache.rules;
+    return personalRulesCache;
   } catch {
-    return []; // absent (pre-3.12 desktop / hermetic HOME) — nothing to add
+    personalRulesCache = null;
+    return null;
   }
+}
+
+export function readPersonalProviderRules(): PersonalProviderRule[] {
+  return readPersonalProviderSnapshot()?.rules ?? [];
 }
 
 /**
