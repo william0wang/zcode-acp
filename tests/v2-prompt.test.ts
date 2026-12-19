@@ -509,7 +509,7 @@ describe("v2 session/prompt on an idle session", () => {
     expect(response.result).toMatchObject({ messageId: "msg_joined" });
   });
 
-  it("skips a same-text background turn and adopts the submitted input when it starts", async () => {
+  it("skips same-text background and other user turns before adopting the submitted input", async () => {
     const fake = fakeBackend({
       onSend: (_content, inputId) => [
         fake.ev("turn.started", "background", {
@@ -518,10 +518,17 @@ describe("v2 session/prompt on an idle session", () => {
           input: "hello",
           inputSource: "background_task",
         }),
+        fake.ev("turn.started", "other-user-turn", {
+          messageId: "msg_other_user",
+          inputId: "other-user-input",
+          input: "hello",
+          inputSource: "user_prompt",
+        }),
         fake.ev("turn.started", "T1", {
           messageId: "msg_prompt",
           inputId,
           input: "hello",
+          inputSource: "user_prompt",
         }),
         fake.ev("turn.completed", "T1", { resultType: "success" }),
       ],
@@ -1172,6 +1179,13 @@ describe("v2 session/prompt on a running session", () => {
       input: "follow \n up",
       inputSource: "background_task",
     });
+    server.noteTurnStarted(ZSID, {
+      turnId: "other-user-turn",
+      messageId: "msg_other_user",
+      inputId: "other-user-input",
+      input: "follow \n up",
+      inputSource: "user_prompt",
+    });
     let settled = false;
     void responsePromise.then(() => {
       settled = true;
@@ -1184,6 +1198,7 @@ describe("v2 session/prompt on a running session", () => {
       messageId: "msg_follow_up",
       inputId: fake.v4Commands[0]!.commandId as string,
       input: "follow \n up",
+      inputSource: "user_prompt",
     });
     const response = await responsePromise;
     expect(response.result).toMatchObject({
