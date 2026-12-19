@@ -18,7 +18,15 @@
  */
 
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, renameSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -35,6 +43,11 @@ const { zcodeCfgPath, zcodeStorePath, dataRoot } = vi.hoisted(() => {
     zcodeStorePath: { value: "" },
     dataRoot: { value: "" },
   };
+});
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return { ...fs, statSync: vi.fn(fs.statSync), readFileSync: vi.fn(fs.readFileSync) };
 });
 
 vi.mock("../src/utils.js", async (importOriginal) => {
@@ -187,6 +200,39 @@ describe("provider id mapping", () => {
 });
 
 describe("readBuiltinTable memo", () => {
+  it("rechecks identical fresh stats through the first stable read and invalidates derived keys", () => {
+    const now = Date.now();
+    writeFileSync(tablePath, '{"revision":10}');
+    const stat = statSync(tablePath);
+    stat.ctimeMs = now;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const read = () => {
+      vi.mocked(statSync).mockReturnValueOnce(stat);
+      return readBuiltinTable()!;
+    };
+    try {
+      const first = read();
+      expect(first.table.revision).toBe(10);
+      const unchanged = read();
+      expect(unchanged.table).toBe(first.table);
+      expect(unchanged.key).toBe(first.key);
+      writeFileSync(tablePath, '{"revision":11}');
+      const second = read();
+      expect(second.table.revision).toBe(11);
+      expect(second.key).not.toBe(first.key);
+      writeFileSync(tablePath, '{"revision":12}');
+      clock.mockReturnValue(now + 2000);
+      const stable = read();
+      expect(stable.table.revision).toBe(12);
+      expect(stable.key).not.toBe(second.key);
+      const calls = vi.mocked(readFileSync).mock.calls.length;
+      expect(read().table).toBe(stable.table);
+      expect(vi.mocked(readFileSync).mock.calls.length).toBe(calls);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("re-parses a same-size rewrite or replacement that keeps the mtime", () => {
     const at = 1_700_000_000;
     const write = (file: string, revision: number) => {
