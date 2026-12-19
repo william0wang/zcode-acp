@@ -255,12 +255,14 @@ export class EngineRouter {
 
   /** Outer id → engine session, for the threads bound in this process. */
   private readonly bindings = new Map<string, EngineAlias>();
+  /** Only pending or failed writes override the shared store, including a switch back. */
+  private readonly unsavedBindings = new Set<string>();
   /** Threads known to hold no message yet — the only ones that may leave ZCode. */
   private readonly fresh = new Set<string>();
   /** Bound threads that may still go back to ZCode: nothing ran on the engine since the move. */
   private readonly switchable = new Set<string>();
-  /** Threads a `/engine:` command is working on: their frames wait for its outcome. */
-  private readonly moving = new Set<string>();
+  /** An editor cancel may arrive before the request has a relay id. */
+  private readonly routing = new Map<Id, { cancel?: Frame }>();
   /** The `session/new` request each thread was created with — or, once it was loaded or resumed, that request (cwd, MCP servers). */
   private readonly threadInfo = new Map<string, Frame>();
   private readonly pendingNew = new Map<Id, Frame>();
@@ -282,6 +284,8 @@ export class EngineRouter {
   private readonly swallowed = new Map<HostedRelay, Set<string>>();
   /** Per relay creating a session for `bind`: what it sent for that session before the binding existed. */
   private readonly cradle = new Map<HostedRelay, Map<string, Frame[]>>();
+  /** Hold the fork's notifications until the editor learns its id. */
+  private readonly forkUpdates = new Map<string, Frame[]>();
 
   private clientName = "";
   private clientCapabilities: Frame = {};
@@ -457,7 +461,7 @@ export class EngineRouter {
     return next;
   }
 
-  private async routeFromEditor(frame: Frame, settled = false): Promise<void> {
+  private async routeFromEditor(frame: Frame): Promise<void> {
     if (isRequest(frame)) {
       if (frame.method === "initialize") return this.noteInitialize(frame);
       if (frame.method === "session/new") {
@@ -469,12 +473,6 @@ export class EngineRouter {
       return this.cancelAsk(frame);
     }
     const outerId = sessionIdOf(frame);
-    // A command at work on the thread decides its engine: whatever follows it
-    // is routed once its outcome is known.
-    if (!settled && outerId && this.moving.has(outerId)) {
-      void this.exclusive(outerId, () => this.routeFromEditor(frame, true));
-      return;
-    }
     // Only a prompt with a session is a command: anything else is the engine's to refuse.
     if (outerId && isRequest(frame) && frame.method === "session/prompt") {
       const name = this.commandIn(frame);
@@ -501,11 +499,34 @@ export class EngineRouter {
       }
       return this.forward(frame);
     }
-    const binding = outerId ? this.bindingFor(outerId) : undefined;
-    if (binding && outerId) {
-      void this.exclusive(outerId, () => this.toRelay(frame, outerId, binding));
+    // A bind, switch back or recreation can change the destination. Resolve
+    // it at the front of the thread's queue, without holding the editor reader.
+    const waiting = outerId && this.busy.has(outerId);
+    const initial = outerId && !waiting ? this.bindingFor(outerId) : undefined;
+    if (outerId && (waiting || initial)) {
+      const pending: { cancel?: Frame } = {};
+      if (isRequest(frame)) this.routing.set(frame.id, pending);
+      void this.exclusive(outerId, async () => {
+        try {
+          const binding = initial ?? this.bindingFor(outerId);
+          if (binding) return await this.toRelay(frame, outerId, binding, pending);
+          if (isRequest(frame)) this.routing.delete(frame.id);
+          const sent = this.toZCode(frame, outerId);
+          if (pending.cancel) await this.forward(pending.cancel);
+          await sent;
+        } catch (e) {
+          this.refuse(frame, `engine router: ${errorMessage(e)}`);
+        } finally {
+          if (isRequest(frame) && this.routing.get(frame.id) === pending)
+            this.routing.delete(frame.id);
+        }
+      });
       return;
     }
+    return this.toZCode(frame, outerId);
+  }
+
+  private toZCode(frame: Frame, outerId?: string): Promise<void> {
     if (isRequest(frame) && outerId) {
       if (frame.method === "session/prompt") this.markStarted(outerId);
       if (frame.method === "session/load") {
@@ -531,6 +552,12 @@ export class EngineRouter {
     const own = relayId ? this.forwarded.get(relayId) : undefined;
     if (own && own.relay.alive) {
       own.relay.send({ ...frame, params: { ...paramsOf(frame), requestId: relayId } });
+      return Promise.resolve();
+    }
+    const pending = this.routing.get(target as Id);
+    if (pending) {
+      // Attach it to this request, never look up a possibly reused editor id later.
+      pending.cancel = frame;
       return Promise.resolve();
     }
     return this.forward(frame);
@@ -571,7 +598,7 @@ export class EngineRouter {
   /** The engine a thread id runs on, read from the store or off a composite id; undefined for a ZCode thread. */
   private bindingFor(outerId: string): EngineAlias | undefined {
     const known = this.bindings.get(outerId);
-    if (known) return known;
+    if (known || this.unsavedBindings.has(outerId)) return known;
     const stored = engineAliasOf(outerId, this.env);
     if (stored) {
       this.bindings.set(outerId, stored);
@@ -579,24 +606,21 @@ export class EngineRouter {
     }
     const composite = parseCompositeEngineSessionId(outerId);
     if (!composite) return undefined;
-    // First addressed by its composite id: from here on it is a bound thread.
-    const alias: EngineAlias = { ...composite, cwd: this.options.hooks.cwd(), at: this.now() };
-    recordEngineAlias(outerId, alias, this.env);
-    this.bindings.set(outerId, alias);
-    return alias;
+    return { ...composite, cwd: this.options.hooks.cwd(), at: this.now() };
+  }
+
+  private async persistBinding(outerId: string): Promise<void> {
+    const alias = this.bindings.get(outerId);
+    this.unsavedBindings.add(outerId);
+    const saved = alias
+      ? await recordEngineAlias(outerId, alias, this.env)
+      : await removeEngineAlias(outerId, this.env);
+    if (saved) this.unsavedBindings.delete(outerId);
   }
 
   /** The thread began: no engine change after this, and its menu loses the `/engine:` addition. */
   private markStarted(outerId: string): void {
-    this.fresh.delete(outerId);
-    this.switchable.delete(outerId);
-    const alias = this.bindings.get(outerId);
-    if (alias && !alias.started) {
-      // Durable, like the binding: a later process must know the thread has a
-      // history to lose when its engine lost the conversation.
-      alias.started = true;
-      recordEngineAlias(outerId, alias, this.env);
-    }
+    this.noteHistory(outerId);
     if (!this.augmented.delete(outerId)) return;
     // The engine's own list, as it last sent it; the engine's next list replaces it anyway.
     this.pushUpdate(outerId, {
@@ -860,6 +884,12 @@ export class EngineRouter {
     const sessions = (response.result as Frame)["sessions"];
     if (!Array.isArray(sessions)) return [];
     const aliases = readEngineAliases(this.env);
+    // A list can arrive while our binding change is still waiting for the lock.
+    for (const id of this.unsavedBindings) {
+      const alias = this.bindings.get(id);
+      if (alias) aliases[id] = alias;
+      else delete aliases[id];
+    }
     return sessions.flatMap((row) => {
       const presented =
         row && typeof row === "object"
@@ -954,7 +984,17 @@ export class EngineRouter {
   }
 
   /** The editor's frame, on its way to the engine the thread is bound to. */
-  private async toRelay(frame: Frame, outerId: string, binding: EngineAlias): Promise<void> {
+  private async toRelay(
+    frame: Frame,
+    outerId: string,
+    binding: EngineAlias,
+    pending: { cancel?: Frame },
+  ): Promise<void> {
+    // First use of a composite id. Publish before waiting so updates can be routed.
+    if (!this.bindings.has(outerId)) {
+      this.bindings.set(outerId, binding);
+      await this.persistBinding(outerId);
+    }
     const profile = this.registry().get(binding.kind);
     if (!profile) {
       this.refuse(
@@ -985,9 +1025,29 @@ export class EngineRouter {
       // A relay that (re)started lost the thread: reopen it first.
       if (!(await this.reopen(relay, binding, outerId, frame))) return;
     }
-    if (method === "session/prompt") this.markStarted(outerId);
     // A reopen that created the conversation again bound the thread to a new id.
-    const upstream = this.bindings.get(outerId)?.sessionId ?? binding.sessionId;
+    const current = this.bindings.get(outerId) ?? binding;
+    const canSend = () => relay.alive && this.relays.get(relay.kind) === relay;
+    if (method === "session/prompt" && !current.started) {
+      const saved = await recordEngineAlias(
+        outerId,
+        { ...current, started: true },
+        this.env,
+        canSend,
+      );
+      if (saved && canSend()) this.unsavedBindings.delete(outerId);
+    }
+    // A relay that died during persistence already failed its in-flight
+    // requests. This one isn't among them yet, and send() would discard it.
+    if (!canSend()) {
+      this.refuse(frame, `engine "${relay.kind}" stopped before the request could be sent`);
+      return;
+    }
+    if (method === "session/prompt") {
+      current.started = true;
+      this.markStarted(outerId);
+    }
+    const upstream = current.sessionId;
     const routed = withSessionId(frame, upstream);
     if (!isRequest(frame)) {
       relay.send(routed);
@@ -1007,6 +1067,9 @@ export class EngineRouter {
     });
     this.forwardedByEditorId.set(frame.id, id);
     relay.send({ ...routed, id });
+    if (pending.cancel && this.forwarded.has(id)) {
+      relay.send({ ...pending.cancel, params: { ...paramsOf(pending.cancel), requestId: id } });
+    }
   }
 
   /**
@@ -1047,7 +1110,10 @@ export class EngineRouter {
       // A thread that never ran a prompt has nothing to reopen: pi writes no
       // file for an empty session, so an engine that restarted knows the id
       // no more. Its conversation is created again, under the editor's id.
-      if (!binding.started && (await this.recreate(relay, binding, outerId))) return true;
+      // A different process may have started this conversation since we bound it.
+      if (!binding.started && !engineAliasOf(outerId, this.env)?.started) {
+        if (await this.recreate(relay, binding, outerId)) return true;
+      }
       this.refuse(
         frame,
         `engine "${relay.kind}" could not reopen the thread: ${response.error?.message ?? "no answer"}`,
@@ -1074,12 +1140,12 @@ export class EngineRouter {
       cwd: binding.cwd,
       at: this.now(),
     };
-    recordEngineAlias(outerId, alias, this.env);
     this.bindings.set(outerId, alias);
     this.openSessions.get(binding.kind)?.add(created);
     for (const frame of park.get(created) ?? []) this.routeFromRelay(relay, frame);
     this.showChoices(outerId, result);
-    return true;
+    await this.persistBinding(outerId);
+    return relay.alive;
   }
 
   /**
@@ -1168,7 +1234,7 @@ export class EngineRouter {
       this.forgetForwarded(raw, forwarded);
       const answer = this.settledOnRelay(relay, forwarded, frame);
       this.settleLoad(raw, frame);
-      this.pushToEditor({ ...answer, id: forwarded.id });
+      if (answer) this.pushToEditor({ ...answer, id: forwarded.id });
       return;
     }
     const upstream = sessionIdOf(frame);
@@ -1185,11 +1251,13 @@ export class EngineRouter {
       const update = paramsOf(frame)["update"] as Frame | undefined;
       if (update && typeof update["sessionUpdate"] === "string") {
         if (HISTORY_KINDS.has(update["sessionUpdate"])) this.noteHistory(outerId);
-        this.pushToEditor(withSessionId(this.withRelayCommands(outerId, frame, update), outerId));
-        return;
+        frame = this.withRelayCommands(outerId, frame, update);
       }
     }
-    this.pushToEditor(withSessionId(frame, outerId));
+    const routed = withSessionId(frame, outerId);
+    const updates = this.forkUpdates.get(outerId);
+    if (updates) updates.push(routed);
+    else this.pushToEditor(routed);
   }
 
   /** The thread bound to this engine session in THIS process; nothing for any other client's thread. */
@@ -1202,7 +1270,7 @@ export class EngineRouter {
   }
 
   /** Book the effect a settled request had on the relay; the answer as the editor gets it. */
-  private settledOnRelay(relay: HostedRelay, forwarded: Forwarded, frame: Frame): Frame {
+  private settledOnRelay(relay: HostedRelay, forwarded: Forwarded, frame: Frame): Frame | null {
     const open = this.openSessions.get(relay.kind);
     if (!open || "error" in frame) return frame;
     switch (forwarded.method) {
@@ -1220,7 +1288,8 @@ export class EngineRouter {
         open.add(created);
         // The fork is the engine's thread too: it goes by a composite id from birth.
         const newOuter = compositeEngineSessionId(relay.kind, created);
-        const alias: EngineAlias = {
+        const existing = this.bindings.get(newOuter);
+        const alias = existing ?? {
           kind: relay.kind,
           sessionId: created,
           cwd:
@@ -1228,9 +1297,28 @@ export class EngineRouter {
             this.options.hooks.cwd(),
           at: this.now(),
         };
-        recordEngineAlias(newOuter, alias, this.env);
         this.bindings.set(newOuter, alias);
-        return { ...frame, result: { ...resultOf(frame), sessionId: newOuter } };
+        const updates: Frame[] = [];
+        // The editor may already be using an id found via session/list.
+        // Its updates must still precede the load or prompt answer.
+        if (!existing && !this.busy.has(newOuter)) this.forkUpdates.set(newOuter, updates);
+        // Already removed from forwarded: even if the relay dies during the
+        // write, this is the only answer. An earlier frame for the composite
+        // id may have recreated it by the time this write reaches the front.
+        void this.exclusive(newOuter, async () => {
+          try {
+            if (this.bindings.get(newOuter) === alias) await this.persistBinding(newOuter);
+          } finally {
+            this.forkUpdates.delete(newOuter);
+            this.pushToEditor({
+              ...frame,
+              id: forwarded.id,
+              result: { ...resultOf(frame), sessionId: newOuter },
+            });
+            for (const update of updates) this.pushToEditor(update);
+          }
+        });
+        return null;
       }
     }
     return frame;
@@ -1265,8 +1353,8 @@ export class EngineRouter {
           await this.switchBack(outerId, say);
           return;
         }
-        if (this.bindings.has(outerId)) {
-          const bound = this.bindings.get(outerId)!;
+        const bound = this.bindings.get(outerId);
+        if (bound) {
           say(
             `/engine:${profile.shortName} works only before a thread's first message — this one already runs on ${this.labelOf(bound.kind)}.`,
           );
@@ -1287,9 +1375,7 @@ export class EngineRouter {
         say(`Could not move this thread to ${label}: ${errorMessage(e)}`);
       }
     };
-    // From here until the outcome, the thread's other frames wait (`moving`).
-    this.moving.add(outerId);
-    const settled = this.exclusive(outerId, start).finally(() => this.moving.delete(outerId));
+    const settled = this.exclusive(outerId, start);
     void settled.then(
       () => {
         this.pushToEditor({ jsonrpc: "2.0", id: frame.id, result: { stopReason: "end_turn" } });
@@ -1331,11 +1417,18 @@ export class EngineRouter {
     }
 
     const alias: EngineAlias = { kind: profile.kind, sessionId: upstream, cwd, at: this.now() };
-    recordEngineAlias(outerId, alias, this.env);
     this.bindings.set(outerId, alias);
     this.openSessions.get(profile.kind)?.add(upstream);
     this.fresh.delete(outerId);
     this.switchable.add(outerId);
+
+    // Replay before the first wait: live updates now go straight to the editor.
+    this.augmented.delete(outerId);
+    this.relayCommands.delete(outerId);
+    for (const frame of park.get(upstream) ?? []) this.routeFromRelay(relay, frame);
+    if (!this.augmented.has(outerId)) this.showRelayCommands(outerId);
+    this.showChoices(outerId, result);
+    await this.persistBinding(outerId);
 
     // The ZCode engine closes the thread its own way — the editor keeps the id.
     try {
@@ -1345,12 +1438,6 @@ export class EngineRouter {
         `engine router: ZCode close of ${outerId.slice(0, 8)} failed (ignored): ${errorMessage(e)}`,
       );
     }
-    // The engine's own choices replace ZCode's in the editor's menus.
-    this.augmented.delete(outerId);
-    this.relayCommands.delete(outerId);
-    for (const frame of park.get(upstream) ?? []) this.routeFromRelay(relay, frame);
-    if (!this.augmented.has(outerId)) this.showRelayCommands(outerId);
-    this.showChoices(outerId, result);
     return `This thread now runs on ${profile.label}.`;
   }
 
@@ -1406,7 +1493,6 @@ export class EngineRouter {
       relay?.alive && this.openSessions.get(alias.kind)?.has(alias.sessionId),
     );
     this.openSessions.get(alias.kind)?.delete(alias.sessionId);
-    removeEngineAlias(outerId, this.env);
     this.bindings.delete(outerId);
     this.switchable.delete(outerId);
     this.relayCommands.delete(outerId);
@@ -1415,9 +1501,10 @@ export class EngineRouter {
     // ZCode's own choices and commands come back.
     this.showChoices(outerId, resultOf(reopened));
     this.showZCodeCommands(outerId);
+    await this.persistBinding(outerId);
     say("This thread runs on ZCode again.");
     // Best effort: the empty conversation leaves that engine's list too.
-    if (copyOpen && relay) {
+    if (copyOpen && relay?.alive) {
       await relay.request("session/close", { sessionId: alias.sessionId });
     }
   }
