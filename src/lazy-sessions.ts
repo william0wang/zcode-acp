@@ -77,22 +77,30 @@ function storePath(): string {
 
 /** Parse and validate the table. No side effects — never rewrites the file. */
 function readTable(): { kept: Record<string, LazySessionRecord>; pruned: boolean } {
+  // Alias ids are opaque keys, including "__proto__" and "constructor".
+  const kept = Object.create(null) as Record<string, LazySessionRecord>;
   try {
     const p = storePath();
-    if (!existsSync(p)) return { kept: {}, pruned: false };
-    const raw = JSON.parse(readFileSync(p, "utf8")) as Record<string, LazySessionRecord>;
-    if (typeof raw !== "object" || raw === null) return { kept: {}, pruned: false };
+    if (!existsSync(p)) return { kept, pruned: false };
+    const raw = JSON.parse(readFileSync(p, "utf8")) as Record<string, LazySessionRecord | null>;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { kept, pruned: false };
     const now = Date.now();
     let pruned = false;
-    const kept: Record<string, LazySessionRecord> = {};
     for (const [acpSid, rec] of Object.entries(raw)) {
+      if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+      if (typeof rec.cwd !== "string" || !rec.cwd.trim()) continue;
+      // A damaged backend id must never turn a used alias into a fresh session.
+      if (rec.zcodeSid !== undefined) {
+        if (typeof rec.zcodeSid !== "string" || !rec.zcodeSid.trim()) continue;
+      } else if (!Number.isFinite(rec.createdAt)) continue;
+
       // TTL applies to NEVER-USED placeholders only. A materialized record
       // (zcodeSid set) is the sole durable link between the editor's thread
       // id and the backend session — pruning it orphans a session the
       // backend still happily resumes, and the prune-on-read persist below
       // makes that loss permanent on first touch (observed: every thread
       // older than the 30-day TTL failed with "alias lost" in Zed).
-      if (!rec.zcodeSid && (typeof rec?.createdAt !== "number" || now - rec.createdAt > TTL_MS)) {
+      if (!rec.zcodeSid && now - rec.createdAt > TTL_MS) {
         pruned = true;
         continue;
       }
@@ -104,7 +112,7 @@ function readTable(): { kept: Record<string, LazySessionRecord>; pruned: boolean
       `lazy-sessions: store read failed ` +
         `(${e instanceof Error ? e.message : String(e)}) — placeholder aliases unavailable`,
     );
-    return { kept: {}, pruned: false };
+    return { kept, pruned: false };
   }
 }
 
@@ -228,8 +236,14 @@ export function recordModelChoice(
 export function lookupModelChoiceByZcodeSid(zcodeSid: string): LazySessionRecord["modelChoice"] {
   let best: LazySessionRecord["modelChoice"];
   for (const rec of Object.values(loadRecords())) {
-    if (rec.zcodeSid !== zcodeSid || !rec.modelChoice) continue;
-    if (!best || (rec.modelChoice.at ?? 0) > (best.at ?? 0)) best = rec.modelChoice;
+    if (rec.zcodeSid !== zcodeSid) continue;
+    // Ignore damaged choices here so their aliases still resolve.
+    const choice = rec.modelChoice;
+    if (!choice || (choice.model === undefined && choice.thought === undefined)) continue;
+    if (choice.model !== undefined && typeof choice.model !== "string") continue;
+    if (choice.thought !== undefined && typeof choice.thought !== "string") continue;
+    if (!Number.isFinite(choice.at ?? 0)) continue;
+    if (!best || (choice.at ?? 0) > (best.at ?? 0)) best = choice;
   }
   return best;
 }
@@ -266,7 +280,7 @@ export function loadAliasesByZcodeSid(): Map<string, string> {
   const newest = new Map<string, { acpSid: string; createdAt: number }>();
   for (const [acpSid, rec] of Object.entries(loadRecords())) {
     if (!rec.zcodeSid) continue;
-    const created = rec.createdAt ?? 0;
+    const created = Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
     const prev = newest.get(rec.zcodeSid);
     if (!prev || created > prev.createdAt) newest.set(rec.zcodeSid, { acpSid, createdAt: created });
   }
