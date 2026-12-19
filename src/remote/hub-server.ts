@@ -978,12 +978,10 @@ async function newestJsMtime(dir: string): Promise<number | null> {
  * process? The content fingerprint is checked FIRST — a hub that knows its
  * own fingerprint restarts onto any differently-fingerprinted disk build
  * (deterministic; version numbers can lie across a release-merge/rebuild
- * window and mtimes can be preserved or skewed). Legacy signals follow for
- * fingerprint-less processes: the on-disk package.json version beats the
- * version frozen into this process at start (a release upgrade), or any .js
- * under dist was written after process start (a rebuild, even without a
- * version bump). A respawned process re-reads the same disk, so every
- * condition self-negates: no restart loops.
+ * window and mtimes can be preserved or skewed). A higher package.json
+ * version still signals a release upgrade even if the fingerprints match.
+ * Only when either fingerprint is unavailable do we infer a rebuild from
+ * a .js file written after startup.
  */
 async function diskCodeIsNewer(
   paths: { packageJson: string; distDir: string },
@@ -994,23 +992,21 @@ async function diskCodeIsNewer(
   reason: "fingerprint" | "version" | "mtime" | "up-to-date";
   diskVersion: string | null;
 }> {
-  if (runningFingerprint) {
-    const diskFingerprint = readCodeFingerprint(paths.distDir);
-    if (diskFingerprint && diskFingerprint !== runningFingerprint) {
-      return { newer: true, reason: "fingerprint", diskVersion: null };
-    }
+  const diskFingerprint = runningFingerprint ? readCodeFingerprint(paths.distDir) : null;
+  if (diskFingerprint && diskFingerprint !== runningFingerprint) {
+    return { newer: true, reason: "fingerprint", diskVersion: null };
   }
   let diskVersion: string | null = null;
   try {
     const pkg = JSON.parse(await readFile(paths.packageJson, "utf8")) as { version?: unknown };
     if (typeof pkg.version === "string") diskVersion = pkg.version;
   } catch {
-    /* unreadable package.json — the mtime signal still applies */
+    /* No version signal. */
   }
   if (diskVersion && compareVersions(diskVersion, AGENT_INFO.version) > 0) {
     return { newer: true, reason: "version", diskVersion };
   }
-  const newest = await newestJsMtime(paths.distDir);
+  const newest = diskFingerprint ? null : await newestJsMtime(paths.distDir);
   if (newest !== null && newest > startedAt) {
     return { newer: true, reason: "mtime", diskVersion };
   }
