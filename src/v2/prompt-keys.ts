@@ -29,13 +29,13 @@ import {
 import path from "node:path";
 import process from "node:process";
 
+import { readPromptKeys, retainPromptKey, serializePromptKeys } from "../prompt-key-retention.js";
 import { withFileLock } from "../settings/file-lock.js";
 import { warn, zcodeHomeDir } from "../utils.js";
 
 const STORE_FILENAME = "acp-prompt-keys.json";
-const KEYS_PER_SESSION = 200;
 
-type Table = Record<string, Record<string, string>>;
+type Table = Record<string, Map<string, string>>;
 
 /** Resolved at call time so tests can stub HOME/ZCODE_HOME without re-importing. */
 function storePath(): string {
@@ -51,11 +51,7 @@ function readTable(): Table {
     const out = Object.create(null) as Table;
     for (const [sid, keys] of Object.entries(raw)) {
       if (typeof keys !== "object" || keys === null || Array.isArray(keys)) continue;
-      const clean = Object.create(null) as Record<string, string>;
-      for (const [key, messageId] of Object.entries(keys)) {
-        if (typeof messageId === "string") clean[key] = messageId;
-      }
-      out[sid] = clean;
+      out[sid] = readPromptKeys(keys, (messageId) => typeof messageId === "string");
     }
     return out;
   } catch {
@@ -82,7 +78,7 @@ function persist(table: Table): void {
     const tmp = `${p}.tmp-${process.pid}`;
     const fd = openSync(tmp, "w");
     try {
-      writeFileSync(fd, JSON.stringify(table, null, 2));
+      writeFileSync(fd, serializePromptKeys(table));
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -99,10 +95,10 @@ function persist(table: Table): void {
 
 /** The messageId an idempotency key was answered with, if this bridge still remembers it. */
 export function lookupPromptKey(zcodeSid: string, key: string): string | undefined {
-  return readTable()[zcodeSid]?.[key];
+  return readTable()[zcodeSid]?.get(key);
 }
 
-/** Record a key → messageId answer, keeping the newest KEYS_PER_SESSION keys of the session. */
+/** Record a key → messageId answer, keeping the session's newest keys. */
 export async function rememberPromptKey(
   zcodeSid: string,
   key: string,
@@ -114,13 +110,8 @@ export async function rememberPromptKey(
       // stale by the time the write lands, and writing it back would erase
       // another bridge's keys in between.
       const table = readTable();
-      const keys = table[zcodeSid] ?? (Object.create(null) as Record<string, string>);
-      keys[key] = messageId;
-      // Insertion order is the age order: drop the oldest past the cap.
-      const names = Object.keys(keys);
-      for (const stale of names.slice(0, Math.max(0, names.length - KEYS_PER_SESSION))) {
-        delete keys[stale];
-      }
+      const keys = table[zcodeSid] ?? new Map<string, string>();
+      retainPromptKey(keys, key, messageId);
       table[zcodeSid] = keys;
       persist(table);
     });

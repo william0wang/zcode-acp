@@ -13,13 +13,13 @@ import process from "node:process";
 
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 
+import { readPromptKeys, retainPromptKey, serializePromptKeys } from "../prompt-key-retention.js";
 import { withFileLock } from "../settings/file-lock.js";
 import { warn, zcodeHomeDir } from "../utils.js";
 
 const STORE_FILENAME = "acp-relay-prompt-keys.json";
-const KEYS_PER_SESSION = 200;
 
-type Table = Record<string, Record<string, v2.PromptResponse>>;
+type Table = Record<string, Map<string, v2.PromptResponse>>;
 
 function storePath(): string {
   return path.join(zcodeHomeDir(), "v2", STORE_FILENAME);
@@ -38,17 +38,13 @@ function readTable(): Table {
     const table = emptyTable();
     for (const [scope, values] of Object.entries(raw)) {
       if (typeof values !== "object" || values === null || Array.isArray(values)) continue;
-      const keys = Object.create(null) as Record<string, v2.PromptResponse>;
-      for (const [key, response] of Object.entries(values)) {
-        if (
+      table[scope] = readPromptKeys(
+        values,
+        (response): response is v2.PromptResponse =>
           typeof response === "object" &&
           response !== null &&
-          typeof (response as Record<string, unknown>)["messageId"] === "string"
-        ) {
-          keys[key] = response as v2.PromptResponse;
-        }
-      }
-      table[scope] = keys;
+          typeof (response as Record<string, unknown>)["messageId"] === "string",
+      );
     }
     return table;
   } catch {
@@ -73,7 +69,7 @@ function persist(table: Table): void {
     const temp = `${file}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
     const fd = openSync(temp, "w");
     try {
-      writeFileSync(fd, JSON.stringify(table, null, 2));
+      writeFileSync(fd, serializePromptKeys(table));
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -98,18 +94,14 @@ export async function getOrCreateRelayPromptResponse(
     await withFileLock(storePath(), async () => {
       // Re-read inside the lock so concurrent bridges observe and merge the latest key table.
       const table = readTable();
-      const keys = table[scope] ?? (Object.create(null) as Record<string, v2.PromptResponse>);
-      response = keys[key];
+      const keys = table[scope] ?? new Map<string, v2.PromptResponse>();
+      response = keys.get(key);
       if (response) return;
 
       createAttempted = true;
       response = create();
       if (!response) return;
-      keys[key] = response;
-      const names = Object.keys(keys);
-      for (const stale of names.slice(0, Math.max(0, names.length - KEYS_PER_SESSION))) {
-        delete keys[stale];
-      }
+      retainPromptKey(keys, key, response);
       table[scope] = keys;
       persist(table);
     });
