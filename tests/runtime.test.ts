@@ -14,7 +14,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } 
 import * as childProcess from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 /** The Bun and the Node of a test: null = none on the PATH. */
 const fake = vi.hoisted(() => ({ bun: null as string | null, node: null as string | null }));
@@ -104,7 +104,7 @@ import { setStandaloneForTests, type StandaloneInfo } from "../src/standalone.js
 
 const FP = "1".repeat(64);
 const NEXT_FP = "2".repeat(64);
-const EXE = process.platform === "win32" ? "zcode-acp.exe" : "zcode-acp";
+const executableName = () => (process.platform === "win32" ? "zcode-acp.exe" : "zcode-acp");
 const CLI = path.join("/pkgs", "zcode-acp-server", "dist", "cli.js");
 
 let tmp: string;
@@ -113,6 +113,17 @@ let dist: string;
 /** The package a compiled executable was built from. */
 let source: string;
 let cacheRoot: string;
+
+// Windows blocks compilation before Bun availability or failure records are checked.
+// Choose the platform before seeding the cache: its key and executable name depend on it.
+function useBuildPlatform(platform: NodeJS.Platform) {
+  if (platform === process.platform) return;
+  const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...original, value: platform });
+  onTestFinished(() => {
+    Object.defineProperty(process, "platform", original);
+  });
+}
 
 beforeEach(() => {
   tmp = mkdtempSync(path.join(tmpdir(), "zacp-runtime-"));
@@ -179,7 +190,7 @@ function installExecutable(fingerprint = FP): string {
   const key = compiledKey({ distDir: dist, platform: process.platform }, fingerprint);
   const dir = path.join(cacheRoot, key);
   mkdirSync(dir, { recursive: true });
-  const binary = path.join(dir, EXE);
+  const binary = path.join(dir, executableName());
   writeFileSync(binary, "fake executable\n");
   chmodSync(binary, 0o755);
   writeFileSync(
@@ -264,7 +275,7 @@ describe("inside a compiled executable", () => {
     const cliJs = path.join(source, "dist", "cli.js");
     const real = Object.getOwnPropertyDescriptor(process, "execPath")!;
     Object.defineProperty(process, "execPath", {
-      value: path.join(source, "swept-away", EXE),
+      value: path.join(source, "swept-away", executableName()),
       configurable: true,
     });
     try {
@@ -393,6 +404,7 @@ describe("handOver (a dist on disk)", () => {
   });
 
   it("keeps an executable the moment refused — a full process table says nothing about the file", async () => {
+    if (process.platform === "win32") useBuildPlatform("linux");
     const binary = installExecutable();
     installBun();
     const exec = vi.fn(async (launch: ChildLaunch, onSpawnError: (e: Error) => void) => {
@@ -407,7 +419,12 @@ describe("handOver (a dist on disk)", () => {
     expect(await handOver(path.join("/p", "dist", "index.js"), [])).toBe(true);
     expect(exec.mock.calls[1][0].args[0]).toBe("--smol");
     // still there, and not on record as failed: the next launch tries it again
-    const cache = { distDir: dist, cacheRoot, platform: process.platform, exeName: EXE };
+    const cache = {
+      distDir: dist,
+      cacheRoot,
+      platform: process.platform,
+      exeName: executableName(),
+    };
     expect(findCompiled(cache)).toBe(binary);
     expect(
       buildBlocker({
@@ -422,6 +439,7 @@ describe("handOver (a dist on disk)", () => {
   });
 
   it("spawns the launch and runs the dist instead when starting it THROWS — a damaged file is an exception, not an event", async () => {
+    if (process.platform === "win32") useBuildPlatform("linux");
     // Where this process cannot replace itself (the default in this file), the launch is spawned.
     const binary = installExecutable();
     const bun = installBun();
@@ -448,7 +466,12 @@ describe("handOver (a dist on disk)", () => {
     }
     expect(build).toHaveBeenCalledTimes(1);
     // gone, and on record as failed: no rebuild loop on the next launch
-    const cache = { distDir: dist, cacheRoot, platform: process.platform, exeName: EXE };
+    const cache = {
+      distDir: dist,
+      cacheRoot,
+      platform: process.platform,
+      exeName: executableName(),
+    };
     expect(findCompiled(cache)).toBeNull();
     expect(
       buildBlocker({
@@ -469,7 +492,7 @@ describe("giving the launch away", () => {
     distDir: dist,
     cacheRoot,
     platform: process.platform,
-    exeName: EXE,
+    exeName: executableName(),
   });
 
   /**
@@ -509,6 +532,7 @@ describe("giving the launch away", () => {
   });
 
   it("hands nothing to a replacement when the trial is refused, and drops an unusable executable", async () => {
+    if (process.platform === "win32") useBuildPlatform("linux");
     const binary = installExecutable();
     const bun = installBun();
     const handed = watchReplacement();
@@ -612,7 +636,20 @@ describe("scheduleCompile", () => {
       `${compiledKey({ distDir: dist, platform: process.platform }, FP)}.started.json`,
     );
 
+  it("does not schedule a Windows build even when Bun is installed", () => {
+    useBuildPlatform("win32");
+    installBun();
+    const spawn = watchSpawns();
+    try {
+      scheduleCompile();
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      spawn.mockRestore();
+    }
+  });
+
   it("starts the dist's __compile detached — one background build of a dist per minute", () => {
+    if (process.platform === "win32") useBuildPlatform("linux");
     installBun();
     const spawn = watchSpawns();
     try {
