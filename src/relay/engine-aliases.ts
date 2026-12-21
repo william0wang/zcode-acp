@@ -7,17 +7,17 @@
  * map must outlive the bridge: an editor re-opens a thread days later on a
  * fresh process, and only this table tells it the thread now runs elsewhere.
  *
- * Same durability rules as the lazy-alias store: a tiny JSON file under
- * ~/.zcode/v2 shared by every bridge process, read fresh on every lookup and
- * written only via temp+rename after a fresh read (merge-at-write). Best
+ * A tiny JSON file under ~/.zcode/v2 shared by every bridge process. Lookups
+ * read fresh; writers lock from the read through the atomic rename. Best
  * effort by design — a read failure reads as "no bindings", a write failure is
  * logged and the binding lives only in the process that made it.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
+import { withFileLock } from "../settings/file-lock.js";
 import { warn, zcodeHomeDirFor } from "../utils.js";
 
 const STORE_FILENAME = "acp-engine-aliases.json";
@@ -42,7 +42,7 @@ type AliasTable = Record<string, EngineAlias>;
 
 /** Resolved at call time so tests can stub HOME/ZCODE_HOME without re-import. */
 function storePath(env: NodeJS.ProcessEnv): string {
-  return path.join(zcodeHomeDirFor(env), "v2", STORE_FILENAME);
+  return path.resolve(zcodeHomeDirFor(env), "v2", STORE_FILENAME);
 }
 
 function isAlias(value: unknown): value is EngineAlias {
@@ -57,15 +57,25 @@ function isAlias(value: unknown): value is EngineAlias {
   );
 }
 
+/** Writers must preserve unrelated entries and never replace a store they failed to read. */
+function readTable(file: string): Record<string, unknown> {
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("invalid alias store");
+    }
+    return raw as Record<string, unknown>;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw e;
+  }
+}
+
 /** The whole table, read fresh. Corrupt or unreadable reads as empty — never fatal. */
 export function readEngineAliases(env: NodeJS.ProcessEnv = process.env): AliasTable {
   try {
-    const file = storePath(env);
-    if (!existsSync(file)) return {};
-    const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
-    if (typeof raw !== "object" || raw === null) return {};
     const table: AliasTable = {};
-    for (const [outerId, alias] of Object.entries(raw as Record<string, unknown>)) {
+    for (const [outerId, alias] of Object.entries(readTable(storePath(env)))) {
       if (isAlias(alias)) table[outerId] = alias;
     }
     return table;
@@ -74,18 +84,30 @@ export function readEngineAliases(env: NodeJS.ProcessEnv = process.env): AliasTa
   }
 }
 
-function persist(table: AliasTable, env: NodeJS.ProcessEnv): void {
+async function updateAlias(
+  file: string,
+  outerId: string,
+  change: (previous: unknown) => unknown,
+): Promise<boolean> {
   try {
-    const file = storePath(env);
-    mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp-${process.pid}`;
-    writeFileSync(tmp, JSON.stringify(table, null, 2));
-    renameSync(tmp, file);
+    await withFileLock(file, async () => {
+      const table = readTable(file);
+      const previous = Object.hasOwn(table, outerId) ? table[outerId] : undefined;
+      const next = change(previous);
+      if (next === previous) return;
+      if (next === undefined) delete table[outerId];
+      else table[outerId] = next;
+      const tmp = `${file}.tmp-${process.pid}`;
+      writeFileSync(tmp, JSON.stringify(table, null, 2));
+      renameSync(tmp, file);
+    });
+    return true;
   } catch (e) {
     warn(
       `engine-aliases: store write failed ` +
         `(${e instanceof Error ? e.message : String(e)}) — the binding will not outlive this process`,
     );
+    return false;
   }
 }
 
@@ -109,24 +131,42 @@ export function outerIdFor(
   return undefined;
 }
 
-/** Record (or replace) a binding. */
-export function recordEngineAlias(
+/** A first prompt supplies a synchronous liveness check for its tentative started flag. */
+export async function recordEngineAlias(
   outerId: string,
   alias: EngineAlias,
   env: NodeJS.ProcessEnv = process.env,
-): void {
-  // Merge-at-write: another bridge may have written since this process read.
-  const table = readEngineAliases(env);
-  table[outerId] = { ...alias, at: alias.at || Date.now() };
-  persist(table, env);
+  canSend?: () => boolean,
+): Promise<boolean> {
+  const file = storePath(env);
+  const next = { ...alias, at: alias.at || Date.now() };
+  let marked = false;
+  const saved = await updateAlias(file, outerId, (old) => {
+    if (canSend && !canSend()) return old;
+    if (isAlias(old) && old.kind === next.kind && old.sessionId === next.sessionId && old.started) {
+      next.started = true;
+    } else if (canSend && next.started) {
+      marked = true;
+    }
+    return next;
+  });
+  // Unlocking is async too. If the relay died there, undo only the marker we
+  // just added, and only if no later write has changed this binding.
+  if (saved && marked && canSend && !canSend()) {
+    return updateAlias(file, outerId, (old) => {
+      if (JSON.stringify(old) !== JSON.stringify(next)) return old;
+      delete next.started;
+      return next;
+    });
+  }
+  return saved;
 }
 
-export function removeEngineAlias(outerId: string, env: NodeJS.ProcessEnv = process.env): void {
-  // Merge-at-write, and no write at all when nothing is recorded.
-  const table = readEngineAliases(env);
-  if (!(outerId in table)) return;
-  delete table[outerId];
-  persist(table, env);
+export function removeEngineAlias(
+  outerId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
+  return updateAlias(storePath(env), outerId, () => undefined);
 }
 
 const COMPOSITE_PREFIX = "e:";
