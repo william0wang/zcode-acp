@@ -700,6 +700,7 @@ export class BackgroundTaskListener implements EventListener {
         this.server.noteTurnStarted?.(this.zcodeSid, {
           turnId,
           messageId: typeof p["messageId"] === "string" ? (p["messageId"] as string) : undefined,
+          inputId: typeof p["inputId"] === "string" ? (p["inputId"] as string) : undefined,
           input: typeof p["input"] === "string" ? (p["input"] as string) : undefined,
           inputSource: inputSource as string | undefined,
         });
