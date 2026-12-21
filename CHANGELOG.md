@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.118.4](https://github.com/william0wang/zcode-acp/compare/v0.118.3...v0.118.4) (2026-12-21)
+
+
+### Bug Fixes
+
+* **backend:** refresh provider release selection after rapid rewrites ([#586](https://github.com/william0wang/zcode-acp/issues/586)) ([aa00ed8](https://github.com/william0wang/zcode-acp/commit/aa00ed89016a9794e276ebd94e6d1ace82a3926f))
+* **config:** detect rapid provider table rewrites with identical timestamps ([#583](https://github.com/william0wang/zcode-acp/issues/583)) ([70771d0](https://github.com/william0wang/zcode-acp/commit/70771d051e9532eed0d5835796fb5a68c0680ee0))
+* **config:** refresh personal provider rules and context windows after rapid rewrites ([#587](https://github.com/william0wang/zcode-acp/issues/587)) ([0a95329](https://github.com/william0wang/zcode-acp/commit/0a9532989d00cab77290f0a8725e7a3dfee0511c))
+* preserve lazy session aliases across malformed sibling records ([#588](https://github.com/william0wang/zcode-acp/issues/588)) ([b226558](https://github.com/william0wang/zcode-acp/commit/b226558c013182b94e72d98165131540a9f75163))
+* **relay:** serialize engine binding updates across bridge processes ([#590](https://github.com/william0wang/zcode-acp/issues/590)) ([8f32e20](https://github.com/william0wang/zcode-acp/commit/8f32e201f29e070a5dfbc7016b5800e2fbf825a9))
+* **remote:** ignore dist mtime when hub fingerprints match ([#585](https://github.com/william0wang/zcode-acp/issues/585)) ([ea164aa](https://github.com/william0wang/zcode-acp/commit/ea164aa70172acd40f7e0c645858b94f521bb42a))
+* retain prompt keys in acceptance order across restarts ([#589](https://github.com/william0wang/zcode-acp/issues/589)) ([165cfc6](https://github.com/william0wang/zcode-acp/commit/165cfc644532dca00ab490e8bfe8540ebddf93dd))
+* **v2:** correlate prompt turn starts by input ID ([#582](https://github.com/william0wang/zcode-acp/issues/582)) ([51da440](https://github.com/william0wang/zcode-acp/commit/51da44043495bb385c5cfe260b25d34ec35d7d12))
+* **v2:** pass inputId through the background listener's turn start ([#592](https://github.com/william0wang/zcode-acp/issues/592)) ([74e8da5](https://github.com/william0wang/zcode-acp/commit/74e8da542fdc4764dd166f6b1370927172ea3500))
+
 ## [0.118.3](https://github.com/william0wang/zcode-acp/compare/v0.118.2...v0.118.3) (2026-12-18)
 
 
