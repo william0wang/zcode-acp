@@ -11,7 +11,10 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  loadAliasesByZcodeSid,
   lookupLazySession,
+  lookupModelChoiceByZcodeSid,
+  recordAdvertisedModel,
   recordMaterializedSession,
   rememberLazySession,
 } from "../src/lazy-sessions.js";
@@ -123,6 +126,72 @@ describe("lazy session alias store", () => {
     mockFiles.set(STORE, "{not json");
 
     expect(lookupLazySession("acp_1")).toBeUndefined();
+    expect(lookupLazySession("constructor")).toBeUndefined();
+  });
+
+  it("keeps recoverable aliases on both sides of a null row across the next session/new", () => {
+    const session = { cwd: "/tmp/ws", zcodeSid: "sess_1" };
+    const legacy = {
+      ...session,
+      modelChoice: { model: "p\\m", thought: "", at: 20 },
+      extra: { version: 2 },
+    };
+    const newer = { ...session, createdAt: 1, modelChoice: { at: 10, thought: "high" } };
+    const pending = { cwd: "/tmp/ws", createdAt: Date.now(), advertisedModel: "p\\m" };
+    const badTimes = { ...session, createdAt: "99", modelChoice: { at: "99", thought: "low" } };
+    const badChoice = { ...session, modelChoice: { at: 30, thought: false } };
+    const raw = JSON.stringify({ badTimes, legacy, broken: null, newer, badChoice, pending });
+    mockFiles.set(STORE, raw);
+
+    expect.soft(lookupLazySession("newer")).toEqual(newer);
+    expect(mockFiles.get(STORE)).toBe(raw);
+    rememberLazySession("next", "/tmp/next");
+
+    expect(lookupLazySession("legacy")).toEqual(legacy);
+    expect(lookupLazySession("newer")).toEqual(newer);
+    expect(lookupLazySession("badTimes")?.zcodeSid).toBe("sess_1");
+    expect(lookupLazySession("pending")).toEqual(pending);
+    expect(lookupLazySession("next")?.cwd).toBe("/tmp/next");
+    expect.soft(loadAliasesByZcodeSid().get("sess_1")).toBe("newer");
+    expect(lookupModelChoiceByZcodeSid("sess_1")).toEqual(legacy.modelChoice);
+  });
+
+  it("ignores malformed rows without rewriting the store or reviving a broken backend id", () => {
+    const pending = { cwd: "/tmp/ws", createdAt: Date.now() };
+    const invalid = {
+      array: [],
+      primitive: 42,
+      missingCwd: { zcodeSid: "sess_1" },
+      invalidCwd: { ...pending, cwd: 12 },
+      noTime: { cwd: "/tmp/ws" },
+      emptyId: { ...pending, zcodeSid: "" },
+      blankId: { ...pending, zcodeSid: "  " },
+      nullId: { ...pending, zcodeSid: null },
+      wrongId: { ...pending, zcodeSid: 42 },
+    };
+    const raw = JSON.stringify({ pending, ...invalid });
+    mockFiles.set(STORE, raw);
+
+    expect(lookupLazySession("pending")).toEqual(pending);
+    for (const id of Object.keys(invalid)) expect.soft(lookupLazySession(id), id).toBeUndefined();
+    expect(mockFiles.get(STORE)).toBe(raw);
+  });
+
+  it("does not treat array indices as aliases", () => {
+    mockFiles.set(STORE, JSON.stringify([{ cwd: "/tmp/ws", zcodeSid: "sess_1" }]));
+    expect(lookupLazySession("0")).toBeUndefined();
+  });
+
+  it("only resolves own aliases, including special names after a merge and reload", () => {
+    expect.soft(lookupLazySession("toString")).toBeUndefined();
+    rememberLazySession("__proto__", "/tmp/one");
+    recordAdvertisedModel("constructor", "p\\m");
+    expect.soft(lookupLazySession("constructor")).toBeUndefined();
+    expect(lookupLazySession("cwd")).toBeUndefined();
+
+    rememberLazySession("constructor", "/tmp/two");
+    expect(lookupLazySession("__proto__")?.cwd).toBe("/tmp/one");
+    expect(lookupLazySession("constructor")?.cwd).toBe("/tmp/two");
   });
 
   it("writes atomically — no .tmp leftovers at the store path", () => {
