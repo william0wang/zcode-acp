@@ -42,15 +42,14 @@
  * under-report usage fivefold.
  */
 
-import { statSync } from "node:fs";
-
-import { warn, zcodePersonalProviderPath } from "../utils.js";
+import { warn } from "../utils.js";
 import {
   accountProviderIdFor,
   configProviderIdFor,
   readBuiltinTable,
-  readPersonalProviderRules,
+  readPersonalProviderSnapshot,
   type BuiltinTable,
+  type PersonalProviderRule,
 } from "./account-provider.js";
 
 /** `properties.contextWindow` as a rule states it: undefined keeps, null resets. */
@@ -75,7 +74,6 @@ interface ProviderInputs {
 }
 
 interface Compiled {
-  /** Both files' stat identities — the cache lives exactly as long as neither changed. */
   key: string;
   /** null when the table's model rules cannot be walked: every answer is then "none". */
   rules: CompiledRule[] | null;
@@ -196,7 +194,10 @@ function apiOf(config: unknown): Api | null | undefined {
  * them: a rule's own api block over its template's (a template fills what the
  * provider rule leaves out), `templateId` from the rule.
  */
-function providerInputs(table: BuiltinTable | undefined): Map<string, ProviderInputs> {
+function providerInputs(
+  table: BuiltinTable | undefined,
+  personalRules: PersonalProviderRule[],
+): Map<string, ProviderInputs> {
   const out = new Map<string, ProviderInputs>();
   const templates = new Map<string, Api | null | undefined>();
   for (const rule of table?.config?.providerConfigRules?.templateRules ?? []) {
@@ -215,7 +216,7 @@ function providerInputs(table: BuiltinTable | undefined): Map<string, ProviderIn
   // A personal rule for an id the table already declares overlays that
   // provider and wins on every leaf it defines; any other personal rule stands
   // alone, on top of its own template when it names one.
-  for (const rule of readPersonalProviderRules()) {
+  for (const rule of personalRules) {
     const providerId = rule?.providerId;
     if (!providerId) continue;
     const templateId = rule.templateId || undefined;
@@ -239,14 +240,8 @@ let cache: Compiled | null = null;
 
 function compiled(): Compiled {
   const found = readBuiltinTable();
-  let personalKey = "absent";
-  try {
-    const { ino, size, mtimeMs, ctimeMs } = statSync(zcodePersonalProviderPath());
-    personalKey = `${ino}:${size}:${mtimeMs}:${ctimeMs}`;
-  } catch {
-    // no personal file — the table alone decides
-  }
-  const key = `${found?.key ?? "no-table"}\0${personalKey}`;
+  const personal = readPersonalProviderSnapshot();
+  const key = `${found?.key ?? "no-table"}\0${personal?.key ?? "absent"}`;
   if (cache?.key === key) return cache;
   let rules: CompiledRule[] | null = null;
   if (found) {
@@ -261,7 +256,12 @@ function compiled(): Compiled {
       );
     }
   }
-  cache = { key, rules, providers: providerInputs(found?.table), answers: new Map() };
+  cache = {
+    key,
+    rules,
+    providers: providerInputs(found?.table, personal?.rules ?? []),
+    answers: new Map(),
+  };
   return cache;
 }
 
