@@ -6,7 +6,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -155,20 +155,27 @@ describe("hub /api/upgrade (self-decided restart)", () => {
   const auth = { Authorization: `Bearer ${TOKEN}` };
 
   /**
-   * Fixture on-disk code: package.json + dist/remote/hub-server.js. Written
-   * BEFORE the hub starts, so its mtimes sit below the hub's startedAt —
-   * exactly like a build that predates the running process.
+   * Pin the build time before hub startup, independent of filesystem precision.
    */
   async function writeCodeFixture(
     version: string,
   ): Promise<{ packageJson: string; distDir: string }> {
     const root = await mkdtemp(path.join(tmpdir(), "hub-upgrade-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
     const packageJson = path.join(root, "package.json");
     const distDir = path.join(root, "dist");
     await mkdir(path.join(distDir, "remote"), { recursive: true });
     await writeFile(packageJson, JSON.stringify({ version }));
-    await writeFile(path.join(distDir, "remote", "hub-server.js"), "// code\n");
+    const js = path.join(distDir, "remote", "hub-server.js");
+    await writeFile(js, "// code\n");
+    const past = new Date(Date.now() - 60_000);
+    await utimes(js, past, past);
     return { packageJson, distDir };
+  }
+
+  async function setFutureMtime(distDir: string) {
+    const future = new Date(Date.now() + 60_000);
+    await utimes(path.join(distDir, "remote", "hub-server.js"), future, future);
   }
 
   /** Poll a flag until true or fail (the restart fires ~500ms after replying). */
@@ -187,26 +194,36 @@ describe("hub /api/upgrade (self-decided restart)", () => {
     );
   }
 
-  it("restarts onto a newer on-disk version", async () => {
-    const paths = await writeCodeFixture("9999.0.0");
-    let restarted = false;
-    const hub = await startTestHub({
-      codePaths: paths,
-      onRestart: () => {
-        restarted = true;
-      },
-    });
-    const res = await fetch(upgradeUrl(hub), { method: "POST", headers: auth });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({
-      ok: true,
-      restarting: true,
-      reason: "version",
-      runningVersion: AGENT_INFO.version,
-      diskVersion: "9999.0.0",
-    });
-    await until(() => restarted, "hub restart onto newer version");
-  });
+  it.each([null, "aaaa"])(
+    "restarts onto a newer on-disk version (fingerprint %s)",
+    async (fingerprint) => {
+      const paths = await writeCodeFixture("9999.0.0");
+      if (fingerprint) {
+        await writeFile(
+          path.join(paths.distDir, "code-fingerprint.json"),
+          JSON.stringify({ fingerprint }),
+        );
+      }
+      let restarted = false;
+      const hub = await startTestHub({
+        hubFingerprint: fingerprint,
+        codePaths: paths,
+        onRestart: () => {
+          restarted = true;
+        },
+      });
+      const res = await fetch(upgradeUrl(hub), { method: "POST", headers: auth });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        ok: true,
+        restarting: true,
+        reason: "version",
+        runningVersion: AGENT_INFO.version,
+        diskVersion: "9999.0.0",
+      });
+      await until(() => restarted, "hub restart onto newer version");
+    },
+  );
 
   it("restarts onto a different on-disk fingerprint (same version, no mtime change)", async () => {
     const paths = await writeCodeFixture(AGENT_INFO.version);
@@ -242,24 +259,38 @@ describe("hub /api/upgrade (self-decided restart)", () => {
         restarted = true;
       },
     });
+    await setFutureMtime(paths.distDir);
     const res = await fetch(upgradeUrl(hub), { method: "POST", headers: auth });
-    expect(await res.json()).toMatchObject({ restarting: false, reason: "up-to-date" });
+    expect(await res.json()).toMatchObject({
+      restarting: false,
+      reason: "up-to-date",
+      diskVersion: AGENT_INFO.version,
+    });
     await new Promise((r) => setTimeout(r, 800));
     expect(restarted).toBe(false);
   });
 
-  it("restarts when dist was rebuilt without a version bump", async () => {
+  it.each([
+    { scenario: "missing disk fingerprint", running: "aaaa", file: null },
+    { scenario: "malformed disk fingerprint", running: "aaaa", file: "{" },
+    {
+      scenario: "no running fingerprint",
+      running: null,
+      file: JSON.stringify({ fingerprint: "aaaa" }),
+    },
+    { scenario: "neither fingerprint", running: null, file: null },
+  ])("falls back to mtime with $scenario", async ({ running, file }) => {
     const paths = await writeCodeFixture(AGENT_INFO.version);
+    if (file !== null) await writeFile(path.join(paths.distDir, "code-fingerprint.json"), file);
     let restarted = false;
     const hub = await startTestHub({
+      hubFingerprint: running,
       codePaths: paths,
       onRestart: () => {
         restarted = true;
       },
     });
-    // Let startedAt settle strictly below the rewrite's mtime, then "rebuild".
-    await new Promise((r) => setTimeout(r, 20));
-    await writeFile(path.join(paths.distDir, "remote", "hub-server.js"), "// rebuilt\n");
+    await setFutureMtime(paths.distDir);
     const res = await fetch(upgradeUrl(hub), { method: "POST", headers: auth });
     expect(await res.json()).toMatchObject({ restarting: true, reason: "mtime" });
     await until(() => restarted, "hub restart onto rebuilt dist");
