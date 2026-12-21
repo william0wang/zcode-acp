@@ -137,26 +137,34 @@ function builtinTablePath(): string | null {
   return existsSync(bundled) ? bundled : null;
 }
 
-let tableCache: { key: string; table: BuiltinTable } | null = null;
+let tableCache: { statKey: string; key: string; table: BuiltinTable; recentText?: string } | null =
+  null;
+let tableGeneration = 0;
 
 /**
  * The parsed table, memoized by path, inode, size, mtime, and ctime. The
  * runtime-headers path reads it several times before every model request, and
- * the file is ~180 KB. Inode and ctime catch a same-size rewrite or rename
- * that keeps the mtime, because utimes cannot set ctime. `key` is that stat
- * identity, for derived caches that must live exactly as long as this parse.
+ * the file is ~180 KB. Two immediate rewrites can share even the same ctime
+ * on Windows. Compare the text during the first second and once more on
+ * the first later read, then return to stat-only hits. Derived caches use
+ * the parse generation so they also see changes within one timestamp tick.
  */
 export function readBuiltinTable(): { table: BuiltinTable; file: string; key: string } | null {
   const file = builtinTablePath();
   if (!file) return null;
   try {
+    const now = Date.now();
     const { ino, size, mtimeMs, ctimeMs } = statSync(file);
-    const key = `${file}\0${ino}:${size}:${mtimeMs}:${ctimeMs}`;
-    if (tableCache?.key !== key) {
-      const table = JSON.parse(readFileSync(file, "utf8")) as BuiltinTable;
-      tableCache = { key, table };
+    const statKey = `${file}\0${ino}:${size}:${mtimeMs}:${ctimeMs}`;
+    if (tableCache?.statKey !== statKey || tableCache.recentText !== undefined) {
+      const text = readFileSync(file, "utf8");
+      if (tableCache?.statKey !== statKey || tableCache.recentText !== text) {
+        const table = JSON.parse(text) as BuiltinTable;
+        tableCache = { statKey, key: `${statKey}:${++tableGeneration}`, table };
+      }
+      tableCache.recentText = Math.abs(now - ctimeMs) < 1000 ? text : undefined;
     }
-    return { table: tableCache.table, file, key };
+    return { table: tableCache.table, file, key: tableCache.key };
   } catch (e) {
     warn(
       `account-provider: unreadable provider table (${e instanceof Error ? e.message : String(e)})`,
