@@ -89,6 +89,7 @@ export async function sendV4Query<T = Record<string, unknown>>(
 }
 
 interface V4CommandOptions {
+  commandId?: string;
   revision?: RevisionSource;
   noopOk?: boolean;
 }
@@ -140,7 +141,7 @@ export async function sendV4Command(
     const wm = opts.revision?.();
     if (opts.skipIfNoRevision && !wm) return undefined;
     const envelope = {
-      commandId: randomUUID(),
+      commandId: opts.commandId ?? randomUUID(),
       clientId: "zcode-acp-server",
       sessionId,
       type,
@@ -195,15 +196,22 @@ export async function submitV4Prompt(
   zcodeSid: string,
   text: string,
   send: V4PromptSend,
+  requestedCommandId: string = randomUUID(),
 ): Promise<V4PromptOutcome> {
-  const ack = await sendV4Command(server, zcodeSid, "sendText", {
-    text,
-    ...(send.requestedDelivery ? { requestedDelivery: send.requestedDelivery } : {}),
-    ...(send.heldQueueDisposition ? { heldQueueDisposition: send.heldQueueDisposition } : {}),
-    ...(send.expectedHeldQueueItemIds
-      ? { expectedHeldQueueItemIds: send.expectedHeldQueueItemIds }
-      : {}),
-  });
+  const ack = await sendV4Command(
+    server,
+    zcodeSid,
+    "sendText",
+    {
+      text,
+      ...(send.requestedDelivery ? { requestedDelivery: send.requestedDelivery } : {}),
+      ...(send.heldQueueDisposition ? { heldQueueDisposition: send.heldQueueDisposition } : {}),
+      ...(send.expectedHeldQueueItemIds
+        ? { expectedHeldQueueItemIds: send.expectedHeldQueueItemIds }
+        : {}),
+    },
+    { commandId: requestedCommandId },
+  );
   const result = ack.result as { type?: string; delivery?: string; inputId?: string } | undefined;
   const commandId = result?.inputId ?? ack.commandId;
   if (result?.type === "inputAccepted") {
