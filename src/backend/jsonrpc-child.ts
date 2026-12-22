@@ -19,7 +19,6 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { isWindows, killTree } from "../platform/win32.js";
-import { createInterface } from "node:readline";
 import process from "node:process";
 
 import { inlineScriptLaunch } from "../runtime.js";
@@ -30,6 +29,7 @@ import type {
   EventListener,
   ServerRequest,
 } from "./adapter.js";
+import { readNdjsonLines } from "./ndjson-lines.js";
 import type { ZcodeEvent, ZcodeInbound, ZcodeResponse } from "./types.js";
 
 /** Pending request resolver. Stored under the request id. */
@@ -47,6 +47,13 @@ const STDERR_DUMP_MAX_LINES = 40;
 const STDERR_DUMP_MAX_BYTES = 8 * 1024;
 /** Char cap for ONE dumped line (a CR-progress line must not ride whole). */
 const STDERR_DUMP_LINE_MAX_CHARS = 512;
+/** Unparseable stdout lines named in the diary per process; the rest are counted. */
+const UNPARSEABLE_LINE_LOG_MAX = 5;
+/**
+ * Chars of a dropped line's head kept for the diary — an id and a cause fit,
+ * a frame's body does not.
+ */
+const UNPARSEABLE_LINE_LOG_CHARS = 200;
 
 /**
  * Best-effort scrub of credential-looking assignments before a stderr line
@@ -56,6 +63,13 @@ const STDERR_DUMP_LINE_MAX_CHARS = 512;
  */
 const STDERR_SECRET_PATTERN =
   /(api[_-]?key|token|secret|authorization|password|passwd|credential)s?\s*[:=]\s*\S+/gi;
+
+/**
+ * The same credential shapes inside a JSON frame (`"api_key":"…"`): the quotes
+ * around the member name defeat the bare assignment pattern above.
+ */
+const FRAME_SECRET_PATTERN =
+  /((?:api[_-]?key|token|secret|authorization|password|passwd|credential)s?"\s*:\s*")[^"]*"/gi;
 
 /**
  * How long a failed spawn's `error` event gets to name the death before
@@ -160,6 +174,8 @@ export abstract class JsonRpcChild implements BackendAdapter {
   protected get deathReason(): string | null {
     return this.deadReason;
   }
+  /** Dropped unparseable stdout lines so far; bounds how many get logged. */
+  private unparseableLines = 0;
   onReaderDead?: () => void;
   /**
    * Whether a frame carrying BOTH `id` and `method` may be the response to
@@ -333,19 +349,39 @@ export abstract class JsonRpcChild implements BackendAdapter {
       this.markReaderDead("no stdout");
       return;
     }
-    const rl = createInterface({ input: stdout });
-    rl.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      let msg: ZcodeInbound;
-      try {
-        msg = JSON.parse(trimmed) as ZcodeInbound;
-      } catch {
-        return; // unparseable line: ignore
-      }
-      this.route(msg);
-    });
-    rl.on("close", () => this.markReaderDead("stdout closed"));
+    // LF-only framing, never node:readline (see readNdjsonLines).
+    readNdjsonLines(
+      stdout,
+      (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let msg: ZcodeInbound;
+        try {
+          msg = JSON.parse(trimmed) as ZcodeInbound;
+        } catch (error) {
+          // Dropped, but never silently: upstream a drop surfaces only as a
+          // request timeout, so the line is named here — bounded, a backend
+          // writing garbage must not flood the diary.
+          if (++this.unparseableLines <= UNPARSEABLE_LINE_LOG_MAX) {
+            const cause = error instanceof Error ? error.message : String(error);
+            const head = trimmed
+              .slice(0, UNPARSEABLE_LINE_LOG_CHARS)
+              .replace(FRAME_SECRET_PATTERN, '$1<redacted>"')
+              .replace(STDERR_SECRET_PATTERN, "$1: <redacted>");
+            warn(
+              `backend: unparseable stdout line dropped (${trimmed.length} chars, ${cause}): ${head}`,
+            );
+          } else if (this.unparseableLines === UNPARSEABLE_LINE_LOG_MAX + 1) {
+            warn(
+              `backend: more unparseable stdout lines dropped; logging stopped after ${UNPARSEABLE_LINE_LOG_MAX}`,
+            );
+          }
+          return;
+        }
+        this.route(msg);
+      },
+      () => this.markReaderDead("stdout closed"),
+    );
   }
 
   private route(msg: ZcodeInbound): void {
