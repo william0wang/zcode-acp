@@ -13,8 +13,8 @@
 
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import process from "node:process";
-import { createInterface } from "node:readline";
 
+import { readNdjsonLines } from "../backend/ndjson-lines.js";
 import { distCliEntry } from "../engines/agents-command.js";
 import type { EngineProfile } from "../engines/registry.js";
 import { packageLaunch } from "../runtime.js";
@@ -170,8 +170,13 @@ export class HostedRelay {
       // editor's agent log); stderr is not a protocol channel.
       process.stderr.write(text);
     });
-    const lines = createInterface({ input: proc.stdout });
-    lines.on("line", (line) => this.onLine(line));
+    // LF-only framing, never node:readline (see readNdjsonLines). Read before
+    // the `end` handler below so a trailing line is routed before death.
+    readNdjsonLines(
+      proc.stdout,
+      (line) => this.onLine(line),
+      () => undefined,
+    );
     proc.stdout.on("end", () => this.died(`closed its output${this.describeExit()}`));
 
     // The editor's own declaration, so the relay asks the host for what it
