@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.118.5](https://github.com/william0wang/zcode-acp/compare/v0.118.4...v0.118.5) (2026-12-22)
+
+
+### Bug Fixes
+
+* **backend:** frame backend stdout at LF only so a raw U+2028 no longer splits a reply ([#593](https://github.com/william0wang/zcode-acp/issues/593)) ([983ac6d](https://github.com/william0wang/zcode-acp/commit/983ac6de25ebf5994a579b71569cd90af866c80c))
+
 ## [0.118.4](https://github.com/william0wang/zcode-acp/compare/v0.118.3...v0.118.4) (2026-12-21)
 
 
