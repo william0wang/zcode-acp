@@ -302,7 +302,9 @@ describe("v2 session/resume", () => {
       // its view of the conversation gets the live state back — for a replay
       // behind the failure's answer, like every update the failed replay held.
       if (held) {
-        await vi.waitFor(() => expect(client.updateKinds(SESSION)).toEqual(["state_update", "state_update"]));
+        await vi.waitFor(() =>
+          expect(client.updateKinds(SESSION)).toEqual(["state_update", "state_update"]),
+        );
       } else {
         expect(client.updateKinds(SESSION)).toEqual(["state_update"]);
       }
@@ -332,8 +334,8 @@ describe("v2 session/resume", () => {
     const first = "durable_resume_first";
     const second = "durable_resume_second";
     for (const sid of [first, second]) {
-      rememberLazySession(sid, process.cwd());
-      recordMaterializedSession(sid, ZSID, process.cwd());
+      await rememberLazySession(sid, process.cwd());
+      await recordMaterializedSession(sid, ZSID, process.cwd());
     }
     const { backend } = makeBackend([]);
     server.backend = backend;

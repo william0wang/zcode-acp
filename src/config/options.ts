@@ -24,7 +24,7 @@ import {
   ZCODE_CREDS_PATH,
   zcodePersonalProviderPath,
 } from "../utils.js";
-import type { ZcodeAcpServer } from "../server.js";
+import type { PendingConfigReply, ZcodeAcpServer } from "../server.js";
 import { isBroadcastSource, sendSessionUpdate, sendSessionUpdateToOthers } from "../handlers/io.js";
 import {
   accountProviderIdFor,
@@ -1665,6 +1665,9 @@ export async function buildInitialConfigOptions(
  * Returns `{ kind, currentValue }` (+ the switch's own `responseSettings`
  * snapshot when the backend returned one) so the caller can emit the update
  * notifications, or null when the configId is unknown / model switch fails.
+ * A caller publishing a menu or finishing a create can collect the writes
+ * and await them at response time. Waiting here could delay publication of
+ * this snapshot until after a newer switch.
  */
 export async function setConfigOption(
   server: ZcodeAcpServer,
@@ -1672,6 +1675,7 @@ export async function setConfigOption(
   configId: string,
   value: string,
   acpSid?: string,
+  writes?: Promise<void>[],
 ): Promise<{
   kind: "model" | "mode" | "thought";
   currentValue: string;
@@ -1684,10 +1688,11 @@ export async function setConfigOption(
     // Remember the registry-dialect identity the switch LANDED on (#403) —
     // the inbound value may be a stale-dialect ref that only resolved via
     // model-resolution, and the post-resume re-assert replays this record.
-    rememberModelChoice(server, acpSid, zcodeSid, {
-      model: lastSwitchedModelValue(server, zcodeSid) ?? value,
-    });
-    return { kind: "model", currentValue: lastSwitchedModelValue(server, zcodeSid) ?? value };
+    const currentValue = lastSwitchedModelValue(server, zcodeSid) ?? value;
+    const saved = rememberModelChoice(server, acpSid, zcodeSid, { model: currentValue });
+    if (writes) writes.push(saved);
+    else await saved;
+    return { kind: "model", currentValue };
   }
   const dispatch = CONFIG_DISPATCH[configId];
   if (!dispatch) return null;
@@ -1701,7 +1706,9 @@ export async function setConfigOption(
   );
   if (resp.error) return null;
   if (configId === "thought") {
-    rememberModelChoice(server, acpSid, zcodeSid, { thought: value });
+    const saved = rememberModelChoice(server, acpSid, zcodeSid, { thought: value });
+    if (writes) writes.push(saved);
+    else await saved;
   }
   return {
     kind: configId as "mode" | "thought",
@@ -1716,12 +1723,12 @@ export async function setConfigOption(
  * (read back after a bridge restart). See LazySessionRecord.modelChoice for
  * why the backend's own persistence cannot be trusted here.
  */
-export function rememberModelChoice(
+export async function rememberModelChoice(
   server: ZcodeAcpServer,
   acpSid: string | undefined,
   zcodeSid: string,
   patch: { model?: string; thought?: string },
-): void {
+): Promise<void> {
   // `at` arbitrates multi-alias recovery (newer-wins in ensureRealSession):
   // two windows can hold records for the SAME backend session, and a stale
   // store record must not overwrite a fresher in-memory choice on re-seed.
@@ -1731,7 +1738,7 @@ export function rememberModelChoice(
     ...patch,
     at,
   });
-  if (acpSid) recordModelChoice(acpSid, { ...patch, at });
+  if (acpSid) await recordModelChoice(acpSid, { ...patch, at });
 }
 
 /** "default level not offered" warnings — once per process per model + level. */
@@ -1757,6 +1764,7 @@ export async function applyDefaultThoughtLevel(
   server: ZcodeAcpServer,
   acpSid: string,
   zcodeSid: string,
+  writes?: Promise<void>[],
 ): Promise<void> {
   const level = configuredDefaultThoughtLevel();
   if (!level) return;
@@ -1804,7 +1812,7 @@ export async function applyDefaultThoughtLevel(
   if (matched) {
     let refusal = "";
     try {
-      landed = (await setConfigOption(server, zcodeSid, "thought", matched, acpSid))
+      landed = (await setConfigOption(server, zcodeSid, "thought", matched, acpSid, writes))
         ? matched
         : undefined;
       if (!landed) refusal = "the backend refused it";
@@ -1890,12 +1898,14 @@ export async function emitConfigOptionUpdate(
     });
     return { options };
   }
+  const generation = server.backendGeneration;
   const resolution = await resolveSessionMode(server, zcodeSid, { snapshot });
   const options = await buildConfigOptions(server, zcodeSid, clientConnectionRoot(cx), {
     resolution,
     snapshot,
     complete: snapshot?.settings.model != null && snapshot.settings.thoughtLevel != null,
   });
+  if (!isCurrentConfigSource(server, acpSid, zcodeSid, generation)) return { options };
   const send = configUpdateSender(server, cx, acpSid);
   const modeUnconfirmable = kind === "mode" && !options.some((o) => o.id === "mode");
   let currentModeId: string | undefined;
@@ -1972,6 +1982,38 @@ function configUpdateSender(
   };
 }
 
+/** A read finishing after /resume or a backend restart still belongs to its old session. */
+export function isCurrentConfigSource(
+  server: ZcodeAcpServer,
+  acpSid: string,
+  zcodeSid: string | undefined,
+  generation: number,
+): boolean {
+  return generation === server.backendGeneration && zcodeSid === server.resolveSid(acpSid);
+}
+
+/**
+ * Clients replace the entire menu on a response as well as on an update.
+ * Validate the source before publication. A rebind or restart can be silent
+ * (e.g. an unchanged mode), so it doesn't invalidate the menu already shown
+ * to this alias. Track publications only for the duration of this wait.
+ */
+export async function configPublishedWhileSaving(
+  server: ZcodeAcpServer,
+  acpSid: string,
+  writes: Promise<unknown>[],
+): Promise<acp.SessionConfigOption[] | undefined> {
+  if (!writes.length) return;
+  const pending: PendingConfigReply = { acpSid };
+  server.pendingConfigReplies.add(pending);
+  try {
+    await Promise.all(writes);
+    return pending.lastPublished;
+  } finally {
+    server.pendingConfigReplies.delete(pending);
+  }
+}
+
 /** Queue both views together, once per alias, while this observation is current. */
 export async function publishConfigOptions(
   server: ZcodeAcpServer,
@@ -1981,6 +2023,12 @@ export async function publishConfigOptions(
   mode?: string,
 ): Promise<void> {
   const send = configUpdateSender(server, cx, acpSid);
+  if (server.pendingConfigReplies.size) {
+    const aliases = server.sessionAliases(acpSid);
+    for (const reply of server.pendingConfigReplies) {
+      if (aliases.includes(reply.acpSid)) reply.lastPublished = options;
+    }
+  }
   const config = send({ sessionUpdate: "config_option_update", configOptions: options });
   if (mode === undefined) return config;
   const indicator = send({ sessionUpdate: "current_mode_update", currentModeId: mode });
@@ -2000,12 +2048,14 @@ export async function publishResolvedMode(
   resolution: SessionModeResolution,
 ): Promise<void> {
   if (resolution.effective === undefined) return;
+  const generation = resolution.version?.generation ?? server.backendGeneration;
   const aliases = server.sessionAliases(acpSid);
   if (aliases.every((alias) => server.lastMode.get(alias) === resolution.effective)) return;
   const options = await buildConfigOptions(server, zcodeSid, clientConnectionRoot(cx), {
     resolution,
   });
   if (
+    !isCurrentConfigSource(server, acpSid, zcodeSid, generation) ||
     !options.some((o) => o.id === "mode") ||
     aliases.every((alias) => server.lastMode.get(alias) === resolution.effective)
   )

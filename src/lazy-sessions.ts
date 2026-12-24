@@ -23,8 +23,6 @@
  */
 
 import {
-  existsSync,
-  mkdirSync,
   readFileSync,
   readdirSync,
   renameSync,
@@ -35,6 +33,7 @@ import {
 import path from "node:path";
 import process from "node:process";
 
+import { withFileLock } from "./settings/file-lock.js";
 import { warn, zcodeHomeDir } from "./utils.js";
 
 /** Placeholder alias record persisted in the store. */
@@ -72,18 +71,19 @@ const TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** Resolved at call time so tests can stub HOME/ZCODE_HOME without re-importing. */
 function storePath(): string {
-  return path.join(zcodeHomeDir(), "v2", STORE_FILENAME);
+  return path.resolve(zcodeHomeDir(), "v2", STORE_FILENAME);
 }
 
-/** Parse and validate the table. No side effects — never rewrites the file. */
-function readTable(): { kept: Record<string, LazySessionRecord>; pruned: boolean } {
+type AliasTable = Record<string, LazySessionRecord>;
+
+/** Only a missing file is empty. Never overwrite a store we failed to read. */
+function readTable(file: string): { kept: AliasTable; pruned: boolean } | undefined {
   // Alias ids are opaque keys, including "__proto__" and "constructor".
-  const kept = Object.create(null) as Record<string, LazySessionRecord>;
+  const kept = Object.create(null) as AliasTable;
   try {
-    const p = storePath();
-    if (!existsSync(p)) return { kept, pruned: false };
-    const raw = JSON.parse(readFileSync(p, "utf8")) as Record<string, LazySessionRecord | null>;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { kept, pruned: false };
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, LazySessionRecord | null>;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+      throw new Error("invalid alias store");
     const now = Date.now();
     let pruned = false;
     for (const [acpSid, rec] of Object.entries(raw)) {
@@ -108,31 +108,32 @@ function readTable(): { kept: Record<string, LazySessionRecord>; pruned: boolean
     }
     return { kept, pruned };
   } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { kept, pruned: false };
     warn(
       `lazy-sessions: store read failed ` +
         `(${e instanceof Error ? e.message : String(e)}) — placeholder aliases unavailable`,
     );
-    return { kept, pruned: false };
+    return undefined;
   }
 }
 
 /**
- * Overwrite the store file atomically. Failures are logged, never thrown.
- *
- * Several bridge processes (editor + serve + tests) share this file with
- * no lock; a torn direct write corrupts the JSON, and the next reader treats
- * corruption as an empty table — permanently wiping every alias. The
- * write-then-rename leaves readers with either the old or the new file.
+ * Lock the whole read-modify-write across bridges. Atomic replacement also
+ * keeps synchronous readers safe. Without an edit, only prune placeholders
+ * that are still expired when we acquire the lock.
  */
-function persist(table: Record<string, LazySessionRecord>): void {
+async function persist(file: string, edit?: (table: AliasTable) => boolean): Promise<void> {
   try {
-    const p = storePath();
-    const dir = path.dirname(p);
-    mkdirSync(dir, { recursive: true });
-    const tmp = `${p}.tmp-${process.pid}`;
-    writeFileSync(tmp, JSON.stringify(table, null, 2));
-    renameSync(tmp, p);
-    sweepStaleTmp(dir, p);
+    await withFileLock(file, async () => {
+      const table = readTable(file);
+      if (!table) return;
+      const changed = edit ? edit(table.kept) : table.pruned;
+      if (!changed) return;
+      const tmp = `${file}.tmp-${process.pid}`;
+      writeFileSync(tmp, JSON.stringify(table.kept, null, 2));
+      renameSync(tmp, file);
+      sweepStaleTmp(path.dirname(file), file);
+    });
   } catch (e) {
     // warn, not gated log: this store is an idle thread's only recovery path,
     // so a silent write failure must be visible in stderr.
@@ -166,42 +167,56 @@ function sweepStaleTmp(dir: string, storeFile: string): void {
   }
 }
 
-/** Read the store, pruning expired records (persisting the survivors). */
-function loadRecords(): Record<string, LazySessionRecord> {
-  const { kept, pruned } = readTable();
-  if (pruned) persist(kept);
-  return kept;
+const pendingPrunes = new Set<string>();
+
+/** Filter immediately. Queue at most one locked cleanup per store. */
+function loadRecords(): AliasTable {
+  const file = storePath();
+  const table = readTable(file);
+  if (!table) return Object.create(null) as AliasTable;
+  if (table.pruned && !pendingPrunes.has(file)) {
+    pendingPrunes.add(file);
+    void persist(file).finally(() => pendingPrunes.delete(file));
+  }
+  return table.kept;
 }
 
 /** Record a new placeholder at session/new (no backend session yet). */
-export function rememberLazySession(acpSid: string, cwd: string): void {
-  // Merge over a FRESH disk read at write time: persisting a stale snapshot
-  // silently drops records a concurrent bridge process just added.
-  const { kept } = readTable();
-  persist({ ...kept, [acpSid]: { cwd, createdAt: Date.now() } });
+export function rememberLazySession(acpSid: string, cwd: string): Promise<void> {
+  const createdAt = Date.now();
+  return persist(storePath(), (table) => {
+    table[acpSid] = { cwd, createdAt };
+    return true;
+  });
 }
 
 /** Persist the pending menu's advertised model so a restart's recovery can re-pin it. */
-export function recordAdvertisedModel(acpSid: string, model: string): void {
-  const { kept } = readTable();
-  const existing = kept[acpSid];
-  if (!existing || existing.advertisedModel === model) return;
-  persist({ ...kept, [acpSid]: { ...existing, advertisedModel: model } });
+export function recordAdvertisedModel(acpSid: string, model: string): Promise<void> {
+  return persist(storePath(), (table) => {
+    const existing = table[acpSid];
+    if (!existing || existing.advertisedModel === model) return false;
+    existing.advertisedModel = model;
+    return true;
+  });
 }
 
 /** Attach the backend session id once the placeholder materializes. */
-export function recordMaterializedSession(acpSid: string, zcodeSid: string, cwd: string): void {
-  const { kept } = readTable();
-  const existing = kept[acpSid];
-  if (existing?.zcodeSid === zcodeSid) return;
-  persist({
-    ...kept,
-    [acpSid]: {
+export function recordMaterializedSession(
+  acpSid: string,
+  zcodeSid: string,
+  cwd: string,
+): Promise<void> {
+  const createdAt = Date.now();
+  return persist(storePath(), (table) => {
+    const existing = table[acpSid];
+    if (existing?.zcodeSid === zcodeSid) return false;
+    table[acpSid] = {
       cwd: existing?.cwd ?? cwd,
       zcodeSid,
-      createdAt: existing?.createdAt ?? Date.now(),
+      createdAt: existing?.createdAt ?? createdAt,
       ...(existing?.modelChoice ? { modelChoice: existing.modelChoice } : {}),
-    },
+    };
+    return true;
   });
 }
 
@@ -209,20 +224,18 @@ export function recordMaterializedSession(acpSid: string, zcodeSid: string, cwd:
 export function recordModelChoice(
   acpSid: string,
   patch: { model?: string; thought?: string; at?: number },
-): void {
-  const { kept } = readTable();
-  const existing = kept[acpSid];
-  // Unknown alias (foreign session / never a placeholder) — in-memory only.
-  if (!existing) return;
-  const merged = { ...(existing.modelChoice ?? {}), ...patch };
-  // Dedupe on the meaningful fields only — `at` always moves, it must not
-  // defeat the skip. An explicit EMPTY value (thought reset) still counts
-  // as a change: "" overwrites the stale level here AND in the re-assert.
-  const prev = existing.modelChoice;
-  if (prev && prev.model === merged.model && prev.thought === merged.thought) return;
-  persist({
-    ...kept,
-    [acpSid]: { ...existing, modelChoice: { ...merged, at: patch.at ?? Date.now() } },
+): Promise<void> {
+  const choice = { ...patch, at: patch.at ?? Date.now() };
+  return persist(storePath(), (table) => {
+    const existing = table[acpSid];
+    // Unknown alias (foreign session / never a placeholder) — in-memory only.
+    if (!existing) return false;
+    const prev = existing.modelChoice;
+    const merged = { ...prev, ...choice };
+    // Ignore timestamp-only changes, but keep an explicit "" thought reset.
+    if (prev && prev.model === merged.model && prev.thought === merged.thought) return false;
+    existing.modelChoice = merged;
+    return true;
   });
 }
 

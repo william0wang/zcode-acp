@@ -207,7 +207,7 @@ describe("project purge API with durable storage", () => {
             : undefined,
       });
       await register(hub, current.port);
-      recordMaterializedSession("editor-alias", "child", workspace);
+      await recordMaterializedSession("editor-alias", "child", workspace);
       await register(hub, current.port, {
         id: "editor",
         origin: "editor",

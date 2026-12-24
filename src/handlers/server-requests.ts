@@ -64,6 +64,7 @@ import { resolveOfficialMcpAuthHeaders } from "../config/official-mcp-auth.js";
 import { ProjectTokenError, resolveOAuthProjectToken } from "../config/project-token.js";
 import {
   buildConfigOptions,
+  isCurrentConfigSource,
   publishConfigOptions,
   readTrustedSettings,
   resolveSessionMode,
@@ -122,10 +123,12 @@ async function emitModeViaConfigOption(
     const options = await buildConfigOptions(server, zcodeSid, clientConnectionRoot(cx), {
       resolution,
     });
+    if (!isCurrentConfigSource(server, acpSid, zcodeSid, read.generation)) return;
     if (!options.some((o) => o.id === "mode")) return;
-    await publishConfigOptions(server, cx, acpSid, options);
+    const sent = publishConfigOptions(server, cx, acpSid, options);
     for (const alias of server.sessionAliases(acpSid))
       server.lastMode.set(alias, resolution.effective);
+    await sent;
   } catch (e) {
     warn(`emitModeViaConfigOption failed: ${e instanceof Error ? e.message : String(e)}`);
   }

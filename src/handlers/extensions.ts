@@ -43,8 +43,8 @@ import { emitSessionTurnState } from "./io.js";
 import {
   adoptForkedSessionScope,
   cacheModelAvailability,
-  ensureRealSession,
   forkedSessionResponse,
+  resolveSessionForRequest,
 } from "./session.js";
 
 /** Build the zcode `target` object from ACP params (checkpoint or latest). */
@@ -52,17 +52,6 @@ function buildCheckpointTarget(params: ExtensionParams): unknown {
   if (params.checkpointId) return { kind: "checkpoint", checkpointId: params.checkpointId };
   if (params.target) return params.target;
   return { kind: "latestCheckpoint" };
-}
-
-/**
- * Resolve zcode sid from ACP params, materializing a lazy session/new
- * placeholder on first use; throw if the session is unknown.
- */
-async function resolveSidOrThrow(
-  server: ZcodeAcpServer,
-  params: { sessionId: string },
-): Promise<string> {
-  return ensureRealSession(server, params.sessionId);
 }
 
 interface ExtensionParams {
@@ -81,12 +70,16 @@ type Result = Record<string, unknown>;
  * (`sessionCwds`, `sessionMcpServers`), and returns the backend's raw result
  * (`forkedSessionId`, `snapshot`, etc.) without building ACP response options.
  */
-export async function fork(server: ZcodeAcpServer, params: ExtensionParams): Promise<Result> {
+export async function fork(
+  server: ZcodeAcpServer,
+  params: ExtensionParams,
+  aliasWrites?: Promise<void>[],
+): Promise<Result> {
   // Converted first: a malformed entry must neither fork in the backend nor
   // leave anything recorded, and every later reload of the fork sends what is
   // remembered as is (#457 — the same rule as session/new).
   const mcpServers = toWireMcpServers(params.mcpServers);
-  const zcodeSid = await resolveSidOrThrow(server, params);
+  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, params.sessionId);
   const backend = await server.ensureBackend();
   const resp = await backend.request(
     server.nextId(),
@@ -124,6 +117,8 @@ export async function fork(server: ZcodeAcpServer, params: ExtensionParams): Pro
     await server.ensureBackgroundListener(result.forkedSessionId);
   }
   log(`session/fork → ${result.forkedSessionId ?? "?"}`);
+  if (aliasWrites && aliasSaved) aliasWrites.push(aliasSaved);
+  else await aliasSaved;
   return result;
 }
 
@@ -137,8 +132,9 @@ export async function forkV1(
   server: ZcodeAcpServer,
   params: ExtensionParams,
   cx?: acp.AgentContext,
+  aliasWrites?: Promise<void>[],
 ): Promise<acp.ForkSessionResponse> {
-  const result = await fork(server, params);
+  const result = await fork(server, params, aliasWrites);
   const forkedSid = typeof result.forkedSessionId === "string" ? result.forkedSessionId : undefined;
   if (!forkedSid) throw new acp.RequestError(-32603, "fork returned no session");
   return forkedSessionResponse(server, cx, forkedSid);
@@ -146,7 +142,7 @@ export async function forkV1(
 
 /** session/goal → zcode session/goal: read/set/replace/clear/pause/resume the goal. */
 export async function goal(server: ZcodeAcpServer, params: ExtensionParams): Promise<Result> {
-  const zcodeSid = await resolveSidOrThrow(server, params);
+  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, params.sessionId);
   const action = (params.action as string) ?? "show";
   const zcParams: Record<string, unknown> = { sessionId: zcodeSid, action };
   if ((action === "set" || action === "replace") && params.objective !== undefined) {
@@ -178,6 +174,7 @@ export async function goal(server: ZcodeAcpServer, params: ExtensionParams): Pro
   } else {
     log(`session/goal action=${action} → ok`);
   }
+  await aliasSaved;
   return (resp.result ?? {}) as Result;
 }
 
@@ -246,17 +243,24 @@ export async function compact(
   opts?: { threshold?: number },
 ): Promise<Result> {
   const acpSid = params.sessionId;
-  const zcodeSid = await resolveSidOrThrow(server, params);
+  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, acpSid);
   const active = server.compactFlights.get(zcodeSid);
-  if (active) return { ...(await active), __alreadyRunning: true };
+  if (active) {
+    const result = await active;
+    await aliasSaved;
+    return { ...result, __alreadyRunning: true };
+  }
 
   const flight = compactWithTurnState(server, params, cx, acpSid, zcodeSid, opts?.threshold);
   server.compactFlights.set(zcodeSid, flight);
+  let result: Result;
   try {
-    return await flight;
+    result = await flight;
   } finally {
     server.compactFlights.delete(zcodeSid);
   }
+  await aliasSaved;
+  return result;
 }
 
 async function compactWithTurnState(
@@ -446,7 +450,7 @@ export async function cancelBackgroundTask(
   server: ZcodeAcpServer,
   params: ExtensionParams,
 ): Promise<Result> {
-  const zcodeSid = await resolveSidOrThrow(server, params);
+  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, params.sessionId);
   const taskId = String(params.taskId ?? "");
   if (!taskId) throw new Error("cancelBackgroundTask requires taskId");
   const resp = await (
@@ -465,6 +469,7 @@ export async function cancelBackgroundTask(
   log(
     `session/cancelBackgroundTask → cancelled=${(resp.result as { cancelled?: boolean })?.cancelled}`,
   );
+  await aliasSaved;
   return (resp.result ?? {}) as Result;
 }
 
@@ -474,7 +479,7 @@ export async function setThoughtLevel(
   params: ExtensionParams,
   cx: acp.AgentContext,
 ): Promise<Result> {
-  const zcodeSid = await resolveSidOrThrow(server, params);
+  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, params.sessionId);
   // 3.3.0 marks thoughtLevel optional (omitting it resets to the model's
   // default). Forward it only when present so a reset call isn't rejected.
   const zcParams: Record<string, unknown> = { sessionId: zcodeSid };
@@ -490,11 +495,14 @@ export async function setThoughtLevel(
   // the record would leave the stale level in memory and the re-assert
   // would resurrect it (turn thinking back on) after every resume.
   const level = typeof params.thoughtLevel === "string" ? params.thoughtLevel : undefined;
-  rememberModelChoice(server, params.sessionId, zcodeSid, { thought: level ?? "" });
+  const choiceSaved = rememberModelChoice(server, params.sessionId, zcodeSid, {
+    thought: level ?? "",
+  });
   // Session settings are per-session, not per-connection: a switch from the
   // phone must refresh the CLI window's dropdown (and vice versa) — emit the
   // config_option_update to every attached client, not just the switcher.
   await emitConfigOptionUpdate(server, cx, params.sessionId, zcodeSid, "thought");
+  await Promise.all([aliasSaved, choiceSaved]);
   return (resp.result ?? {}) as Result;
 }
 
@@ -505,7 +513,7 @@ export async function setModel(
   params: ExtensionParams,
   cx: acp.AgentContext,
 ): Promise<Result> {
-  const zcodeSid = await resolveSidOrThrow(server, params);
+  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, params.sessionId);
   const modelId = params.modelId as string;
   if (!modelId) throw new Error("setModel requires modelId");
   const ok = await applyModelSwitch(server, zcodeSid, modelId);
@@ -517,9 +525,10 @@ export async function setModel(
   log(`session/setModel → ${switched} (from ${modelId})`);
   // Remember for the post-resume re-assert (see reassertModelChoice in
   // session.ts — the backend's own selection persistence can be lost).
-  rememberModelChoice(server, params.sessionId, zcodeSid, { model: switched });
+  const choiceSaved = rememberModelChoice(server, params.sessionId, zcodeSid, { model: switched });
   // Broadcast so the other attached clients' dropdowns follow the switch.
   await emitConfigOptionUpdate(server, cx, params.sessionId, zcodeSid, "model");
+  await Promise.all([aliasSaved, choiceSaved]);
   return {};
 }
 
@@ -531,7 +540,7 @@ export async function setMode(
   cx: acp.AgentContext,
 ): Promise<Result> {
   const acpSid = params.sessionId;
-  const zcodeSid = await resolveSidOrThrow(server, params);
+  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, acpSid);
   // Two spellings reach this handler: the bridge's camelCase extension
   // (`session/setMode` with `mode`) and the spec's `session/set_mode` with
   // `modeId`. Clients like Paseo only send the spec spelling and failed with
@@ -559,6 +568,7 @@ export async function setMode(
     snapshot: { settings: settingsFromResult(resp.result) ?? {}, ...version },
     switchMode: String(mode),
   });
+  await aliasSaved;
   return (resp.result ?? {}) as Result;
 }
 

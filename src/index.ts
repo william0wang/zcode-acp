@@ -28,6 +28,7 @@ import { authenticate } from "./handlers/authenticate.js";
 import { installCrashGuards } from "./crash-guards.js";
 import {
   cancel,
+  finishSessionMenu,
   listSessions,
   loadSession,
   newSession,
@@ -249,10 +250,18 @@ export function buildV1App(
       // editor-side credentials (see handlers/authenticate.ts).
       .onRequest("authenticate", (ctx) => authenticate(ctx.params))
       .onRequest("session/new", newSessionParams, async (ctx) => {
-        const result = await newSession(server, ctx.params as acp.NewSessionRequest, ctx.client);
+        const writes: Promise<void>[] = [];
+        const result = await newSession(
+          server,
+          ctx.params as acp.NewSessionRequest,
+          ctx.client,
+          writes,
+        );
         // Holder bookkeeping (ADR-0039 B5): a V2 session/close stops the work
         // only when no connection of either face still holds the conversation.
         server.clients.attach(ctx.client, result.sessionId);
+        // A concurrent close must see this holder even under alias lock contention.
+        await finishSessionMenu(server, result.sessionId, result, writes);
         for (const sid of server.sessionAliases(result.sessionId)) {
           sendAvailableCommandsDeferred(
             server.clients,
@@ -271,8 +280,10 @@ export function buildV1App(
         // client's transcript at the bottom — the "replay disorder" report
         // (editor + app sharing one bridge through the hub). Live turn
         // updates keep fanning out via prompt()'s broadcast cx.
-        const result = await resumeSession(server, params, ctx.client);
+        const writes: Promise<void>[] = [];
+        const result = await resumeSession(server, params, ctx.client, writes);
         server.clients.attach(ctx.client, params.sessionId);
+        await finishSessionMenu(server, params.sessionId, result, writes);
         for (const sid of server.sessionAliases(params.sessionId)) {
           sendAvailableCommandsDeferred(
             server.clients,
@@ -289,8 +300,10 @@ export function buildV1App(
       .onRequest("session/load", resumeSessionParams, async (ctx) => {
         const params = ctx.params as acp.LoadSessionRequest;
         // Targeted replay — see the session/resume comment above.
-        const result = await loadSession(server, params, ctx.client);
+        const writes: Promise<void>[] = [];
+        const result = await loadSession(server, params, ctx.client, { aliasWrites: writes });
         server.clients.attach(ctx.client, params.sessionId);
+        await finishSessionMenu(server, params.sessionId, result, writes);
         for (const sid of server.sessionAliases(params.sessionId)) {
           sendAvailableCommandsDeferred(
             server.clients,
@@ -349,8 +362,15 @@ export function buildV1App(
       // `mcpServers` is parsed here exactly as session/new's, and the passthrough
       // keeps the bridge extension params (`target`, `checkpointId`).
       .onRequest("session/fork", forkSessionParams, async (ctx) => {
-        const result = await forkV1(server, ctx.params as acp.ForkSessionRequest, ctx.client);
+        const writes: Promise<void>[] = [];
+        const result = await forkV1(
+          server,
+          ctx.params as acp.ForkSessionRequest,
+          ctx.client,
+          writes,
+        );
         server.clients.attach(ctx.client, result.sessionId);
+        await finishSessionMenu(server, result.sessionId, result, writes);
         for (const sid of server.sessionAliases(result.sessionId)) {
           sendAvailableCommandsDeferred(
             server.clients,

@@ -39,6 +39,7 @@ import {
   baseModeFromSettings,
   buildConfigOptions,
   buildInitialConfigOptions,
+  configPublishedWhileSaving,
   defaultModelCandidates,
   formatModelValue,
   isModelUsable,
@@ -711,6 +712,22 @@ function attachProviderMeta(resp: acp.NewSessionResponse): acp.NewSessionRespons
   return resp;
 }
 
+/** Keep the V1 mode indicator and provider metadata in step with the menu. */
+export async function finishSessionMenu(
+  server: ZcodeAcpServer,
+  acpSid: string,
+  result: acp.LoadSessionResponse | acp.NewSessionResponse,
+  writes: Promise<void>[],
+): Promise<void> {
+  const latest = await configPublishedWhileSaving(server, acpSid, writes);
+  if (!latest) return;
+  result.configOptions = latest;
+  const mode = latest.find((option) => option.id === "mode")?.currentValue;
+  if (typeof mode === "string") result.modes = modesFromResolution({ effective: mode });
+  else delete result.modes;
+  if ("sessionId" in result) attachProviderMeta(result);
+}
+
 /**
  * `session/new` → local placeholder id. The real zcode `session/create` is
  * deferred to first use (`ensureRealSession`) so an editor startup that never
@@ -721,6 +738,8 @@ export async function newSession(
   server: ZcodeAcpServer,
   params: acp.NewSessionRequest,
   client?: acp.AgentContext,
+  // The protocol face attaches its holder before waiting for these writes.
+  aliasWrites?: Promise<void>[],
 ): Promise<acp.NewSessionResponse> {
   // Converted before anything below records state: a malformed MCP entry is
   // a -32602 and must leave no placeholder behind.
@@ -743,7 +762,8 @@ export async function newSession(
   // resume can still resolve it (best-effort; failures are swallowed inside
   // the store). Serve-mode mints are remote-driven — advertise them.
   if (server.serveMode) server.remoteCreatedSessions.add(acpSid);
-  rememberLazySession(acpSid, cwd);
+  const writes = aliasWrites ?? [];
+  writes.push(rememberLazySession(acpSid, cwd));
   // Only freshly-created sessions are eligible for auto-title on first
   // end_turn; resumed/loaded sessions already have a title and must keep it.
   server.titleEligibleSessions.add(acpSid);
@@ -786,9 +806,11 @@ export async function newSession(
   const advertisedModel = advertisedModelFrom(configOptions);
   if (pendingAtNew && advertisedModel) {
     pendingAtNew.advertisedModel = advertisedModel;
-    recordAdvertisedModel(acpSid, advertisedModel);
+    writes.push(recordAdvertisedModel(acpSid, advertisedModel));
   }
-  return attachProviderMeta({ sessionId: acpSid, modes, configOptions });
+  const result = attachProviderMeta({ sessionId: acpSid, modes, configOptions });
+  if (!aliasWrites) await finishSessionMenu(server, acpSid, result, writes);
+  return result;
 }
 
 /**
@@ -905,31 +927,47 @@ async function probeLifecycleResidency(
   return state === "ready" ? "ready" : "unknown";
 }
 
-/**
- * Materialize a lazy `session/new` placeholder into a real backend session on
- * first use (prompt / set_config_option / extension methods). Idempotent:
- * returns the existing mapping for already-created sessions, and concurrent
- * first-uses share a single `session/create` via the pending entry's `creating`
- * promise. Unknown ids throw.
- *
- * `{ensureResident:false}` (resolveResumeTarget only) skips the eviction
- * guard for store-recovered mappings — that caller resumes the session itself
- * immediately after, and its resume must be the one carrying the client's
- * freshly declared mcpServers (#193).
- */
+/** Standalone materialization (including a workflow's own new session).
+ * A caller receiving the id here can rely on the save attempt having finished. */
 export async function ensureRealSession(
   server: ZcodeAcpServer,
   acpSid: string,
   opts: { ensureResident?: boolean } = {},
 ): Promise<string> {
+  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, acpSid, opts);
+  const saved = aliasSaved ?? server.pendingAliasWrites.get(acpSid);
+  if (saved) {
+    const generation = server.backendGeneration;
+    await saved;
+    if (generation !== server.backendGeneration)
+      throw new Error("backend generation changed during create");
+    if (server.resolveSid(acpSid) !== zcodeSid) throw new Error("session changed during create");
+  }
+  return zcodeSid;
+}
+
+/**
+ * Materialize on first use. Callers sharing the create share its save too.
+ * Dispatch immediately and await aliasSaved only before answering success:
+ * waiting here lets later requests overtake the first one after publication.
+ * A request using an existing mapping has no write of its own to wait for.
+ *
+ * {ensureResident:false} lets resume/load perform their own resume with the
+ * client's freshly declared mcpServers (#193).
+ */
+export async function resolveSessionForRequest(
+  server: ZcodeAcpServer,
+  acpSid: string,
+  opts: { ensureResident?: boolean } = {},
+): Promise<{ zcodeSid: string; aliasSaved?: Promise<void> }> {
   const existing = server.resolveSid(acpSid);
   if (existing) {
     // The mapping exists, but the backend may have evicted the resident
     // runtime since it was loaded (~10min idle timeout + LRU cap): every
     // session-scoped RPC would then fail with "Session is not active"
     // (-32004). Reload via session/resume when the verification went stale.
-    await ensureBackendResident(server, acpSid, existing);
-    return existing;
+    if (opts.ensureResident !== false) await ensureBackendResident(server, acpSid, existing);
+    return { zcodeSid: existing };
   }
   let pending = server.pendingSessions.get(acpSid);
   if (!pending) {
@@ -1004,7 +1042,7 @@ export async function ensureRealSession(
       // Materialization (resume flight) settled the gate — refresh a menu
       // snapshot that may predate the verdict (see resendMenuAfterGateSettled).
       resendMenuAfterGateSettled(server, acpSid);
-      return record.zcodeSid;
+      return { zcodeSid: record.zcodeSid };
     }
     if (record) {
       // Serve mode pins to its process cwd even here (belt and suspenders —
@@ -1155,6 +1193,9 @@ export async function ensureRealSession(
     // advertised model unless the env pair above or a client-recorded choice
     // already owns the selection. ZCODE_ACP_PIN_DEFAULT_MODEL=0 opts out.
     const advertised = pending.advertisedModel;
+    // Queue writes in switch order, without delaying the rest of setup or
+    // stamping an old generation as loaded after waiting for a file lock.
+    const writes: Promise<void>[] = [];
     if (
       !(pinnedProvider && pinnedModel) &&
       advertised &&
@@ -1169,9 +1210,11 @@ export async function ensureRealSession(
         // advertised value may be a stale-dialect ref that only resolved via
         // model-resolution, and re-asserting it raw would re-run the whole
         // resolution (or fail on a no-snapshot resume).
-        rememberModelChoice(server, acpSid, sid, {
-          model: lastSwitchedModelValue(server, sid) ?? advertised,
-        });
+        writes.push(
+          rememberModelChoice(server, acpSid, sid, {
+            model: lastSwitchedModelValue(server, sid) ?? advertised,
+          }),
+        );
         log(`session/new ${acpSid}: pinned the advertised model ${advertised}`);
       } else {
         // The advertised model is not runnable in the live registry (switched
@@ -1186,9 +1229,11 @@ export async function ensureRealSession(
           const value = formatModelValue(fallback.providerId, fallback.modelId);
           if (value === advertised) continue;
           if (await applyModelSwitch(server, sid, value)) {
-            rememberModelChoice(server, acpSid, sid, {
-              model: lastSwitchedModelValue(server, sid) ?? value,
-            });
+            writes.push(
+              rememberModelChoice(server, acpSid, sid, {
+                model: lastSwitchedModelValue(server, sid) ?? value,
+              }),
+            );
             warn(
               `session/new ${acpSid}: the advertised model ${advertised} is not available — pinned the default ${value} instead`,
             );
@@ -1206,7 +1251,7 @@ export async function ensureRealSession(
     }
     // The thought counterpart of the pin above: a new session starts on the
     // user's default thought level when the model it landed on offers one.
-    await applyDefaultThoughtLevel(server, acpSid, sid);
+    await applyDefaultThoughtLevel(server, acpSid, sid, writes);
     // session/create loads the session into this backend process.
     server.markBackendLoaded(acpSid);
     // A fresh session's store is complete (empty) by construction — seed the
@@ -1215,7 +1260,11 @@ export async function ensureRealSession(
     server.hydrationWatermark.set(sid, 0);
     // Keep the durable alias in sync so a later bridge restart can still
     // resume this session via the placeholder id.
-    recordMaterializedSession(acpSid, sid, pending.cwd);
+    writes.push(recordMaterializedSession(acpSid, sid, pending.cwd));
+    const saved = Promise.all(writes).then(() => {
+      if (server.pendingAliasWrites.get(acpSid) === saved) server.pendingAliasWrites.delete(acpSid);
+    });
+    server.pendingAliasWrites.set(acpSid, saved);
     log(`session/new ${acpSid} → created ${sid} (lazy, on first use)`);
     await server.ensureBackgroundListener(sid);
     // Cold-bridge catch-up: the session/new menu snapshot was filtered on a
@@ -1243,7 +1292,10 @@ export async function ensureRealSession(
       }
     }
 
-    return sid;
+    if (generation !== server.backendGeneration)
+      throw new Error("backend generation changed during create");
+    if (server.resolveSid(acpSid) !== sid) throw new Error("session changed during create");
+    return { zcodeSid: sid, aliasSaved: saved };
   })();
   // The request that needed this session fails with the SDK's bare "Internal
   // error" (the reason rides in `data.details`, which a client may not show),
@@ -1457,27 +1509,32 @@ async function adoptStoredTitle(
 async function resolveResumeTarget(
   server: ZcodeAcpServer,
   acpSid: string,
-): Promise<{ zcodeSid: string; alreadyLive: boolean; origin: "mapped" | "placeholder" | "raw" }> {
+): Promise<{
+  zcodeSid: string;
+  aliasSaved?: Promise<void>;
+  alreadyLive: boolean;
+  origin: "mapped" | "placeholder" | "raw";
+}> {
   const mapped = server.resolveSid(acpSid);
   if (mapped) {
     return { zcodeSid: mapped, alreadyLive: server.isBackendSessionLive(acpSid), origin: "mapped" };
   }
   if (server.pendingSessions.has(acpSid)) {
     return {
-      zcodeSid: await ensureRealSession(server, acpSid),
+      ...(await resolveSessionForRequest(server, acpSid)),
       alreadyLive: true,
       origin: "placeholder",
     };
   }
   const record = lookupLazySession(acpSid);
   if (record) {
-    // ensureRealSession recovers the record: with a zcodeSid it re-registers
+    // resolveSessionForRequest recovers the record: with a zcodeSid it re-registers
     // the alias (no create), without one it materializes a fresh session.
     // The eviction guard is SKIPPED here ({ensureResident:false}): this
     // caller resumes the session itself right below — and its resume is the
     // one that carries the client's freshly declared mcpServers (#193).
     return {
-      zcodeSid: await ensureRealSession(server, acpSid, { ensureResident: false }),
+      ...(await resolveSessionForRequest(server, acpSid, { ensureResident: false })),
       alreadyLive: !record.zcodeSid,
       origin: "placeholder",
     };
@@ -1539,6 +1596,7 @@ export async function resumeSession(
   server: ZcodeAcpServer,
   params: acp.ResumeSessionRequest,
   cx: acp.AgentContext,
+  aliasWrites?: Promise<void>[],
 ): Promise<acp.ResumeSessionResponse> {
   const acpSid = params.sessionId;
   if (!acpSid) throw new Error("sessionId required");
@@ -1553,7 +1611,7 @@ export async function resumeSession(
   // Lazy placeholders (session/new) resolve to their real backend session
   // here; alreadyLive targets skip the resume RPC because the session is live
   // in this backend subprocess.
-  const { zcodeSid, alreadyLive, origin } = await resolveResumeTarget(server, acpSid);
+  const { zcodeSid, aliasSaved, alreadyLive, origin } = await resolveResumeTarget(server, acpSid);
   let modeSnapshot =
     alreadyLive && origin === "placeholder" ? createdModeSnapshot(server, zcodeSid) : undefined;
   // Resolving a durable alias may restore its recorded cwd; read it afterward.
@@ -1623,6 +1681,9 @@ export async function resumeSession(
   // Initial usage_update so the editor shows the context bar immediately for a
   // resumed session (mirrors Python _on_session_resume → _emit_initial_usage).
   await emitInitialUsage(server, cx, acpSid, zcodeSid, getOrCreateDiffer(server, zcodeSid));
+  const options = await resumedSessionOptions(server, cx, acpSid, zcodeSid, modeSnapshot);
+  if (aliasWrites && aliasSaved) aliasWrites.push(aliasSaved);
+  else if (aliasSaved) await finishSessionMenu(server, acpSid, options, [aliasSaved]);
   if (server.clients.advertisesSubagents(cx)) {
     setImmediate(() => {
       void replayV1Subagents(server, acpSid, cx).catch((e: unknown) =>
@@ -1630,7 +1691,7 @@ export async function resumeSession(
       );
     });
   }
-  return resumedSessionOptions(server, cx, acpSid, zcodeSid, modeSnapshot);
+  return options;
 }
 
 /** A placeholder materialized by this request can use its own create acknowledgement. */
@@ -1711,6 +1772,7 @@ export async function resumeIntoSession(
   cx: acp.AgentContext,
   acpSid: string,
   zcodeTarget: string,
+  aliasWrites?: Promise<void>[],
 ): Promise<{ ok: true; title: string | undefined } | { ok: false; error: string }> {
   // A turn running on either end of the rebind would race the replay.
   const busySid = [...server.pendingTurns.values()].some(
@@ -1767,6 +1829,7 @@ export async function resumeIntoSession(
   // flight's snapshot instead of re-querying mid-hydration.
   let settledHistory: ZcodeMessage[] | undefined;
   let recoveredMode: Awaited<ReturnType<typeof resolveSessionMode>> | undefined;
+  let aliasSaved: Promise<void>;
   try {
     // Same settle-before-read as loadSession: the resume flight's history
     // snapshot must not race an active background notification turn's tail.
@@ -1788,7 +1851,7 @@ export async function resumeIntoSession(
     const backendWs = workspaceFromResumeResult(outcome.result);
     const finalCwd = backendWs && !server.serveMode ? backendWs : cwd;
     server.sessionCwds.set(acpSid, finalCwd);
-    recordMaterializedSession(acpSid, zcodeTarget, finalCwd);
+    aliasSaved = recordMaterializedSession(acpSid, zcodeTarget, finalCwd);
     await server.ensureBackgroundListener(zcodeTarget, { subscribe: true });
     await adoptStoredTitle(server, acpSid, zcodeTarget);
   } catch (e) {
@@ -1847,7 +1910,10 @@ export async function resumeIntoSession(
   }
   await emitInitialUsage(server, cx, acpSid, zcodeTarget, getOrCreateDiffer(server, zcodeTarget));
 
-  return { ok: true, title: server.sessionTitles.get(acpSid) };
+  const title = server.sessionTitles.get(acpSid);
+  if (aliasWrites) aliasWrites.push(aliasSaved);
+  else await aliasSaved;
+  return { ok: true, title };
 }
 
 /** Poll cadence / cap for waitForBackgroundTurnIdle (see below). */
@@ -1987,6 +2053,8 @@ export async function loadSession(
   opts: {
     /** Runs inside the replay batch. Send directly, never enqueue on its FIFO. */
     onReplayComplete?: (meta: ReplayMeta) => Promise<void>;
+    /** Let the face finish attaching before it waits for the mapping. */
+    aliasWrites?: Promise<void>[];
   } = {},
 ): Promise<acp.LoadSessionResponse & { replayMeta: ReplayMeta }> {
   const acpSid = params.sessionId;
@@ -2000,7 +2068,7 @@ export async function loadSession(
 
   // Same placeholder resolution as resumeSession; alreadyLive targets skip the
   // backend resume RPC (the session is live in this subprocess).
-  const { zcodeSid, alreadyLive, origin } = await resolveResumeTarget(server, acpSid);
+  const { zcodeSid, aliasSaved, alreadyLive, origin } = await resolveResumeTarget(server, acpSid);
   let modeSnapshot =
     alreadyLive && origin === "placeholder" ? createdModeSnapshot(server, zcodeSid) : undefined;
   // BEFORE the resume flight and the history read: an active background
@@ -2218,6 +2286,8 @@ export async function loadSession(
   await emitInitialUsage(server, cx, acpSid, zcodeSid, getOrCreateDiffer(server, zcodeSid));
 
   const sessionOptions = await resumedSessionOptions(server, cx, acpSid, zcodeSid, modeSnapshot);
+  if (opts.aliasWrites && aliasSaved) opts.aliasWrites.push(aliasSaved);
+  else if (aliasSaved) await finishSessionMenu(server, acpSid, sessionOptions, [aliasSaved]);
   const result = {
     ...sessionOptions,
     // Additive replay metadata — the anchor for load_earlier pagination.
@@ -2297,9 +2367,10 @@ export async function prompt(
   // continuation loop below must NOT re-stamp (bridge-internal rounds are not
   // the user being at the desk).
   noteUserActivity(server);
+  const aliasWrites: Promise<void>[] = [];
   let result: acp.PromptResponse;
   try {
-    result = await runPrompt(server, params, cx, requestId, undefined, client, opts);
+    result = await runPrompt(server, params, cx, requestId, aliasWrites, undefined, client, opts);
   } catch (e) {
     // A round that queued a same-backend hand-off before it failed must not
     // leave the session reading busy with no round left to clear it.
@@ -2333,6 +2404,7 @@ export async function prompt(
         { sessionId: params.sessionId, prompt: [{ type: "text", text: continuation }] },
         cx,
         `sandbox-cont-${randomUUID()}`,
+        aliasWrites,
         denied ? "denied" : "restarted",
         client,
         { face: opts.face, onTurnStarted: opts.onTurnStarted },
@@ -2375,6 +2447,13 @@ export async function prompt(
   if (server.sandboxHandoffs.delete(zcodeSid)) {
     await emitSessionTurnState(server, params.sessionId, false, cx);
   }
+  // A slash command's end notification must precede the next turn's start.
+  // V2 waits for the mapping at insertion, separately from this turn loop.
+  if (opts.face !== "v2") {
+    const saved = server.pendingAliasWrites.get(params.sessionId);
+    if (saved) aliasWrites.push(saved);
+  }
+  if (aliasWrites.length) await Promise.all(aliasWrites);
   return result;
 }
 
@@ -3205,6 +3284,7 @@ async function runPrompt(
   params: acp.PromptRequest,
   cx: acp.AgentContext,
   requestId: number | string,
+  aliasWrites: Promise<void>[],
   continuationRound: SandboxContinuationRound | undefined = undefined,
   client?: acp.AgentContext,
   opts: PromptRunOptions = {},
@@ -3243,7 +3323,9 @@ async function runPrompt(
   let zcodeSid: string;
   const wasPending = !server.resolveSid(params.sessionId);
   try {
-    zcodeSid = await (opts.ensureSession?.() ?? ensureRealSession(server, params.sessionId));
+    zcodeSid = opts.ensureSession
+      ? await opts.ensureSession()
+      : (await resolveSessionForRequest(server, params.sessionId)).zcodeSid;
     if (wasPending) {
       const { emitConfigOptionUpdate } = await import("../config/options.js");
       await emitConfigOptionUpdate(server, cx, params.sessionId, zcodeSid, "model").catch(
@@ -3269,12 +3351,18 @@ async function runPrompt(
   // instead of the broadcast cx (see resumeIntoSession).
   const intercepted = !params.prompt.every((block) => block.type === "text")
     ? null
-    : await handleSlashCommand(server, cx, params.sessionId, zcodeSid, text, client).catch(
-        (error: unknown) => {
-          discardStagedFiles();
-          throw error;
-        },
-      );
+    : await handleSlashCommand(
+        server,
+        cx,
+        params.sessionId,
+        zcodeSid,
+        text,
+        client,
+        aliasWrites,
+      ).catch((error: unknown) => {
+        discardStagedFiles();
+        throw error;
+      });
   if (intercepted) {
     discardStagedFiles();
     await emitSessionTurnState(server, params.sessionId, false, cx);
@@ -3530,14 +3618,16 @@ export async function setConfigOptionHandler(
     throw new Error(`unsupported config value type: ${String(params.value)}`);
   }
   // Materialize a lazy session/new placeholder on first use.
-  const zcodeSid = await ensureRealSession(server, params.sessionId);
+  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, params.sessionId);
   const { setConfigOption, emitConfigOptionUpdate } = await import("../config/options.js");
+  const writes: Promise<void>[] = [];
   const result = await setConfigOption(
     server,
     zcodeSid,
     params.configId,
     params.value,
     params.sessionId,
+    writes,
   );
   if (!result) {
     throw new Error(
@@ -3551,18 +3641,20 @@ export async function setConfigOptionHandler(
   // even when the mode is unconfirmable — it lists every presentable option
   // with the mode item omitted (the switch itself stays successful, and zero
   // mode notifications went out in that case).
-  const { options } = await emitConfigOptionUpdate(
-    server,
-    cx,
-    params.sessionId,
-    zcodeSid,
-    result.kind,
-    {
-      snapshot: result.snapshot,
-      ...(result.kind === "mode" ? { switchMode: params.value } : {}),
-    },
-  );
-  return { configOptions: options };
+  const published = emitConfigOptionUpdate(server, cx, params.sessionId, zcodeSid, result.kind, {
+    snapshot: result.snapshot,
+    ...(result.kind === "mode" ? { switchMode: params.value } : {}),
+  });
+  if (aliasSaved) writes.push(aliasSaved);
+  // A client can act on the update before its usage refresh has finished.
+  if (writes.length) {
+    const latest = await configPublishedWhileSaving(server, params.sessionId, [
+      published,
+      ...writes,
+    ]);
+    if (latest) return { configOptions: latest };
+  }
+  return { configOptions: (await published).options };
 }
 
 /**

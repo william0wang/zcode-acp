@@ -183,6 +183,12 @@ export interface TurnStartedInfo {
   foregroundExecutionId?: string;
 }
 
+/** A delayed reply must preserve the last menu published to its ACP alias. */
+export interface PendingConfigReply {
+  acpSid: string;
+  lastPublished?: acp.SessionConfigOption[];
+}
+
 /**
  * How long a "loaded in backend" verification stays trusted. The backend
  * evicts resident runtimes after ~10min idle (observed
@@ -236,7 +242,7 @@ export class ZcodeAcpServer {
     string,
     {
       cwd: string;
-      creating?: Promise<string>;
+      creating?: Promise<{ zcodeSid: string; aliasSaved: Promise<void> }>;
       /** Backend id published by this placeholder's create, for in-flight V2 prompt retries. */
       materializedSid?: string;
       /** Client-declared MCP servers from session/new, in the backend's wire
@@ -256,6 +262,10 @@ export class ZcodeAcpServer {
       advertisedModel?: string;
     }
   >();
+  /** Published lazy mappings whose durable writes have not settled yet. */
+  readonly pendingAliasWrites = new Map<string, Promise<void>>();
+  /** Menus awaiting alias persistence. Only a later publication can replace one. */
+  readonly pendingConfigReplies = new Set<PendingConfigReply>();
   /**
    * Session cwds (acp_sid → cwd), recorded at session/new and lazy-recovery.
    * Unlike pendingSessions this survives materialization — the hub discovery

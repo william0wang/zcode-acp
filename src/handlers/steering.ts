@@ -35,7 +35,7 @@ import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
 import type { ZcodeAcpServer } from "../server.js";
 import { clientConnectionRoot, log, warn } from "../utils.js";
-import { ensureRealSession } from "./session.js";
+import { resolveSessionForRequest } from "./session.js";
 
 /** v4/command sendText budget — the ack resolves at admission, not injection. */
 const STEERING_COMMAND_TIMEOUT_MS = 15_000;
@@ -109,7 +109,7 @@ export async function steering(
    * from the later drain echo. */
   origin?: unknown,
 ): Promise<SteeringResult> {
-  const zcodeSid = await ensureRealSession(server, params.sessionId);
+  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, params.sessionId);
 
   const meta = (params._meta as { steering?: Record<string, unknown> } | undefined)?.steering;
   if (meta !== undefined && (meta === null || typeof meta !== "object" || Array.isArray(meta))) {
@@ -132,6 +132,7 @@ export async function steering(
 
   if (!(await turnRunning(server, zcodeSid))) {
     log(`steering: no running turn for ${zcodeSid.slice(-8)} → promptRequired`);
+    await aliasSaved;
     return { outcome: "promptRequired", reason: "noRunningTurn" };
   }
 
@@ -169,6 +170,7 @@ export async function steering(
   if (origin) {
     server.suppressSteerEcho(zcodeSid, clientConnectionRoot(origin));
   }
+  await aliasSaved;
   const delivery = ack.result?.type === "inputAccepted" ? ack.result.delivery : undefined;
   if (delivery === "guide") {
     log(`steering: injected into the live turn of ${zcodeSid.slice(-8)}`);
