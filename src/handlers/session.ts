@@ -5809,6 +5809,10 @@ export async function runEventTurn(
         // message is formatted for display when it ultimately reaches the user.
         throw new TurnFailedError(translator.turnError ?? {});
       }
+      // Post-terminal window begins: from here to the hold decision (or the
+      // exit) the loop awaits, and the next backend turn can start meanwhile
+      // (PendingTurn.betweenMembers).
+      turn.betweenMembers = true;
       // Fallback: if no text streamed, surface the last assistant reply.
       if (!emittedText) {
         const reply = await fetchLastReply(server, turn.zcodeSid, differ);
@@ -5898,7 +5902,7 @@ export async function runEventTurn(
       // turn's entry) is what keeps a cancelled predecessor's late-persisted
       // row suppressed until exactly this point.
       differ.resetLiveDelivery();
-      if (bgTasks?.subagentWorkOutstanding()) {
+      if (bgTasks?.subagentWorkOutstanding() && !rivalOrphanLoop(server, turn)) {
         // HOLD: subagent-kind background work is outstanding — keep
         // session/prompt open for the backend's follow-up turn. Per-chain
         // resets + translator re-arm; emitModeIfChanged / turnResult wait
@@ -5906,6 +5910,7 @@ export async function runEventTurn(
         // adopted turn re-enters this block at ITS terminal instead.
         turn.primaryDone = true;
         turn.holding = true;
+        turn.betweenMembers = false;
         differ.resetTurn();
         emittedText = false;
         emittedOutput = false;
@@ -5927,6 +5932,7 @@ export async function runEventTurn(
         continue;
       }
       turn.primaryDone = true;
+      turn.betweenMembers = false;
       // Mode reconciliation: an in-turn tool (EnterPlanMode/ExitPlanMode) can
       // switch the session mode without the bridge intermediating, so no
       // session/setMode notification fires. Re-read the authoritative mode and
@@ -5997,6 +6003,21 @@ function isReplyAlreadyLiveDelivered(
 ): boolean {
   if (reply.messageId && differ.liveTextMessageIds.has(reply.messageId)) return true;
   return isContentLiveDelivered(differ.liveTextDelivered, reply.text);
+}
+
+/**
+ * An orphan loop (src/v2/orphan.ts) live for this session other than `turn`.
+ * BackgroundTaskListener.adoptForV2 hands a turn to one only when no loop has
+ * a claim on it, and the roster it read for that can be stale by the time
+ * this loop's completion diff returns: work that was not outstanding at the
+ * turn's start is now. The orphan then owns the chain from that turn on, so
+ * this loop ends here instead of re-arming its hold beside it and adopting
+ * the same turns — two loops streaming one turn render it twice.
+ */
+function rivalOrphanLoop(server: ZcodeAcpServer, turn: PendingTurn): boolean {
+  return [...server.pendingTurns.values()].some(
+    (t) => t !== turn && t.zcodeSid === turn.zcodeSid && t.adoptNextTurn === true && !t.cancelled,
+  );
 }
 
 /**

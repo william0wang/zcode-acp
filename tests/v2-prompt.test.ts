@@ -2177,6 +2177,312 @@ describe("v2 backend-owned turns", () => {
     expect(chunksOf("part 2")).toBe(1);
   });
 
+  it("a held chain keeps a notification turn that starts during an adopted member's completion diff to one loop", async () => {
+    // Observed live 2026-12-24: the prompt held for subagent work, adopted one
+    // notification turn, and the NEXT notification turn started 18 ms after
+    // that member's turn.completed — while the loop was still inside its
+    // completion diff. adoptForV2 read the loop as "on its way out" (the
+    // earlier hold had set primaryDone, the adoption had cleared holding)
+    // and handed the turn to an orphan loop; the prompt loop then re-armed
+    // its hold and adopted the same turn at its own filter. Two loops
+    // streamed one turn, and every delta reached the clients twice.
+    let releaseDiffRead!: () => void;
+    const diffGate = new Promise<void>((resolve) => {
+      releaseDiffRead = resolve;
+    });
+    let diffBlocked = false;
+    const fake = fakeBackend({
+      onSend: () => [
+        fake.ev("turn.started", "T1", { messageId: "m_u1", input: "first" }),
+        fake.ev("model.streaming", "T1", {
+          kind: "text_delta",
+          delta: "first reply",
+          assistantMessageId: "m_a1",
+        }),
+        fake.ev("session.updated", undefined, {
+          taskId: "bg1",
+          taskKind: "subagent",
+          status: "running",
+          description: "research",
+        }),
+        fake.ev("turn.completed", "T1", { resultType: "success" }),
+      ],
+    });
+    const origReq = fake.backend.request.bind(fake.backend);
+    fake.backend.request = (async (id, method, params, timeoutMs) => {
+      if (method === "session/messages" && diffBlocked) {
+        diffBlocked = false;
+        await diffGate;
+      }
+      return origReq(id, method, params, timeoutMs);
+    }) as typeof fake.backend.request;
+
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    client.autoAnswer = () => ({ outcome: { outcome: "selected", optionId: "allow_once" } });
+    await server.ensureBackgroundListener(ZSID);
+    const chunksOf = (text: string) =>
+      client
+        .sessionUpdates(SESSION)
+        .filter(
+          (p) =>
+            p.update.sessionUpdate === "agent_message_chunk" &&
+            (p.update.content as { text?: string } | undefined)?.text === text,
+        ).length;
+    const loops = () => [...server.pendingTurns.values()].filter((t) => t.zcodeSid === ZSID);
+    const delta = (turnId: string, text: string, messageId: string) =>
+      fake.ev("model.streaming", turnId, {
+        kind: "text_delta",
+        delta: text,
+        assistantMessageId: messageId,
+      });
+
+    const promptDone = client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    // V2 answers at insertion; the turn itself reports through state_update.
+    await promptDone;
+    // Own turn done, subagent bg1 outstanding: the prompt holds.
+    await vi.waitFor(() =>
+      expect(loops().some((t) => t.holding === true && t.primaryDone === true)).toBe(true),
+    );
+
+    // The first notification turn starts while the prompt holds: adopted there.
+    fake.push([fake.ev("turn.started", "N1", { inputSource: "background_task" })]);
+    await vi.waitFor(() => expect(loops().some((t) => t.holding === false)).toBe(true));
+    expect(loops()).toHaveLength(1);
+
+    // N1 ends and the loop sits down in its completion diff.
+    diffBlocked = true;
+    fake.push([
+      delta("N1", "n1 reply", "m_n1"),
+      fake.ev("turn.completed", "N1", { resultType: "success" }),
+    ]);
+    await vi.waitFor(() => expect(chunksOf("n1 reply")).toBe(1));
+    await vi.waitFor(() => expect(diffBlocked).toBe(false));
+
+    // The next notification turn starts inside that window, with a tool call
+    // of its own.
+    fake.push([
+      fake.ev("turn.started", "N2", { inputSource: "background_task" }),
+      fake.ev("tool.updated", "N2", { kind: "scheduled", toolCallId: "c_n2", toolName: "Read" }),
+      delta("N2", "n2 a", "m_n2"),
+    ]);
+    releaseDiffRead();
+    await vi.waitFor(() => expect(chunksOf("n2 a")).toBeGreaterThan(0));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    fake.push([
+      fake.ev("tool.updated", "N2", {
+        kind: "result",
+        toolCallId: "c_n2",
+        toolName: "Read",
+        result: "ok",
+      }),
+      delta("N2", "n2 b", "m_n2"),
+      fake.ev("turn.completed", "N2", { resultType: "success" }),
+      fake.ev("session.updated", undefined, {
+        taskId: "bg1",
+        taskKind: "subagent",
+        status: "completed",
+      }),
+    ]);
+    // The chain ends after the hold's 2s grace.
+    await vi.waitFor(() => expect(loops()).toHaveLength(0), { timeout: 6_000 });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    for (const text of ["first reply", "n1 reply", "n2 a", "n2 b"]) {
+      expect(chunksOf(text), `chunk "${text}"`).toBe(1);
+    }
+    // One loop, and the full turn path: had the listener armed its text
+    // forwarding at that turn.started, the hold filter would have left the
+    // turn to it — text only, no tool card.
+    const card = client
+      .sessionUpdates(SESSION)
+      .map((p) => p.update)
+      .filter((update) => update.toolCallId === "c_n2");
+    expect(card.length, "the window turn's tool card").toBeGreaterThan(0);
+    expect(card.filter((update) => update.status === "completed")).toHaveLength(1);
+  }, 15_000);
+
+  it("a held chain steps aside when an orphan loop was handed the turn it meant to adopt", async () => {
+    // The reading adoptForV2 takes of the roster can be stale by the time the
+    // loop's completion diff returns: no subagent work was outstanding when
+    // the next turn started (so the turn went to an orphan loop), and a
+    // subagent was sighted again inside the window. The chain is the orphan's
+    // from that turn on — the prompt loop ends instead of re-arming its hold
+    // beside it and streaming the same turn a second time.
+    let releaseDiffRead!: () => void;
+    const diffGate = new Promise<void>((resolve) => {
+      releaseDiffRead = resolve;
+    });
+    let diffBlocked = false;
+    const fake = fakeBackend({
+      onSend: () => [
+        fake.ev("turn.started", "T1", { messageId: "m_u1", input: "first" }),
+        fake.ev("model.streaming", "T1", {
+          kind: "text_delta",
+          delta: "first reply",
+          assistantMessageId: "m_a1",
+        }),
+        fake.ev("session.updated", undefined, {
+          taskId: "bg1",
+          taskKind: "subagent",
+          status: "running",
+          description: "research",
+        }),
+        fake.ev("turn.completed", "T1", { resultType: "success" }),
+      ],
+    });
+    const origReq = fake.backend.request.bind(fake.backend);
+    fake.backend.request = (async (id, method, params, timeoutMs) => {
+      if (method === "session/messages" && diffBlocked) {
+        diffBlocked = false;
+        await diffGate;
+      }
+      return origReq(id, method, params, timeoutMs);
+    }) as typeof fake.backend.request;
+
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+    const chunksOf = (text: string) =>
+      client
+        .sessionUpdates(SESSION)
+        .filter(
+          (p) =>
+            p.update.sessionUpdate === "agent_message_chunk" &&
+            (p.update.content as { text?: string } | undefined)?.text === text,
+        ).length;
+    const loops = () => [...server.pendingTurns.values()].filter((t) => t.zcodeSid === ZSID);
+    const delta = (turnId: string, text: string, messageId: string) =>
+      fake.ev("model.streaming", turnId, {
+        kind: "text_delta",
+        delta: text,
+        assistantMessageId: messageId,
+      });
+    const task = (taskId: string, status: string) =>
+      fake.ev("session.updated", undefined, { taskId, taskKind: "subagent", status });
+
+    await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    await vi.waitFor(() =>
+      expect(loops().some((t) => t.holding === true && t.primaryDone === true)).toBe(true),
+    );
+    fake.push([fake.ev("turn.started", "N1", { inputSource: "background_task" })]);
+    await vi.waitFor(() => expect(loops().some((t) => t.holding === false)).toBe(true));
+
+    diffBlocked = true;
+    fake.push([
+      delta("N1", "n1 reply", "m_n1"),
+      fake.ev("turn.completed", "N1", { resultType: "success" }),
+    ]);
+    await vi.waitFor(() => expect(chunksOf("n1 reply")).toBe(1));
+    await vi.waitFor(() => expect(diffBlocked).toBe(false));
+
+    // Nothing outstanding when the next turn starts: it goes to an orphan
+    // loop. Then a subagent is sighted again before the diff returns.
+    fake.push([task("bg1", "completed")]);
+    await new Promise((resolve) => setImmediate(resolve));
+    fake.push([fake.ev("turn.started", "N2", { inputSource: "background_task" })]);
+    await vi.waitFor(() => expect(loops().some((t) => t.adoptNextTurn === true)).toBe(true));
+    fake.push([task("bg2", "running"), delta("N2", "n2 a", "m_n2")]);
+    releaseDiffRead();
+
+    await vi.waitFor(
+      () => expect(loops().every((t) => t.adoptNextTurn === true)).toBe(true),
+      "the prompt loop must not hold beside the orphan",
+    );
+    fake.push([
+      delta("N2", "n2 b", "m_n2"),
+      fake.ev("turn.completed", "N2", { resultType: "success" }),
+      task("bg2", "completed"),
+    ]);
+    await vi.waitFor(() => expect(loops()).toHaveLength(0), { timeout: 6_000 });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    for (const text of ["first reply", "n1 reply", "n2 a", "n2 b"]) {
+      expect(chunksOf(text), `chunk "${text}"`).toBe(1);
+    }
+  }, 15_000);
+
+  it("a notification turn that starts while an adopted member is still running is rendered once", async () => {
+    // The member's terminal never reached the loop (lost on the stream), so
+    // it reads "done with its first turn, not holding" exactly like a chain
+    // loop between two members — but it DROPS the new turn's events (its
+    // translator defers background turns). Only the loop's own
+    // `betweenMembers` mark tells the two states apart: read as "about to
+    // re-hold", the turn got neither the forwarding nor an orphan loop.
+    const fake = fakeBackend({
+      onSend: () => [
+        fake.ev("turn.started", "T1", { messageId: "m_u1", input: "first" }),
+        fake.ev("model.streaming", "T1", {
+          kind: "text_delta",
+          delta: "first reply",
+          assistantMessageId: "m_a1",
+        }),
+        fake.ev("session.updated", undefined, {
+          taskId: "bg1",
+          taskKind: "subagent",
+          status: "running",
+          description: "research",
+        }),
+        fake.ev("turn.completed", "T1", { resultType: "success" }),
+      ],
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+    const chunksOf = (text: string) =>
+      client
+        .sessionUpdates(SESSION)
+        .filter(
+          (p) =>
+            p.update.sessionUpdate === "agent_message_chunk" &&
+            (p.update.content as { text?: string } | undefined)?.text === text,
+        ).length;
+    const loops = () => [...server.pendingTurns.values()].filter((t) => t.zcodeSid === ZSID);
+    const delta = (turnId: string, text: string, messageId: string) =>
+      fake.ev("model.streaming", turnId, {
+        kind: "text_delta",
+        delta: text,
+        assistantMessageId: messageId,
+      });
+
+    await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    await vi.waitFor(() =>
+      expect(loops().some((t) => t.holding === true && t.primaryDone === true)).toBe(true),
+    );
+    // The first notification turn is adopted and runs.
+    fake.push([
+      fake.ev("turn.started", "N1", { inputSource: "background_task" }),
+      delta("N1", "n1 reply", "m_n1"),
+    ]);
+    await vi.waitFor(() => expect(chunksOf("n1 reply")).toBe(1));
+    expect(loops().some((t) => t.betweenMembers === true)).toBe(false);
+
+    // The next one starts before N1's terminal ever arrives.
+    fake.push([
+      fake.ev("turn.started", "N2", { inputSource: "background_task" }),
+      delta("N2", "n2 a", "m_n2"),
+    ]);
+    await vi.waitFor(() => expect(chunksOf("n2 a")).toBe(1));
+
+    // The prompt loop never gets N1's terminal, so the chain is stopped here.
+    await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: SESSION } });
+    fake.push([fake.ev("turn.completed", "N2", { resultType: "success" })]);
+    await vi.waitFor(() => expect(loops()).toHaveLength(0), { timeout: 6_000 });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(chunksOf("n1 reply")).toBe(1);
+    expect(chunksOf("n2 a")).toBe(1);
+  }, 15_000);
+
   /**
    * The next prompt is queued behind a running one (the v4 command alone
    * carries it) and ESC ends that turn: the queued turn then begins as a

@@ -631,12 +631,15 @@ export class BackgroundTaskListener implements EventListener {
           // + steering liveness read the same map.
           this.windowTurnId = turnId || null;
           this.server.notifyTurnActiveSince.set(this.zcodeSid, Date.now());
-          // Text forwarding arms ONLY when no held prompt turn is registered:
-          // the held loop adopts that turn and dispatches it through the full
-          // prompt path — forwarding here would render it twice.
-          const heldPrompt = [...this.server.pendingTurns.values()].some(
-            (t) => t.zcodeSid === this.zcodeSid && t.holding,
-          );
+          // Text forwarding arms ONLY when no loop will adopt that turn: a
+          // held prompt turn adopts it and dispatches it through the full
+          // prompt path — forwarding here would render it twice. A chain loop
+          // between two members that will re-hold counts as holding
+          // (reholdingChainLoop).
+          const heldPrompt =
+            [...this.server.pendingTurns.values()].some(
+              (t) => t.zcodeSid === this.zcodeSid && t.holding,
+            ) || this.reholdingChainLoop();
           if (heldPrompt) {
             if (this.activeNotifyTurnId) {
               // The held prompt adopted the chain: drop any forwarding state
@@ -837,10 +840,29 @@ export class BackgroundTaskListener implements EventListener {
    * the loop is the only dispatch path, and it reports its own running
    * state. The loop registers itself before its first await, so a second
    * `turn.started` racing in sees a live loop.
+   *
+   * A loop has a claim on the next turn while it is still on its first
+   * backend turn, while it holds, and while it sits between two chain members
+   * about to re-hold (`betweenMembers`, subagent work outstanding — the
+   * roster its own hold decision reads). A chain loop in that window used to
+   * read as "on its way out" (the earlier hold had set primaryDone, the
+   * adoption had cleared `holding`): the turn went to an orphan loop here and
+   * the chain loop adopted the SAME turn when its completion diff returned —
+   * two loops streamed one turn, and every delta, reasoning chunk and tool
+   * card reached the clients twice (observed live 2026-12-24: the next
+   * notification turn started 18 ms after the previous member's terminal).
+   * A loop whose member is still running holds no such claim: a turn that
+   * starts then began after that member ended upstream (its terminal was
+   * lost) — the loop drops the new turn's events, an orphan must take it.
    */
   private adoptForV2(event: ZcodeEvent): boolean {
+    const reholds = this.subagentWorkOutstanding();
     const owned = [...this.server.pendingTurns.values()].some(
-      (t) => t.zcodeSid === this.zcodeSid && !(t.primaryDone && !t.holding),
+      (t) =>
+        t.zcodeSid === this.zcodeSid &&
+        (t.primaryDone !== true ||
+          t.holding === true ||
+          (t.betweenMembers === true && reholds && !t.cancelled)),
     );
     if (owned) return false;
     const acpSid = this.server.acpSidByZcodeSid.get(this.zcodeSid);
@@ -852,6 +874,44 @@ export class BackgroundTaskListener implements EventListener {
       warn(`  [v2] backend turn hand-off failed: ${e instanceof Error ? e.message : String(e)}`),
     );
     return true;
+  }
+
+  /**
+   * A V2 chain loop that sits between two members and will take the next
+   * turn (`betweenMembers`, subagent work outstanding): when its completion
+   * diff returns the loop re-arms its hold and adopts the turn at its own
+   * filter.
+   *
+   * For the forwarding arm such a loop IS the held prompt. A notification turn
+   * that starts inside the window must not arm text forwarding here: the hold
+   * filter leaves a forwarding-claimed turn to the forwarding path — text
+   * only, no tool cards, no asks, no completion diff — and with several
+   * subagents finishing close together the next notification turn starts
+   * right behind the previous member (18 ms, observed live 2026-12-24), so
+   * this window is the common case. Left unforwarded, the same loop adopts
+   * the turn and runs the full turn path. The flag is what keeps a loop whose
+   * member is still running out of this reading: that one drops the next
+   * turn's events, so the turn needs the forwarding.
+   *
+   * V2 loops on a V2-held session alone. Should the reading be stale — the
+   * work ends before the diff returns — the loop exits, and its exit paths
+   * take the queued turn themselves (runOneTurn's finally hands it to an
+   * orphan loop, runOrphanTurn continues its chain with it), so nothing is
+   * left without a dispatcher. A V1 loop has no such exit path: its window
+   * turns stay with the forwarding path, as before.
+   */
+  private reholdingChainLoop(): boolean {
+    if (!this.subagentWorkOutstanding()) return false;
+    const acpSid = this.server.acpSidByZcodeSid.get(this.zcodeSid);
+    if (!acpSid || !this.server.v2?.held(this.server, acpSid)) return false;
+    return [...this.server.pendingTurns.values()].some(
+      (t) =>
+        t.zcodeSid === this.zcodeSid &&
+        t.face === "v2" &&
+        t.primaryDone === true &&
+        t.betweenMembers === true &&
+        !t.cancelled,
+    );
   }
 
   /**

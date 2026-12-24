@@ -326,6 +326,54 @@ ZCode protocol types into ACP notifications directly — always translate.
     wait for a frame; and if a deleted queue item ever reappears on a
     client, suspect a stale response landing after a newer push — none
     was observed.
+  - **One backend turn has ONE loop — a chain loop between two members owns
+    the next turn; read its `betweenMembers` mark, never
+    `primaryDone && !holding` (2026-12-24; the third duplicate-text incident
+    after #527 and the 12-11 replay)**: a V2 prompt holding for subagent
+    work adopts its notification turns as chain members. Between an adopted
+    member's terminal and the loop's hold decision (last-reply fallback,
+    completion diff, mode reconciliation) the loop awaits, and with several
+    subagents finishing close together the next notification turn starts
+    right there (18 ms after the member's terminal, observed live). Three
+    pieces, all reading the mark the loop sets on entering that window
+    (`PendingTurn.betweenMembers`, `runEventTurn`'s terminal block):
+    - `adoptForV2` (background-tasks.ts) hands a turn to an orphan loop only
+      when no loop has a claim on it: an unfinished first turn, a hold, or
+      the between-members window with subagent work outstanding. It used to
+      read `primaryDone && !holding` as "on its way out", created an orphan
+      loop inside the window, and the chain loop then re-armed its hold and
+      adopted the SAME turn at its own filter — two loops dispatched every
+      delta, reasoning chunk and tool card until the session was reopened,
+      the reloaded history correct (`adopted backend turn c1b7a481` → 839 ms
+      → `adopted turn c1b7a481 into held prompt`; the adoption had disarmed
+      forwarding, so #527's `turnId#seq` ledger held nothing).
+    - The listener's text-forwarding arm treats that loop as the held prompt
+      (`reholdingChainLoop`; V2 loops on a V2-held session alone). Armed at
+      the window turn's start it would have CLAIMED the turn — the hold
+      filter leaves a forwarding-claimed turn to the forwarding path: text
+      only, no tool cards — for the window every multi-subagent chain hits
+      (caught in review of the first fix). Unforwarded, the same loop adopts
+      the turn and runs the full turn path. A stale reading is safe: the
+      loop exits and its exit paths take the queued turn (runOneTurn's
+      finally hand-off, runOrphanTurn's continuation); a V1 loop has neither,
+      so its window turns keep the forwarding.
+    - `rivalOrphanLoop` (handlers/session.ts) is the belt for a reading that
+      goes stale the other way (the turn went to an orphan because nothing
+      was outstanding, and a subagent was sighted again before the diff
+      returned): the chain is the orphan's from that turn on, so the loop
+      ends instead of re-holding beside it.
+      Why a mark: a loop whose adopted member is STILL RUNNING reads
+      `primaryDone && !holding` too (its terminal was lost) and drops the next
+      turn's events — read as "about to re-hold", that turn got neither the
+      forwarding nor an orphan loop. The running loop holds no claim, so the
+      orphan takes it. Do not clear `primaryDone` on adoption either: it also
+      means "this prompt's input is delivered, never resend it" (`runOneTurn`'s
+      held-follow-up failure branch). Regression tests: `tests/v2-prompt.test.ts`
+      ("a held chain keeps a notification turn that starts during an adopted
+      member's completion diff to one loop" — text once AND its tool card
+      rendered; "a held chain steps aside when an orphan loop was handed the
+      turn it meant to adopt"; "a notification turn that starts while an
+      adopted member is still running is rendered once").
   - **Child sessions speak ONLY v4** (probe P1): `session/subscribe` /
     `session/messages` on a subagent child answer "runtime is not ready"
     (no protocol record upstream); the child transcript mirror

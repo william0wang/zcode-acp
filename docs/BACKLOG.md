@@ -360,6 +360,41 @@ commands require baseRevision and baseLogEpoch"). Regression tests:
 tracker still reading the turn as running"; "still skips the queue drain for
 a natural end while the tracker reads a foreground phase").
 
+**Two loops streamed one turn (2026-12-24, fixed — the third duplicate-text
+incident after #527 and the 12-11 replay above)**: "实时输出时候还是会出现
+有些文本重复出现，关掉 Tab 重新打开之后加载后就不会出现" — live text
+doubled, the reloaded history correct. A V2 prompt held for subagent work,
+adopted one notification turn, and the NEXT notification turn started 18 ms
+after that member's `turn.completed` — inside the member's completion diff
+(10:27:22 local in `zcode-acp-2026-12-24.log`). `adoptForV2` read the loop
+as "on its way out" (`primaryDone` set by the earlier hold, `holding`
+cleared by the adoption) and handed the turn to an orphan loop
+(`adopted backend turn c1b7a481`); the prompt loop then re-armed its hold
+and adopted the same turn at its own filter (`adopted turn c1b7a481 into
+held prompt`, 839 ms later). The adoption had disarmed text forwarding, so
+#527's `turnId#seq` ledger held nothing: two loops dispatched every delta
+until the session was reopened, and each later event was logged twice
+(`turn.completed`, `[hold] … skipped while holding`, `backend turn chain
+ended`). The loop now marks the window itself (`PendingTurn.betweenMembers`,
+set when a member's terminal is consumed, cleared at the hold or the exit)
+and three pieces read that mark instead of guessing from
+`primaryDone && !holding`: `adoptForV2` hands a turn to an orphan loop only
+when no loop has a claim on it (an unfinished first turn, a hold, or that
+window with subagent work outstanding); the listener's text forwarding
+treats the same loop as the held prompt (`reholdingChainLoop`, V2 loops on
+a V2-held session alone) — armed there it would have claimed the turn, and
+the hold filter leaves a claimed turn to the forwarding path (text only, no
+tool cards) for the window every multi-subagent chain hits; and
+`rivalOrphanLoop` (`handlers/session.ts`) ends a loop whose diff returns to
+an orphan loop already handed the turn, instead of re-holding beside it.
+Why a mark: a loop whose member is still running after a lost terminal
+reads the same two flags and drops the next turn's events. Regression
+tests: `tests/v2-prompt.test.ts` ("a held chain keeps a notification turn
+that starts during an adopted member's completion diff to one loop" — text
+once and its tool card rendered; "a held chain steps aside when an orphan
+loop was handed the turn it meant to adopt"; "a notification turn that
+starts while an adopted member is still running is rendered once").
+
 **Relay engine parity audit (2026-12-09 — pi reported without tps, automatic
 compaction or file browsing; "many features not aligned, the other engines
 probably too"; four bridge-owned gaps closed, the engine-level list below is
