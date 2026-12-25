@@ -105,7 +105,7 @@ export function buildV2App(server: ZcodeAcpServer, allCommands: CommandList): v2
     .onRequest("session/set_title", (ctx) => setSessionTitleV2(server, ctx.params))
     // Account-level: names no session, so it is callable after initialize alone.
     .onRequest("quota/status", () => quotaStatusV2())
-    .onNotification("session/cancel", (ctx) => cancelV2(server, ctx.params))
+    .onNotification("session/cancel", (ctx) => cancelV2(server, ctx.params, handleFor(ctx)))
     .onRequest("terminal/cancel", (ctx) =>
       cancelV2Background(server, { terminalId: ctx.params.terminalId }, ctx.params.sessionId),
     )

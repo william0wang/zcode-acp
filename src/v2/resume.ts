@@ -22,7 +22,7 @@ import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
 import { configPublishedWhileSaving } from "../config/options.js";
 import { resendPendingInteractions } from "../handlers/server-requests.js";
-import { loadSession } from "../handlers/session.js";
+import { loadSession, type OpeningView, trackResumingAlias } from "../handlers/session.js";
 import { lookupLazySession } from "../lazy-sessions.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import { runningZcodeSids } from "../remote/status-endpoint.js";
@@ -60,10 +60,12 @@ export async function resumeSessionV2(
   allCommands: CommandList,
 ): Promise<v2.ResumeSessionResponse> {
   const acpSid = params.sessionId;
+  const resumeView: OpeningView = { acpSid, owner: handle.connectionContext };
   const durableIds = new Map<string, string>();
   const identityOf = (sid: string): string => {
     const resident = server.resolveSid(sid);
     if (resident) return resident;
+    if (sid === acpSid && resumeView.selectedSid) return resumeView.selectedSid;
     const cached = durableIds.get(sid);
     if (cached) return cached;
     const identity = lookupLazySession(sid)?.zcodeSid ?? sid;
@@ -117,6 +119,7 @@ export async function resumeSessionV2(
   let menu: Promise<acp.SessionConfigOption[] | undefined> | undefined;
   let options: acp.SessionConfigOption[];
   let response: Omit<v2.ResumeSessionResponse, "configOptions">;
+  const releaseAlias = trackResumingAlias(server, resumeView);
   try {
     await (replay.kind === "none"
       ? emitV2To(handle, acpSid, loading)
@@ -129,9 +132,10 @@ export async function resumeSessionV2(
       v1Params,
       asClientContext(view.client),
       replay.kind === "none"
-        ? { aliasWrites }
+        ? { aliasWrites, resumeView }
         : {
             aliasWrites,
+            resumeView,
             // The batch already owns the FIFO. Enqueuing would wait on itself.
             onReplayComplete: (replayMeta) =>
               view.completeReplay({
@@ -191,6 +195,7 @@ export async function resumeSessionV2(
     }
     throw error;
   } finally {
+    releaseAlias();
     stopProgress?.();
     await view.finish().finally(finishAttach);
   }
