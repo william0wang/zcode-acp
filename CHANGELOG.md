@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.119.0](https://github.com/william0wang/zcode-acp/compare/v0.118.5...v0.119.0) (2026-12-25)
+
+
+### Features
+
+* **v2:** move usage, diffs, loading, terminals, rewind, quota and titles onto the ACP standard ([#597](https://github.com/william0wang/zcode-acp/issues/597)) ([fa5c9f6](https://github.com/william0wang/zcode-acp/commit/fa5c9f6059ff0af0bdac8d83815eee9412604c63))
+
+
+### Bug Fixes
+
+* serialize native lazy session alias updates across bridges ([#595](https://github.com/william0wang/zcode-acp/issues/595)) ([ae1bd07](https://github.com/william0wang/zcode-acp/commit/ae1bd076a8c78ca83b17f07330e4218f0ec2c4c1))
+* **v2:** keep a notification turn that starts inside a chain member's completion diff to one loop ([#596](https://github.com/william0wang/zcode-acp/issues/596)) ([c8ba550](https://github.com/william0wang/zcode-acp/commit/c8ba550dad40f341810434bd1fa6a954b977d8de))
+
 ## [0.118.5](https://github.com/william0wang/zcode-acp/compare/v0.118.4...v0.118.5) (2026-12-22)
 
 
