@@ -142,6 +142,18 @@ export interface PendingTurn {
    */
   holding?: boolean;
   /**
+   * True while the loop sits in an adopted member's post-terminal window: the
+   * member's terminal was consumed and the loop is on its way to its hold
+   * decision (last-reply fallback, completion diff, mode reconciliation). Read
+   * by BackgroundTaskListener at event ARRIVAL: a backend turn starting right
+   * there (the next notification turn, 18 ms after the previous member's
+   * terminal — observed live 2026-12-24) meets a loop that reads "done, not
+   * holding" exactly like one whose member is still running after its terminal
+   * was lost, and only this flag tells them apart — the former re-holds and
+   * adopts that turn, the latter drops its events.
+   */
+  betweenMembers?: boolean;
+  /**
    * Set once the FIRST backend turn of this prompt reached its terminal: the
    * original prompt was delivered and its reply is in the context.
    * runOneTurn's catch blocks consult it to skip the resend ladder and the
