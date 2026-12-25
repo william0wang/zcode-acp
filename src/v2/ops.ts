@@ -11,7 +11,7 @@ import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
 import { readArchiveFlags, setSessionArchived } from "../archive-store.js";
-import { buildConfigOptions } from "../config/options.js";
+import { buildConfigOptions, configPublishedWhileSaving } from "../config/options.js";
 import { clearClosedSessionIds } from "../closed-sessions.js";
 import { ZCODE_KIND } from "../engines/registry.js";
 import { fork } from "../handlers/extensions.js";
@@ -160,19 +160,25 @@ export async function forkV2(
     }
     target = { kind: "message", messageId: match[1] };
   }
-  const result = (await fork(server, {
-    sessionId: params.sessionId,
-    ...(target ? { target } : {}),
-    ...(params.mcpServers ? { mcpServers: params.mcpServers } : {}),
-  })) as { forkedSessionId?: string };
+  const writes: Promise<void>[] = [];
+  const result = (await fork(
+    server,
+    {
+      sessionId: params.sessionId,
+      ...(target ? { target } : {}),
+      ...(params.mcpServers ? { mcpServers: params.mcpServers } : {}),
+    },
+    writes,
+  )) as { forkedSessionId?: string };
   const forkedId = result.forkedSessionId;
   if (!forkedId) throw new RequestError(-32603, "fork returned no session");
   handle.attached.add(forkedId);
   await attachV4Conversation(server, forkedId);
   const options = await buildConfigOptions(server, forkedId, undefined).catch(() => []);
+  const latest = await configPublishedWhileSaving(server, forkedId, writes);
   return {
     sessionId: forkedId,
-    configOptions: options.map(projectConfigOption) as never,
+    configOptions: (latest ?? options).map(projectConfigOption) as never,
     availableCommands: commandList(allCommands),
   };
 }

@@ -20,6 +20,7 @@ import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
+import { configPublishedWhileSaving } from "../config/options.js";
 import { resendPendingInteractions } from "../handlers/server-requests.js";
 import { loadSession } from "../handlers/session.js";
 import { lookupLazySession } from "../lazy-sessions.js";
@@ -115,6 +116,11 @@ export async function resumeSessionV2(
   };
   let stopProgress: (() => void) | undefined;
   let loaded = false;
+  const aliasWrites: Promise<void>[] = [];
+  let finishAttach: (() => void) | undefined;
+  let menu: Promise<acp.SessionConfigOption[] | undefined> | undefined;
+  let options: acp.SessionConfigOption[];
+  let response: Omit<v2.ResumeSessionResponse, "configOptions">;
   try {
     await (replay.kind === "none"
       ? emitV2To(handle, acpSid, loading)
@@ -127,8 +133,9 @@ export async function resumeSessionV2(
       v1Params,
       asClientContext(view.client),
       replay.kind === "none"
-        ? undefined
+        ? { aliasWrites }
         : {
+            aliasWrites,
             // The batch already owns the FIFO. Enqueuing would wait on itself.
             onReplayComplete: (replayMeta) =>
               view.completeReplay({
@@ -138,6 +145,15 @@ export async function resumeSessionV2(
           },
     );
     loaded = true;
+    options = result.configOptions ?? [];
+    // Either the replay view or the save may finish first. A publication
+    // before both have finished still precedes the response.
+    if (aliasWrites.length) {
+      const attached = new Promise<void>((resolve) => {
+        finishAttach = resolve;
+      });
+      menu = configPublishedWhileSaving(server, acpSid, [attached, ...aliasWrites]);
+    }
     stopProgress?.();
 
     const zcodeSid = server.resolveSid(acpSid);
@@ -165,8 +181,7 @@ export async function resumeSessionV2(
         ...(c.input ? { input: c.input } : {}),
       }),
     );
-    return {
-      configOptions: (result.configOptions ?? []).map(projectConfigOption) as never,
+    response = {
       availableCommands: commands as never,
       _meta: {
         ...meta,
@@ -181,6 +196,11 @@ export async function resumeSessionV2(
     throw error;
   } finally {
     stopProgress?.();
-    await view.finish();
+    await view.finish().finally(finishAttach);
   }
+  // Finish the attach and release the replay view before waiting for disk.
+  return {
+    ...response,
+    configOptions: ((await menu) ?? options).map(projectConfigOption) as never,
+  };
 }

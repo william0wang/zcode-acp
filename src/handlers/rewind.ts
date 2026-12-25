@@ -48,7 +48,7 @@ import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
 import { emitSessionTurnState } from "./io.js";
 import { fetchMessages } from "./replay.js";
-import { ensureRealSession } from "./session.js";
+import { resolveSessionForRequest } from "./session.js";
 
 /** v4/command budget — the edit path includes a preempt stop barrier (the
  * backend waits for a running turn to unwind) before the rewind cut and
@@ -291,9 +291,9 @@ interface RewindRequest {
 async function runRewind(
   server: ZcodeAcpServer,
   acpSid: string,
-  zcodeSid: string,
   buildRequest: (snapshot: RowsRangeSnapshot) => RewindRequest,
 ): Promise<Record<string, unknown>> {
+  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, acpSid);
   const listener = await server.ensureBackgroundListener(zcodeSid, { subscribe: true });
   let accepted = false;
   let claimToken: number | null = null;
@@ -315,6 +315,7 @@ async function runRewind(
         accepted = true;
         log(`rewind ${request.type} → accepted (rewound ${request.rewoundMessageId.slice(-8)})`);
         await rebaseAfterRewind(server, zcodeSid);
+        await aliasSaved;
         return { ok: true, rewoundMessageId: request.rewoundMessageId };
       }
       if (attempt >= REWIND_STALE_RETRIES) {
@@ -369,8 +370,7 @@ export async function editUserMessage(
     // keep the failure from burning a rewind round trip.
     throw new RequestError(-32602, "edit_user_message requires non-empty newText");
   }
-  const zcodeSid = await ensureRealSession(server, params.sessionId);
-  return runRewind(server, params.sessionId, zcodeSid, (snapshot) => {
+  return runRewind(server, params.sessionId, (snapshot) => {
     const row = resolveEditRow(snapshot, messageId);
     return {
       type: "editUserQuery",
@@ -394,8 +394,7 @@ export async function retryTurn(
 ): Promise<Record<string, unknown>> {
   const messageId =
     typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
-  const zcodeSid = await ensureRealSession(server, params.sessionId);
-  return runRewind(server, params.sessionId, zcodeSid, (snapshot) => {
+  return runRewind(server, params.sessionId, (snapshot) => {
     const row = resolveRetryRow(snapshot, messageId);
     return {
       type: "retryTurn",

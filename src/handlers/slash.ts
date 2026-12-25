@@ -377,6 +377,7 @@ export async function handleSlashCommand(
   zcodeSid: string,
   text: string,
   client?: acp.AgentContext,
+  aliasWrites?: Promise<void>[],
 ): Promise<acp.PromptResponse | null> {
   const stripped = text.trim();
   if (!stripped.startsWith("/")) return null;
@@ -385,6 +386,7 @@ export async function handleSlashCommand(
   const cmd = (parts[0] ?? "").toLowerCase();
   const arg = (parts[1] ?? "").trim();
   const chunkMsgId = randomUUID();
+  const writes = aliasWrites ?? [];
 
   const feedback = async (msg: string): Promise<void> => {
     await sendTextChunk(cx, acpSid, msg, chunkMsgId);
@@ -392,6 +394,7 @@ export async function handleSlashCommand(
 
   const ok = async (msg: string): Promise<acp.PromptResponse> => {
     await feedback(msg);
+    if (!aliasWrites && writes.length) await Promise.all(writes);
     return { stopReason: "end_turn" };
   };
 
@@ -540,7 +543,7 @@ export async function handleSlashCommand(
         // history, and the broadcast cx would append it to every OTHER
         // attached client's transcript — the "replay disorder" fixed for
         // session/load + session/resume (2026-09-21), same rule here.
-        const result = await resumeIntoSession(server, client ?? cx, acpSid, chosen);
+        const result = await resumeIntoSession(server, client ?? cx, acpSid, chosen, writes);
         if (!result.ok) return ok(result.error);
         return ok(messages().slashResumed(result.title ?? chosen));
       }
@@ -556,7 +559,7 @@ export async function handleSlashCommand(
         // the typed arg may be a stale-dialect spelling that only resolved
         // via model-resolution.
         const landed = lastSwitchedModelValue(server, zcodeSid) ?? arg;
-        rememberModelChoice(server, acpSid, zcodeSid, { model: landed });
+        writes.push(rememberModelChoice(server, acpSid, zcodeSid, { model: landed }));
         await emitConfigOptionUpdate(server, cx, acpSid, zcodeSid, "model");
         // Ack with the landed MODEL id — the user typed a short form, and the
         // full `provider\model` encoding reads as noise.
@@ -580,7 +583,9 @@ export async function handleSlashCommand(
         }
         // Remember a thought-level switch like the dropdown path — /thought
         // is the TUI's only level switch and must survive resumes.
-        if (cmd === "thought") rememberModelChoice(server, acpSid, zcodeSid, { thought: arg });
+        if (cmd === "thought") {
+          writes.push(rememberModelChoice(server, acpSid, zcodeSid, { thought: arg }));
+        }
         // Notify the editor UI through the ONE mode-switch publish:
         // emitConfigOptionUpdate applies the switch's Plan semantics, publishes
         // config_option_update (+ current_mode_update for mode) from the same

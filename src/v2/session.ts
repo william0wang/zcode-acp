@@ -19,9 +19,10 @@ import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
 import {
   cancel,
-  ensureRealSession,
+  finishSessionMenu,
   newSession,
   prompt,
+  resolveSessionForRequest,
   setConfigOptionHandler,
   type PromptRunOptions,
 } from "../handlers/session.js";
@@ -101,19 +102,25 @@ export async function newSessionV2(
   handle: ClientHandle,
   allCommands: CommandList,
 ): Promise<v2.NewSessionResponse> {
+  const writes: Promise<void>[] = [];
   const result = await newSession(
     server,
     params as unknown as acp.NewSessionRequest,
     asClientContext(handle),
+    writes,
   );
   const sessionId = result.sessionId;
   handle.attached.add(sessionId);
   for (const sid of server.sessionAliases(sessionId)) handle.closed.delete(sid);
   const zcodeSid = server.resolveSid(sessionId);
   if (zcodeSid) {
-    await attachV4Conversation(server, zcodeSid);
-    void checkMcpAuthorization(server, sessionId).catch(() => undefined);
+    writes.push(
+      attachV4Conversation(server, zcodeSid).then(() => {
+        void checkMcpAuthorization(server, sessionId).catch(() => undefined);
+      }),
+    );
   }
+  await finishSessionMenu(server, sessionId, result, writes);
   return {
     sessionId,
     ...(result.configOptions
@@ -174,7 +181,13 @@ export async function promptV2(
   const acpSid = params.sessionId;
   const zcodeSid = server.resolveSid(acpSid);
   const key = params.idempotencyKey;
-  if (key == null) return submitPrompt(server, params, handle, zcodeSid);
+  // Submit immediately so a following prompt sees the running turn and
+  // queues behind it. Only the successful answer waits for the lazy alias.
+  if (key == null) {
+    const result = await submitPrompt(server, params, handle, zcodeSid);
+    await server.pendingAliasWrites.get(acpSid);
+    return result;
+  }
 
   // Require a live mapping or a known session/new placeholder. The key
   // cannot opt an unknown session into the shared pipeline's lazy recovery.
@@ -198,20 +211,21 @@ export async function promptV2(
     if (known !== undefined) return duplicatePrompt(known);
   }
 
-  const ensureSession = () => {
+  const ensureSession = async () => {
     const current = server.resolveSid(acpSid) ?? server.pendingSessions.get(acpSid);
     if (current !== (backendSidOf(target) ?? target)) {
       throw new RequestError(-32002, `session changed before prompt submission: ${acpSid}`, {
         sessionId: acpSid,
       });
     }
-    return ensureRealSession(server, acpSid);
+    return (await resolveSessionForRequest(server, acpSid)).zcodeSid;
   };
   // Publish the flight before starting any of the async submission paths.
   const response = Promise.resolve().then(async () => {
     const result = await submitPrompt(server, params, handle, zcodeSid, ensureSession);
     const submittedSid = backendSidOf(target);
     if (submittedSid !== undefined) await rememberPromptKey(submittedSid, key, result.messageId);
+    await server.pendingAliasWrites.get(acpSid);
     return result;
   });
   if (!pending) {

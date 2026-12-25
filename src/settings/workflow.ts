@@ -31,7 +31,7 @@ import {
   workflowOverrideNow,
   type WorkflowGate,
 } from "../config/workflow-gate.js";
-import { ensureRealSession } from "../handlers/session.js";
+import { ensureRealSession, resolveSessionForRequest } from "../handlers/session.js";
 import { loadAliasesByZcodeSid, lookupLazySession, rememberLazySession } from "../lazy-sessions.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
@@ -661,13 +661,17 @@ function throwAckRejection(ack: CommandAck, type: string): never {
  * Map an APP-provided session id to the backend zcodeSid. Uses the full
  * resolution path (in-memory mapping, durable-store recovery, lazy
  * materialization) — the same facility every session-scoped extension method
- * goes through (`resolveSidOrThrow` → `ensureRealSession`). The backend
+ * goes through (`resolveSessionForRequest`). The backend
  * enforces idleness at start time (`session_busy`); the bridge does not
  * pre-check.
  */
-async function mapProvidedSession(server: ZcodeAcpServer, acpSid: string): Promise<string> {
+async function mapProvidedSession(server: ZcodeAcpServer, acpSid: string) {
   try {
-    return await ensureRealSession(server, acpSid);
+    const session = await resolveSessionForRequest(server, acpSid);
+    if (session.aliasSaved && server.isDiscoveryRetired(acpSid)) {
+      throw new Error("session closed during workflow creation");
+    }
+    return session;
   } catch (e) {
     throw new WorkflowApiError(
       404,
@@ -695,8 +699,13 @@ async function discardCreatedSession(
   server.pendingSessions.delete(acpSid);
   server.remoteCreatedSessions.delete(acpSid);
   server.sessionCwds.delete(acpSid);
+  // A generation change during persistence can reject create after it
+  // published both mappings. Forget our reverse entry without sending a
+  // close to the replacement backend.
+  const mapped = zcodeSid ?? server.sessionMap.get(acpSid);
   server.sessionMap.delete(acpSid);
-  if (zcodeSid) server.acpSidByZcodeSid.delete(zcodeSid);
+  if (mapped && server.acpSidByZcodeSid.get(mapped) === acpSid)
+    server.acpSidByZcodeSid.delete(mapped);
   server.backendLoadedSessions.delete(acpSid);
   if (!zcodeSid) return;
   try {
@@ -755,21 +764,25 @@ export async function startSavedWorkflow(
   await requireWorkflowEnabled(server);
 
   let zcodeSid: string;
+  let aliasSaved: Promise<void> | undefined;
   let createdAcpSid: string | null = null;
   if (input.acpSessionId) {
-    zcodeSid = await mapProvidedSession(server, input.acpSessionId);
+    ({ zcodeSid, aliasSaved } = await mapProvidedSession(server, input.acpSessionId));
   } else {
     createdAcpSid = randomUUID();
     const cwd = server.projectCwd();
     server.pendingSessions.set(createdAcpSid, { cwd });
     server.sessionCwds.set(createdAcpSid, cwd);
-    rememberLazySession(createdAcpSid, cwd);
+    await rememberLazySession(createdAcpSid, cwd);
     // Remote-created: the App has no editor-side session storage, so the
     // active-session list must advertise this id for as long as the bridge
     // lives (collectSessions reads exactly this set).
     server.remoteCreatedSessions.add(createdAcpSid);
     try {
       zcodeSid = await ensureRealSession(server, createdAcpSid);
+      if (server.isDiscoveryRetired(createdAcpSid)) {
+        throw new Error("session closed during workflow creation");
+      }
     } catch (e) {
       await discardCreatedSession(server, createdAcpSid, undefined);
       throw new WorkflowApiError(502, "session_create_failed", messageOf(e));
@@ -803,6 +816,7 @@ export async function startSavedWorkflow(
     // (server.workflowRunNames → armWorkflowRunPoller → pushRunSettled).
     server.workflowRunNames.set(result.runId, input.name);
   }
+  await aliasSaved;
   return {
     acpSessionId: input.acpSessionId ?? createdAcpSid!,
     ...(typeof result.runId === "string" ? { runId: result.runId } : {}),
@@ -820,13 +834,14 @@ export async function resumeWorkflowRun(
   input: { runId: string; acpSessionId: string; name?: string },
 ): Promise<void> {
   await requireWorkflowEnabled(server);
-  const zcodeSid = await mapProvidedSession(server, input.acpSessionId);
+  const { zcodeSid, aliasSaved } = await mapProvidedSession(server, input.acpSessionId);
   const ack = await sendCommand(server, "resumeWorkflowRun", zcodeSid, {
     workId: input.runId,
     ...(input.name ? { name: input.name } : {}),
   });
   if (ack.status !== "accepted") throwAckRejection(ack, "resumeWorkflowRun");
   if (input.name) server.workflowRunNames.set(input.runId, input.name);
+  await aliasSaved;
 }
 
 /**
@@ -841,7 +856,7 @@ export async function stopWorkflowRun(
   input: { runId: string; acpSessionId: string },
 ): Promise<void> {
   await requireWorkflowEnabled(server);
-  const zcodeSid = await mapProvidedSession(server, input.acpSessionId);
+  const { zcodeSid, aliasSaved } = await mapProvidedSession(server, input.acpSessionId);
   let cancelled = false;
   try {
     const backend = await server.ensureBackend();
@@ -866,6 +881,7 @@ export async function stopWorkflowRun(
   // (same best-effort reflection the extension handler does).
   const listener = server.backgroundListeners.get(zcodeSid);
   if (listener) void listener.markCancelled(input.runId).catch((): undefined => undefined);
+  await aliasSaved;
 }
 
 // ---------- run dismissal (bridge-side hide list) ----------
@@ -963,7 +979,7 @@ export async function dismissFinishedSessionRuns(
   acpSessionId: string,
 ): Promise<{ ok: true; dismissed: number }> {
   await requireWorkflowEnabled(server);
-  const zcodeSid = await mapProvidedSession(server, acpSessionId);
+  const { zcodeSid, aliasSaved } = await mapProvidedSession(server, acpSessionId);
   const result = await conversationRuns(server, zcodeSid);
   const runs = result["runs"];
   const ids = Array.isArray(runs)
@@ -974,7 +990,9 @@ export async function dismissFinishedSessionRuns(
         return rec.status === "running" || rec.status === "pending" ? [] : [rec.runId];
       })
     : [];
-  return { ok: true as const, dismissed: dismissWorkflowRunIds(ids) };
+  const dismissed = dismissWorkflowRunIds(ids);
+  await aliasSaved;
+  return { ok: true as const, dismissed };
 }
 
 // ---------- run settings amendment (v4/command, same family as resume) ----------
@@ -1037,7 +1055,7 @@ export async function amendRunSettings(
       "nothing to amend — send subagentModel and/or maxConcurrency",
     );
   }
-  const zcodeSid = await mapProvidedSession(server, input.acpSessionId);
+  const { zcodeSid, aliasSaved } = await mapProvidedSession(server, input.acpSessionId);
   const ack = await sendCommand(server, "amendWorkflowRunSettings", zcodeSid, {
     workId: input.runId,
     ...(input.subagentModel !== undefined ? { subagentModel: input.subagentModel } : {}),
@@ -1068,6 +1086,7 @@ export async function amendRunSettings(
       "amend ack is missing runId/toolCallId — the app cannot re-point its run view",
     );
   }
+  await aliasSaved;
   return {
     runId: result.runId,
     toolCallId: result.toolCallId,

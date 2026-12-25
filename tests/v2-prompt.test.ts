@@ -12,22 +12,27 @@
  * held-prompt-turn.test.ts.
  */
 
+import path from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ServerRequest, ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent, ZcodeMessage } from "../src/backend/types.js";
 import { dispatchEvent } from "../src/handlers/dispatch.js";
 import { compact } from "../src/handlers/extensions.js";
-import { setTurnRateIntervalMsForTests } from "../src/handlers/session.js";
+import { ensureRealSession, setTurnRateIntervalMsForTests } from "../src/handlers/session.js";
 import {
   handleAskUserQuestion,
   resendPendingInteractions,
 } from "../src/handlers/server-requests.js";
 import { messages } from "../src/i18n.js";
 import { isClosedSessionId } from "../src/closed-sessions.js";
+import { lookupLazySession } from "../src/lazy-sessions.js";
 import { faceOf } from "../src/remote/client-handle.js";
 import { retireSession, setForceSettleMsForTests } from "../src/remote/session-close-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
+import { withFileLock } from "../src/settings/file-lock.js";
+import { zcodeHomeDir } from "../src/utils.js";
 import { lookupPromptKey } from "../src/v2/prompt-keys.js";
 import {
   conversationOf,
@@ -63,6 +68,9 @@ interface V4Reply {
 
 interface FakeOptions {
   onCreate?: () => Promise<void>;
+  onSetModel?: (model: string) => void;
+  onSetMode?: (mode: string) => void;
+  settings?: () => Record<string, unknown>;
   beforeSubscribeReply?: () => Promise<void> | undefined;
   beforeSendAck?: () => Promise<void>;
   /** Events pushed synchronously when the prompt's session/send is accepted. */
@@ -113,13 +121,24 @@ function fakeBackend(opts: FakeOptions = {}) {
     isDead: false,
     request: async (_id: number, method: string, params: Record<string, unknown> = {}) => {
       calls.push(method);
+      if (method === "session/setModel" && opts.onSetModel) {
+        opts.onSetModel((params.model as { modelId: string }).modelId);
+        return { result: {} };
+      }
+      if (method === "session/setMode" && opts.onSetMode) {
+        opts.onSetMode(String(params.mode));
+        return { result: { settings: opts.settings?.() } };
+      }
       switch (method) {
         case "session/create":
           await opts.onCreate?.();
           return { result: { session: { sessionId: ZSID } } };
         case "workspace/updateProviderRegistry":
         case "session/resume":
+        case "session/setThoughtLevel":
           return { result: {} };
+        case "session/lifecycle/getState":
+          return { result: { state: "unloaded" } };
         case "session/subscribe": {
           const holdReply = opts.beforeSubscribeReply?.();
           if (holdReply) await holdReply;
@@ -133,7 +152,12 @@ function fakeBackend(opts: FakeOptions = {}) {
           };
         }
         case "session/read":
-          return { result: { projection: { status: "idle", contextUsed: 0 }, settings: {} } };
+          return {
+            result: {
+              projection: { status: "idle", contextUsed: 0 },
+              settings: opts.settings?.() ?? {},
+            },
+          };
         case "session/messages":
           return { result: { messages: opts.messages?.() ?? [] } };
         case "session/subagents":
@@ -753,7 +777,374 @@ describe("v2 session/prompt on an idle session", () => {
   );
 });
 
+describe("first use while the lazy mapping is being saved", () => {
+  it.each(["V1 load", "V1 resume", "V2 resume", "V2 replay"])(
+    "keeps the mode another client published before the %s response",
+    async (route) => {
+      const server = new ZcodeAcpServer();
+      let mode = "yolo";
+      server.backend = fakeBackend({
+        settings: () => ({ mode: { current: mode, planEnabled: false } }),
+        onSetMode(value) {
+          mode = value;
+        },
+      }).backend;
+      const owner = await connectV2(server);
+      const v1 = route.startsWith("V1");
+      const client = v1 ? connect(faces(server)) : await connectV2(server);
+      try {
+        if (v1) await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const params = { cwd: process.cwd(), mcpServers: [] };
+        const { sessionId } = (await owner.request("session/new", params)).result as {
+          sessionId: string;
+        };
+        const build = expect.arrayContaining([
+          expect.objectContaining({ [v1 ? "id" : "configId"]: "mode", currentValue: "build" }),
+        ]);
+        const file = path.join(zcodeHomeDir(), "v2", "acp-lazy-sessions.json");
+        await withFileLock(file, async () => {
+          await client.send({
+            jsonrpc: "2.0",
+            id: 100,
+            method: route === "V1 load" ? "session/load" : "session/resume",
+            params: {
+              ...params,
+              sessionId,
+              ...(route === "V2 replay" ? { replayFrom: { type: "start" } } : {}),
+            },
+          });
+          await vi.waitFor(() => {
+            expect(server.clients.holdersOf([sessionId])).toHaveLength(2);
+            expect(server.lastMode.get(sessionId)).toBe("yolo");
+            if (!v1)
+              expect(
+                client.updateKinds(sessionId).filter((k) => k === "state_update").length,
+              ).toBeGreaterThanOrEqual(2);
+          });
+          await owner.request("session/set_config_option", {
+            sessionId,
+            configId: "mode",
+            type: "id",
+            value: "build",
+          });
+          await vi.waitFor(() =>
+            expect(
+              client.sessionUpdates(sessionId).map(({ update }) => update.configOptions),
+            ).toContainEqual(build),
+          );
+          expect(client.received.some((m) => m.id === 100)).toBe(false);
+        });
+        await vi.waitFor(() =>
+          expect(client.received.find((m) => m.id === 100)?.result).toBeDefined(),
+        );
+        expect(mode).toBe("build");
+        expect(client.received.find((m) => m.id === 100)?.result).toMatchObject({
+          configOptions: build,
+          ...(v1 ? { modes: { currentModeId: mode } } : {}),
+        });
+      } finally {
+        server.dispose();
+      }
+    },
+  );
+
+  it.each(["V1 load", "V1 resume", "V2 resume"])(
+    "attaches %s before another close can retire the session",
+    async (route) => {
+      const server = new ZcodeAcpServer();
+      const fake = fakeBackend();
+      server.backend = fake.backend;
+      const owner = await connectV2(server);
+      const v1 = route.startsWith("V1");
+      const client = v1 ? connect(faces(server)) : owner;
+      try {
+        if (v1) await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const session = await owner.request("session/new", { cwd: process.cwd(), mcpServers: [] });
+        const { sessionId } = session.result as { sessionId: string };
+        const file = path.join(zcodeHomeDir(), "v2", "acp-lazy-sessions.json");
+        await withFileLock(file, async () => {
+          await client.send({
+            jsonrpc: "2.0",
+            id: 100,
+            method: route === "V1 load" ? "session/load" : "session/resume",
+            params: { sessionId, cwd: process.cwd(), mcpServers: [] },
+          });
+          await vi.waitFor(() => {
+            if (v1) expect(server.clients.holdersOf([sessionId])).toHaveLength(2);
+            else expect(fake.calls).toContain("v4/conversation/subscribe");
+          });
+          await owner.request("session/close", { sessionId });
+          expect(client.received.some((m) => m.id === 100)).toBe(false);
+        });
+        await vi.waitFor(() =>
+          expect(client.received.find((m) => m.id === 100)?.result).toBeDefined(),
+        );
+        expect(server.isBackendSessionLive(sessionId)).toBe(v1);
+        expect(fake.sends.includes("session/close")).toBe(!v1);
+        expect(fake.calls.filter((m) => m === "v4/conversation/subscribe")).toHaveLength(
+          v1 ? 0 : 1,
+        );
+        expect(lookupLazySession(sessionId)?.zcodeSid).toBe(ZSID);
+      } finally {
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["hello", false],
+    ["hello", true],
+    ["/model p\\second", false],
+    ["/model p\\second", true],
+  ] as const)("applies the initial model before %s (keyed %s)", async (text, keyed) => {
+    vi.stubEnv("ZCODE_ACP_PIN_DEFAULT_MODEL", "1");
+    const server = new ZcodeAcpServer();
+    const trace: string[] = [];
+    let active = "default";
+    const fake = fakeBackend({
+      settings: () => ({ model: { current: { providerId: "p", modelId: active } } }),
+      onSetModel(model) {
+        active = model;
+        trace.push("set " + model);
+      },
+      onSend(input) {
+        trace.push("send on " + active);
+        return plainTurn(fake.ev, "reply", input);
+      },
+    });
+    server.backend = fake.backend;
+    const client = await connectV2(server);
+    try {
+      const session = await client.request("session/new", { cwd: process.cwd(), mcpServers: [] });
+      const { sessionId } = session.result as { sessionId: string };
+      const file = path.join(zcodeHomeDir(), "v2", "acp-lazy-sessions.json");
+      const model = text === "hello" ? "p\\first" : "p\\second";
+      const menu = expect.arrayContaining([
+        expect.objectContaining({ configId: "model", currentValue: model }),
+      ]);
+      const response = await withFileLock(file, async () => {
+        await client.send({
+          jsonrpc: "2.0",
+          id: 100,
+          method: "session/set_config_option",
+          params: { sessionId, configId: "model", type: "id", value: "p\\first" },
+        });
+        await vi.waitFor(() => expect(server.isBackendSessionLive(sessionId)).toBe(true));
+        const answer = await sendPrompt(client, 101, {
+          sessionId,
+          ...(keyed ? { idempotencyKey: sessionId } : {}),
+          prompt: [{ type: "text", text }],
+        });
+        await vi.waitFor(() =>
+          expect(trace.slice(-2)).toEqual([
+            "set first",
+            text === "hello" ? "send on first" : "set second",
+          ]),
+        );
+        await vi.waitFor(() =>
+          expect(
+            client.sessionUpdates(sessionId).map(({ update }) => update.configOptions),
+          ).toContainEqual(menu),
+        );
+        expect(client.received.some((m) => m.id === 100 || m.id === 101)).toBe(false);
+        return answer;
+      });
+      expect((await response()).result).toBeDefined();
+      await vi.waitFor(() =>
+        expect(client.received.find((m) => m.id === 100)?.result).toBeDefined(),
+      );
+      expect(client.received.find((m) => m.id === 100)?.result).toMatchObject({
+        configOptions: menu,
+      });
+      expect(server.sessionModelChoices.get(ZSID)?.model).toBe(model);
+      expect(lookupLazySession(sessionId)?.modelChoice?.model).toBe(model);
+    } finally {
+      server.dispose();
+    }
+  });
+
+  it("steers the running V1 turn before its mapping is saved", async () => {
+    const server = new ZcodeAcpServer();
+    let completion: ZcodeEvent[] = [];
+    const fake = fakeBackend({
+      onSend(input) {
+        const turn = plainTurn(fake.ev, "reply", input);
+        completion = turn.slice(1);
+        return turn.slice(0, 1);
+      },
+      v4: (_type, _payload, envelope) => queueAccepted(envelope),
+    });
+    server.backend = fake.backend;
+    const client = connect(faces(server));
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const session = await client.request("session/new", { cwd: process.cwd(), mcpServers: [] });
+      const { sessionId } = session.result as { sessionId: string };
+      const file = path.join(zcodeHomeDir(), "v2", "acp-lazy-sessions.json");
+      const response = await withFileLock(file, async () => {
+        const answer = await sendPrompt(client, 100, {
+          sessionId,
+          prompt: [{ type: "text", text: "hello" }],
+        });
+        await vi.waitFor(() => expect(completion.length).toBeGreaterThan(0));
+        const steer = await client.request("_session/steering", {
+          sessionId,
+          prompt: [{ type: "text", text: "another" }],
+          _meta: { steering: { priority: "next" } },
+        });
+        expect(steer.result).toEqual({ outcome: "queued" });
+        expect(fake.v4Commands.map((v) => v.type)).toEqual(["sendText"]);
+        expect(server.pendingTurns.size).toBe(1);
+        fake.push(completion);
+        await vi.waitFor(() => expect(server.pendingTurns.size).toBe(0), { timeout: 5_000 });
+        expect(client.received.some((m) => m.id === 100)).toBe(false);
+        return answer;
+      });
+      expect((await response()).result).toBeDefined();
+      expect(lookupLazySession(sessionId)?.zcodeSid).toBe(ZSID);
+    } finally {
+      server.dispose();
+    }
+  });
+});
+
 describe("native V2 prompt retries", () => {
+  it.each([false, true])(
+    "queues the next input while saving a lazy mapping (keyed %s)",
+    async (keyed) => {
+      const server = new ZcodeAcpServer();
+      const sent: string[] = [];
+      let completion: ZcodeEvent[] = [];
+      const fake = fakeBackend({
+        onSend: (input) => {
+          sent.push(input);
+          const turn = plainTurn(fake.ev, "reply", input);
+          completion = turn.slice(1);
+          return turn.slice(0, 1);
+        },
+        v4: (type, payload, envelope) => {
+          if (type === "sendText") sent.push(String(payload.text));
+          return queueAccepted(envelope);
+        },
+      });
+      server.backend = fake.backend;
+      const client = await connectV2(server);
+      const session = await client.request("session/new", { cwd: process.cwd(), mcpServers: [] });
+      const { sessionId } = session.result as { sessionId: string };
+      const file = path.join(zcodeHomeDir(), "v2", "acp-lazy-sessions.json");
+      const send = (id: number, text: string) =>
+        sendPrompt(client, id, {
+          sessionId,
+          ...(keyed ? { idempotencyKey: "order-" + text } : {}),
+          prompt: [{ type: "text", text }],
+        });
+      try {
+        const [first, second] = await withFileLock(file, async () => {
+          const first = await send(100, "first");
+          await vi.waitFor(() => expect(sent).toEqual(["first"]));
+          const second = await send(101, "second");
+          await vi.waitFor(() => expect(sent).toEqual(["first", "second"]));
+          fake.push(completion);
+          await vi.waitFor(() => expect(server.pendingTurns.size).toBe(0), { timeout: 5_000 });
+          expect(client.received.some((m) => m.id === 100 || m.id === 101)).toBe(false);
+          expect(lookupLazySession(sessionId)?.zcodeSid).toBeUndefined();
+          return [first, second] as const;
+        });
+        expect((await first()).result).toMatchObject({ _meta: { zcode: { delivery: "started" } } });
+        expect((await second()).result).toMatchObject({ _meta: { zcode: { delivery: "queued" } } });
+        expect(fake.sends).not.toContain("session/stop");
+        expect(lookupLazySession(sessionId)?.zcodeSid).toBe(ZSID);
+      } finally {
+        server.dispose();
+      }
+    },
+  );
+
+  it.each(["cancel", "close", "close then configure"])(
+    "honors %s before send while saving the first prompt's mapping",
+    async (action) => {
+      const server = new ZcodeAcpServer();
+      const subscribe = hold();
+      const fake = fakeBackend({
+        beforeSubscribeReply: () =>
+          server.pendingTurns.size ? subscribe.untilReleased : undefined,
+        onSend: () => plainTurn(fake.ev),
+      });
+      server.backend = fake.backend;
+      const client = await connectV2(server);
+      const session = await client.request("session/new", { cwd: process.cwd(), mcpServers: [] });
+      const { sessionId } = session.result as { sessionId: string };
+      const file = path.join(zcodeHomeDir(), "v2", "acp-lazy-sessions.json");
+      const key = action + "-at-lock";
+      try {
+        let response: Awaited<ReturnType<typeof sendPrompt>>;
+        const joiners: Promise<string>[] = [];
+        await withFileLock(file, async () => {
+          response = await sendPrompt(client, 100, {
+            sessionId,
+            idempotencyKey: key,
+            prompt: [{ type: "text", text: "hello" }],
+          });
+          await vi.waitFor(() => expect(server.pendingTurns.size).toBe(1));
+          expect(server.isBackendSessionLive(sessionId)).toBe(true);
+          expect(lookupLazySession(sessionId)?.zcodeSid).toBeUndefined();
+          if (action === "cancel") {
+            await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+            await vi.waitFor(() => expect(fake.sends).toContain("session/stop"));
+            subscribe.release();
+            return;
+          }
+          joiners.push(ensureRealSession(server, sessionId));
+          const closing = client.request("session/close", { sessionId });
+          await vi.waitFor(() => expect(fake.sends).toContain("session/stop"));
+          subscribe.release();
+          await closing;
+          expect(fake.sends).toContain("session/close");
+          expect(server.isBackendSessionLive(sessionId)).toBe(false);
+          if (action === "close") {
+            joiners.push(ensureRealSession(server, sessionId, { ensureResident: false }));
+            return;
+          }
+          // Dispatch the switch before letting the create finish.
+          await client.send({
+            jsonrpc: "2.0",
+            id: 101,
+            method: "session/set_config_option",
+            params: { sessionId, configId: "thought", type: "id", value: "high" },
+          });
+          await client.request("_zcode/ping", {});
+        });
+        expect((await response!()).error).toMatchObject({
+          data: { reasonCode: "cancelledBeforeSend" },
+        });
+        expect(fake.calls).not.toContain("session/send");
+        expect(lookupPromptKey(ZSID, key)).toBeUndefined();
+        await Promise.all(joiners);
+        await vi.waitFor(() => expect(lookupLazySession(sessionId)?.zcodeSid).toBe(ZSID));
+        if (action === "close then configure") {
+          await vi.waitFor(
+            () => expect(client.received.find((m) => m.id === 101)?.result).toBeDefined(),
+            { timeout: 5_000 },
+          );
+          const expected = [
+            "session/lifecycle/getState",
+            "session/resume",
+            "session/setThoughtLevel",
+          ];
+          expect(fake.calls.filter((call) => expected.includes(call))).toEqual(expected);
+          expect(server.isBackendSessionLive(sessionId)).toBe(true);
+          expect(lookupLazySession(sessionId)?.modelChoice?.thought).toBe("high");
+        } else {
+          expect(fake.calls).not.toContain("session/lifecycle/getState");
+          expect(fake.calls).not.toContain("session/resume");
+        }
+      } finally {
+        subscribe.release();
+        server.dispose();
+      }
+    },
+  );
+
   it("joins a keyed first prompt both during lazy create and through an alias after mapping", async () => {
     const create = hold();
     const fake = fakeBackend({ onCreate: () => create.untilReleased });

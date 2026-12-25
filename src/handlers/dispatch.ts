@@ -16,6 +16,7 @@ import {
   buildConfigOptions,
   effectiveModeFor,
   formatModelValue,
+  isCurrentConfigSource,
   parseModelValue,
   publishConfigOptions,
   resolveSessionMode,
@@ -194,6 +195,7 @@ async function dispatchConfigChanged(
   ev: Extract<InternalEvent, { kind: "ConfigChanged" }>,
 ): Promise<void> {
   try {
+    const generation = server.backendGeneration;
     const zcodeSid = server.resolveSid(acpSid) ?? null;
     let resolution;
     if (ev.mode !== undefined) {
@@ -212,6 +214,7 @@ async function dispatchConfigChanged(
     const options = await buildConfigOptions(server, zcodeSid, clientConnectionRoot(cx), {
       resolution,
     });
+    if (!isCurrentConfigSource(server, acpSid, zcodeSid ?? undefined, generation)) return;
     const mode = options.find((o) => o.id === "mode")?.currentValue;
     if (ev.mode !== undefined && mode === undefined && !ev.model && ev.thought === undefined)
       return;
