@@ -62,7 +62,7 @@ import { faceOf, type AnyClientContext, type ClientHandle } from "../remote/clie
 import { serveTerminateDecision } from "../remote/session-close-endpoint.js";
 import { turnRate } from "../turn-rate.js";
 import { AGENT_INFO, clientConnectionRoot, log, warn } from "../utils.js";
-import { projectCommand, projectConfigOption } from "../v2/project.js";
+import { loadingStateUpdate, projectCommand, projectConfigOption } from "../v2/project.js";
 import { HOST_CLIENT_NAME } from "./hosted-relay.js";
 import {
   readTailLimit,
@@ -79,6 +79,7 @@ import { RelaySessionList } from "./session-list.js";
 import { RelayState, type TurnToken } from "./state.js";
 import { RelayTranscript } from "./transcript.js";
 import { TurnClock } from "./turn-clock.js";
+import { RelayUsageLedger } from "./usage.js";
 import {
   describeUpstreamError,
   launchUpstream,
@@ -349,6 +350,8 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   private readonly commandSeenAt = new Map<string, number>();
   /** The running turn's clock per session: set when its prompt leaves, read at its answer. */
   private readonly clocks = new Map<string, TurnClock>();
+  /** The session's token ledger: `token_usage` and the running `usage_update` total. */
+  private readonly tokenUsage = new RelayUsageLedger();
   /** The upstream's last context gauge per session (`usage_update.used`). */
   private readonly usage = new Map<string, number>();
   /** Sessions whose agent lists `/compact` — the only ones an auto-compaction can run on. */
@@ -511,6 +514,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     this.configOptions.clear();
     this.availableCommands.clear();
     this.commandSeenAt.clear();
+    this.tokenUsage.clear();
     const upstream = this.upstream;
     this.upstream = null;
     this.listingUpstream = null;
@@ -745,6 +749,24 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     );
   }
 
+  /**
+   * A V2-only update (the standard usage updates) to every V2 holder of the
+   * session: a V1 client reads the upstream's own answer and frames instead.
+   * Goes out on the same send chain as the idle snapshot so the order is
+   * preserved.
+   */
+  private emitV2Update(sessionId: string, update: Wire): void {
+    const holders = this.clients.holdersOf([sessionId]).filter((cx) => faceOf(cx) === "v2");
+    if (holders.length === 0) return;
+    this.queueSend(
+      Promise.all(
+        holders.map((cx) =>
+          notifyClient(cx, "session/update", { sessionId, update }).catch(() => undefined),
+        ),
+      ),
+    );
+  }
+
   /** One update to one connection — a replay window's owner, or a notice's target. */
   private push(cx: AnyClientContext, sessionId: string, update: Wire): void {
     if (this.viewClosed(cx, sessionId)) return;
@@ -920,6 +942,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
         sessionId,
         turn,
         stopReason === "end_turn" ? undefined : `the agent ended it as "${stopReason}"`,
+        usageOf(response),
       );
       job.settle({ ok: true, result: response });
       return;
@@ -932,7 +955,8 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       clocks && typeof outputTokens === "number"
         ? turnRate(outputTokens, clocks.llmMs, clocks.turnMs)
         : undefined;
-    this.state.turnEnded(turn, stopReason, usage, clocks, tps);
+    this.reportTurnUsage(sessionId, usage);
+    this.state.turnEnded(turn, stopReason, clocks, tps);
     this.pushTurnSettled(
       sessionId,
       stopReason === "end_turn" ? "turn completed" : `turn ended (${stopReason})`,
@@ -949,6 +973,21 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       // of anything a client submits from here on.
       this.queue.submit(sessionId, COMPACT_PROMPT, undefined, { system: true });
     }
+  }
+
+  /**
+   * The standard usage updates of one completed backend turn, ahead of its
+   * idle snapshot: `token_usage`, then the session's running total. A turn
+   * without a usage block reports nothing.
+   */
+  private reportTurnUsage(sessionId: string, usage: Wire | undefined): void {
+    const reported = this.tokenUsage.note(sessionId, usage, this.currentModelOf(sessionId));
+    if (!reported) return;
+    this.emitV2Update(sessionId, { sessionUpdate: "token_usage", ...reported.tokenUsage });
+    this.emitV2Update(sessionId, {
+      sessionUpdate: "usage_update",
+      cumulativeUsage: reported.cumulativeUsage,
+    });
   }
 
   /**
@@ -982,10 +1021,17 @@ export class AcpRelayServer implements RemoteBridgeTarget {
    * agent's own notices and gauge reported its success — nothing of it
    * replaces the last turn's readouts, so the idle snapshot carries none.
    */
-  private settleCompaction(sessionId: string, turn: TurnToken, failure?: string): void {
+  private settleCompaction(
+    sessionId: string,
+    turn: TurnToken,
+    failure?: string,
+    usage?: Wire,
+  ): void {
     // Closed while it ran: the close is what stopped it, and nobody is left to be told.
     if (this.retired.has(sessionId)) return;
     this.noteCompacted(sessionId);
+    // The compaction's own model call counts in the session total too.
+    this.reportTurnUsage(sessionId, usage);
     if (failure) {
       this.emitNotice(sessionId, "error", messages().autoCompactFailed(failure));
       this.pushCompactionSettled(sessionId, "auto-compaction failed", failure);
@@ -1103,6 +1149,23 @@ export class AcpRelayServer implements RemoteBridgeTarget {
   }
 
   /**
+   * The identifier of the model the session's current config points at, when
+   * the upstream named one: the `model` select's value (the spelling the
+   * engine itself uses for its calls).
+   */
+  private currentModelOf(sessionId: string): string | undefined {
+    const options = this.configOptions.get(sessionId);
+    if (!options) return undefined;
+    for (const option of options) {
+      const record = wire(option);
+      const id = readString(record, "configId") ?? readString(record, "id");
+      if (id !== "model" && record["category"] !== "model") continue;
+      return readString(record, "currentValue");
+    }
+    return undefined;
+  }
+
+  /**
    * The ADR-0006 close, shared by the HTTP route and the V2 `session/close`:
    * stop a running turn (force only), tell the upstream, hide the session.
    * The conversation stays in the upstream's store — close is not delete.
@@ -1150,6 +1213,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     recordClosedSessionIds([sessionId], this.backendKind);
     this.sessionCwds.delete(sessionId);
     this.state.forget(sessionId);
+    this.tokenUsage.forget(sessionId);
     this.usage.delete(sessionId);
     this.compactable.delete(sessionId);
     this.compacted.delete(sessionId);
@@ -1314,6 +1378,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       this.sessionList.invalidate();
       this.retired.add(sessionId);
       this.history?.forget(sessionId);
+      this.tokenUsage.forget(sessionId);
       this.configOptions.delete(sessionId);
       this.availableCommands.delete(sessionId);
       this.commandSeenAt.delete(sessionId);
@@ -1631,11 +1696,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     const notifySnapshot = (update: Wire): Promise<void> =>
       handle.notify("session/update", { sessionId, update }).catch(() => undefined);
 
-    await notifySnapshot({
-      sessionUpdate: "state_update",
-      state: "_zcode_loading",
-      loading: { stage: "resume" },
-    });
+    await notifySnapshot(loadingStateUpdate({ stage: "resume" }));
 
     let response: Wire = {};
     if (method && needsCall) {

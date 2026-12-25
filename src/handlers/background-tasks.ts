@@ -55,6 +55,7 @@ import { armWorkflowRunPoller, stopWorkflowRunPoller } from "../workflow/poller.
 import { pushSettled, pushSourceLabel } from "../push/push.js";
 import { echoSteeredInputs, emitSessionTurnState } from "./io.js";
 import { dispatchEvent } from "./dispatch.js";
+import { noteUnclaimedTerminal } from "./token-usage.js";
 import { isAdoptableTurnStarted, isCompactionTurnStarted, runOrphanTurn } from "../v2/orphan.js";
 import {
   flushV2OutputFile,
@@ -742,6 +743,24 @@ export class BackgroundTaskListener implements EventListener {
           if (acpSid) echoSteeredInputs(this.server, acpSid, event.payload);
         }
         return;
+      }
+      // Token accounting of every backend turn, by turn id at arrival. The
+      // turn loops' translators drop whole classes of terminals (a foreign
+      // wake-up turn, compaction's internal turn, the abandoned turn after a
+      // bridge-side cancel) whose tokens were spent all the same, so the
+      // listener records each one: the loop that processes the terminal
+      // reports the turn itself, the listener what none did. A terminal
+      // naming no turn cannot be deduplicated: the loop's alone.
+      if (event.type === "turn.completed") {
+        const acpSid = this.server.acpSidByZcodeSid.get(this.zcodeSid);
+        const turnId =
+          (event.turnId as string | undefined) ?? (event.payload?.["turnId"] as string | undefined);
+        if (acpSid && turnId) {
+          noteUnclaimedTerminal(this.server, acpSid, {
+            id: turnId,
+            usage: (event.payload?.["usage"] as Record<string, unknown> | undefined) ?? null,
+          });
+        }
       }
       // Terminal: settle the busy WINDOW for the turn that opened it, even
       // when text forwarding was never armed (held prompt turn suppressed it)

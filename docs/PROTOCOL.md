@@ -395,7 +395,10 @@ The bridge therefore reports `inputTokens = backend inputTokens − cacheRead �
 cacheWrite` (clamped at 0) and keeps `totalTokens` verbatim (the backend's
 input+output sum equals the convention's four-bucket total). The untouched
 backend value rides in `_meta.zcode.usage.rawInputTokens` — present only when
-normalization actually changed the number.
+normalization actually changed the number. The V2 face reports usage on the
+standard updates instead (`token_usage`, `usage_update.cumulativeUsage`) and
+keeps the backend's cache-INCLUSIVE `inputTokens` there
+(`handlers/token-usage.ts`); the normalization applies to the V1 result alone.
 
 ```json
 {
@@ -787,13 +790,17 @@ advertise and are ignored (the ACP V2 face handles `cursorId` separately).
 }
 ```
 
-### `session/edit_user_message` / `session/retry_turn` — rewind extensions
+### `session/edit_user_message` / `session/retry_turn` — rewind extensions (V1 face)
 
 Edit-and-resend of the latest user message, and regenerate of the latest
 turn, mapped onto the v4 conversation commands `editUserQuery` / `retryTurn`.
 The old v3 `session/rewind` (and `session/rewindCascade`) existed up to
 app-server 0.15.x; the 0.16 app-server removed them in favor of the v4
 conversation API, and these two methods are that API's ACP surface.
+
+On the V2 face the ACP standard replaces them (`session/rewind`, rewind
+cursors, `session_rewound`, the edit carried by the next `session/prompt`) —
+see [REMOTE-CLIENTS.md](REMOTE-CLIENTS.md) §Editing or regenerating a message.
 
 **Capability:** `initialize` advertises `agentCapabilities._meta.zcode.rewind:
 true` when the desktop bundle is at/above the source-verified floor (3.14.3 —

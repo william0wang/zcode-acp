@@ -562,8 +562,14 @@ describe("session/prompt (relay face)", () => {
       ]),
     );
 
-    releases[0]({ ok: true, result: { stopReason: "end_turn", usage: { inputTokens: 5 } } });
-    await until(() => expect(client.updateKinds(sid)).toHaveLength(4));
+    releases[0]({
+      ok: true,
+      result: {
+        stopReason: "end_turn",
+        usage: { totalTokens: 5, inputTokens: 5, outputTokens: 0 },
+      },
+    });
+    await until(() => expect(client.updateKinds(sid)).toHaveLength(6));
     expect(relay.busy()).toBe(false);
     const updates = client.sessionUpdates(sid).map((p) => p.update);
     expect(updates).toEqual([
@@ -571,15 +577,212 @@ describe("session/prompt (relay face)", () => {
       { sessionUpdate: "state_update", state: "running" },
       { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hi!" } },
       {
+        sessionUpdate: "token_usage",
+        usage: { totalTokens: 5, inputTokens: 5, outputTokens: 0 },
+      },
+      {
+        sessionUpdate: "usage_update",
+        cumulativeUsage: { totalTokens: 5, inputTokens: 5, outputTokens: 0 },
+      },
+      {
         sessionUpdate: "state_update",
         state: "idle",
         stopReason: "end_turn",
-        usage: { inputTokens: 5 },
         // The relay's own turn clocks (ADR-0037), and no rate: the usage
-        // reports no output tokens.
+        // reports no output tokens. The removed `usage` field stays off.
         _meta: { zcode: { turnMs: expect.any(Number), llmMs: expect.any(Number) } },
       },
     ]);
+  });
+
+  it("replaces the cumulative total each turn and splits it by the model the session named", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const modelOption = (currentValue: string) => ({
+      type: "select",
+      id: "model",
+      name: "model",
+      category: "model",
+      currentValue,
+      options: [],
+    });
+    answer(upstream, "session/new", {
+      sessionId: "s1",
+      configOptions: [modelOption("anthropic/claude-a")],
+    });
+    const created = await client.request("session/new", { cwd: WORKSPACE, mcpServers: [] });
+    expect(created.error).toBeUndefined();
+    const sid = "s1";
+    const releases = holdPrompts(upstream);
+
+    await client.request("session/prompt", { sessionId: sid, prompt: text("one") });
+    await until(() => expect(upstream.methods()).toContain("session/prompt"));
+    releases[0]({
+      ok: true,
+      result: {
+        stopReason: "end_turn",
+        usage: { totalTokens: 150, inputTokens: 120, outputTokens: 30, cachedReadTokens: 100 },
+      },
+    });
+    await until(() =>
+      expect(
+        client.sessionUpdates(sid).filter((p) => p.update.sessionUpdate === "usage_update"),
+      ).toHaveLength(1),
+    );
+
+    upstream.push(sid, {
+      sessionUpdate: "config_option_update",
+      configOptions: [modelOption("anthropic/claude-b")],
+    });
+    await client.request("session/prompt", { sessionId: sid, prompt: text("two") });
+    await until(() =>
+      expect(upstream.methods().filter((m) => m === "session/prompt")).toHaveLength(2),
+    );
+    releases[1]({
+      ok: true,
+      result: {
+        stopReason: "end_turn",
+        usage: {
+          totalTokens: 15,
+          inputTokens: 10,
+          outputTokens: 5,
+          cachedReadTokens: 0,
+        },
+      },
+    });
+    await until(() =>
+      expect(
+        client.sessionUpdates(sid).filter((p) => p.update.sessionUpdate === "usage_update"),
+      ).toHaveLength(2),
+    );
+
+    const trail = client
+      .sessionUpdates(sid)
+      .map((p) => p.update)
+      .filter(
+        (u) =>
+          u.sessionUpdate === "token_usage" ||
+          u.sessionUpdate === "usage_update" ||
+          (u.sessionUpdate === "state_update" && u.state === "idle"),
+      );
+    expect(trail).toEqual([
+      {
+        sessionUpdate: "token_usage",
+        usage: {
+          totalTokens: 150,
+          inputTokens: 120,
+          outputTokens: 30,
+          cachedReadTokens: 100,
+        },
+        model: "anthropic/claude-a",
+      },
+      {
+        sessionUpdate: "usage_update",
+        cumulativeUsage: {
+          totalTokens: 150,
+          inputTokens: 120,
+          outputTokens: 30,
+          cachedReadTokens: 100,
+          models: [
+            {
+              model: "anthropic/claude-a",
+              usage: {
+                totalTokens: 150,
+                inputTokens: 120,
+                outputTokens: 30,
+                cachedReadTokens: 100,
+              },
+            },
+          ],
+        },
+      },
+      expect.objectContaining({ sessionUpdate: "state_update", state: "idle" }),
+      {
+        sessionUpdate: "token_usage",
+        usage: {
+          totalTokens: 15,
+          inputTokens: 10,
+          outputTokens: 5,
+          cachedReadTokens: 0,
+        },
+        model: "anthropic/claude-b",
+      },
+      {
+        sessionUpdate: "usage_update",
+        cumulativeUsage: {
+          totalTokens: 165,
+          inputTokens: 130,
+          outputTokens: 35,
+          cachedReadTokens: 100,
+          models: [
+            {
+              model: "anthropic/claude-a",
+              usage: {
+                totalTokens: 150,
+                inputTokens: 120,
+                outputTokens: 30,
+                cachedReadTokens: 100,
+              },
+            },
+            {
+              model: "anthropic/claude-b",
+              usage: {
+                totalTokens: 15,
+                inputTokens: 10,
+                outputTokens: 5,
+                cachedReadTokens: 0,
+              },
+            },
+          ],
+        },
+      },
+      expect.objectContaining({ sessionUpdate: "state_update", state: "idle" }),
+    ]);
+  });
+
+  it("starts the cumulative total over after the session is closed and reopened", async () => {
+    const { relay, upstream } = await startRelay();
+    const client = await connect(relay);
+    const sid = await newSession(client, upstream, "s1");
+    const releases = holdPrompts(upstream);
+    const totals = (): unknown[] =>
+      client
+        .sessionUpdates(sid)
+        .filter(
+          (p) =>
+            p.update.sessionUpdate === "usage_update" && p.update.cumulativeUsage !== undefined,
+        )
+        .map((p) => (p.update.cumulativeUsage as { totalTokens: number }).totalTokens);
+
+    await client.request("session/prompt", { sessionId: sid, prompt: text("one") });
+    await until(() => expect(upstream.methods()).toContain("session/prompt"));
+    releases[0]({
+      ok: true,
+      result: {
+        stopReason: "end_turn",
+        usage: { totalTokens: 100, inputTokens: 80, outputTokens: 20 },
+      },
+    });
+    await until(() => expect(totals()).toEqual([100]));
+
+    // The close retires the session and its ledger; the reopen starts at zero.
+    expect((await client.request("session/close", { sessionId: sid })).error).toBeUndefined();
+    answer(upstream, "session/resume", {});
+    const reopened = await client.request("session/resume", { sessionId: sid, cwd: WORKSPACE });
+    expect(reopened.error).toBeUndefined();
+
+    await client.request("session/prompt", { sessionId: sid, prompt: text("two") });
+    await until(() =>
+      expect(upstream.methods().filter((m) => m === "session/prompt")).toHaveLength(2),
+    );
+    releases[1]({
+      ok: true,
+      result: {
+        stopReason: "end_turn",
+        usage: { totalTokens: 10, inputTokens: 8, outputTokens: 2 },
+      },
+    });
+    await until(() => expect(totals()).toEqual([100, 10]));
   });
 
   it("the time a turn waits on the user's answer is not LLM time", async () => {
@@ -670,6 +873,8 @@ describe("session/prompt (relay face)", () => {
 
     releases[0]({ ok: true, result: { stopReason: "end_turn" } });
     await until(() => expect(relay.busy()).toBe(false));
+    // No usage block upstream: neither standard usage update is synthesized.
+    expect(client.updateKinds(sid)).toEqual(["user_message", "state_update", "state_update"]);
     expect(client.sessionUpdates(sid).at(-1)?.update).toEqual({
       sessionUpdate: "state_update",
       state: "idle",
@@ -1702,7 +1907,10 @@ describe("session/resume replay contract (relay face)", () => {
       "replay_complete",
       "state_update",
     ]);
-    expect(client.sessionUpdates("s1")[0]?.update).toMatchObject({ state: "_zcode_loading" });
+    expect(client.sessionUpdates("s1")[0]?.update).toMatchObject({
+      state: "running",
+      _meta: { zcode: { loading: { stage: "resume" } } },
+    });
     expect(client.sessionUpdates("s1").at(-1)?.update).toMatchObject({ state: "idle" });
 
     const earlier = await client.request("_zcode/session/load_earlier", {
@@ -1738,8 +1946,8 @@ describe("session/resume replay contract (relay face)", () => {
     ).toEqual([
       {
         sessionUpdate: "state_update",
-        state: "_zcode_loading",
-        loading: { stage: "resume" },
+        state: "running",
+        _meta: { zcode: { loading: { stage: "resume" } } },
       },
       { sessionUpdate: "state_update", state: "idle" },
     ]);

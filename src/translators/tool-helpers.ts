@@ -250,6 +250,11 @@ interface FileDiffDisplay {
  * `{type:"diff", path, oldText, newText}` where the texts are the old/new
  * line sets (not unified-diff strings). Empty `oldText` → null (new-file
  * convention). Returns [] when display isn't a file_diff or has no patches.
+ *
+ * Each block also carries the hunk's `oldStart` / `newStart` (1-based; 0 on
+ * the old side of a new file): the V2 face renders its `git_patch` at the
+ * line the backend reported, and a hunk that only inserts lines into an
+ * existing file is told apart from a new file by them.
  */
 export function buildDiffContent(display: unknown): ToolCallContent[] {
   if (!display || typeof display !== "object" || Array.isArray(display)) return [];
@@ -277,12 +282,18 @@ export function buildDiffContent(display: unknown): ToolCallContent[] {
       }
     }
     if (oldLines.length > 0 || newLines.length > 0) {
+      // A hunk that names no position keeps the new-file convention when it
+      // has no old side, and starts at line 1 otherwise.
+      const position = (n: unknown, noOldSide: number): number =>
+        typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : noOldSide;
       content.push({
         type: "diff",
         path: filePath,
         oldText: oldLines.length > 0 ? oldLines.join("\n") : null,
         newText: newLines.join("\n"),
-      });
+        oldStart: position(hunk.oldStart, oldLines.length === 0 ? 0 : 1),
+        newStart: position(hunk.newStart, 1),
+      } as ToolCallContent);
     }
   }
   return content;

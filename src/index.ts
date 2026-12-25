@@ -203,9 +203,13 @@ export interface ProtocolFaces {
 }
 
 /**
- * One router over the two faces: a connection's face is fixed by its
- * `initialize` and never changes (external editors speak V1, the app's own
- * clients V2).
+ * One router over the two faces: a connection's face is chosen by its
+ * `initialize` (external editors speak V1, the app's own clients V2). Since
+ * SDK 2.13.1 the router negotiates a REPEATED `initialize` again, until the
+ * client sends any other request: a connection that re-initializes with the
+ * other version moves to that face, and the retired face's connection closes
+ * by itself (`trackConnections` / `trackV2Connections`, remote/broadcast.ts),
+ * so both registries follow the move.
  */
 export function buildProtocolRouter(
   server: ZcodeAcpServer,

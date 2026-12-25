@@ -22,7 +22,7 @@ import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { turnRate } from "../turn-rate.js";
 import { warn } from "../utils.js";
-import type { WireUpdate } from "./project.js";
+import { loadingStateUpdate, type WireUpdate } from "./project.js";
 
 export type V2Phase = "idle" | "running" | "requires_action";
 
@@ -187,7 +187,6 @@ export class V2StateStore {
           ? { stopReason: "error", error: stop.error ?? { message: "turn failed" } }
           : { stopReason: stop.stopReason }
         : {}),
-      ...(stop && state.usage ? { usage: state.usage } : {}),
       ...(state.backgroundReported ? { background: state.background } : {}),
       ...(Object.keys(meta).length > 0 ? { _meta: { zcode: meta } } : {}),
     };
@@ -383,21 +382,19 @@ export async function noteStartupProgress(
 ): Promise<void> {
   const targets = resuming.get(server);
   if (!targets?.size) return;
-  let update: WireUpdate;
-  if (method === "startup/pluginsDegraded") {
-    update = {
-      sessionUpdate: "notice",
-      severity: "warning",
-      title: "Plugins degraded",
-      _meta: { zcode: { startup: params } },
-    };
-  } else {
-    const loading =
-      method === "startup/storageState"
-        ? { stage: "storage", phase: params["phase"], elapsedMs: params["elapsedMs"] }
-        : { stage: "plugins", ...params };
-    update = { sessionUpdate: "state_update", state: "_zcode_loading", loading };
-  }
+  const update: WireUpdate =
+    method === "startup/pluginsDegraded"
+      ? {
+          sessionUpdate: "notice",
+          severity: "warning",
+          title: "Plugins degraded",
+          _meta: { zcode: { startup: params } },
+        }
+      : loadingStateUpdate(
+          method === "startup/storageState"
+            ? { stage: "storage", phase: params["phase"], elapsedMs: params["elapsedMs"] }
+            : { stage: "plugins", ...params },
+        );
   await Promise.all(
     [...targets].map((target) =>
       emitV2To(target.handle, target.sessionId, update, () => targets.has(target)),

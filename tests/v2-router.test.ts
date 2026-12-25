@@ -1,7 +1,8 @@
 /**
- * Protocol router over the two faces (ADR-0039): a connection's face is fixed
- * by its `initialize`, the V1 answer is byte-identical to the V1 app's own,
- * and a V2 connection enters the registry as a ClientHandle.
+ * Protocol router over the two faces (ADR-0039): a connection's face is chosen
+ * by its `initialize` (a repeated one before any other request moves it), the
+ * V1 answer is byte-identical to the V1 app's own, and a V2 connection enters
+ * the registry as a ClientHandle.
  */
 import { agentProtocolRouter } from "@agentclientprotocol/sdk/experimental/v2";
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
@@ -131,7 +132,9 @@ describe("protocol router", () => {
           mcp: { http: {} },
           fork: {},
           archive: {},
+          title: {},
         },
+        quota: {},
       },
     });
     // Nothing a product client does not call is declared.
@@ -140,7 +143,6 @@ describe("protocol router", () => {
     expect(caps.providers).toBeUndefined();
     expect(caps.session?.status).toBeUndefined();
     expect(caps.session?.options).toBeUndefined();
-    expect(caps.session?.title).toBeUndefined();
     expect(caps.session?.delete).toBeUndefined();
     expect((response.result as { authMethods?: unknown }).authMethods).toBeUndefined();
 
@@ -163,20 +165,45 @@ describe("protocol router", () => {
     expect(response.result).toMatchObject({ protocolVersion: 2 });
   });
 
-  it("never re-routes a V2 connection: a lower repeat gets -32022, a later one -32600", async () => {
+  it("re-routes a connection on a repeated initialize until another request fixes its face", async () => {
     const server = new ZcodeAcpServer();
     const client = connect(faces(server));
-    await client.request("initialize", V2_INITIALIZE);
+    const first = await client.request("initialize", V2_INITIALIZE);
+    expect(first.result).toMatchObject({ protocolVersion: 2 });
+    expect(server.clients.v2Handles()).toHaveLength(1);
 
+    // No other request in between: the SDK router (2.13.1+) negotiates again
+    // and moves the connection to the other face. The V2 handle must not
+    // outlive the V2 route it belongs to.
     const lower = await client.request("initialize", { protocolVersion: 1 });
-    expect(lower.error).toMatchObject({ code: -32022, data: { requested: 1, supported: [2] } });
+    expect(lower.result).toMatchObject({ protocolVersion: 1 });
+    await vi.waitFor(() => expect(server.clients.v2Handles()).toHaveLength(0));
+    expect(server.clients.size).toBe(1);
 
-    // Any other request fixes the face for good (session/status stays off the face).
+    // Any other request fixes the face for good: a later initialize reaches
+    // the V1 app, which answers as V1 (session/status stays off the face).
     const unknown = await client.request("session/status", { sessionId: "s" });
     expect(unknown.error).toMatchObject({ code: -32601 });
     const repeated = await client.request("initialize", V2_INITIALIZE);
-    expect(repeated.error).toMatchObject({ code: -32600 });
+    expect(repeated.result).toMatchObject({ protocolVersion: 1 });
+    expect(server.clients.v2Handles()).toHaveLength(0);
+  });
+
+  it("moves a V1 connection to V2 the same way and forgets the V1 connection", async () => {
+    const server = new ZcodeAcpServer();
+    const client = connect(faces(server));
+    const v1 = await client.request("initialize", { protocolVersion: 1 });
+    expect(v1.result).toMatchObject({ protocolVersion: 1 });
+    expect(server.clients.size).toBe(1);
+
+    const higher = await client.request("initialize", V2_INITIALIZE);
+    expect(higher.result).toMatchObject({ protocolVersion: 2 });
+    // The registry counts both faces: the V2 handle alone must remain.
+    await vi.waitFor(() =>
+      expect(server.clients.snapshot().every((cx) => faceOf(cx) === "v2")).toBe(true),
+    );
     expect(server.clients.v2Handles()).toHaveLength(1);
+    expect(server.clients.size).toBe(1);
   });
 
   it("keeps V1-only methods off the V2 face and the V2-only initialize off V1", async () => {
@@ -264,7 +291,8 @@ describe("protocol router", () => {
       expect(await errorCode(legacy, method), method).toBe(-32602);
     }
     // Renamed on V2 (ADR-0039): the bare names are gone there, the `_zcode/`
-    // ones were never on V1.
+    // ones were never on V1. The private rewind methods are off the V2 face:
+    // rewind is `session/rewind` there.
     for (const method of [
       "session/load",
       "session/load_earlier",
@@ -273,12 +301,10 @@ describe("protocol router", () => {
     ]) {
       expect(await errorCode(v2Client, method), method).toBe(-32601);
     }
-    for (const method of [
-      "_zcode/session/load_earlier",
-      "_zcode/session/edit_user_message",
-      "_zcode/session/retry_turn",
-    ]) {
-      expect(await errorCode(v2Client, method), method).toBe(-32602);
+    expect(await errorCode(v2Client, "_zcode/session/load_earlier")).toBe(-32602);
+    expect(await errorCode(legacy, "_zcode/session/load_earlier")).toBe(-32601);
+    for (const method of ["_zcode/session/edit_user_message", "_zcode/session/retry_turn"]) {
+      expect(await errorCode(v2Client, method), method).toBe(-32601);
       expect(await errorCode(legacy, method), method).toBe(-32601);
     }
     // The clients' wake probes ping `_zcode/ping`: a real method on V2, and

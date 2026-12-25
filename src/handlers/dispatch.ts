@@ -36,6 +36,7 @@ import type { InternalEvent } from "../translators/types.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { clientConnectionRoot, warn } from "../utils.js";
 import { sendSessionUpdate, sendSessionUpdatePerClient } from "./io.js";
+import { noteUsageGauge } from "./token-usage.js";
 import { emitV2 } from "../v2/state.js";
 
 /** True once the EPERM hint fired for this process — throttled to one shot. */
@@ -507,6 +508,8 @@ async function dispatchUsageDelta(
   const zcodeSid = server.resolveSid(acpSid) ?? acpSid;
   const { providerId, modelId } = parseModelValue(await currentModelCached(server, zcodeSid));
   const size = usageWindowSize(providerId, modelId, ev.size);
+  // The cumulative usage update repeats the gauge where V1 still requires it.
+  noteUsageGauge(server, zcodeSid, ev.used, size);
   await sendSessionUpdate(cx, acpSid, {
     sessionUpdate: "usage_update",
     used: ev.used,

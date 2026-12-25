@@ -139,10 +139,10 @@ describe("v2 session/resume", () => {
           ].includes(k),
       );
     expect(kinds).toEqual(["state_update", "state_update"]);
-    expect(client.sessionUpdates(SESSION)[0]?.update).toMatchObject({
+    expect(client.sessionUpdates(SESSION)[0]?.update).toEqual({
       sessionUpdate: "state_update",
-      state: "_zcode_loading",
-      loading: { stage: "resume" },
+      state: "running",
+      _meta: { zcode: { loading: { stage: "resume" } } },
     });
     expect(
       client
@@ -322,10 +322,7 @@ describe("v2 session/resume", () => {
       mcpServers: [{ type: "unsupported", name: "broken" }],
     });
     expect(response.error).toMatchObject({ code: -32602 });
-    expect(client.sessionUpdates(SESSION).map((p) => p.update.state)).toEqual([
-      "_zcode_loading",
-      "idle",
-    ]);
+    expect(client.sessionUpdates(SESSION).map((p) => p.update.state)).toEqual(["running", "idle"]);
     expect(handle.attached.has(SESSION)).toBe(true);
   });
 
@@ -659,7 +656,11 @@ describe("v2 session/resume", () => {
     expect((await resume).error).toBeUndefined();
     const updates = client.sessionUpdates(SESSION).map((p) => p.update);
     expect(updates.slice(0, 5)).toMatchObject([
-      { sessionUpdate: "state_update", state: "_zcode_loading" },
+      {
+        sessionUpdate: "state_update",
+        state: "running",
+        _meta: { zcode: { loading: { stage: "resume" } } },
+      },
       { sessionUpdate: "agent_message_chunk", content: { text: "already seen" } },
       { sessionUpdate: "replay_complete" },
       { sessionUpdate: "agent_message_chunk", content: { text: " seen" } },
@@ -885,7 +886,11 @@ describe("v2 compaction lifecycle", () => {
       client
         .sessionUpdates(SESSION)
         .map(({ update }) => update)
-        .find((u) => u.sessionUpdate === "state_update" && u.state !== "_zcode_loading"),
+        .find(
+          (u) =>
+            u.sessionUpdate === "state_update" &&
+            !(u._meta as { zcode?: { loading?: unknown } } | undefined)?.zcode?.loading,
+        ),
     ).toMatchObject({ state: "idle" });
     expect(result.result).toMatchObject({
       _meta: { zcode: { replayMeta: { turnActive: false } } },
@@ -925,13 +930,15 @@ describe("v2 loading progress", () => {
       const updates = client.sessionUpdates(SESSION).map((p) => p.update);
       // Every attach opens with the loading snapshot. The backend's own startup
       // progress rides only a state-only attach, which has nothing else to show.
-      expect(updates.filter((u) => u.state === "_zcode_loading")).toEqual(
+      expect(updates.filter((u) => u.state === "running")).toEqual(
         replay
-          ? [expect.objectContaining({ loading: { stage: "resume" } })]
+          ? [expect.objectContaining({ _meta: { zcode: { loading: { stage: "resume" } } } })]
           : [
-              expect.objectContaining({ loading: { stage: "resume" } }),
+              expect.objectContaining({ _meta: { zcode: { loading: { stage: "resume" } } } }),
               expect.objectContaining({
-                loading: { stage: "storage", phase: "migrating", elapsedMs: 12 },
+                _meta: {
+                  zcode: { loading: { stage: "storage", phase: "migrating", elapsedMs: 12 } },
+                },
               }),
             ],
       );

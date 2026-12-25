@@ -22,6 +22,7 @@ import type { ZcodeAcpServer } from "../server.js";
 import { renderToolOutput, TOOL_STATUS_MAP, validToolName } from "../translators/tool-helpers.js";
 import { log, warn } from "../utils.js";
 import { throwError, withReplayBatch } from "./io.js";
+import { cutAtPendingRewind } from "./rewind.js";
 
 /** Upper bound for a requested tail/page size (values above clamp to this). */
 export const MAX_REPLAY_LIMIT = 500;
@@ -396,7 +397,11 @@ export async function fetchMessages(
     failedHistoryReads.add(unavailable);
     return unavailable;
   }
-  return dedupeMessages(normalizeWireMessages(result.messages ?? []));
+  return cutAtPendingRewind(
+    server,
+    zcodeSid,
+    dedupeMessages(normalizeWireMessages(result.messages ?? [])),
+  );
 }
 
 /**
@@ -548,18 +553,48 @@ export interface ReplayOptions {
 }
 
 /**
+ * The newest user row a replay of `messages` announces as text under its real
+ * id — the row the rewind cursor anchors at (the latest user message alone is
+ * editable). The same rule `replayMessages` renders by: a row hidden by its
+ * semantics, or folded into a collapsed card, is not a message on the wire.
+ */
+export function lastReplayableUserMessageId(messages: ZcodeMessage[]): string | null {
+  let last: string | null = null;
+  for (const m of messages) {
+    const info = m.info ?? {};
+    const realMid = typeof info.id === "string" && info.id ? info.id : null;
+    if (info.role !== "user" || realMid === null) continue;
+    if (info.semantics?.transcriptVisibility === "hidden") continue;
+    for (const p of m.parts ?? []) {
+      if (!p || typeof p !== "object" || (p as { type?: string }).type !== "text") continue;
+      const text = stripSystemReminders((p as { text?: string }).text ?? "");
+      if (text && !collapseUserText(text, info.semantics, info.summary)) {
+        last = realMid;
+        break;
+      }
+    }
+  }
+  return last;
+}
+
+/**
  * Replay messages as session/update notifications, oldest → newest.
  *
  * MUST run inside `withReplayBatch` for the session: this is the one sender
  * that bypasses the per-message lock in sendSessionUpdate (the batch already
  * holds it), which is what makes the batch atomic against live dispatch.
+ *
+ * `lastUserMessageId` is the newest user row the batch announced by its real
+ * id (`lastReplayableUserMessageId`) — the `session/rewind` target of a tail
+ * batch. None for a `load_earlier` page: its rows are history, never the
+ * latest message.
  */
 export async function replayMessages(
   cx: acp.AgentContext,
   acpSid: string,
   messages: ZcodeMessage[],
   opts: ReplayOptions = {},
-): Promise<number> {
+): Promise<{ replayed: number; lastUserMessageId: string | null }> {
   // load_earlier pages are marked so clients can route them apart from
   // live-turn updates (see ReplayOptions.earlierPage).
   const markEarlierPage = (update: acp.SessionUpdate): acp.SessionUpdate => {
@@ -732,7 +767,10 @@ export async function replayMessages(
     }
     replayed += 1;
   }
-  return replayed;
+  return {
+    replayed,
+    lastUserMessageId: opts.earlierPage === true ? null : lastReplayableUserMessageId(messages),
+  };
 }
 
 /**

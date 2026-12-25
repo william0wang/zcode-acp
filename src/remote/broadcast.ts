@@ -23,15 +23,51 @@ import type * as acp from "@agentclientprotocol/sdk/unstable";
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 
 import { enqueueSessionSend, waitForReplayBatch } from "../handlers/io.js";
-import { userMessageCursor } from "../v2/ops.js";
+import { clearRewindCursor, userMessageCursor } from "../v2/ops.js";
 import { clientConnectionRoot, warn } from "../utils.js";
 import {
+  legacyTerminalFrames,
   projectRequest as projectRequestParams,
   projectUpdate,
+  readsSessionRewind,
+  rewindCursorOf,
+  terminalKey,
   v2PrivateMethod,
   type WireUpdate,
 } from "../v2/project.js";
 import { faceOf, v2ConnectionRoot, type ClientHandle } from "./client-handle.js";
+
+/** Terminals each V2 connection was told about by the legacy carriers' frames. */
+const announcedTerminals = new WeakMap<ClientHandle, Set<string>>();
+
+/** Terminals each V2 connection was told about by a `terminal_update`: the
+ * background list's, which streams their bytes and ends them itself. */
+const backgroundTerminals = new WeakMap<ClientHandle, Set<string>>();
+
+/** The exit the legacy carrier of a background-owned terminal knew, for the
+ * end frame the background list sends (`terminalKey` → `exitStatus`). */
+const stashedExits = new WeakMap<ClientHandle, Map<string, Record<string, unknown>>>();
+
+/** The per-connection set of a WeakMap, created on first use. */
+function setOf(store: WeakMap<ClientHandle, Set<string>>, handle: ClientHandle): Set<string> {
+  let set = store.get(handle);
+  if (!set) store.set(handle, (set = new Set()));
+  return set;
+}
+
+/** The per-connection map of a WeakMap, created on first use. */
+function mapOf(
+  store: WeakMap<ClientHandle, Map<string, string>>,
+  handle: ClientHandle,
+): Map<string, string> {
+  let map = store.get(handle);
+  if (!map) store.set(handle, (map = new Map()));
+  return map;
+}
+
+/** The cursor that advertises `session/rewind` to a V2 connection right now,
+ * by ACP session — one connection may hold several sessions. */
+const rewindableCursor = new WeakMap<ClientHandle, Map<string, string>>();
 
 /** The AgentContext surface the bridge actually calls. */
 export interface ClientLike {
@@ -411,9 +447,14 @@ export class ClientRegistry {
    * the V2 face needs no capability for either update — the compaction
    * lifecycle reaches its holders through `emitV2` (handlers/compaction.ts),
    * never through the V1 fan-out, and the status-line notice is picked per
-   * face in `dispatchTurnInfo` (handlers/dispatch.ts).
+   * face in `dispatchTurnInfo` (handlers/dispatch.ts). `tokenUsage` gates the
+   * V1 `token_usage` update alone (handlers/token-usage.ts sends it to V2
+   * holders through `emitV2`).
    */
-  advertisesSession(cx: ClientLike, kind: "notices" | "compaction" | "cursors"): boolean {
+  advertisesSession(
+    cx: ClientLike,
+    kind: "notices" | "compaction" | "cursors" | "tokenUsage",
+  ): boolean {
     if (faceOf(cx) === "v2") return false;
     const root = clientConnectionRoot(cx);
     if (typeof root !== "object" || root === null) return false;
@@ -637,10 +678,79 @@ async function projectNotify(
     }
     const update = p.update ? projectUpdate(p.update) : null;
     if (!update) return; // dropped kinds (current_mode_update)
+    // A `terminal_update` names its terminal: the background list owns it on
+    // this connection from here. Its end frame reports the exit code the
+    // legacy carrier knew when the list itself names none.
+    let framed = update;
+    if (update.sessionUpdate === "terminal_update" && typeof update.terminalId === "string") {
+      const key = terminalKey(p.sessionId, update.terminalId);
+      setOf(backgroundTerminals, handle).add(key);
+      const stash = stashedExits.get(handle)?.get(key);
+      const exitStatus = update.exitStatus as Record<string, unknown> | null | undefined;
+      if (
+        stash &&
+        exitStatus &&
+        typeof exitStatus === "object" &&
+        exitStatus.exitCode === undefined
+      ) {
+        framed = { ...update, exitStatus: stash };
+      }
+      stashedExits.get(handle)?.delete(key);
+    }
     // Sent at once, like the V1 path: the turn loop already queues its updates
     // on the session FIFO (sendSessionUpdate) and a replay batch bypasses it
     // on purpose — queuing here would make the batch wait on its own sends.
-    const sent = notify(target, { ...p, update });
+    const gone = (): boolean =>
+      !mayWrite() || (typeof p.sessionId === "string" && handle.closed.has(p.sessionId));
+    const send = async (extra: WireUpdate): Promise<void> => {
+      const cursor = rewindCursorOf(extra);
+      if (cursor !== null) {
+        // Rewind is for a connection that declared it applies
+        // `session_rewound`; and within a session a cursor gaining the
+        // capability takes it from the one that had it — the latest user
+        // message alone is rewindable. Another session's cursor stands: one
+        // connection may hold several sessions, each with its own latest
+        // message, and the withdrawal goes out under the session it names. A
+        // rewound cursor is the client's to discard.
+        if (!readsSessionRewind(handle.capabilities)) return;
+        const sid = typeof p.sessionId === "string" ? p.sessionId : "";
+        const held = sid ? mapOf(rewindableCursor, handle) : undefined;
+        const previous = held?.get(sid);
+        if (held) {
+          if (extra.sessionUpdate === "session_rewound") held.delete(sid);
+          else held.set(sid, cursor);
+        }
+        if (previous !== undefined && previous !== cursor && !gone()) {
+          await notify(target, { ...p, update: clearRewindCursor(previous) });
+        }
+      }
+      if (gone()) return;
+      await notify(target, { ...p, update: extra });
+    };
+    await send(framed);
+    // The standard frames a legacy terminal carrier implies, on the same
+    // immediate path.
+    const legacy = p.update ? legacyTerminalFrames(p.update) : null;
+    if (legacy) {
+      const key = terminalKey(p.sessionId, legacy.terminalId);
+      if (setOf(backgroundTerminals, handle).has(key)) {
+        // The background list streams this terminal's bytes itself and ends
+        // it with its own frame: translating the legacy carriers again would
+        // repeat both. Only the exit code they knew is kept, for that frame.
+        if (legacy.exit) {
+          let stashes = stashedExits.get(handle);
+          if (!stashes) stashedExits.set(handle, (stashes = new Map()));
+          stashes.set(key, legacy.exit.exitStatus as Record<string, unknown>);
+        }
+      } else {
+        if (!setOf(announcedTerminals, handle).has(key)) {
+          setOf(announcedTerminals, handle).add(key);
+          await send(legacy.announce);
+        }
+        if (legacy.chunk) await send(legacy.chunk);
+        if (legacy.exit) await send(legacy.exit);
+      }
+    }
     // A replayed user row is a fork target too (ADR-0039 B9): its cursor
     // follows the row, on the same immediate path so the batch stays atomic.
     const rowMeta = (p.update?._meta ?? {}) as { zcode?: { mid?: unknown; earlierPage?: unknown } };
@@ -650,12 +760,10 @@ async function projectNotify(
       rowMeta.zcode.mid &&
       rowMeta.zcode.earlierPage !== true
     ) {
-      return sent.then(async () => {
-        if (mayWrite() && (typeof p.sessionId !== "string" || !handle.closed.has(p.sessionId)))
-          await notify(target, { ...p, update: userMessageCursor(rowMeta.zcode!.mid as string) });
-      });
+      const mid = rowMeta.zcode.mid as string;
+      await send(userMessageCursor(mid));
     }
-    return sent;
+    return;
   }
   return notify(target, params);
 }

@@ -27,6 +27,8 @@ import {
   type PromptRunOptions,
 } from "../handlers/session.js";
 import { reportInsertedUserMessage } from "../handlers/io.js";
+import { forgetTokenUsage } from "../handlers/token-usage.js";
+import { forgetPendingRewind, pendingRewindOf } from "./pending-rewind.js";
 import { noteUserActivity } from "../push/push.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import { announceSessionClosed, retireSession } from "../remote/session-close-endpoint.js";
@@ -266,7 +268,10 @@ async function submitPrompt(
   const held =
     (zcodeSid !== undefined && (hasQueuedInput(zcodeSid) || isV4ForegroundActive(zcodeSid))) ||
     server.v2.busy(server, acpSid);
-
+  // A standard rewind waits for this prompt: it must run the turn pipeline,
+  // where the text is sent as the edit of the rewound message (runOneTurn's
+  // send step) — never the bare v4 command a running loop would take.
+  const pendingRewind = zcodeSid ? pendingRewindOf(server, zcodeSid) : undefined;
   // The v4 `sendText` carries text alone — its attachments are host-registered
   // refs the bridge cannot mint — so an input with images that would ride it
   // is refused rather than stripped: the client keeps it for the legacy send
@@ -281,8 +286,16 @@ async function submitPrompt(
       },
     );
   }
+  // An edit replaces the rewound message with text alone too.
+  if (pendingRewind && hasNonTextBlocks(params.prompt)) {
+    throw new RequestError(
+      -32603,
+      "the rewound message is replaced by your next prompt, which carries text alone",
+      { type: "zcode_prompt_failed", reasonCode: "rewindNeedsText" },
+    );
+  }
 
-  if (bridgeTurnRunning && zcodeSid) {
+  if (bridgeTurnRunning && zcodeSid && !pendingRewind) {
     // A loop owns the session: the v4 command alone carries the input. The
     // waiter is armed BEFORE the command — the turn can start at once.
     const expectedInput = textOf(params.prompt);
@@ -504,6 +517,8 @@ export async function closeSessionV2(
   if (zcodeSid) {
     server.v2.forget(zcodeSid);
     forgetBackground(zcodeSid);
+    forgetTokenUsage(server, zcodeSid);
+    forgetPendingRewind(server, zcodeSid);
     await releaseV4Conversation(server, zcodeSid).catch(() => undefined);
   }
   await announceSessionClosed(server, outcome);

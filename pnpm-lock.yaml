@@ -8,8 +8,8 @@ importers:
   .:
     dependencies:
       "@agentclientprotocol/sdk":
-        specifier: 2.12.0
-        version: 2.12.0(zod@3.25.76)
+        specifier: 2.16.0
+        version: 2.16.0(zod@3.25.76)
       "@napi-rs/keyring":
         specifier: ^2.1.2
         version: 2.1.2
@@ -49,10 +49,10 @@ importers:
         version: 3.25.76
 
 packages:
-  "@agentclientprotocol/sdk@2.12.0":
+  "@agentclientprotocol/sdk@2.16.0":
     resolution:
       {
-        integrity: sha512-nSkamfY4Lw9/AVBU5G5V9p82ScXhANDMBybQwcPH/9+euUtZm04/VFUMaLj4gLFEXxQEy+QP1VQiKgSRbYVIPg==,
+        integrity: sha512-5OZ8Q5YBQDMjaPyn1K6L1VjnJpPMG8x3szl1a66mKMY3a70mKdyOGoyrwZO3pguxkuM6rvIhRuX+Qr91/lF+gA==,
       }
     peerDependencies:
       "@modelcontextprotocol/server": ^2.4.0
@@ -1736,7 +1736,7 @@ packages:
       }
 
 snapshots:
-  "@agentclientprotocol/sdk@2.12.0(zod@3.25.76)":
+  "@agentclientprotocol/sdk@2.16.0(zod@3.25.76)":
     dependencies:
       zod: 3.25.76
 

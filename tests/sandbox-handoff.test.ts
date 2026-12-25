@@ -219,6 +219,8 @@ describe("a declined sandbox ask (prompt level, V2 face)", () => {
     expect(updates.filter((u) => u.sessionUpdate === "state_update").at(-1)).toMatchObject({
       state: "idle",
       stopReason: "end_turn",
+    });
+    expect(updates.filter((u) => u.sessionUpdate === "token_usage").at(-1)).toMatchObject({
       usage: { outputTokens: 5 },
     });
 

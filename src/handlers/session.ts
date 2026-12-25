@@ -115,6 +115,7 @@ import {
   fetchMessagesSinceAnchor,
   fullSlice,
   historyReadFailed,
+  lastReplayableUserMessageId,
   readLoadIntent,
   readTailLimit,
   REPLY_READ_LIMIT,
@@ -122,6 +123,8 @@ import {
   sliceTail,
   TURN_READ,
 } from "./replay.js";
+import { pendingRewindOf } from "../v2/pending-rewind.js";
+import { sendFusedRewind } from "./rewind.js";
 import {
   extractPermDeniedPath,
   extractSandboxDenial,
@@ -131,6 +134,7 @@ import {
   waitForSandboxBatchFlush,
 } from "./sandbox-allow.js";
 import { handleServerRequests } from "./server-requests.js";
+import { noteTurnTokenUsage } from "./token-usage.js";
 import {
   emitV2State,
   emitV2StateSafe,
@@ -144,6 +148,7 @@ import { submitV4Prompt, type V4PromptSend } from "../v2/commands.js";
 import { isAdoptableTurnStarted, runOrphanTurn } from "../v2/orphan.js";
 import { nudgeV4QueueDrain, refreshV4Conversation } from "../v2/queue.js";
 import { offerPromptSuggestions } from "../v2/tools.js";
+import { userRewindCursor } from "../v2/ops.js";
 import { faceOf } from "../remote/client-handle.js";
 
 /**
@@ -2239,7 +2244,24 @@ export async function loadSession(
     replayedHistory = history;
     if (history.length > 0 && !retiredForAuto) server.markSessionActive(acpSid);
     const batchSlice = limit === null ? fullSlice(history) : sliceTail(history, limit);
-    await replayMessages(cx, acpSid, batchSlice.batch);
+    const replayed = await replayMessages(cx, acpSid, batchSlice.batch);
+    // A V2 attach closes with the newest user row's rewind cursor — on the
+    // batch's own channel, like the rows before it, and to the connections
+    // that declared `capabilities.session.rewind` (projectNotify gates it).
+    // A state-only attach replays no row, so the cursor is read off the same
+    // history: a client that kept its view (a tail-unchanged reconcile)
+    // learns it again instead of offering no rewind until its next turn.
+    const rewindTarget = onReplayComplete
+      ? replayed.lastUserMessageId
+      : metadataOnly && faceOf(cx) === "v2"
+        ? lastReplayableUserMessageId(history)
+        : null;
+    if (rewindTarget) {
+      await cx.notify("session/update", {
+        sessionId: acpSid,
+        update: userRewindCursor(rewindTarget) as unknown as acp.SessionUpdate,
+      });
+    }
     // total M always logged: a first-entry total below the session's real size
     // is the signature of a mid-hydration read (see fetchMessagesSettled).
     log(
@@ -2740,7 +2762,29 @@ export async function runOneTurn(
       // a turn, joined the queue, or was guided into the running one. The
       // start bookkeeping (backlog cut, sendAccepted) is the same.
       let sentViaV4 = false;
-      if (opts.v4Send) {
+      // A pending standard rewind rides on this prompt (handlers/rewind.ts):
+      // upstream has no cut without new input, so the text goes as the edit
+      // that replaces the rewound user message, and the replacement turn is
+      // the one this loop then runs — no listener claim, unlike the private
+      // edit methods. It takes the v4 send's place: both are the command
+      // channel, and a session holding a queue is not plainly idle either way.
+      const fusedRewind =
+        turn.face === "v2" && attachments.length === 0
+          ? pendingRewindOf(server, zcodeSid)
+          : undefined;
+      if (fusedRewind) {
+        if (turn.cancelled) {
+          void stopBackendTurn(server, zcodeSid, turn);
+          return { stopReason: "cancelled" };
+        }
+        await sendFusedRewind(server, zcodeSid, fusedRewind, sendText);
+        const droppedBacklog = listener.dropBacklogBeforeOwnTurn();
+        if (droppedBacklog > 0) {
+          log(`  [send] dropped ${droppedBacklog} backlog events of a finished follow-up turn`);
+        }
+        turn.sendAccepted = true;
+        sentViaV4 = true;
+      } else if (opts.v4Send) {
         if (turn.cancelled) {
           void stopBackendTurn(server, zcodeSid, turn);
           return { stopReason: "cancelled" };
@@ -4912,6 +4956,9 @@ export function toAcpTurnUsage(u: Record<string, unknown> | null): acp.Usage | u
   };
 }
 
+/** A V1 prompt result. `usage` left the SDK's `PromptResponse` in 2.16.0 (see `turnResult`). */
+export type TurnResult = acp.PromptResponse & { usage?: acp.Usage };
+
 /**
  * Build the ACP `session/prompt` result for a concluded turn, attaching the
  * turn's usage when the backend reported one (absent otherwise — no synthetic
@@ -4923,11 +4970,14 @@ export function toAcpTurnUsage(u: Record<string, unknown> | null): acp.Usage | u
  * summed across a held-prompt chain) — and `tps`, the turn rate the bridge
  * computes off it: the clients display that figure, they no longer divide for
  * themselves (ADR-0037 and its 2026-12-11 amendment).
+ *
+ * `usage` is a LEGACY field under the 2.16.0 schema, which removed it from
+ * `PromptResponse`: the standard carriers are the `token_usage` and
+ * `usage_update.cumulativeUsage` updates (handlers/token-usage.ts). It stays
+ * on the V1 answer alone — the V2 face answers at insertion and reports usage
+ * through those updates only.
  */
-export function turnResult(
-  translator: EventTranslator,
-  stopReason: acp.StopReason,
-): acp.PromptResponse {
+export function turnResult(translator: EventTranslator, stopReason: acp.StopReason): TurnResult {
   const raw = translator.turnUsage;
   const usage = toAcpTurnUsage(raw);
   if (!usage || !raw) return { stopReason };
@@ -4942,7 +4992,7 @@ export function turnResult(
     if (raw[k] !== undefined) extras[k] = raw[k];
   }
   const tps = turnRate(
-    usage.outputTokens,
+    usage.outputTokens ?? 0,
     typeof raw["llmMs"] === "number" ? raw["llmMs"] : undefined,
   );
   if (tps !== undefined) extras.tps = tps;
@@ -5010,7 +5060,7 @@ export async function runEventTurn(
   chunkMsgId: string,
   turn: PendingTurn,
   gateArmed: boolean,
-): Promise<acp.PromptResponse> {
+): Promise<TurnResult> {
   const backend = await server.ensureBackend();
   const translator = new EventTranslator();
   // A backend-owned turn runner enters the loop AT the turn's start: arm
@@ -5018,7 +5068,7 @@ export async function runEventTurn(
   if (turn.adoptNextTurn) translator.beginChainedTurn();
   // A cancelled turn ends on the early exits without a terminal of its own,
   // and V2 reads the stop from the state store: every cancelled return records it.
-  const cancelledResult = (): acp.PromptResponse => {
+  const cancelledResult = (): TurnResult => {
     if (turn.face === "v2") noteV2TurnEnd(server, acpSid, { stopReason: "cancelled" }, null);
     return turnResult(translator, "cancelled");
   };
@@ -5865,6 +5915,17 @@ export async function runEventTurn(
     }
 
     if (translator.turnDone) {
+      // Standard usage updates for the backend turn that just ended
+      // (`token_usage`, then the cumulative `usage_update`). A turn that
+      // settles on the early returns below reports without waiting: an await
+      // before `betweenMembers` is marked would reopen the one-loop window (a
+      // turn starting here would read this loop as done). The ledger reports
+      // a backend turn once, whichever path gets there.
+      const settlesNow =
+        turn.cancelled || translator.turnFailed || translator.turnResultType === "cancelled";
+      if (translator.completedTurn && settlesNow) {
+        void noteTurnTokenUsage(server, acpSid, translator.completedTurn, cx);
+      }
       if (translator.turnFailed && !turn.cancelled) {
         // Best-effort stop in case the failed turn left a residual lock.
         void stopBackendTurn(server, turn.zcodeSid, turn);
@@ -5905,6 +5966,9 @@ export async function runEventTurn(
       // exit) the loop awaits, and the next backend turn can start meanwhile
       // (PendingTurn.betweenMembers).
       turn.betweenMembers = true;
+      if (translator.completedTurn && !settlesNow) {
+        await noteTurnTokenUsage(server, acpSid, translator.completedTurn, cx);
+      }
       // Fallback: if no text streamed, surface the last assistant reply.
       if (!emittedText) {
         const reply = await fetchLastReply(server, turn.zcodeSid, differ);
