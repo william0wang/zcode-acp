@@ -2,23 +2,20 @@
  * ZCode-specific session method handlers (non-standard ACP extensions).
  *
  * Thin passthroughs for the extended session/* methods (0.14.8+):
- * fork/goal/compact/cancelBackgroundTask + 0.15.0+: setThoughtLevel/setModel/
- * setMode. (rewind/rewindCascade/steer existed up to 0.15.x; app-server 0.16+
- * removed them in favor of the v4 conversation API, so the bridge dropped
- * them. The bridge's own `session/updateRuntimeModelConfig` passthrough was
- * removed 2026-09: the method is absent from the 0.16.9 enum — every call
- * answered -32601 — and `applyModelSwitch` already speaks the strict modern
- * `session/setModel` shape.)
+ * fork/goal/compact/cancelBackgroundTask + setMode. (rewind/rewindCascade/steer
+ * existed up to 0.15.x; app-server 0.16+ removed them in favor of the v4
+ * conversation API, so the bridge dropped them. The V1 `session/setModel` /
+ * `session/setThoughtLevel` / camelCase `session/setMode` routes were dropped
+ * 2026-12-25 — V1 serves the official ACP surface alone; model and thought
+ * switches ride `session/set_config_option` and mode `session/set_mode`.)
  *
  * These share a near-identical shape (resolve sid → build params → forward →
  * check error). Only the genuine per-method differences are spelled out:
- * fork's new sid mapping, compact/goal(set)'s internal-turn lock wait, and
- * setModel routing through applyModelSwitch.
+ * fork's new sid mapping and compact/goal(set)'s internal-turn lock wait.
  *
- * The settings methods (setModel/setThoughtLevel/setMode) emit the
- * config_option_update broadcast afterwards: session settings are
- * per-SESSION, so a switch from any attached client must refresh the
- * others (phone ↔ CLI window). They receive the broadcast-proxy cx, whose
+ * setMode emits the config_option_update broadcast afterwards: session
+ * settings are per-SESSION, so a switch from any attached client must refresh
+ * the others (phone ↔ CLI window). It receives the broadcast-proxy cx, whose
  * notify already fans out to every connection.
  */
 
@@ -27,12 +24,7 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import type { ZcodeBackend } from "../backend/client.js";
 import { toWireMcpServers } from "../config/client-mcp-servers.js";
 import { emitInitialUsage, readContextUsed } from "../config/model-cache.js";
-import { applyModelSwitch, lastSwitchedModelValue } from "../config/runtime-model.js";
-import {
-  emitConfigOptionUpdate,
-  rememberModelChoice,
-  settingsFromResult,
-} from "../config/options.js";
+import { emitConfigOptionUpdate, settingsFromResult } from "../config/options.js";
 import { autoCompactThreshold } from "../config/settings.js";
 import { ProjectionDiffer } from "../translators/projection-differ.js";
 import { log, warn } from "../utils.js";
@@ -473,66 +465,7 @@ export async function cancelBackgroundTask(
   return (resp.result ?? {}) as Result;
 }
 
-/** session/setThoughtLevel → zcode session/setThoughtLevel. */
-export async function setThoughtLevel(
-  server: ZcodeAcpServer,
-  params: ExtensionParams,
-  cx: acp.AgentContext,
-): Promise<Result> {
-  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, params.sessionId);
-  // 3.3.0 marks thoughtLevel optional (omitting it resets to the model's
-  // default). Forward it only when present so a reset call isn't rejected.
-  const zcParams: Record<string, unknown> = { sessionId: zcodeSid };
-  if (params.thoughtLevel !== undefined) zcParams.thoughtLevel = params.thoughtLevel;
-  const resp = await (
-    await server.ensureBackend()
-  ).request(server.nextId(), "session/setThoughtLevel", zcParams, 15000);
-  if (resp.error) throw new Error(`setThoughtLevel failed: ${resp.error.message}`);
-  log("session/setThoughtLevel → ok");
-  // Remember for the post-resume re-assert (the backend's own selection
-  // persistence can be lost — see reassertModelChoice in session.ts). A
-  // RESET (absent/null level) must be remembered as an EMPTY level: skipping
-  // the record would leave the stale level in memory and the re-assert
-  // would resurrect it (turn thinking back on) after every resume.
-  const level = typeof params.thoughtLevel === "string" ? params.thoughtLevel : undefined;
-  const choiceSaved = rememberModelChoice(server, params.sessionId, zcodeSid, {
-    thought: level ?? "",
-  });
-  // Session settings are per-session, not per-connection: a switch from the
-  // phone must refresh the CLI window's dropdown (and vice versa) — emit the
-  // config_option_update to every attached client, not just the switcher.
-  await emitConfigOptionUpdate(server, cx, params.sessionId, zcodeSid, "thought");
-  await Promise.all([aliasSaved, choiceSaved]);
-  return (resp.result ?? {}) as Result;
-}
-
-/** session/setModel → applyModelSwitch (the strict modern shape — 0.16.9
- * rejects the legacy overlay keys outright, so no fallback exists). */
-export async function setModel(
-  server: ZcodeAcpServer,
-  params: ExtensionParams,
-  cx: acp.AgentContext,
-): Promise<Result> {
-  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, params.sessionId);
-  const modelId = params.modelId as string;
-  if (!modelId) throw new Error("setModel requires modelId");
-  const ok = await applyModelSwitch(server, zcodeSid, modelId);
-  if (!ok) throw new Error(`setModel failed (model switch rejected: ${modelId})`);
-  // Record the registry-dialect identity the switch landed on (#403) — the
-  // inbound value may be a stale-dialect ref that only resolved via
-  // model-resolution.
-  const switched = lastSwitchedModelValue(server, zcodeSid) ?? modelId;
-  log(`session/setModel → ${switched} (from ${modelId})`);
-  // Remember for the post-resume re-assert (see reassertModelChoice in
-  // session.ts — the backend's own selection persistence can be lost).
-  const choiceSaved = rememberModelChoice(server, params.sessionId, zcodeSid, { model: switched });
-  // Broadcast so the other attached clients' dropdowns follow the switch.
-  await emitConfigOptionUpdate(server, cx, params.sessionId, zcodeSid, "model");
-  await Promise.all([aliasSaved, choiceSaved]);
-  return {};
-}
-
-/** session/setMode → zcode session/setMode + the ONE mode-switch publish
+/** session/set_mode → zcode session/setMode + the ONE mode-switch publish
  *  (emitConfigOptionUpdate with the switch semantics — see options.ts). */
 export async function setMode(
   server: ZcodeAcpServer,
@@ -541,10 +474,9 @@ export async function setMode(
 ): Promise<Result> {
   const acpSid = params.sessionId;
   const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, acpSid);
-  // Two spellings reach this handler: the bridge's camelCase extension
-  // (`session/setMode` with `mode`) and the spec's `session/set_mode` with
-  // `modeId`. Clients like Paseo only send the spec spelling and failed with
-  // -32601 when it wasn't routed, so both normalize here.
+  // The spec spelling (`session/set_mode`) carries `modeId`; the camelCase
+  // `mode` spelling normalizes to the same call. Spec-only clients like Paseo
+  // failed with -32601 before the spec route was wired.
   const mode = params.mode ?? params.modeId;
   if (!mode) throw new Error("setMode requires mode");
   const backend = await server.ensureBackend();

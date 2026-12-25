@@ -405,7 +405,7 @@ and check the provider endpoint reachability).
 
 1. Check whether the switch went through the right path. There are four entry
    points, and each must notify the editor:
-   - `session/setMode` request → `extensions.ts:setMode`
+   - `session/set_mode` request → `extensions.ts:setMode`
    - `session/set_config_option` (configId `mode`/`model`/`thought`) →
      `session.ts:setConfigOptionHandler` → `emitConfigOptionUpdate`
    - `/mode` or `/thought` slash command → `slash.ts` (also calls

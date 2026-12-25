@@ -3787,15 +3787,14 @@ export function cancelSessionTurns(server: ZcodeAcpServer, zcodeSid: string): bo
     } catch (e) {
       log(`goal-loop pause request failed: ${e instanceof Error ? e.message : String(e)}`);
     }
-    // A backend-owned turn (rewind replacement, background notification, a
-    // failed orphan adopt, or a turn whose start was never observed) has no
-    // pendingTurns entry, yet is still running upstream. Still send the stop
-    // pair unless detached auto-compact owns the session's prompt lock (ESC
-    // during detached compaction must not kill compaction).
+    // A backend-owned turn (background notification, a failed orphan adopt,
+    // or a turn whose start was never observed) has no pendingTurns entry, yet
+    // is still running upstream. Still send the stop pair unless detached
+    // auto-compact owns the session's prompt lock (ESC during detached
+    // compaction must not kill compaction).
     const foreignOrNotify =
       server.foreignActiveTurns?.has(zcodeSid) === true ||
-      server.notifyTurnActiveSince?.has(zcodeSid) === true ||
-      server.backgroundListeners?.get(zcodeSid)?.hasActiveRewindClaim() === true;
+      server.notifyTurnActiveSince?.has(zcodeSid) === true;
     const compactRunning = server.autoCompactInFlight?.has(zcodeSid) === true;
     if (!compactRunning) {
       void stopBackendTurn(server, zcodeSid, { zcodeSid, cancelled: true, sendAccepted: true });
@@ -3804,7 +3803,7 @@ export function cancelSessionTurns(server: ZcodeAcpServer, zcodeSid: string): bo
     if (foreignOrNotify) {
       server.foreignActiveTurns?.delete(zcodeSid);
       server.notifyTurnActiveSince?.delete(zcodeSid);
-      server.backgroundListeners?.get(zcodeSid)?.clearRewindAndNotifyState();
+      server.backgroundListeners?.get(zcodeSid)?.clearNotifyState();
       const acpSid = server.acpSidByZcodeSid?.get(zcodeSid);
       if (acpSid && !compactRunning) {
         void emitSessionTurnState(server, acpSid, false).catch(() => undefined);
@@ -5666,8 +5665,8 @@ export async function runEventTurn(
           (!!evTurnId &&
             payload?.inputSource !== "background_task" &&
             server.autoCompactInFlight.has(turn.zcodeSid)) ||
-          // A rewind-claimed replacement turn: the notification-forwarding
-          // path owns its text; adopting it would render it twice.
+          // A turn the notification-forwarding path owns: adopting it would
+          // render it twice.
           (!!evTurnId && bgTasks?.isForwardingTurn(evTurnId) === true);
         if (skip) {
           if (evTurnId) skippedTurnIds.add(evTurnId);

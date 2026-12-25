@@ -117,11 +117,11 @@ src/
 ├── handlers/             ACP method handlers
 │   ├── session.ts        session/new, session/prompt (turn loop), load, resume
 │   ├── slash.ts          Slash-command interception (/compact, /mcp, etc.)
-│   ├── account.ts        account/usage_stats — plan quota for remote clients
+│   ├── account.ts        plan quota pipeline behind quota/status (both faces) + hub /api/quota
 │   ├── extensions.ts     ZCode extensions (fork, compact, goal, model, mode, …)
 │   ├── compaction.ts     compaction_update lifecycle for both faces (begin / settle / fail)
 │   ├── dispatch.ts       InternalEvent → ACP session/update dispatch
-│   ├── replay.ts         Tail replay: load limit, load_earlier pagination
+│   ├── replay.ts         Tail replay: load limit, _zcode/session/load_earlier pagination (V2)
 │   ├── io.ts             Client notification helpers
 │   └── server-requests.ts  Server→client requests (permission, elicitation)
 ├── config/               Discovery + runtime config
@@ -534,8 +534,10 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     form of anything below on V2, and a client reads the standard form
     ALONE — no "prefer standard, else private" branch, no older-bridge
     fallback (a new client on an old bridge loses these signals; so does a
-    third-party V2 client built on the private forms). The V1 face is
-    untouched — its private methods and fields stay. Moved: the idle
+    third-party V2 client built on the private forms). The V1 face keeps
+    its private fields and `_meta`; its private request routes were dropped
+    2026-12-25 (V1 serves the official ACP surface alone — the V1
+    `quota/status` reuses the V2 answer). Moved: the idle
     `state_update.usage` → `token_usage` + `usage_update.cumulativeUsage`;
     `_zcode_loading` + the `loadingState` client capability →
     `state: "running"` + `_meta.zcode.loading`; `_meta.zcode.diff` →
@@ -1732,12 +1734,13 @@ generation, revision, lastError}` with states unloaded/starting/ready/
   unhandledRejection. See `src/remote/broadcast.ts`.
 - **History replays are per-connection, NEVER broadcast** (observed 2026-09-21:
   with editor + TUI + app attached to one bridge through the hub, every
-  client's session/load / resume / load_earlier replay fanned out to ALL of
+  client's session/load / resume / load_earlier (`_zcode/session/load_earlier`
+  on V2) replay fanned out to ALL of
   them — each appended the whole history at the bottom of its transcript,
   reading as "replay disorder: my messages sink below newer output"; the
   backend store and the replay pipeline itself were verified ordered).
-  session/resume, session/load, session/load_earlier and the boot-resume
-  deferred replay must pass the REQUESTING connection's `ctx.client` into the
+  session/resume, session/load, `_zcode/session/load_earlier` and the
+  boot-resume deferred replay must pass the REQUESTING connection's `ctx.client` into the
   handler — not `server.clients.broadcast()`. Live turn updates DO fan out
   (prompt() keeps the broadcast cx); only replay-shaped dispatch is targeted.
 - **Replay history reads are generation-guarded — four aligned facts, do not
@@ -2324,8 +2327,8 @@ systemCredentialCipher.ts` in the open-source tree. Wire facts that bite:
   steering liveness read it); the original prompt is NEVER re-sent after the
   first backend turn (`PendingTurn.primaryDone` — a failed adopted turn ends
   with one notice + `end_turn`, goal rounds keep throwing); control-only,
-  manual-`/compact`-internal, and rewind-claimed turns are skipped, never
-  adopted; cancel ends the PROMPT, not the subagents (their later follow-up
+  manual-`/compact`-internal, and forwarding-owned turns (`isForwardingTurn`)
+  are skipped, never adopted; cancel ends the PROMPT, not the subagents (their later follow-up
   falls back to the no-prompt text forwarding); a dropped task-terminal is
   backstopped by the heartbeat's `session/subagents` roster read (two empty
   rosters while tracked state says outstanding → tasks flipped terminal,

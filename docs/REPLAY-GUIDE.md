@@ -18,8 +18,8 @@ session, `limit: 30`):
 - `session/load` replayed 36 messages (30 requested, aligned to a turn start)
   as 118 notifications, and returned `replayMeta` — projected full replay for
   that session is ~1350 notifications (~91% cut).
-- A follow-up `session/load_earlier` page delivered 30 more messages / 10
-  turns as 51 notifications.
+- A follow-up `_zcode/session/load_earlier` page delivered 30 more messages /
+  10 turns as 51 notifications.
 
 Everything is additive: omit `_meta.zcode.limit` and you get the old
 full-replay behavior unchanged.
@@ -69,8 +69,8 @@ differently:
   messages (the common shape: the backend stores one tool part per message)
   replay id-less, exactly like live tool calls, so a run of adjacent calls
   coalesces into one merged card the same way it did live.
-- Ordering rule: replay batches and `load_earlier` pages arrive **oldest →
-  newest and must be prepended**; live-turn updates arrive newest-last and
+- Ordering rule: replay batches and `_zcode/session/load_earlier` pages arrive
+  **oldest → newest and must be prepended**; live-turn updates arrive newest-last and
   append. The bridge serializes a replay batch against the live turn for the
   same session (they never interleave), so you can apply live updates while a
   pagination page is in flight without ordering races.
@@ -179,7 +179,7 @@ state: cursor = attachResult.replayMeta.cursor
 
 onScrolledNearTop():
   if !hasMore or requestInFlight: return
-  res = request("session/load_earlier", { sessionId, before: cursor, limit: 50 })
+  res = request("_zcode/session/load_earlier", { sessionId, before: cursor, limit: 50 })
   prependUpdates(res.deliveredSessionUpdates)   // keep the user's scroll anchor
   cursor  = res.replayMeta.cursor
   hasMore = res.replayMeta.hasMore
@@ -194,7 +194,7 @@ onScrolledNearTop():
 ## Cursor expiry — the one error to handle
 
 A cursor dies only when the history **shrank** (compaction, truncation):
-`session/load_earlier` then fails with `-32602 "cursor expired"`. Turns
+`_zcode/session/load_earlier` then fails with `-32602 "cursor expired"`. Turns
 **appended** after the cursor was minted (the conversation moved on) keep it
 valid — you do NOT need to refresh the cursor after every live turn.
 
@@ -215,8 +215,10 @@ Never parse the cursor — it is opaque. (For the curious it round-trips
    to. Diff against your cached messages by `messageId` (ids are stable
    across restarts of both bridge and backend).
 3. Live updates fill the tail from here. If the user scrolls into history you
-   no longer have, `load_earlier` from the new cursor refetches just those
-   pages — do not try to restore the full old scroll depth on reconnect.
+   no longer have, `_zcode/session/load_earlier` from the new cursor refetches
+   just those pages — do not try to restore the full old scroll depth on
+   reconnect. (V1 has no pagination method since 2026-12-25: attach with a
+   larger `_meta.zcode.limit` to see more of the tail.)
 
 ## Checklist
 

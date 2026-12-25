@@ -2,9 +2,9 @@
  * Rewind for the latest turn — edit-and-resend and regenerate (ADR-0012 in
  * zcode-acp-app) — mapped onto the v4 conversation commands `editUserQuery` /
  * `retryTurn` (spec: zcode-acp-app .zcode/docs/session-rewind-backend-
- * requirements.md). The V1 face serves it as its private
- * `session/edit_user_message` + `session/retry_turn`, the V2 face as the
- * standard `session/rewind` (see the end of this header).
+ * requirements.md). Served as the standard `session/rewind`: the cut is
+ * recorded by `rewindSessionV2` and carried by the client's next
+ * `session/prompt` as an edit or regenerate (`sendFusedRewind`).
  *
  * Upstream wire facts these handlers depend on (source-verified against
  * ~/Develop/NoBackup/ZCode @ 3.18.2):
@@ -32,17 +32,9 @@
  *   saves the round trip.
  * - A `blocked` edit (unsafe workspace rewind combination) rides an ACCEPTED
  *   ack as `result.disposition: "blocked"` — checked explicitly below.
- * - The replacement turn is started by the backend, not by a bridge
- *   `session/send`: no turn loop owns it, so its text would be silently
- *   dropped. The handler pre-claims it on the session's BackgroundTaskListener
- *   (`claimRewindTurn`) — the first `turn.started` after the claim is forwarded
- *   like a background notification turn (text deltas + busy window), and the
- *   listener's foreign-turn tracking broadcasts the running transitions.
- *
- * The standard V2 `session/rewind` rides on the same command (see
- * `rewindSessionV2`): the cut is recorded there and the client's next
- * `session/prompt` carries it as the edit — that turn loop owns the
- * replacement, so it takes no listener claim.
+ * - `rewindSessionV2` records the cut and the client's next `session/prompt`
+ *   carries it as the edit — that turn loop owns the replacement turn (the
+ *   backend starts it, but the loop is the one that streams it back).
  */
 
 import { randomUUID } from "node:crypto";
@@ -63,9 +55,8 @@ import { emitV2 } from "../v2/state.js";
 import { ProjectionDiffer } from "../translators/projection-differ.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
-import { emitSessionTurnState } from "./io.js";
 import { fetchMessages } from "./replay.js";
-import { cancel, ensureRealSession, resolveSessionForRequest } from "./session.js";
+import { cancel, ensureRealSession } from "./session.js";
 
 /** v4/command budget — the edit path includes a preempt stop barrier (the
  * backend waits for a running turn to unwind) before the rewind cut and
@@ -210,28 +201,6 @@ function retryableRowAfter(snapshot: RowsRangeSnapshot, from: number): RewindRow
   return undefined;
 }
 
-/** The retry target: the client's assistant message handle, or (omitted) the
- * newest retryable assistant row = the latest turn. */
-function resolveRetryRow(snapshot: RowsRangeSnapshot, messageId?: string): RewindRow {
-  if (messageId) {
-    const own = rowsOfMessage(snapshot, messageId);
-    if (own.length === 0) throw rowNotFound(messageId);
-    const row = own.find((r) => r.kind === "assistantText");
-    if (!row || !row.canRetry) {
-      throw new RequestError(
-        -32602,
-        "only the latest assistant reply can be regenerated (backend guard: guard.actionUnavailable)",
-      );
-    }
-    return row;
-  }
-  const latest = [...snapshot.rows].reverse().find((r) => r.kind === "assistantText" && r.canRetry);
-  if (!latest) {
-    throw new RequestError(-32602, "no retryable turn in the current conversation");
-  }
-  return latest;
-}
-
 /** The text of the user message a rewind names, or null when it cannot be read. */
 async function rewoundText(
   server: ZcodeAcpServer,
@@ -334,140 +303,12 @@ async function rebaseAfterRewind(server: ZcodeAcpServer, zcodeSid: string): Prom
   }
 }
 
-/** What one rewind method wants sent, resolved against a fresh row snapshot. */
+/** What one rewind command wants sent, resolved against a fresh row snapshot. */
 interface RewindRequest {
   type: "editUserQuery" | "retryTurn";
   payload: Record<string, unknown>;
   /** The mid that was rewound (reported back to the client). */
   rewoundMessageId: string;
-}
-
-/**
- * Shared body of both rewind methods: busy raise → target resolve → claim the
- * replacement turn → command (one stale retry) → re-baseline. The ack returns
- * at admission: the replacement turn runs after it, streamed to every
- * attached client through the claimed-turn forwarding, and the busy state
- * settles at that turn's terminal (the listener's foreign-turn tracking), so
- * the handler must NOT settle it on the accepted path — the claim watchdog
- * covers the accepted-but-no-turn edge.
- */
-async function runRewind(
-  server: ZcodeAcpServer,
-  acpSid: string,
-  buildRequest: (snapshot: RowsRangeSnapshot) => RewindRequest,
-): Promise<Record<string, unknown>> {
-  const { zcodeSid, aliasSaved } = await resolveSessionForRequest(server, acpSid);
-  const listener = await server.ensureBackgroundListener(zcodeSid, { subscribe: true });
-  let accepted = false;
-  let claimToken: number | null = null;
-  await emitSessionTurnState(server, acpSid, true);
-  try {
-    claimToken = listener.claimRewindTurn();
-    for (let attempt = 0; ; attempt++) {
-      const snapshot = await fetchRowsRange(server, zcodeSid);
-      const request = buildRequest(snapshot);
-      const ack = await sendRewindCommand(
-        server,
-        zcodeSid,
-        request.type,
-        request.payload,
-        snapshot.atRevision,
-        snapshot.atLogEpoch,
-      );
-      if (ack) {
-        accepted = true;
-        // The store is rewritten here and now: a standard rewind waiting for
-        // its prompt was cut against a row that is about to be gone.
-        forgetPendingRewind(server, zcodeSid);
-        log(`rewind ${request.type} → accepted (rewound ${request.rewoundMessageId.slice(-8)})`);
-        await rebaseAfterRewind(server, zcodeSid);
-        await aliasSaved;
-        return { ok: true, rewoundMessageId: request.rewoundMessageId };
-      }
-      if (attempt >= REWIND_STALE_RETRIES) {
-        throw new RequestError(
-          -32603,
-          "rewind rejected by backend: conversation kept changing (stale)",
-        );
-      }
-      log(`rewind ${request.type} → stale projection, refreshing target and retrying`);
-    }
-  } finally {
-    if (!accepted) {
-      // Token-guarded: a concurrent rewind that superseded our claim owns
-      // the slot now — dropping ITS claim (and busy window) from OUR failure
-      // would kill the flight still in progress. No-op when the claim already
-      // armed (token consumed) or belongs to a newer call.
-      if (claimToken !== null) listener.releaseRewindClaim(claimToken);
-      // Settle only when nothing else holds the session busy: another
-      // client's turn may legitimately be running (our raise locked everyone;
-      // a blind broadcast-false would unlock it mid-flight). That turn's own
-      // lifecycle settles the state — a turn IS running, so the caller's UI
-      // reading stays truthful.
-      const busyElsewhere =
-        [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
-        server.foreignActiveTurns.has(zcodeSid) ||
-        server.notifyTurnActiveSince.has(zcodeSid);
-      if (!busyElsewhere) await emitSessionTurnState(server, acpSid, false);
-    }
-  }
-}
-
-/**
- * `session/edit_user_message {sessionId, messageId, newText}` → v4
- * `editUserQuery` (workspaceMode always "preserve" — file rewind stays a
- * desktop-app concern per the spec's non-goals).
- */
-export async function editUserMessage(
-  server: ZcodeAcpServer,
-  params: { sessionId: string; messageId?: unknown; newText?: unknown },
-): Promise<Record<string, unknown>> {
-  const messageId = params.messageId;
-  const newText = params.newText;
-  if (typeof messageId !== "string" || !messageId) {
-    throw new RequestError(
-      -32602,
-      "edit_user_message requires messageId (the _meta.zcode.mid of a user message)",
-    );
-  }
-  if (typeof newText !== "string" || !newText.trim()) {
-    // Upstream rejects an empty replacement when the original also had no
-    // attachments/quotes; the ACP surface is text-only, so refuse early and
-    // keep the failure from burning a rewind round trip.
-    throw new RequestError(-32602, "edit_user_message requires non-empty newText");
-  }
-  return runRewind(server, params.sessionId, (snapshot) => {
-    const row = resolveEditRow(snapshot, messageId);
-    return {
-      type: "editUserQuery",
-      payload: {
-        target: { rowId: row.rowId, entityId: row.entityId },
-        newText,
-        workspaceMode: "preserve",
-      },
-      rewoundMessageId: messageId,
-    };
-  });
-}
-
-/**
- * `session/retry_turn {sessionId, messageId?}` → v4 `retryTurn`. An omitted
- * messageId retries the latest turn.
- */
-export async function retryTurn(
-  server: ZcodeAcpServer,
-  params: { sessionId: string; messageId?: unknown },
-): Promise<Record<string, unknown>> {
-  const messageId =
-    typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
-  return runRewind(server, params.sessionId, (snapshot) => {
-    const row = resolveRetryRow(snapshot, messageId);
-    return {
-      type: "retryTurn",
-      payload: { target: { rowId: row.rowId, entityId: row.entityId } },
-      rewoundMessageId: row.entityId,
-    };
-  });
 }
 
 /**
@@ -521,13 +362,13 @@ export async function rewindSessionV2(
  * The edit a pending rewind fuses into a prompt: the text replaces the
  * rewound user message and the backend starts the replacement turn, which the
  * caller's loop then runs. Returns at admission with the cut spent and the
- * differ re-baselined like the private methods.
+ * differ re-baselined.
  *
  * A prompt carrying the rewound message's own text is the regenerate — the
- * standard has no command of its own for it — and is sent as the `retryTurn`
- * the private method sends: the backend re-runs the turn with its original
- * input, attachments included, where an edit could carry the text alone. A
- * turn that gave no reply yet has nothing to retry and is edited instead.
+ * standard has no command of its own for it — and is sent as a `retryTurn`
+ * command: the backend re-runs the turn with its original input, attachments
+ * included, where an edit could carry the text alone. A turn that gave no
+ * reply yet has nothing to retry and is edited instead.
  *
  * A refusal leaves nothing pending: the conversation changed after the rewind
  * (a notification turn, another writer), and the prompt fails with

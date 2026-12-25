@@ -2000,12 +2000,15 @@ export class ZcodeAcpServer {
         // only blocker keeping clients from sending http servers (#180).
         mcpCapabilities: { http: true, sse: false },
         sessionCapabilities: { list: {}, resume: {}, fork: {} },
+        // quota/status (ACP 2.16.0): the combined plan quota as pools and
+        // meters, shared with the V2 face (src/v2/quota.ts).
+        quota: {},
         // Read-only session file access lives on the bridge's loopback /fs
         // endpoint, hub-proxied at /api/instances/{id}/fs/* (ADR-0004).
         // turnState: the out-of-band running notifications this bridge emits,
         // old and new spellings (#311) — see TURN_STATE_METHODS.
-        // rewind: session/edit_user_message + session/retry_turn (v4
-        // editUserQuery/retryTurn). The floor is source-verified — the v4
+        // rewind: the v4 editUserQuery/retryTurn rewind support behind the
+        // standard session/rewind. The floor is source-verified — the v4
         // rewind command set and rowsRange predate desktop 3.14.3 (the
         // earliest upstream tag) and were audited additive through 3.18.2 —
         // so the static bundle version gates at initialize (before any

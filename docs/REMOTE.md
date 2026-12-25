@@ -198,7 +198,8 @@ Auth is `Authorization: Bearer <token>` or `?token=` (browsers cannot set WS
 headers); `/api/*` sends `Access-Control-Allow-Origin: *` — the token is the
 security boundary. A proxied connection stays bound to one instance; switching
 instances means reconnecting. Remote clients can also pull plan quota via the
-non-standard `account/usage_stats` ACP method (no session required), and
+standard `quota/status` ACP method (no session required; the V1 private
+`account/usage_stats` route was removed 2026-12-25), and
 browse/download the files of a session's project through the `/fs` routes
 above. During replay, compaction summaries and rewritten tool calls arrive as
 collapsed `tool_call` updates instead of walls of text

@@ -1,6 +1,6 @@
 /**
  * Tail replay kernel — slicing, cursor pagination, and the `session/load`
- * replay/`session/load_earlier` handlers (Proposal 0001 / ADR-0003).
+ * replay/`_zcode/session/load_earlier` handlers (Proposal 0001 / ADR-0003).
  *
  * session/load replays history as session/update notifications; for long
  * sessions that cost is O(full history) on every attach and reconnect. The
@@ -61,7 +61,7 @@ export interface ReplaySlice {
   meta: ReplayMeta;
 }
 
-/** `session/load_earlier` params (top-level — our parser, not an ACP spec method). */
+/** `_zcode/session/load_earlier` params (top-level — our parser, not an ACP spec method). */
 export interface LoadEarlierParams {
   sessionId: string;
   before?: string;
@@ -774,7 +774,7 @@ export async function replayMessages(
 }
 
 /**
- * `session/load_earlier` — deliver one page of history strictly older than
+ * `_zcode/session/load_earlier` (V2) — deliver one page of history strictly older than
  * the `before` cursor, oldest → newest (clients prepend). Requires the
  * session to already be attached in this bridge; pagination never triggers
  * an implicit backend resume.
@@ -800,7 +800,7 @@ export async function loadEarlier(
     await withReplayBatch(acpSid, () =>
       replayMessages(cx, acpSid, slice.batch, { earlierPage: true }),
     );
-    log(`session/load_earlier: ${slice.meta.replayedMessages} messages before cursor`);
+    log(`_zcode/session/load_earlier: ${slice.meta.replayedMessages} messages before cursor`);
     return { replayMeta: slice.meta };
   } finally {
     finish?.();

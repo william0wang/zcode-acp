@@ -175,7 +175,7 @@ API only because the ZCode backend itself sends them for inference.
 | File                  | Responsibility                                                                                                                                                                                                         |
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `session.ts`          | session/new/list/resume/load/prompt/set_config_option/cancel                                                                                                                                                           |
-| `extensions.ts`       | fork/goal/compact/cancelBackgroundTask/setModel/setMode/setThoughtLevel                                                                                                                                                |
+| `extensions.ts`       | fork/goal/compact/cancelBackgroundTask/setMode (V1 private switch routes and `session/cancelBackgroundTask` removed 2026-12-25; V2 `tool_call/cancel` keeps the shared handler)                                        |
 | `steering.ts`         | `_session/steering` — cross-adapter steering extension (codex-acp convention) over `v4/command` sendText guide/queue (#352)                                                                                            |
 | `dispatch.ts`         | dispatchEvent single exit point: InternalEvent → ACP session/update                                                                                                                                                    |
 | `background-tasks.ts` | Session-scoped `BackgroundTaskListener` — forwards background sub-agent status (`session.updated` taskId) + completion-notification turns to the client OUTSIDE request handlers (lives across prompts)                |
@@ -183,7 +183,7 @@ API only because the ZCode backend itself sends them for inference.
 | `server-requests.ts`  | Handle zcode interaction/* requests (tool auth, ExitPlanMode, AskUserQuestion), protocol negotiation routing                                                                                                           |
 | `io.ts`               | ACP notification helpers (including `sendAvailableCommandsDeferred` deferred notification)                                                                                                                             |
 | `slash.ts`            | Interception of `/`-prefixed commands (/compact /goal /fork /rewind /steer /model /mode /thought); non-advertised `/x` prompts are neutralized into plain text (`neutralizeSlashText`)                                 |
-| `account.ts`          | `account/usage_stats` — account-level plan quota for remote clients (Proposal 0002; quota pipeline + graceful error)                                                                                                   |
+| `account.ts`          | Account-level plan quota pipeline (Proposal 0002; graceful per-provider errors) behind `quota/status` on both faces and the hub `GET /api/quota`; V1 `account/usage_stats` removed 2026-12-25                          |
 
 ### `interaction/` — Interaction bridging
 
@@ -433,7 +433,7 @@ notify the editor UI:
 
 | Trigger                                | Path                                                           | Notifies UI |
 | -------------------------------------- | -------------------------------------------------------------- | :---------: |
-| `session/setMode` request              | `extensions.ts:setMode`                                        |     yes     |
+| `session/set_mode` request             | `extensions.ts:setMode`                                        |     yes     |
 | `session/set_config_option` (mode)     | `session.ts:setConfigOptionHandler` → `emitConfigOptionUpdate` |     yes     |
 | `/mode` slash command                  | `slash.ts` → `emitConfigOptionUpdate`                          |     yes     |
 | In-turn `EnterPlanMode`/`ExitPlanMode` | reconciled at turn completion                                  |     yes     |
