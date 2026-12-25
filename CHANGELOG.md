@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.120.0](https://github.com/william0wang/zcode-acp/compare/v0.119.0...v0.120.0) (2026-12-25)
+
+
+### Features
+
+* **v1:** serve the official ACP surface alone and drop the pre-4.0 backend compatibility ([#599](https://github.com/william0wang/zcode-acp/issues/599)) ([b417682](https://github.com/william0wang/zcode-acp/commit/b4176829ffc2990d31d6cb18b1f14e7694fb75ad))
+
 ## [0.119.0](https://github.com/william0wang/zcode-acp/compare/v0.118.5...v0.119.0) (2026-12-25)
 
 
