@@ -25,6 +25,7 @@ import {
 import {
   catalogProbeDiagnostic,
   deferredProbeCapabilityVerified,
+  desktopBundleAtLeast,
   desktopBundleVersion,
   resetDeferredProbeMemosForTests,
 } from "../src/config/deferred-probe-capability.js";
@@ -223,18 +224,18 @@ describe("resolveZcodeCommand", () => {
 
 describe.skipIf(!isWin)("Windows PATH desktop version", () => {
   const versions = [
-    { pathVersion: "4.2.0", installedVersion: "3.13.0", rewind: true },
-    { pathVersion: "3.13.0", installedVersion: "4.2.0", rewind: false },
+    { pathVersion: "4.2.0", installedVersion: "3.13.0", meetsBackendFloor: true },
+    { pathVersion: "3.13.0", installedVersion: "4.2.0", meetsBackendFloor: false },
   ];
   it.each(versions.flatMap((pair) => ["gate", "launch"].map((first) => ({ ...pair, first }))))(
     "uses $pathVersion when $first runs first",
-    ({ first, pathVersion, installedVersion, rewind }) => {
+    ({ first, pathVersion, installedVersion, meetsBackendFloor }) => {
       const root = mkdtempSync(path.join(os.tmpdir(), "zacp desktop version "));
       function expectVersionAndCapabilities(): void {
         expect(desktopBundleVersion()).toBe(pathVersion);
-        const capabilities = v2AgentCapabilities()._meta?.zcode;
-        if (rewind) expect(capabilities).toHaveProperty("rewind", true);
-        else expect(capabilities).not.toHaveProperty("rewind");
+        // ensureBackend warns below this floor and continues with the selected bundle.
+        expect(desktopBundleAtLeast("4.0.0")).toBe(meetsBackendFloor);
+        expect(v2AgentCapabilities()).not.toHaveProperty("_meta.zcode.rewind");
       }
       function writeBundle(resources: string, version: string): string {
         const entryDir = path.join(resources, "glm");
