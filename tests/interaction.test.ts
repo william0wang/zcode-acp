@@ -625,4 +625,39 @@ describe("form routing over ACP", () => {
       expect(bystander.asked).toEqual([]);
     },
   );
+
+  // The private `$/zcode/ask_settled` hint used to be credited with this; it
+  // is the official cancellation the SDK sends on abort that does it, for
+  // every client alike.
+  it("dismisses the losing client's open ask with the official $/cancel_request", async () => {
+    const server = new ZcodeAcpServer();
+    const init = { protocolVersion: 1, clientCapabilities: {} };
+    const loser = connect(faces(server));
+    const winner = connect(faces(server));
+    await loser.request("initialize", init);
+    await winner.request("initialize", init);
+    server.registerSession("acp_1", "zs1");
+    const [loserHandle, winnerHandle] = server.clients.snapshot();
+    server.clients.attach(loserHandle!, "acp_1");
+    server.clients.attach(winnerHandle!, "acp_1");
+    // One client answers at once; the other's dialog stays open until the
+    // bridge cancels its copy of the ask.
+    winner.autoAnswer = () => ({ outcome: { outcome: "selected", optionId: "past" } });
+
+    expect(
+      await askSessionPick(server, server.clients.broadcast(), "acp_1", [
+        { sessionId: "past", label: "Past session" },
+      ]),
+    ).toBe("past");
+
+    const askOf = (client: ReturnType<typeof connect>) =>
+      client.asked.find((a) => a.method === "session/request_permission")!;
+    expect(askOf(loser)).toBeDefined();
+    expect(askOf(winner)).toBeDefined();
+    await vi.waitFor(() => expect(loser.notifications("$/cancel_request")).toHaveLength(1));
+    expect(loser.notifications("$/cancel_request")[0]!.params).toEqual({
+      requestId: askOf(loser).id,
+    });
+    expect(winner.notifications("$/cancel_request")).toEqual([]);
+  });
 });

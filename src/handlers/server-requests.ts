@@ -149,7 +149,8 @@ export function getPendingInteractions(server: ZcodeAcpServer): Map<string, Dedu
  * broadcast race snapshots its client list once — a client attaching mid-wait
  * is invisible to it. Tracking each wait here lets `resendPendingInteractions`
  * fire a targeted re-send at a client that just (re)connected; the re-send
- * joins this race (first response wins).
+ * joins this race (first response wins; the losing attempts are cancelled —
+ * `requestWithTimeout`).
  */
 interface ActiveInteraction {
   readonly method: string;
@@ -1184,8 +1185,8 @@ export function isInteractionInterrupted(value: unknown): boolean {
  * at fire time, and `resendPendingInteractions` can add targeted attempts at
  * clients that attach mid-wait. After the wait settles (answered OR
  * interrupted — the caller replies decline), the entry is dropped and every
- * still-open attempt is aborted (best-effort only — the SDK ignores
- * cancellationSignal, so the abort alone never reaches the wire).
+ * still-open attempt is aborted; the SDK turns that abort into the official
+ * `$/cancel_request`, which is what dismisses the losing clients' dialogs.
  */
 // Exported for the offline-push hold tests (§6); production callers are all
 // in this module.
@@ -1319,8 +1320,8 @@ export async function requestWithTimeout(
   }
   // The interaction is decided either way (answered, or interrupted — the
   // caller replies decline): unregister it. Aborting the losing attempts is
-  // best-effort only — the SDK's request() IGNORES cancellationSignal (no
-  // `$/cancel_request` ever reaches the wire).
+  // how their dialogs are dismissed — the SDK sends the official
+  // `$/cancel_request` on abort (pinned on the wire by tests/interaction.test.ts).
   active.delete(entry);
   if (!entry.settled) {
     entry.settled = true;

@@ -548,7 +548,11 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     `turnState` capability declarations and the private `session/prompt` /
     `load` / `resume` response fields (`_meta.zcode.usage`, `.delivery`,
     `.sessionClosed`) went with them — the V1 `quota/status` reuses the V2
-    answer. Kept on V1 on purpose: `_meta.zcode.fs` / `pendingBackgroundWork`,
+    answer, and a losing client's open ask dismisses through the official
+    `$/cancel_request` the SDK sends when the first answer aborts its
+    attempt (`handlers/server-requests.ts`; pinned on the wire by
+    `tests/interaction.test.ts`). Kept on V1 on purpose: `_meta.zcode.fs` /
+    `pendingBackgroundWork`,
     the standard `PromptResponse.usage`, `_meta.terminal_*`, `_meta.claudeCode`
     / `subagent` / `backgroundTask` / `workflowRun` and the update
     `_meta.zcode.*` the V2 projection still reads. Moved: the idle
