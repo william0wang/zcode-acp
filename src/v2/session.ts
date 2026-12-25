@@ -21,8 +21,9 @@ import {
   cancel,
   finishSessionMenu,
   newSession,
+  pendingSessionClose,
   prompt,
-  resolveSessionForRequest,
+  registerPromptFlight,
   setConfigOptionHandler,
   type PromptRunOptions,
 } from "../handlers/session.js";
@@ -64,6 +65,12 @@ function backendSidOf(target: PromptTarget): string | undefined {
 
 function duplicatePrompt(messageId: string): v2.PromptResponse {
   return { messageId, _meta: { zcode: { duplicate: true } } };
+}
+
+function sessionChanged(acpSid: string): RequestError {
+  return new RequestError(-32002, `session changed before prompt submission: ${acpSid}`, {
+    sessionId: acpSid,
+  });
 }
 
 /** The client's delivery hints (`_meta.zcode` on `session/prompt`). */
@@ -212,18 +219,13 @@ export async function promptV2(
     if (known !== undefined) return duplicatePrompt(known);
   }
 
-  const ensureSession = async () => {
-    const current = server.resolveSid(acpSid) ?? server.pendingSessions.get(acpSid);
-    if (current !== (backendSidOf(target) ?? target)) {
-      throw new RequestError(-32002, `session changed before prompt submission: ${acpSid}`, {
-        sessionId: acpSid,
-      });
-    }
-    return (await resolveSessionForRequest(server, acpSid)).zcodeSid;
-  };
   // Publish the flight before starting any of the async submission paths.
+  const flight = registerPromptFlight(server, acpSid, handle);
+  const checkSession = () => {
+    if (!flight.stillBound()) throw sessionChanged(acpSid);
+  };
   const response = Promise.resolve().then(async () => {
-    const result = await submitPrompt(server, params, handle, zcodeSid, ensureSession);
+    const result = await submitPrompt(server, params, handle, zcodeSid, checkSession, flight);
     const submittedSid = backendSidOf(target);
     if (submittedSid !== undefined) await rememberPromptKey(submittedSid, key, result.messageId);
     await server.pendingAliasWrites.get(acpSid);
@@ -246,17 +248,48 @@ export async function promptV2(
   }
 }
 
+function cancelledPrompt(params: v2.PromptRequest): v2.PromptResponse {
+  // A keyed success would suppress a real retry of an input never accepted.
+  if (params.idempotencyKey != null) {
+    throw new RequestError(-32603, "Prompt cancelled before submission", {
+      type: "zcode_prompt_failed",
+      reasonCode: "cancelledBeforeSend",
+    });
+  }
+  return { messageId: provisionalId() };
+}
+
 async function submitPrompt(
   server: ZcodeAcpServer,
   params: v2.PromptRequest,
   handle: ClientHandle,
   zcodeSid: string | undefined,
-  ensureSession?: PromptRunOptions["ensureSession"],
+  checkSession?: PromptRunOptions["checkSession"],
+  flight = registerPromptFlight(server, params.sessionId, handle),
 ): Promise<v2.PromptResponse> {
   const acpSid = params.sessionId;
-  server.clients.attach(handle, acpSid);
-  for (const sid of server.sessionAliases(acpSid)) handle.closed.delete(sid);
-  if (zcodeSid) await attachV4Conversation(server, zcodeSid);
+  // The V4 subscription can block before the shared prompt pipeline even
+  // starts. Keep setup cancellable up to the synchronous hand-off below.
+  try {
+    if (flight.cancelled) return cancelledPrompt(params);
+    server.clients.attach(handle, acpSid);
+    for (const sid of server.sessionAliases(acpSid)) handle.closed.delete(sid);
+    if (zcodeSid) {
+      await attachV4Conversation(server, zcodeSid);
+      while (!flight.cancelled) {
+        const closing = pendingSessionClose(server, zcodeSid);
+        if (!closing) break;
+        await closing;
+      }
+      if (flight.cancelled) return cancelledPrompt(params);
+    }
+    // The shared pipeline captures its own binding at hand-off. Check the
+    // original one first, including for a direct v4 queue submission.
+    checkSession?.();
+    if (!flight.stillBound()) return cancelledPrompt(params);
+  } finally {
+    flight.finish();
+  }
 
   const meta = promptMetaOf(params);
   const bridgeTurnRunning =
@@ -343,7 +376,7 @@ async function submitPrompt(
         expectedHeldQueueItemIds: meta.expectedHeldQueueItemIds,
       }
     : undefined;
-  return runTurnPrompt(server, params, handle, v4Send, ensureSession);
+  return runTurnPrompt(server, params, handle, v4Send, checkSession);
 }
 
 /** True when the prompt carries anything but text (an image, a resource). */
@@ -365,7 +398,7 @@ async function runTurnPrompt(
   params: v2.PromptRequest,
   handle: ClientHandle,
   v4Send: PromptRunOptions["v4Send"],
-  ensureSession: PromptRunOptions["ensureSession"],
+  checkSession: PromptRunOptions["checkSession"],
 ): Promise<v2.PromptResponse> {
   const acpSid = params.sessionId;
   let inserted!: (messageId: string) => void;
@@ -388,7 +421,7 @@ async function runTurnPrompt(
     {
       face: "v2",
       inputId,
-      ensureSession,
+      checkSession,
       ...(v4Send
         ? {
             v4Send: {
@@ -450,14 +483,7 @@ async function runTurnPrompt(
       },
     };
   }
-  // A keyed success here would remember an id for an input the backend never
-  // accepted and suppress a real retry.
-  if (params.idempotencyKey != null && cancelledBeforeSend) {
-    throw new RequestError(-32603, "Prompt cancelled before submission", {
-      type: "zcode_prompt_failed",
-      reasonCode: "cancelledBeforeSend",
-    });
-  }
+  if (cancelledBeforeSend) return cancelledPrompt(params);
   // A local command completed or an accepted send produced no turn.started.
   return { messageId: provisionalId() };
 }
@@ -466,6 +492,7 @@ async function runTurnPrompt(
 export async function cancelV2(
   server: ZcodeAcpServer,
   params: v2.CancelSessionNotification,
+  handle: ClientHandle,
 ): Promise<void> {
   const child = parentOfChild(params.sessionId);
   if (child) {
@@ -473,7 +500,7 @@ export async function cancelV2(
     await cancelV2Background(server, { childSessionId: params.sessionId });
     return;
   }
-  await cancel(server, { sessionId: params.sessionId } as acp.CancelNotification);
+  await cancel(server, { sessionId: params.sessionId } as acp.CancelNotification, handle);
 }
 
 /**

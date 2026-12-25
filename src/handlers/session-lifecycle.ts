@@ -18,12 +18,12 @@ import { ZCODE_KIND } from "../engines/registry.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import { announceSessionClosed, retireSession } from "../remote/session-close-endpoint.js";
 import type { ZcodeAcpServer } from "../server.js";
-import { clientConnectionRoot, log } from "../utils.js";
+import { log } from "../utils.js";
 import { forgetBackground } from "../v2/background.js";
 import { forgetPendingRewind } from "../v2/pending-rewind.js";
 import { releaseV4Conversation } from "../v2/queue.js";
 import { emitV2 } from "../v2/state.js";
-import { listSessions } from "./session.js";
+import { listSessions, resolveSessionForStop } from "./session.js";
 import { renameSessionCore } from "./session-titles.js";
 import { forgetTokenUsage } from "./token-usage.js";
 
@@ -66,11 +66,6 @@ export function v1LifecycleConnection(
   };
 }
 
-function sameConnection(a: unknown, b: unknown): boolean {
-  const root = clientConnectionRoot(b);
-  return root !== undefined ? clientConnectionRoot(a) === root : a === b;
-}
-
 /**
  * `session/close`: this connection's view of the session ends. The work stops
  * only when no other connection — either face — still holds the conversation:
@@ -82,27 +77,20 @@ export async function closeSessionCore(
   acpSid: string,
   conn: LifecycleConnection,
 ): Promise<{ retired: boolean }> {
-  const aliases = server.sessionAliases(acpSid);
-  for (const sid of aliases) conn.closeView(sid);
-  const others = server.clients.holdersOf(aliases).filter((cx) => !sameConnection(cx, conn.client));
-  if (others.length > 0) {
-    log(`session/close: ${acpSid.slice(0, 8)} still held by ${others.length} connection(s)`);
+  const target = resolveSessionForStop(server, acpSid, { client: conn.client });
+  const { zcodeSid } = target;
+  target.closeViews((sid) => conn.closeView(sid));
+  if (target.hasHolders()) {
+    log(`session/close: ${acpSid.slice(0, 8)} still held`);
     return { retired: false };
   }
   const outcome = await retireSession(server, acpSid, {
     force: true,
-    // The spellings as they stand at the recheck: a connection attaching in
-    // the settle window is held under the id it quoted — the backend's, a
-    // fresh alias — before the bridge maps it to this conversation.
-    shouldRetire: () => {
-      const zcodeSid = server.resolveSid(acpSid);
-      const live = new Set(server.sessionAliases(acpSid));
-      if (zcodeSid) live.add(zcodeSid);
-      return server.clients.holdersOf([...live]).length === 0;
-    },
+    target,
+    // A connection may have attached or reopened the session while the stop settled.
+    shouldRetire: (current) => !current.hasHolders(),
   });
   if ("error" in outcome) return { retired: false };
-  const zcodeSid = server.resolveSid(acpSid);
   if (zcodeSid) {
     server.v2.forget(zcodeSid);
     forgetBackground(zcodeSid);

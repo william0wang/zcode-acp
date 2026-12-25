@@ -1,0 +1,2547 @@
+/**
+ * Regression tests for pre-registration prompt cancellation and close.
+ *
+ * `runPrompt` awaits backend setup, attachment staging, lazy materialization, initial menu read,
+ * background listener re-arm, slash interception, auto-compact idle wait, and
+ * `withPreemptLock` before inserting into `server.pendingTurns`. A `cancel` or
+ * final `close` during any of those awaits must cancel the flight before it
+ * registers, marks the session active, emits a running snapshot, or sends
+ * `session/send`.
+ */
+
+import { existsSync, readdirSync, rmSync } from "node:fs";
+import path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { ZcodeBackend } from "../src/backend/client.js";
+import type { ZcodeEvent } from "../src/backend/types.js";
+import { isClosedSessionId } from "../src/closed-sessions.js";
+import * as promptContent from "../src/handlers/prompt-content.js";
+import { cancel, prompt, withPreemptLock } from "../src/handlers/session.js";
+import { recordMaterializedSession, rememberLazySession } from "../src/lazy-sessions.js";
+import { retireSession } from "../src/remote/session-close-endpoint.js";
+import { ZcodeAcpServer } from "../src/server.js";
+import { zcodeHomeDir } from "../src/utils.js";
+import { lookupPromptKey } from "../src/v2/prompt-keys.js";
+import { ingestV4Frame, resetV4TrackerForTests } from "../src/v2/queue.js";
+import { connect, connectV2, faces, type TestClient } from "./v2-helpers.js";
+
+vi.mock("../src/config/initial-model-catalog.js", () => ({
+  probeInitialModelCatalog: vi.fn(async () => null),
+}));
+
+const ZSID = "zs_preturn";
+const HISTORY_SID = "zs_history";
+
+function hold() {
+  let release!: () => void;
+  const untilReleased = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { untilReleased, release };
+}
+
+function fakeBackend(
+  opts: {
+    onCreate?: () => Promise<void>;
+    onResume?: (sid: string) => Promise<void>;
+    listedSid?: string | string[];
+    onProbe?: () => Promise<"ready" | "unloaded">;
+    model?: { providerId: string; modelId: string };
+    onMessages?: () => Promise<void>;
+    onSubscribe?: (topic: unknown) => Promise<void>;
+    onSend?: (content: string) => ZcodeEvent[];
+  } = {},
+) {
+  const calls: string[] = [];
+  const sends: string[] = [];
+  const log: ZcodeEvent[] = [];
+  const listeners: Array<{ handleEvent: (e: ZcodeEvent) => void }> = [];
+  let seq = 0;
+  let turnNum = 0;
+  const push = (events: ZcodeEvent[]): void => {
+    for (const e of events) {
+      log.push(e);
+      for (const l of [...listeners]) l.handleEvent(e);
+    }
+  };
+  const ev = (
+    type: string,
+    turnId: string | undefined,
+    payload: Record<string, unknown> = {},
+  ): ZcodeEvent =>
+    ({
+      sessionId: ZSID,
+      seq: ++seq,
+      type,
+      ...(turnId !== undefined ? { turnId } : {}),
+      payload,
+    }) as ZcodeEvent;
+  const nextTurn = (input = "hello"): ZcodeEvent[] => {
+    const id = `T${++turnNum}`;
+    return [
+      ev("turn.started", id, {
+        messageId: `msg_${turnNum}`,
+        input,
+        foregroundExecutionId: `fx_${turnNum}`,
+      }),
+      ev("model.streaming", id, {
+        kind: "text_delta",
+        delta: "ok",
+        assistantMessageId: `m_${turnNum}`,
+      }),
+      ev("turn.completed", id, {
+        resultType: "success",
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      }),
+    ];
+  };
+  const backend = {
+    isDead: false,
+    request: async (_id: number, method: string, params: Record<string, unknown> = {}) => {
+      calls.push(method);
+      switch (method) {
+        case "session/create":
+          await opts.onCreate?.();
+          return {
+            result: {
+              session: { sessionId: ZSID },
+              ...(opts.model ? { settings: { model: { available: [{ ref: opts.model }] } } } : {}),
+            },
+          };
+        case "session/list":
+          return {
+            result: {
+              sessions: [opts.listedSid ?? HISTORY_SID].flat().map((sessionId) => ({
+                sessionId,
+                workspace: { workspacePath: process.cwd() },
+              })),
+            },
+          };
+        case "session/resume":
+          if (opts.onResume) await opts.onResume(String(params.sessionId));
+          if (!opts.model) return { result: {} };
+          return {
+            result: {
+              session: { sessionId: params.sessionId },
+              settings: { model: { current: opts.model, available: [{ ref: opts.model }] } },
+            },
+          };
+        case "session/setThoughtLevel":
+        case "session/setModel":
+          return { result: {} };
+        case "session/lifecycle/getState":
+          return { result: { state: (await opts.onProbe?.()) ?? "unloaded" } };
+        case "session/subscribe":
+          return {
+            result: {
+              eventSeq: seq,
+              ...(params.afterSeq !== undefined
+                ? { events: log.filter((e) => e.seq > (params.afterSeq as number)) }
+                : {}),
+            },
+          };
+        case "session/read":
+          return {
+            result: {
+              projection: { status: "idle", contextUsed: 0 },
+              settings: opts.model ? { model: { current: opts.model } } : {},
+            },
+          };
+        case "session/messages":
+          if (opts.onMessages) await opts.onMessages();
+          return { result: { messages: [] } };
+        case "session/subagents":
+          return { error: { code: -32601, message: "Method not found" } };
+        case "session/send": {
+          const events = opts.onSend
+            ? opts.onSend(String(params.content ?? ""))
+            : nextTurn(String(params.content ?? ""));
+          push(events);
+          return { result: { accepted: true } };
+        }
+        case "v4/conversation/subscribe":
+          if (opts.onSubscribe) await opts.onSubscribe(params.topic);
+          return { result: { ack: { subscriptionId: "sub_1", mode: "snapshot" } } };
+        default:
+          return { error: { message: `unhandled ${method}` } };
+      }
+    },
+    send: (method: string) => sends.push(method),
+    pollServerRequests: () => [],
+    requeueServerRequests: () => undefined,
+    sendReply: () => undefined,
+    registerEventListener: (_sid: string, l: { handleEvent: (e: ZcodeEvent) => void }) => {
+      listeners.push(l);
+    },
+    unregisterEventListener: (_sid: string, l: { handleEvent: (e: ZcodeEvent) => void }) => {
+      const idx = listeners.indexOf(l);
+      if (idx >= 0) listeners.splice(idx, 1);
+    },
+  } as unknown as ZcodeBackend;
+  return { backend, calls, sends, ev, nextTurn };
+}
+
+function answer(client: TestClient, id: number): Promise<Record<string, unknown>> {
+  return vi.waitFor(
+    () => {
+      const msg = client.received.find((m) => m.id === id);
+      expect(msg).toBeDefined();
+      return msg!;
+    },
+    { timeout: 5_000 },
+  );
+}
+
+function postPrompt(client: TestClient, sessionId: string, id: number, key: string) {
+  return client.send({
+    jsonrpc: "2.0",
+    id,
+    method: "session/prompt",
+    params: { sessionId, idempotencyKey: key, prompt: [{ type: "text", text: key }] },
+  });
+}
+
+function postFile(client: TestClient, sessionId: string, id: number, idempotencyKey?: string) {
+  return client.send({
+    jsonrpc: "2.0",
+    id,
+    method: "session/prompt",
+    params: {
+      sessionId,
+      idempotencyKey,
+      prompt: [
+        { type: "text", text: "with file" },
+        {
+          type: "resource",
+          resource: {
+            uri: "file:///tmp/sample.bin",
+            mimeType: "application/octet-stream",
+            blob: Buffer.from("staged-payload").toString("base64"),
+          },
+        },
+      ],
+    },
+  });
+}
+
+function pauseFileStaging() {
+  const staging = hold();
+  let file = "";
+  const convert = promptContent.convertPromptContent;
+  vi.spyOn(promptContent, "convertPromptContent").mockImplementationOnce(async (...args) => {
+    const result = await convert(...args);
+    file = result.attachments[0]?.localPath ?? "";
+    await staging.untilReleased;
+    return result;
+  });
+  return {
+    release: staging.release,
+    async waitForFile() {
+      await vi.waitFor(() => expect(existsSync(file)).toBe(true));
+      return file;
+    },
+  };
+}
+
+/** Each client selects the alias as written by another bridge at that instant. */
+function overlappingResumes() {
+  const alias = "overlap";
+  vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), alias));
+  const server = new ZcodeAcpServer({ serveMode: true });
+  const gates = new Map<string, ReturnType<typeof hold>>();
+  const onResume = vi.fn(async (sid: string) => gates.get(sid)?.untilReleased);
+  const fake = fakeBackend({
+    listedSid: [ZSID, HISTORY_SID],
+    model: { providerId: "custom:live", modelId: "actual" },
+    onProbe: async () => "ready",
+    onResume,
+    onSubscribe: async (topic) => {
+      const snapshot = {
+        logEpoch: "epoch",
+        revision: 1,
+        config: { mode: "guarded", planEnabled: false },
+      };
+      ingestV4Frame({ frame: { topic, payload: { kind: "snapshot", snapshot } } });
+    },
+  });
+  server.backend = fake.backend;
+  server.registerSession(ZSID, ZSID);
+  server.markBackendLoaded(ZSID);
+  const start = async (target: string, id: number) => {
+    const client = await connectV2(server);
+    await recordMaterializedSession(alias, target, process.cwd());
+    const gate = hold();
+    gates.set(target, gate);
+    await client.send({
+      jsonrpc: "2.0",
+      id,
+      method: "session/resume",
+      params: { sessionId: alias, cwd: process.cwd(), mcpServers: [] },
+    });
+    await vi.waitFor(() => expect(onResume).toHaveBeenCalledWith(target));
+    expect(server.resolveSid(alias)).toBeUndefined();
+    return {
+      client,
+      finish: async () => {
+        gate.release();
+        expect((await answer(client, id)).error).toBeUndefined();
+      },
+    };
+  };
+  const dispose = () => {
+    for (const gate of gates.values()) gate.release();
+    server.dispose();
+  };
+  return { alias, server, fake, start, dispose };
+}
+
+function pauseInitialMenu(server: ZcodeAcpServer, fake = fakeBackend()) {
+  const orig = fake.backend.request.bind(fake.backend);
+  const held = hold();
+  let paused = false;
+  fake.backend.request = async (id, method, params) => {
+    if (
+      method === "session/read" &&
+      !paused &&
+      server.backendLoadedSessions.size > 0 &&
+      server.pendingTurns.size === 0
+    ) {
+      paused = true;
+      await held.untilReleased;
+    }
+    return orig(id, method, params);
+  };
+  server.backend = fake.backend;
+  return { fake, held, waitForMenu: () => vi.waitFor(() => expect(paused).toBe(true)) };
+}
+
+function pauseListener(server: ZcodeAcpServer) {
+  const entered = hold();
+  const held = hold();
+  const original = server.ensureBackgroundListener.bind(server);
+  vi.spyOn(server, "ensureBackgroundListener").mockImplementationOnce(async (sid) => {
+    entered.release();
+    await held.untilReleased;
+    return original(sid);
+  });
+  return { entered: entered.untilReleased, release: held.release };
+}
+
+async function connectV1(server: ZcodeAcpServer): Promise<TestClient> {
+  const client = connect(faces(server));
+  const res = await client.request("initialize", {
+    protocolVersion: 1,
+    clientInfo: { name: "test-v1", version: "1.0.0" },
+  });
+  expect(res.result).toMatchObject({ protocolVersion: 1 });
+  return client;
+}
+
+function stagingFiles(): string[] {
+  const dir = path.join(zcodeHomeDir(), "v2", "acp-attachments");
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+beforeEach(() => {
+  vi.stubEnv("ZCODE_ACP_PIN_DEFAULT_MODEL", "0");
+  resetV4TrackerForTests();
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+describe("pre-registration prompt cancel and close", () => {
+  it.each(["cancel", "close"] as const)(
+    "V2 %s while initial session/read menu read is paused aborts before send",
+    async (action) => {
+      const server = new ZcodeAcpServer();
+      const { fake, held, waitForMenu } = pauseInitialMenu(server);
+      const client = await connectV2(server);
+      try {
+        const { sessionId } = (
+          await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+        ).result as { sessionId: string };
+        const key = `first-early-${action}`;
+        await client.send({
+          jsonrpc: "2.0",
+          id: 100,
+          method: "session/prompt",
+          params: { sessionId, idempotencyKey: key, prompt: [{ type: "text", text: "hello" }] },
+        });
+        await waitForMenu();
+
+        if (action === "close") {
+          await client.request("session/close", { sessionId });
+        } else {
+          await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+        }
+
+        await vi.waitFor(() =>
+          expect(fake.sends).toContain(action === "close" ? "session/close" : "session/stop"),
+        );
+        expect(fake.calls).not.toContain("session/send");
+        expect(server.pendingTurns.size).toBe(0);
+
+        held.release();
+        const result = await answer(client, 100);
+        expect(result.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        expect(lookupPromptKey(ZSID, key)).toBeUndefined();
+        expect(fake.calls).not.toContain("session/send");
+        expect(server.sessionSummaries.get(sessionId)?.hasActivity).toBeFalsy();
+        expect(server.pendingTurns.size).toBe(0);
+      } finally {
+        held.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it("allows a subsequent prompt to send normally after cancelling a paused first prompt", async () => {
+    const server = new ZcodeAcpServer();
+    const { fake, held, waitForMenu } = pauseInitialMenu(server);
+    const client = await connectV2(server);
+    try {
+      const { sessionId } = (
+        await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+      ).result as { sessionId: string };
+      await client.send({
+        jsonrpc: "2.0",
+        id: 100,
+        method: "session/prompt",
+        params: { sessionId, idempotencyKey: "k1", prompt: [{ type: "text", text: "first" }] },
+      });
+      await waitForMenu();
+      await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+      await vi.waitFor(() => expect(fake.sends).toContain("session/stop"));
+      held.release();
+      const first = await answer(client, 100);
+      expect(first.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+      expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(0);
+
+      const second = await client.request("session/prompt", {
+        sessionId,
+        idempotencyKey: "k2",
+        prompt: [{ type: "text", text: "second" }],
+      });
+      expect(second.result).toMatchObject({
+        messageId: "msg_1",
+        _meta: { zcode: { delivery: "started" } },
+      });
+      expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(1);
+    } finally {
+      held.release();
+      server.dispose();
+    }
+  });
+
+  it.each(["cancel", "close"])(
+    "V1 %s before registration cancels the prompt and discards staged files",
+    async (action) => {
+      const server = new ZcodeAcpServer();
+      const { fake, held, waitForMenu } = pauseInitialMenu(server);
+      const client = await connectV1(server);
+      try {
+        const { sessionId } = (
+          await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+        ).result as { sessionId: string };
+        await postFile(client, sessionId, 200);
+        await waitForMenu();
+        expect(stagingFiles().length).toBeGreaterThan(0);
+        expect(server.clients.holdersOf([sessionId])).toHaveLength(1);
+        if (action === "close") {
+          expect((await client.request("session/close", { sessionId })).result).toEqual({});
+          expect(server.clients.holdersOf([sessionId])).toHaveLength(0);
+          expect(fake.sends).toEqual(["session/close"]);
+        } else {
+          await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          await vi.waitFor(() => expect(fake.sends).toContain("session/stop"));
+        }
+        held.release();
+
+        const res = await answer(client, 200);
+        expect(res.result).toEqual({ stopReason: "cancelled" });
+        expect(client.notifications("_zcode/session_closed")).toHaveLength(0);
+        expect(client.notifications("$/zcode/turnState")).toHaveLength(0);
+        expect(fake.calls).not.toContain("session/send");
+        expect(server.sessionSummaries.get(sessionId)?.hasActivity).toBeFalsy();
+        expect(server.pendingTurns.size).toBe(0);
+        await vi.waitFor(() => expect(stagingFiles()).toHaveLength(0));
+      } finally {
+        held.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it.each(["cancel", "close", "switch only", "unchanged", "same lazy placeholder"])(
+    "does not move a staged V1 attachment to the conversation adopted by /resume (%s)",
+    async (action) => {
+      const server = new ZcodeAcpServer();
+      const resume = hold();
+      let staging: ReturnType<typeof pauseFileStaging> | undefined;
+      const fake = fakeBackend({
+        model: { providerId: "custom:live", modelId: "actual" },
+        onMessages: () => resume.untilReleased,
+      });
+      const requests = vi.spyOn(fake.backend, "request");
+      server.backend = fake.backend;
+      const editor = await connectV1(server);
+      const peer = await connectV2(server);
+      const open = { cwd: process.cwd(), mcpServers: [] };
+      let file = "";
+      try {
+        const { sessionId } = (await peer.request("session/new", open)).result as {
+          sessionId: string;
+        };
+        const materialize = async () => {
+          expect(
+            (await editor.request("session/resume", { sessionId, ...open })).error,
+          ).toBeUndefined();
+          expect(server.resolveSid(sessionId)).toBe(ZSID);
+        };
+        const lazy = action === "same lazy placeholder";
+        if (!lazy) await materialize();
+        const switchSession = !lazy && action !== "unchanged";
+        if (switchSession) {
+          // Pause the real /resume at the empty-history check.
+          const beforeSwitch = fake.calls.length;
+          await peer.send({
+            jsonrpc: "2.0",
+            id: 204,
+            method: "session/prompt",
+            params: { sessionId, prompt: [{ type: "text", text: `/resume ${HISTORY_SID}` }] },
+          });
+          await vi.waitFor(() =>
+            expect(fake.calls.slice(beforeSwitch)).toContain("session/messages"),
+          );
+        }
+        staging = pauseFileStaging();
+        await postFile(editor, sessionId, 205);
+        file = await staging.waitForFile();
+        if (lazy) await materialize();
+        expect(server.pendingTurns.size).toBe(0);
+        expect(server.resolveSid(sessionId)).toBe(ZSID);
+        resume.release();
+        if (switchSession) {
+          expect((await answer(peer, 204)).error).toBeUndefined();
+          expect(server.resolveSid(sessionId)).toBe(HISTORY_SID);
+        }
+        expect((await peer.request("session/close", { sessionId })).result).toEqual({});
+        expect(server.clients.holdersOf([sessionId])).toHaveLength(1);
+        if (action === "close") {
+          expect((await editor.request("session/close", { sessionId })).result).toEqual({});
+          expect(server.clients.holdersOf([sessionId])).toHaveLength(0);
+          expect(server.isDiscoveryRetired(sessionId)).toBe(true);
+        } else if (action === "cancel") {
+          await editor.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          await vi.waitFor(() => expect(fake.sends).toContain("v4/command"));
+        }
+        const beforeRelease = fake.calls.length;
+        staging.release();
+        const response = await answer(editor, 205);
+        const sends = requests.mock.calls.filter(([, method]) => method === "session/send");
+        if (switchSession) {
+          expect(response.result).toEqual({ stopReason: "cancelled" });
+          expect(fake.calls.slice(beforeRelease)).not.toContain("session/resume");
+          expect(sends).toHaveLength(0);
+          expect(server.isDiscoveryRetired(sessionId)).toBe(action === "close");
+          await vi.waitFor(() => expect(existsSync(file)).toBe(false));
+        } else {
+          expect(response.result).toMatchObject({ stopReason: "end_turn" });
+          expect(sends).toHaveLength(1);
+          expect(sends[0][2]).toMatchObject({
+            sessionId: ZSID,
+            attachments: [{ localPath: file }],
+          });
+          expect(existsSync(file)).toBe(true);
+        }
+      } finally {
+        resume.release();
+        staging?.release();
+        if (file) rmSync(file, { force: true });
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["V1", false, "close"],
+    ["V2", true, "close"],
+    ["V1", true, "force"],
+    ["V1", true, "restore"],
+    ["V2", false, "restore"],
+    ["V1", false, "switch"],
+    ["V2", true, "switch"],
+    ["V1", true, "changed on disk"],
+    ["V1", true, "raw held"],
+    ["V2", true, "raw final"],
+    ["V1", true, "cold alias shadows raw"],
+    ["V1", true, "unknown"],
+    ["V1", true, "foreign"],
+  ] as const)(
+    "stages a cold %s alias (materialized=%s) across %s",
+    async (face, materialized, action) => {
+      const sessionId = `cold-${face}-${materialized}-${action}`;
+      const cwd = action === "foreign" ? path.dirname(process.cwd()) : process.cwd();
+      if (action !== "unknown") {
+        await rememberLazySession(sessionId, cwd);
+        if (materialized) await recordMaterializedSession(sessionId, ZSID, cwd);
+      }
+      const server = new ZcodeAcpServer({ serveMode: action === "foreign" });
+      if (action === "cold alias shadows raw") server.registerSession("different", sessionId);
+      const fake = fakeBackend({ model: { providerId: "custom:live", modelId: "actual" } });
+      server.backend = fake.backend;
+      const client = face === "V1" ? await connectV1(server) : await connectV2(server);
+      const staging = pauseFileStaging();
+      let file = "";
+      try {
+        await postFile(client, sessionId, 207);
+        file = await staging.waitForFile();
+        expect(server.resolveSid(sessionId)).toBeUndefined();
+        expect(server.pendingSessions.has(sessionId)).toBe(false);
+        if (action === "restore" || action === "switch") {
+          const peer = await connectV1(server);
+          const resumed = await peer.request("session/resume", { sessionId, cwd, mcpServers: [] });
+          expect(resumed.error).toBeUndefined();
+          expect(server.resolveSid(sessionId)).toBe(ZSID);
+          if (action === "switch") {
+            await peer.request("session/prompt", {
+              sessionId,
+              prompt: [{ type: "text", text: `/resume ${HISTORY_SID}` }],
+            });
+            expect(server.resolveSid(sessionId)).toBe(HISTORY_SID);
+          }
+        } else if (action === "changed on disk") {
+          await recordMaterializedSession(sessionId, HISTORY_SID, cwd);
+        } else if (action === "raw held" || action === "raw final") {
+          const peer = await connectV1(server);
+          const resumed = await peer.request("session/resume", {
+            sessionId: ZSID,
+            cwd,
+            mcpServers: [],
+          });
+          expect(resumed.error).toBeUndefined();
+          if (action === "raw final") {
+            await client.request("session/close", { sessionId });
+            expect(fake.sends).not.toContain("session/close");
+          }
+          await peer.request("session/close", { sessionId: ZSID });
+          expect(fake.sends.includes("session/close")).toBe(action === "raw final");
+        } else {
+          if (action === "cold alias shadows raw") await cancel(server, { sessionId });
+          if (action === "close") {
+            expect((await client.request("session/close", { sessionId })).result).toEqual({});
+          } else {
+            expect(await retireSession(server, sessionId, { force: true })).toEqual({
+              error: "unknown",
+            });
+          }
+          expect(server.isDiscoveryRetired(sessionId)).toBe(false);
+          expect(isClosedSessionId(sessionId)).toBe(false);
+          expect(fake.sends).toEqual([]);
+        }
+        staging.release();
+        const response = await answer(client, 207);
+        if (action === "restore" || action === "raw held") {
+          expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(1);
+          expect(fake.calls.filter((m) => m === "session/create")).toHaveLength(
+            materialized ? 0 : 1,
+          );
+          expect(response.result).toMatchObject(
+            face === "V1" ? { stopReason: "end_turn" } : { messageId: "msg_1" },
+          );
+        } else {
+          expect(fake.calls).not.toContain("session/send");
+          if (action !== "switch" && action !== "raw final") {
+            expect(fake.calls).not.toContain("session/resume");
+            expect(fake.calls).not.toContain("session/create");
+          }
+          if (action === "unknown" || action === "foreign") expect(response.error).toBeDefined();
+          else
+            expect(response.result).toEqual(
+              face === "V1" ? { stopReason: "cancelled" } : { messageId: expect.any(String) },
+            );
+          await vi.waitFor(() => expect(existsSync(file)).toBe(false));
+        }
+      } finally {
+        staging.release();
+        if (file) rmSync(file, { force: true });
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["V1", "cancel"],
+    ["V2", "cancel before mapping"],
+    ["V2", "close both"],
+    ["V1", "close raw first"],
+    ["V1", "keep raw holder"],
+    ["V2", "keep alias holder"],
+    ["V2", "cancel other"],
+  ] as const)(
+    "matches a staged %s input while a peer resumes the raw id (%s)",
+    async (face, action) => {
+      const sessionId = `staging-${action}`;
+      vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), sessionId));
+      const raw = action === "cancel other" ? HISTORY_SID : ZSID;
+      await recordMaterializedSession(sessionId, ZSID, process.cwd());
+      const server = new ZcodeAcpServer();
+      const resume = hold();
+      const fake = fakeBackend({
+        model: { providerId: "custom:live", modelId: "actual" },
+        onResume: () => resume.untilReleased,
+        onProbe: async () => "ready",
+      });
+      server.backend = fake.backend;
+      const client = face === "V1" ? await connectV1(server) : await connectV2(server);
+      const peer = await connectV2(server);
+      const staging = pauseFileStaging();
+      const close = async (c: TestClient, id: string) => {
+        expect((await c.request("session/close", { sessionId: id })).result).toEqual({});
+      };
+      const stop = () =>
+        peer.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: raw } });
+      let file = "";
+      try {
+        await postFile(client, sessionId, 212);
+        file = await staging.waitForFile();
+        await peer.send({
+          jsonrpc: "2.0",
+          id: 213,
+          method: "session/resume",
+          params: { sessionId: raw, cwd: process.cwd(), mcpServers: [] },
+        });
+        await vi.waitFor(() => expect(fake.calls).toContain("session/resume"));
+        const holders = () => server.clients.holdersOf([sessionId, raw]).length;
+        expect(holders()).toBe(2);
+        if (action === "cancel before mapping") {
+          await stop();
+          await peer.request("_zcode/ping", {});
+        } else if (action === "keep alias holder" || action === "close raw first") {
+          await close(peer, raw);
+          expect(holders()).toBe(1);
+          if (action === "close raw first") await close(client, sessionId);
+        } else if (action === "keep raw holder" || action === "close both") {
+          await close(client, sessionId);
+          expect(holders()).toBe(1);
+          if (action === "close both") await close(peer, raw);
+        }
+        if (action === "close both" || action === "close raw first") expect(holders()).toBe(0);
+        for (const id of [sessionId, raw]) {
+          expect(server.resolveSid(id)).toBeUndefined();
+          expect(server.isDiscoveryRetired(id)).toBe(false);
+          expect(isClosedSessionId(id)).toBe(false);
+        }
+        expect(fake.sends).toEqual([]);
+        resume.release();
+        expect((await answer(peer, 213)).error).toBeUndefined();
+        expect(server.resolveSid(raw)).toBe(raw);
+        if (action === "cancel" || action === "cancel other") {
+          await stop();
+          await vi.waitFor(() => expect(fake.sends).toEqual(["session/stop", "v4/command"]));
+        }
+        staging.release();
+        const response = await answer(client, 212);
+        const send =
+          action === "keep raw holder" ||
+          action === "keep alias holder" ||
+          action === "cancel other";
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(send ? 1 : 0);
+        if (send) {
+          expect(response.result).toMatchObject(
+            face === "V1" ? { stopReason: "end_turn" } : { messageId: "msg_1" },
+          );
+        } else {
+          expect(response.result).toEqual(
+            face === "V1" ? { stopReason: "cancelled" } : { messageId: expect.any(String) },
+          );
+          await vi.waitFor(() => expect(existsSync(file)).toBe(false));
+        }
+      } finally {
+        resume.release();
+        staging.release();
+        if (file) rmSync(file, { force: true });
+        server.dispose();
+      }
+    },
+  );
+
+  it.each(["raw first", "alias first", "keep alias", "alias changed"])(
+    "matches both waiting inputs on the last close (%s)",
+    async (order) => {
+      const alias = `two-inputs-${order}`;
+      vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), alias));
+      await recordMaterializedSession(alias, ZSID, process.cwd());
+      const server = new ZcodeAcpServer();
+      const fake = fakeBackend({ onProbe: async () => "ready" });
+      server.backend = fake.backend;
+      server.registerSession(ZSID, ZSID);
+      server.markBackendLoaded(ZSID);
+      const raw = await connectV2(server);
+      const peer = await connectV1(server);
+      const rawFile = pauseFileStaging();
+      let peerFile: ReturnType<typeof pauseFileStaging> | undefined;
+      const files: string[] = [];
+      try {
+        await postFile(raw, ZSID, 215, alias);
+        files.push(await rawFile.waitForFile());
+        peerFile = pauseFileStaging();
+        await postFile(peer, alias, 216);
+        files.push(await peerFile.waitForFile());
+        expect(server.resolveSid(alias)).toBeUndefined();
+        const holders = () => server.clients.holdersOf([alias, ZSID]).length;
+        expect(holders()).toBe(2);
+        if (order === "alias changed")
+          await recordMaterializedSession(alias, HISTORY_SID, process.cwd());
+        const closeAlias = () => peer.request("session/close", { sessionId: alias });
+        if (order === "alias first") await closeAlias();
+        await raw.request("session/close", { sessionId: ZSID });
+        if (order === "raw first") await closeAlias();
+        const held = order === "keep alias";
+        const retireRaw = order === "alias first" || order === "alias changed";
+        expect(holders()).toBe(held || order === "alias changed" ? 1 : 0);
+        expect(fake.sends).toEqual(retireRaw ? ["session/close"] : []);
+        expect(isClosedSessionId(alias)).toBe(false);
+        expect(isClosedSessionId(ZSID)).toBe(retireRaw);
+        rawFile.release();
+        const first = await answer(raw, 215);
+        if (held) expect(first.result).toMatchObject({ messageId: "msg_1" });
+        else expect(first.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        expect(lookupPromptKey(ZSID, alias)).toBe(held ? "msg_1" : undefined);
+        peerFile.release();
+        expect((await answer(peer, 216)).result).toMatchObject({
+          stopReason: held ? "end_turn" : "cancelled",
+        });
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(held ? 2 : 0);
+        if (!held) await vi.waitFor(() => expect(files.filter(existsSync)).toEqual([]));
+      } finally {
+        rawFile.release();
+        peerFile?.release();
+        for (const file of files) rmSync(file, { force: true });
+        server.dispose();
+      }
+    },
+  );
+
+  it.each(["held", "both close", "other target", "failed"])(
+    "counts the view restoring a serve alias only while it holds this target (%s)",
+    async (phase) => {
+      const alias = `restoring-${phase}`;
+      vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), alias));
+      const target = phase === "other target" ? HISTORY_SID : ZSID;
+      await recordMaterializedSession(alias, target, process.cwd());
+      const server = new ZcodeAcpServer({ serveMode: true });
+      const resume = hold();
+      const fake = fakeBackend({
+        listedSid: target,
+        model: { providerId: "custom:live", modelId: "actual" },
+        onResume: async () => {
+          await resume.untilReleased;
+          if (phase === "failed") throw new Error("session not found");
+        },
+      });
+      server.backend = fake.backend;
+      server.registerSession(ZSID, ZSID);
+      server.markBackendLoaded(ZSID);
+      const client = await connectV1(server);
+      const peer = await connectV2(server);
+      const staging = pauseFileStaging();
+      let file = "";
+      try {
+        await postFile(client, ZSID, 217);
+        file = await staging.waitForFile();
+        await peer.send({
+          jsonrpc: "2.0",
+          id: 218,
+          method: "session/resume",
+          params: { sessionId: alias, cwd: process.cwd(), mcpServers: [] },
+        });
+        await vi.waitFor(() => expect(fake.calls).toContain("session/resume"));
+        expect(server.resolveSid(alias)).toBeUndefined();
+        expect(server.clients.holdersOf([alias, ZSID])).toHaveLength(2);
+        if (phase === "failed") {
+          resume.release();
+          expect((await answer(peer, 218)).error).toBeDefined();
+          expect(server.clients.holdersOf([alias])).toHaveLength(0);
+          await cancel(server, { sessionId: alias });
+        } else {
+          await client.request("session/close", { sessionId: ZSID });
+          expect(server.clients.holdersOf([alias])).toHaveLength(1);
+          if (phase === "both close") await peer.request("session/close", { sessionId: alias });
+        }
+        expect(fake.sends).toEqual(phase === "other target" ? ["session/close"] : []);
+        expect(server.isDiscoveryRetired(ZSID)).toBe(phase === "other target");
+        expect(isClosedSessionId(alias)).toBe(false);
+        resume.release();
+        if (phase !== "failed") expect((await answer(peer, 218)).error).toBeUndefined();
+        staging.release();
+        const send = phase === "held" || phase === "failed";
+        expect((await answer(client, 217)).result).toMatchObject({
+          stopReason: send ? "end_turn" : "cancelled",
+        });
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(send ? 1 : 0);
+      } finally {
+        resume.release();
+        staging.release();
+        if (file) rmSync(file, { force: true });
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["raw", "cancel", false],
+    ["raw", "force", false],
+    ["writer", "close", false],
+    ["old", "cancel", true],
+    ["old", "close", true],
+    ["raw", "close", true],
+    ["raw", "cancel between publications", false],
+    ["writer", "cancel between publications", false],
+  ] as const)(
+    "separates a new input from an older resume of the same alias (%s %s)",
+    async (caller, action, send) => {
+      const { alias, server, fake, start, dispose } = overlappingResumes();
+      const raw = await connectV2(server);
+      const writer = await connectV1(server);
+      const stage = pauseFileStaging();
+      let file = "";
+      try {
+        const old = await start(HISTORY_SID, 224);
+        await recordMaterializedSession(alias, ZSID, process.cwd());
+        await postFile(writer, alias, 225);
+        file = await stage.waitForFile();
+        const client = { raw, writer, old: old.client }[caller];
+        const params = { sessionId: caller === "raw" ? ZSID : alias };
+        const next = action === "cancel between publications" ? await start(ZSID, 229) : undefined;
+        if (next) {
+          await old.finish();
+          expect(server.resolveSid(alias)).toBe(HISTORY_SID);
+        }
+        if (action === "force") {
+          expect(await retireSession(server, ZSID, { force: true })).toMatchObject({
+            aliases: [ZSID],
+          });
+        } else if (action === "close") {
+          expect((await client.request("session/close", params)).result).toEqual({});
+        } else {
+          await client.send({ jsonrpc: "2.0", method: "session/cancel", params });
+          await client.request(client === writer ? "session/list" : "_zcode/ping", {});
+          expect(fake.sends).toEqual(caller === "raw" ? ["session/stop", "v4/command"] : []);
+        }
+        if (next) {
+          await next.finish();
+          expect(server.resolveSid(alias)).toBe(ZSID);
+        }
+        expect(server.isDiscoveryRetired(ZSID)).toBe(action === "force");
+        stage.release();
+        expect((await answer(writer, 225)).result).toMatchObject({
+          stopReason: send ? "end_turn" : "cancelled",
+        });
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(send ? 1 : 0);
+        if (!send) await vi.waitFor(() => expect(existsSync(file)).toBe(false));
+        if (!next) await old.finish();
+      } finally {
+        stage.release();
+        if (file) rmSync(file, { force: true });
+        dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["neither", "never"],
+    ["neither", "before"],
+    ["neither", "after"],
+    ["first", "before"],
+    ["second", "never"],
+    ["second", "after"],
+  ])(
+    "checks the owner of each overlapping resume (%s published, first alias closed %s raw close)",
+    async (published, leave) => {
+      const { alias, server, fake, start, dispose } = overlappingResumes();
+      const raw = await connectV1(server);
+      const stage = pauseFileStaging();
+      let file = "";
+      try {
+        await postFile(raw, ZSID, 226);
+        file = await stage.waitForFile();
+        const first = await start(ZSID, 227);
+        const second = await start(HISTORY_SID, 228);
+        if (published === "first") await first.finish();
+        if (published === "second") await second.finish();
+        const closeAlias = () => first.client.request("session/close", { sessionId: alias });
+        if (leave === "before") await closeAlias();
+        await raw.request("session/close", { sessionId: ZSID });
+        if (leave === "after") await closeAlias();
+        // The second connection still holds the alias, but only for HISTORY_SID.
+        const retire = leave === "before";
+        expect(server.isDiscoveryRetired(ZSID)).toBe(retire);
+        expect(server.isDiscoveryRetired(HISTORY_SID)).toBe(false);
+        expect(fake.sends).toEqual(retire ? ["session/close"] : []);
+        stage.release();
+        const send = leave === "never";
+        expect((await answer(raw, 226)).result).toMatchObject({
+          stopReason: send ? "end_turn" : "cancelled",
+        });
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(send ? 1 : 0);
+        if (published !== "first") await first.finish();
+        if (published !== "second") await second.finish();
+      } finally {
+        stage.release();
+        if (file) rmSync(file, { force: true });
+        dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["cancel", true],
+    ["cancel", false],
+    ["final close", true],
+    ["final close", false],
+    ["peer close", true],
+    ["peer close", false],
+  ] as const)(
+    "uses the reopened alias while its closed resume is pending (%s, same connection: %s)",
+    async (action, reuse) => {
+      const { alias, server, fake, start, dispose } = overlappingResumes();
+      const params = { sessionId: alias };
+      const holders = () => server.clients.holdersOf([alias]).length;
+      const stage = pauseFileStaging();
+      let file = "";
+      try {
+        const old = await start(HISTORY_SID, 230);
+        expect((await old.client.request("session/close", params)).result).toEqual({});
+        expect(holders()).toBe(0);
+        const peer = await start(ZSID, 231);
+        await peer.finish();
+        if (action === "final close") await peer.client.request("session/close", params);
+
+        const writer = reuse ? old.client : await connectV2(server);
+        const key = `reopen-${action}-${reuse}`;
+        await postFile(writer, alias, 232, key);
+        file = await stage.waitForFile();
+        expect(server.resolveSid(alias)).toBe(ZSID);
+        expect(holders()).toBe(action === "final close" ? 1 : 2);
+        if (action === "cancel") {
+          await writer.send({ jsonrpc: "2.0", method: "session/cancel", params });
+          await writer.request("_zcode/ping", {});
+        } else if (action === "final close") {
+          expect((await writer.request("session/close", params)).result).toMatchObject({
+            _meta: { zcode: { retired: true } },
+          });
+        } else {
+          expect((await peer.client.request("session/close", params)).result).toEqual({});
+          expect(server.isDiscoveryRetired(alias)).toBe(false);
+          expect(fake.sends).toEqual([]);
+        }
+        const remaining = action === "cancel" ? 2 : action === "peer close" ? 1 : 0;
+        expect(holders()).toBe(remaining);
+        expect(old.client.received.some((msg) => msg.id === 230)).toBe(false);
+        stage.release();
+        const input = await answer(writer, 232);
+        const send = action === "peer close";
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(send ? 1 : 0);
+        expect(lookupPromptKey(ZSID, key)).toBe(send ? "msg_1" : undefined);
+        if (send) expect(input.result).toMatchObject({ messageId: "msg_1" });
+        else {
+          expect(input.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+          await vi.waitFor(() => expect(existsSync(file)).toBe(false));
+        }
+        await old.finish();
+        expect(holders()).toBe(remaining);
+      } finally {
+        stage.release();
+        if (file) rmSync(file, { force: true });
+        dispose();
+      }
+    },
+  );
+
+  it.each(["applySandboxFlip", "ensureBackend"])(
+    "does not stage a file after another bridge rebinds the input during %s",
+    async (step) => {
+      const alias = `cold-${step}`;
+      await recordMaterializedSession(alias, ZSID, process.cwd());
+      const server = new ZcodeAcpServer({ serveMode: true });
+      const fake = fakeBackend();
+      server.backend = fake.backend;
+      const client = await connectV1(server);
+      const convert = vi.spyOn(promptContent, "convertPromptContent");
+      const rebind = () => recordMaterializedSession(alias, HISTORY_SID, process.cwd());
+      if (step === "applySandboxFlip")
+        vi.spyOn(server, "applySandboxFlip").mockImplementationOnce(rebind);
+      else
+        vi.spyOn(server, "ensureBackend").mockImplementationOnce(async () => {
+          await rebind();
+          return fake.backend;
+        });
+      try {
+        await postFile(client, alias, 223);
+        expect((await answer(client, 223)).result).toEqual({ stopReason: "cancelled" });
+        expect(convert).not.toHaveBeenCalled();
+        expect(fake.calls).not.toContain("session/resume");
+      } finally {
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["V1", "cancel"],
+    ["V2", "close"],
+    ["V2", "rebind only"],
+    ["V1", "shared reload"],
+    ["V1", "after publication"],
+    ["V1", "cancel after publication"],
+    ["V1", "unchanged"],
+  ] as const)(
+    "keeps the original %s input bound across a serve reload (%s)",
+    async (face, action) => {
+      const alias = `serve-reload-${action}`;
+      vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), alias));
+      await recordMaterializedSession(alias, ZSID, process.cwd());
+      const server = new ZcodeAcpServer({ serveMode: true });
+      const listener = action.endsWith("after publication") ? pauseListener(server) : undefined;
+      const resume = hold();
+      const fake = fakeBackend({
+        listedSid: ZSID,
+        model: { providerId: "custom:live", modelId: "actual" },
+        onResume: () => resume.untilReleased,
+      });
+      server.backend = fake.backend;
+      const client = face === "V1" ? await connectV1(server) : await connectV2(server);
+      const peer = action === "shared reload" ? await connectV1(server) : undefined;
+      try {
+        await postFile(client, alias, 219);
+        await vi.waitFor(() => expect(fake.calls).toContain("session/resume"));
+        expect(server.resolveSid(alias)).toBeUndefined();
+        expect(stagingFiles()).toHaveLength(1);
+        if (peer) {
+          const joined = vi.spyOn(server.resumeInFlight, "get");
+          await peer.send({
+            jsonrpc: "2.0",
+            id: 220,
+            method: "session/resume",
+            params: { sessionId: ZSID, cwd: process.cwd(), mcpServers: [] },
+          });
+          await vi.waitFor(() => expect(joined).toHaveBeenCalledWith(ZSID));
+        }
+        if (listener) {
+          resume.release();
+          await listener.entered;
+          expect(server.resolveSid(alias)).toBe(ZSID);
+        }
+        // Another bridge adopts a different conversation before this input registers.
+        const changed = action !== "unchanged";
+        if (changed) await recordMaterializedSession(alias, HISTORY_SID, process.cwd());
+        if (action === "cancel" || action === "cancel after publication") {
+          await cancel(server, { sessionId: alias });
+          // Restoring the old record cannot undo an explicit cancellation.
+          await recordMaterializedSession(alias, ZSID, process.cwd());
+        }
+        if (action === "close") {
+          expect((await client.request("session/close", { sessionId: alias })).result).toEqual({});
+          expect(server.clients.holdersOf([alias])).toHaveLength(0);
+        }
+        listener?.release();
+        resume.release();
+        const response = await answer(client, 219);
+        if (peer) {
+          expect((await answer(peer, 220)).error).toBeUndefined();
+          expect(server.resolveSid(ZSID)).toBe(ZSID);
+        }
+        expect(fake.calls.filter((m) => m === "session/resume")).toHaveLength(1);
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(changed ? 0 : 1);
+        expect(server.resolveSid(alias)).toBe(changed && !listener ? undefined : ZSID);
+        expect(fake.sends).toEqual(
+          action === "cancel after publication" ? ["session/stop", "v4/command"] : [],
+        );
+        expect(isClosedSessionId(alias)).toBe(false);
+        if (changed) {
+          expect(response.result).toEqual(
+            face === "V1" ? { stopReason: "cancelled" } : { messageId: expect.any(String) },
+          );
+          await vi.waitFor(() => expect(stagingFiles()).toEqual([]));
+        } else expect(response.result).toMatchObject({ stopReason: "end_turn" });
+      } finally {
+        listener?.release();
+        resume.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["loading", ZSID],
+    ["loading", HISTORY_SID],
+    ["resume", ZSID],
+    ["resume", HISTORY_SID],
+  ])(
+    "counts the selected view when the alias moves during %s (target %s)",
+    async (phase, target) => {
+      const alias = `serve-view-${phase}-${target}`;
+      vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), alias));
+      const other = target === ZSID ? HISTORY_SID : ZSID;
+      await recordMaterializedSession(alias, phase === "loading" ? other : target, process.cwd());
+      const server = new ZcodeAcpServer({ serveMode: true });
+      const loading = hold();
+      const resume = hold();
+      const fake = fakeBackend({
+        listedSid: target,
+        model: { providerId: "custom:live", modelId: "actual" },
+        onResume: () => resume.untilReleased,
+      });
+      server.backend = fake.backend;
+      server.registerSession(ZSID, ZSID);
+      server.markBackendLoaded(ZSID);
+      const client = await connectV1(server);
+      const peer = await connectV2(server);
+      const staging = pauseFileStaging();
+      let file = "";
+      try {
+        await postFile(client, ZSID, 221);
+        file = await staging.waitForFile();
+        const handle = server.clients.v2Handles()[0]!;
+        const notify = handle.notify.bind(handle);
+        const entered = hold();
+        vi.spyOn(handle, "notify").mockImplementationOnce(async (...args) => {
+          entered.release();
+          await loading.untilReleased;
+          return notify(...args);
+        });
+        await peer.send({
+          jsonrpc: "2.0",
+          id: 222,
+          method: "session/resume",
+          params: { sessionId: alias, cwd: process.cwd(), mcpServers: [] },
+        });
+        await entered.untilReleased;
+        expect(fake.calls).not.toContain("session/resume");
+        if (phase === "loading") await recordMaterializedSession(alias, target, process.cwd());
+        loading.release();
+        await vi.waitFor(() => expect(fake.calls).toContain("session/resume"));
+        if (phase === "resume") await recordMaterializedSession(alias, other, process.cwd());
+        expect(server.resolveSid(alias)).toBeUndefined();
+        await client.request("session/close", { sessionId: ZSID });
+        const held = target === ZSID;
+        expect(server.clients.holdersOf([alias])).toHaveLength(1);
+        expect(server.isDiscoveryRetired(ZSID)).toBe(!held);
+        expect(fake.sends).toEqual(held ? [] : ["session/close"]);
+        resume.release();
+        expect((await answer(peer, 222)).error).toBeUndefined();
+        expect(server.resolveSid(alias)).toBe(target);
+        staging.release();
+        expect((await answer(client, 221)).result).toMatchObject({
+          stopReason: held ? "end_turn" : "cancelled",
+        });
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(held ? 1 : 0);
+      } finally {
+        loading.release();
+        resume.release();
+        staging.release();
+        if (file) rmSync(file, { force: true });
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["same target", "live", ZSID],
+    ["forward alias", ZSID, HISTORY_SID],
+    ["placeholder", ZSID, undefined],
+  ] as const)(
+    "matches cold input identity when the quoted id is a %s",
+    async (kind, id, target) => {
+      const sessionId = `staged-${kind}`;
+      await recordMaterializedSession(sessionId, ZSID, process.cwd());
+      const server = new ZcodeAcpServer();
+      const fake = fakeBackend({ onProbe: async () => "ready" });
+      server.backend = fake.backend;
+      const sent = vi.spyOn(fake.backend, "send");
+      const client = await connectV1(server);
+      const staging = pauseFileStaging();
+      let file = "";
+      try {
+        server.registerSession("live", ZSID);
+        if (kind === "forward alias") server.registerSession(ZSID, HISTORY_SID);
+        if (kind === "placeholder") server.pendingSessions.set(ZSID, { cwd: process.cwd() });
+        await postFile(client, sessionId, 214);
+        file = await staging.waitForFile();
+        await cancel(server, { sessionId: id });
+        if (target) {
+          await vi.waitFor(() => expect(fake.sends).toEqual(["session/stop", "v4/command"]));
+          for (const [, params] of sent.mock.calls)
+            expect(params).toMatchObject({ sessionId: target });
+        } else expect(fake.sends).toEqual([]);
+        staging.release();
+        const response = await answer(client, 214);
+        const cancelled = target === ZSID;
+        expect(response.result).toMatchObject({ stopReason: cancelled ? "cancelled" : "end_turn" });
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(cancelled ? 0 : 1);
+      } finally {
+        staging.release();
+        if (file) rmSync(file, { force: true });
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([
+    "ready",
+    "unloaded",
+    "dispatch",
+    "resume",
+    "reopen",
+    "fresh resume",
+    "other holder",
+  ] as const)("honors final close during a residency check (%s)", async (phase) => {
+    const server = new ZcodeAcpServer();
+    const sessionId = `expired-${phase}`;
+    const gate = hold();
+    let probing = false;
+    let dispatching = false;
+    const blockResume = phase === "resume" || phase === "fresh resume";
+    const reopen = phase === "reopen" || phase === "fresh resume";
+    let resumes = 0;
+    const fake = fakeBackend({
+      onProbe: async () => {
+        if (probing) return blockResume ? "unloaded" : "ready";
+        probing = true;
+        if (!blockResume && phase !== "dispatch") await gate.untilReleased;
+        return phase === "ready" ? "ready" : "unloaded";
+      },
+      onResume: async () => {
+        if (++resumes === 1) await gate.untilReleased;
+      },
+    });
+    server.backend = fake.backend;
+    server.registerSession(sessionId, ZSID);
+    if (phase === "dispatch") {
+      const ensure = server.ensureBackend.bind(server);
+      vi.spyOn(server, "ensureBackend").mockImplementation(async () => {
+        if (server.resumeInFlight.has(ZSID)) {
+          dispatching = true;
+          await gate.untilReleased;
+        }
+        return ensure();
+      });
+    }
+    const client = await connectV2(server);
+    try {
+      await postPrompt(client, sessionId, 208, sessionId);
+      if (phase === "dispatch") await vi.waitFor(() => expect(dispatching).toBe(true));
+      else
+        await vi.waitFor(() =>
+          expect(fake.calls).toContain(
+            blockResume ? "session/resume" : "session/lifecycle/getState",
+          ),
+        );
+      const held = phase === "other holder";
+      if (held) {
+        const peer = await connectV1(server);
+        server.markBackendLoaded(sessionId);
+        expect(
+          (
+            await peer.request("session/resume", {
+              sessionId,
+              cwd: process.cwd(),
+              mcpServers: [],
+            })
+          ).error,
+        ).toBeUndefined();
+      }
+      await client.request("session/close", { sessionId });
+      expect(server.isDiscoveryRetired(sessionId)).toBe(!held);
+      if (reopen) {
+        // A later, genuine prompt can clear the retirement before the old probe returns.
+        await postPrompt(client, sessionId, 209, `new-request-${phase}`);
+        expect((await answer(client, 209)).result).toMatchObject({
+          messageId: "msg_1",
+          _meta: { zcode: { delivery: "started" } },
+        });
+        expect(fake.calls.filter((method) => method === "session/send")).toHaveLength(1);
+        if (blockResume) expect(resumes).toBe(2);
+        await vi.waitFor(() => expect(server.pendingTurns.size).toBe(0));
+      }
+      const cut = fake.calls.length;
+      gate.release();
+      const response = await answer(client, 208);
+      if (held) {
+        expect(response.result).toMatchObject({ messageId: "msg_1" });
+        expect(fake.sends).not.toContain("session/close");
+      } else {
+        expect(response.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        expect(lookupPromptKey(ZSID, sessionId)).toBeUndefined();
+        expect(fake.calls.slice(cut)).not.toContain("session/resume");
+        expect(fake.calls.slice(cut)).not.toContain("session/send");
+        expect(fake.calls.slice(cut)).not.toContain("session/messages");
+        expect(server.isBackendSessionLive(sessionId)).toBe(reopen);
+        expect(server.isDiscoveryRetired(sessionId)).toBe(!reopen);
+      }
+    } finally {
+      gate.release();
+      server.dispose();
+    }
+  });
+
+  it("keeps a shared residency reload for the peer after prompt cancellation", async () => {
+    const server = new ZcodeAcpServer();
+    const gate = hold();
+    const fake = fakeBackend({ onResume: () => gate.untilReleased });
+    server.backend = fake.backend;
+    const sessionId = "shared-resume";
+    server.registerSession(sessionId, ZSID);
+    const client = await connectV2(server);
+    const peer = await connectV1(server);
+    try {
+      await postPrompt(client, sessionId, 210, "shared-reload-key");
+      await vi.waitFor(() => expect(fake.calls).toContain("session/resume"));
+      const joined = vi.spyOn(server.resumeInFlight, "get");
+      await peer.send({
+        jsonrpc: "2.0",
+        method: "session/resume",
+        id: 211,
+        params: { sessionId, cwd: process.cwd(), mcpServers: [] },
+      });
+      await vi.waitFor(() => expect(joined).toHaveBeenCalledWith(ZSID));
+      await cancel(server, { sessionId });
+      gate.release();
+      expect((await answer(client, 210)).error).toMatchObject({
+        data: { reasonCode: "cancelledBeforeSend" },
+      });
+      expect((await answer(peer, 211)).error).toBeUndefined();
+      expect(fake.calls.filter((m) => m === "session/resume")).toHaveLength(1);
+      expect(fake.calls).not.toContain("session/send");
+      expect(server.isBackendSessionLive(sessionId)).toBe(true);
+    } finally {
+      gate.release();
+      server.dispose();
+    }
+  });
+
+  it.each(["V2 attach", "keyed V2 attach", "listener setup"])(
+    "prevents submission when the alias changes during %s",
+    async (phase) => {
+      const server = new ZcodeAcpServer();
+      const subscribing = hold();
+      const listener = phase === "listener setup" ? pauseListener(server) : undefined;
+      const fake = fakeBackend({ onSubscribe: () => subscribing.untilReleased });
+      server.backend = fake.backend;
+      const client = await connectV2(server);
+      const sessionId = "moving";
+      const key = phase === "V2 attach" ? undefined : phase;
+      try {
+        server.registerSession(sessionId, listener ? ZSID : HISTORY_SID);
+        server.markBackendLoaded(sessionId);
+        if (listener) subscribing.release();
+        await client.send({
+          jsonrpc: "2.0",
+          id: 206,
+          method: "session/prompt",
+          params: { sessionId, idempotencyKey: key, prompt: [{ type: "text", text: "hello" }] },
+        });
+        if (listener) await listener.entered;
+        else await vi.waitFor(() => expect(fake.calls).toContain("v4/conversation/subscribe"));
+        server.registerSession(sessionId, listener ? HISTORY_SID : ZSID);
+        subscribing.release();
+        listener?.release();
+        const response = await answer(client, 206);
+        expect(fake.calls).not.toContain("session/send");
+        if (!key) expect(response.result).toEqual({ messageId: expect.any(String) });
+        else {
+          expect(response.error).toMatchObject(
+            listener ? { data: { reasonCode: "cancelledBeforeSend" } } : { code: -32002 },
+          );
+          expect(lookupPromptKey(ZSID, key)).toBeUndefined();
+          expect(lookupPromptKey(HISTORY_SID, key)).toBeUndefined();
+        }
+      } finally {
+        subscribing.release();
+        listener?.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["V1", false],
+    ["V1", true],
+    ["V2", false],
+    ["V2", true],
+  ] as const)(
+    "keeps a pending V1 prompt until the last mixed holder closes (%s first, close both=%s)",
+    async (firstFace, closeBoth) => {
+      const server = new ZcodeAcpServer();
+      const resume = hold();
+      const { fake, held, waitForMenu } = pauseInitialMenu(
+        server,
+        fakeBackend({ onResume: () => resume.untilReleased }),
+      );
+      const editor = await connectV1(server);
+      const peer = await connectV2(server);
+      try {
+        const { sessionId } = (
+          await editor.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+        ).result as { sessionId: string };
+        await editor.send({
+          jsonrpc: "2.0",
+          id: 201,
+          method: "session/prompt",
+          params: { sessionId, prompt: [{ type: "text", text: "from editor" }] },
+        });
+        await waitForMenu();
+        await peer.send({
+          jsonrpc: "2.0",
+          id: 202,
+          method: "session/resume",
+          params: { sessionId: ZSID, cwd: process.cwd(), mcpServers: [] },
+        });
+        await vi.waitFor(() => expect(fake.calls).toContain("session/resume"));
+        const holders = () => server.clients.holdersOf([sessionId, ZSID]);
+        expect(holders()).toHaveLength(2);
+        expect(server.resolveSid(ZSID)).toBeUndefined();
+        const closeV1 = () => editor.request("session/close", { sessionId });
+        const closeV2 = () => peer.request("session/close", { sessionId: ZSID });
+        const first = firstFace === "V1" ? closeV1 : closeV2;
+        expect((await first()).result).toEqual({});
+        expect(holders()).toHaveLength(1);
+        expect(fake.sends).toEqual([]);
+        if (closeBoth && firstFace === "V1") {
+          expect((await closeV2()).result).toMatchObject({ _meta: { zcode: { retired: true } } });
+        } else if (closeBoth) {
+          expect((await closeV1()).result).toEqual({});
+        }
+        expect(server.isDiscoveryRetired(sessionId)).toBe(closeBoth);
+        expect(server.resolveSid(ZSID)).toBeUndefined();
+        held.release();
+        const result = (await answer(editor, 201)).result;
+        expect(result).toMatchObject({ stopReason: closeBoth ? "cancelled" : "end_turn" });
+        expect(result).not.toHaveProperty("_meta");
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(closeBoth ? 0 : 1);
+        expect(fake.sends).toEqual(closeBoth ? ["session/close"] : []);
+        resume.release();
+        expect((await answer(peer, 202)).error).toBeUndefined();
+        expect(holders()).toHaveLength(closeBoth ? 0 : 1);
+      } finally {
+        held.release();
+        resume.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "honors a V1 resume while a keyed V2 prompt awaits its menu (close both=%s)",
+    async (closeBoth) => {
+      const server = new ZcodeAcpServer();
+      const { fake, held, waitForMenu } = pauseInitialMenu(server);
+      const owner = await connectV2(server);
+      const editor = await connectV1(server);
+      const key = `mixed-key-${closeBoth}`;
+      try {
+        const { sessionId } = (
+          await owner.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+        ).result as { sessionId: string };
+        await postPrompt(owner, sessionId, 203, key);
+        await waitForMenu();
+        const opened = await editor.request("session/resume", {
+          sessionId,
+          cwd: process.cwd(),
+          mcpServers: [],
+        });
+        expect(opened.error).toBeUndefined();
+        expect(server.clients.holdersOf([sessionId])).toHaveLength(2);
+        expect((await owner.request("session/close", { sessionId })).result).toEqual({});
+        expect(server.clients.holdersOf([sessionId])).toHaveLength(1);
+        if (closeBoth) {
+          expect((await editor.request("session/close", { sessionId: ZSID })).result).toEqual({});
+          expect(server.clients.holdersOf([sessionId])).toHaveLength(0);
+        }
+        held.release();
+        const result = await answer(owner, 203);
+        if (closeBoth) {
+          expect(result.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+          expect(lookupPromptKey(ZSID, key)).toBeUndefined();
+          expect(fake.calls).not.toContain("session/send");
+          expect(fake.sends).toEqual(["session/close"]);
+        } else {
+          expect(result.result).toMatchObject({ messageId: "msg_1" });
+          expect(lookupPromptKey(ZSID, key)).toBe("msg_1");
+          expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(1);
+          expect(fake.sends).toEqual([]);
+        }
+      } finally {
+        held.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it("cancels a lazy session/new prompt while session/create is still in flight", async () => {
+    const server = new ZcodeAcpServer();
+    const creating = hold();
+    let createStarted = false;
+    const fake = fakeBackend({
+      onCreate: async () => {
+        createStarted = true;
+        await creating.untilReleased;
+      },
+    });
+    server.backend = fake.backend;
+    const client = await connectV2(server);
+    try {
+      const { sessionId } = (
+        await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+      ).result as { sessionId: string };
+      await client.send({
+        jsonrpc: "2.0",
+        id: 300,
+        method: "session/prompt",
+        params: { sessionId, idempotencyKey: "lazy-k", prompt: [{ type: "text", text: "hi" }] },
+      });
+      await vi.waitFor(() => expect(createStarted).toBe(true));
+      await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+      creating.release();
+
+      const res = await answer(client, 300);
+      expect(res.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+      expect(fake.calls).not.toContain("session/read");
+      expect(fake.calls).not.toContain("session/send");
+      expect(server.sessionSummaries.get(sessionId)?.hasActivity).toBeFalsy();
+      expect(lookupPromptKey(ZSID, "lazy-k")).toBeUndefined();
+    } finally {
+      creating.release();
+      server.dispose();
+    }
+  });
+
+  it.each([false, true])(
+    "the last holder closes during lazy create (serveMode=%s)",
+    async (serveMode) => {
+      const server = new ZcodeAcpServer({ serveMode });
+      const creating = hold();
+      const fake = fakeBackend({ onCreate: () => creating.untilReleased });
+      server.backend = fake.backend;
+      const client = await connectV2(server);
+      try {
+        const { sessionId } = (
+          await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+        ).result as { sessionId: string };
+        const key = `close-create-${serveMode}`;
+        await postPrompt(client, sessionId, 301, key);
+        await vi.waitFor(() => expect(fake.calls).toContain("session/create"));
+        expect(server.pendingSessions.has(sessionId)).toBe(true);
+        expect(await retireSession(server, "unknown", { force: true })).toEqual({
+          error: "unknown",
+        });
+        const plain = await retireSession(server, sessionId, { force: false });
+        const closed = await client.request("session/close", { sessionId });
+        creating.release();
+        const res = await answer(client, 301);
+        expect(fake.calls).not.toContain("session/send");
+        expect(plain).toEqual({ error: "running" });
+        expect(closed.result).toMatchObject({ _meta: { zcode: { retired: true } } });
+        expect(res.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        expect(lookupPromptKey(ZSID, key)).toBeUndefined();
+        expect(server.isDiscoveryRetired(sessionId)).toBe(true);
+        expect(server.sessionSummaries.get(sessionId)?.hasActivity).toBeFalsy();
+      } finally {
+        creating.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it.each(["cancel during create", "cancel during menu read", "close during menu read"])(
+    "publishes the real model before a same-key retry after %s",
+    async (action) => {
+      const server = new ZcodeAcpServer();
+      const creating = hold();
+      const fake = fakeBackend({
+        onCreate: action === "cancel during create" ? () => creating.untilReleased : undefined,
+        model: { providerId: "custom:live", modelId: "actual" },
+      });
+      server.backend = fake.backend;
+      const menu = action === "cancel during create" ? undefined : pauseInitialMenu(server, fake);
+      const client = await connectV2(server);
+      try {
+        const { sessionId } = (
+          await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+        ).result as { sessionId: string };
+        const key = `retry-menu-${action}`;
+        await postPrompt(client, sessionId, 302, key);
+        if (menu) await menu.waitForMenu();
+        else await vi.waitFor(() => expect(fake.calls).toContain("session/create"));
+        if (action === "close during menu read") {
+          const closed = await client.request("session/close", { sessionId });
+          expect(closed.result).toMatchObject({ _meta: { zcode: { retired: true } } });
+        } else {
+          await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          await client.request("_zcode/ping", {});
+        }
+        creating.release();
+        menu?.held.release();
+        expect((await answer(client, 302)).error).toMatchObject({
+          data: { reasonCode: "cancelledBeforeSend" },
+        });
+        if (!menu) expect(fake.calls).not.toContain("session/read");
+        expect(fake.calls).not.toContain("session/send");
+        expect(lookupPromptKey(ZSID, key)).toBeUndefined();
+
+        const request = fake.backend.request.bind(fake.backend);
+        const previous = client.sessionUpdates(sessionId).length;
+        let beforeSend: unknown[] = [];
+        fake.backend.request = async (id, method, ...args) => {
+          if (method === "session/send")
+            beforeSend = client.sessionUpdates(sessionId).slice(previous);
+          return request(id, method, ...args);
+        };
+        await postPrompt(client, sessionId, 303, key);
+        expect((await answer(client, 303)).result).toMatchObject({ messageId: "msg_1" });
+        if (action === "close during menu read") expect(fake.calls).toContain("session/resume");
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(1);
+        expect(lookupPromptKey(ZSID, key)).toBe("msg_1");
+        expect(beforeSend).toContainEqual({
+          sessionId,
+          update: expect.objectContaining({
+            sessionUpdate: "config_option_update",
+            configOptions: expect.arrayContaining([
+              expect.objectContaining({ configId: "model", currentValue: "custom:live\\actual" }),
+            ]),
+          }),
+        });
+      } finally {
+        creating.release();
+        menu?.held.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it.each(["cancel", "close", "close again"])(
+    "V2 %s during conversation attach prevents registration",
+    async (action) => {
+      const server = new ZcodeAcpServer();
+      const subscribing = hold();
+      const fake = fakeBackend({ onSubscribe: () => subscribing.untilReleased });
+      server.backend = fake.backend;
+      const client = await connectV2(server);
+      const sessionId = "attach";
+      const key = `attach-${action}`;
+      try {
+        server.registerSession(sessionId, ZSID);
+        server.markBackendLoaded(sessionId);
+        if (action === "close again") {
+          await client.request("session/close", { sessionId });
+          expect(server.sessionSummaries.has(sessionId)).toBe(false);
+          expect(server.resolveSid(sessionId)).toBe(ZSID);
+        }
+        await postPrompt(client, sessionId, 304, key);
+        await vi.waitFor(() => expect(fake.calls).toContain("v4/conversation/subscribe"));
+        let closed: unknown;
+        if (action === "cancel") {
+          await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          await vi.waitFor(() => expect(fake.sends).toContain("session/stop"));
+        } else {
+          closed = (await client.request("session/close", { sessionId })).result;
+        }
+        subscribing.release();
+        const res = await answer(client, 304);
+        expect(fake.calls).not.toContain("session/send");
+        if (action !== "cancel")
+          expect(closed).toMatchObject({ _meta: { zcode: { retired: true } } });
+        expect(res.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        expect(lookupPromptKey(ZSID, key)).toBeUndefined();
+        expect(server.sessionSummaries.get(sessionId)?.hasActivity).toBeFalsy();
+      } finally {
+        subscribing.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it.each(["before mapping", "after mapping", "while the alias is held"])(
+    "closes by backend id %s during a real V2 resume",
+    async (when) => {
+      const server = new ZcodeAcpServer();
+      const subscribe = hold();
+      const resume = hold();
+      const fake = fakeBackend({
+        onSubscribe: () => subscribe.untilReleased,
+        onResume: () => resume.untilReleased,
+      });
+      server.backend = fake.backend;
+      const owner = await connectV2(server);
+      const peer = await connectV2(server);
+      const forget = vi.spyOn(server.v2, "forget");
+      const key = `raw-close-${when}`;
+      try {
+        const { sessionId: alias } = (
+          await owner.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+        ).result as { sessionId: string };
+        await postPrompt(owner, alias, 310, `seed-${when}`);
+        expect((await answer(owner, 310)).result).toMatchObject({ messageId: "msg_1" });
+        await vi.waitFor(() => expect(server.pendingTurns.size).toBe(0));
+        fake.calls.length = 0;
+        await postPrompt(owner, alias, 311, key);
+        await vi.waitFor(() => expect(fake.calls).toContain("v4/conversation/subscribe"));
+        await peer.send({
+          jsonrpc: "2.0",
+          id: 312,
+          method: "session/resume",
+          params: { sessionId: ZSID, cwd: process.cwd(), mcpServers: [] },
+        });
+        await vi.waitFor(() => expect(fake.calls).toContain("session/resume"));
+        const holders = () => server.clients.holdersOf([alias, ZSID]).length;
+        expect(holders()).toBe(2);
+        expect(server.resolveSid(ZSID)).toBeUndefined();
+        const held = when === "while the alias is held";
+        if (!held) {
+          expect((await owner.request("session/close", { sessionId: alias })).result).toEqual({});
+          expect(holders()).toBe(1);
+        }
+        if (when === "after mapping") {
+          resume.release();
+          expect((await answer(peer, 312)).error).toBeUndefined();
+          expect(server.resolveSid(ZSID)).toBe(ZSID);
+        }
+        const closed = await peer.request("session/close", { sessionId: ZSID });
+        expect(holders()).toBe(held ? 1 : 0);
+        expect(server.pendingTurns.size).toBe(0);
+        if (when !== "after mapping") expect(server.resolveSid(ZSID)).toBeUndefined();
+        subscribe.release();
+        const result = await answer(owner, 311);
+        await vi.waitFor(() => expect(server.pendingTurns.size).toBe(0));
+        const retired = server.isDiscoveryRetired(alias);
+        const loaded = server.isBackendSessionLive(alias);
+        resume.release();
+        expect((await answer(peer, 312)).error).toBeUndefined();
+        expect(holders()).toBe(held ? 1 : 0);
+        if (held) {
+          expect(closed.result).toEqual({});
+          expect(fake.sends).not.toContain("session/close");
+          expect(forget).not.toHaveBeenCalled();
+          expect(result.result).toMatchObject({ messageId: "msg_2" });
+          expect(lookupPromptKey(ZSID, key)).toBe("msg_2");
+        } else {
+          expect(fake.calls).not.toContain("session/send");
+          expect(closed.result).toMatchObject({ _meta: { zcode: { retired: true } } });
+          expect(result.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+          expect(lookupPromptKey(ZSID, key)).toBeUndefined();
+          expect(retired).toBe(true);
+          expect(loaded).toBe(false);
+          expect(forget).toHaveBeenCalledWith(ZSID);
+        }
+      } finally {
+        resume.release();
+        subscribe.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it("retires all current aliases of a backend id even when its reverse index is stale", async () => {
+    const server = new ZcodeAcpServer();
+    const fake = fakeBackend();
+    server.backend = fake.backend;
+    const client = await connectV2(server);
+    try {
+      for (const alias of ["one", "two", "moved"]) {
+        server.registerSession(alias, ZSID);
+        server.markBackendLoaded(alias);
+      }
+      server.registerSession("moved", "other");
+      expect(server.resolveAcpSid(ZSID)).toBe("moved");
+      const closed = await client.request("session/close", { sessionId: ZSID });
+      expect(closed.result).toMatchObject({ _meta: { zcode: { retired: true } } });
+      for (const alias of ["one", "two"]) {
+        expect(server.isDiscoveryRetired(alias)).toBe(true);
+        expect(server.isBackendSessionLive(alias)).toBe(false);
+        expect(isClosedSessionId(alias)).toBe(true);
+      }
+      expect(server.resolveSid(ZSID)).toBeUndefined();
+      expect(server.resolveSid("moved")).toBe("other");
+      expect(server.isBackendSessionLive("moved")).toBe(true);
+      expect(server.isDiscoveryRetired("moved")).toBe(false);
+      server.acpSidByZcodeSid.set("obsolete", "moved");
+      expect(await retireSession(server, "obsolete", { force: true })).toEqual({
+        error: "unknown",
+      });
+      await cancel(server, { sessionId: "obsolete" });
+      await client.request("_zcode/ping", {});
+      expect(fake.sends).toEqual(["session/close"]);
+    } finally {
+      server.dispose();
+    }
+  });
+
+  it("uses a forward mapping even when the quoted id also names a different backend", async () => {
+    const server = new ZcodeAcpServer();
+    const subscribing = hold();
+    const fake = fakeBackend({ onSubscribe: () => subscribing.untilReleased });
+    server.backend = fake.backend;
+    const client = await connectV2(server);
+    const send = vi.spyOn(fake.backend, "send");
+    try {
+      server.registerSession("original", ZSID);
+      server.markBackendLoaded("original");
+      server.registerSession(ZSID, "new-target");
+      await postPrompt(client, "original", 313, "forward-wins");
+      await vi.waitFor(() => expect(fake.calls).toContain("v4/conversation/subscribe"));
+      const closed = await client.request("session/close", { sessionId: ZSID });
+      expect(closed.result).toMatchObject({ _meta: { zcode: { retired: true } } });
+      expect(send).toHaveBeenCalledWith("session/close", { sessionId: "new-target" });
+      expect(server.resolveSid(ZSID)).toBe("new-target");
+      expect(server.isDiscoveryRetired("original")).toBe(false);
+      subscribing.release();
+      expect((await answer(client, 313)).result).toMatchObject({ messageId: "msg_1" });
+    } finally {
+      subscribing.release();
+      server.dispose();
+    }
+  });
+
+  it("leaves a new placeholder alone when its id also names the backend being closed", async () => {
+    const server = new ZcodeAcpServer();
+    const creating = hold();
+    const fake = fakeBackend({ onCreate: () => creating.untilReleased });
+    server.backend = fake.backend;
+    const client = await connectV2(server);
+    try {
+      const { sessionId } = (
+        await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+      ).result as { sessionId: string };
+      server.registerSession("old", sessionId);
+      await postPrompt(client, sessionId, 314, "unrelated-placeholder");
+      await vi.waitFor(() => expect(fake.calls).toContain("session/create"));
+      expect(await retireSession(server, "old", { force: true })).toMatchObject({
+        aliases: ["old"],
+      });
+      creating.release();
+      expect((await answer(client, 314)).result).toMatchObject({ messageId: "msg_1" });
+    } finally {
+      creating.release();
+      server.dispose();
+    }
+  });
+
+  it("rechecks a backend-id holder even if the last alias was rebound during stop", async () => {
+    const server = new ZcodeAcpServer();
+    const fake = fakeBackend();
+    server.backend = fake.backend;
+    const client = await connectV2(server);
+    await connectV2(server);
+    try {
+      server.registerSession("moving", ZSID);
+      server.notifyTurnActiveSince.set(ZSID, Date.now());
+      const closed = client.request("session/close", { sessionId: "moving" });
+      await vi.waitFor(() => expect(fake.sends).toContain("v4/command"));
+      server.registerSession("moving", "other");
+      server.clients.v2Handles()[1]!.attached.add(ZSID);
+      server.notifyTurnActiveSince.delete(ZSID);
+      expect((await closed).result).toEqual({});
+      expect(fake.sends).not.toContain("session/close");
+      expect(server.isDiscoveryRetired("moving")).toBe(false);
+    } finally {
+      server.dispose();
+    }
+  });
+
+  it.each(["before", "during"])(
+    "keeps a waiting prompt when a peer holds the backend id %s force-settle",
+    async (when) => {
+      const server = new ZcodeAcpServer();
+      const messages = hold();
+      const fake = fakeBackend({ onMessages: () => messages.untilReleased });
+      server.backend = fake.backend;
+      const client = await connectV2(server);
+      await connectV2(server);
+      const sessionId = "mixed";
+      server.registerSession(sessionId, ZSID);
+      server.markBackendLoaded(sessionId);
+      const listener = pauseListener(server);
+      const resume = () =>
+        server.clients.beginV2Resume(server.clients.v2Handles()[1]!, ZSID, {
+          matchesSession: (sid) => sid === ZSID,
+          parentOf: () => undefined,
+          replay: false,
+        });
+      try {
+        await postPrompt(client, sessionId, 305, `waiting-${when}`);
+        await listener.entered;
+        await postPrompt(client, sessionId, 306, `registered-${when}`);
+        await vi.waitFor(() => expect(fake.calls).toContain("session/messages"));
+        expect(server.pendingTurns.size).toBe(1);
+        let peer = when === "before" ? resume() : null;
+        await client.send({
+          jsonrpc: "2.0",
+          id: 307,
+          method: "session/close",
+          params: { sessionId },
+        });
+        if (when === "during") {
+          await vi.waitFor(() => expect(fake.sends).toContain("v4/command"));
+          peer = resume();
+        } else {
+          await client.request("_zcode/ping", {});
+        }
+        expect(peer).not.toBeNull();
+        messages.release();
+        const registered = await answer(client, 306);
+        expect((await answer(client, 307)).result).toEqual({});
+        await peer!.finish();
+        await vi.waitFor(() => expect(server.pendingTurns.size).toBe(0));
+        listener.release();
+        const waiting = await answer(client, 305);
+        expect(fake.sends).not.toContain("session/close");
+        expect(waiting.result).toMatchObject({ messageId: when === "before" ? "msg_2" : "msg_1" });
+        if (when === "before") {
+          expect(registered.result).toMatchObject({ messageId: "msg_1" });
+          expect(fake.sends).not.toContain("session/stop");
+        } else {
+          expect(registered.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        }
+      } finally {
+        messages.release();
+        listener.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "releases the preempt lock during notification stop (new holder=%s)",
+    async (held) => {
+      const server = new ZcodeAcpServer();
+      const fake = fakeBackend();
+      server.backend = fake.backend;
+      const client = await connectV2(server);
+      const sessionId = "foreign";
+      const alias = "foreign-alias";
+      if (held) await connectV2(server);
+      const key = `waiting-foreign-${held}`;
+      server.registerSession(sessionId, ZSID);
+      server.registerSession(alias, ZSID);
+      server.markBackendLoaded(sessionId);
+      const listener = pauseListener(server);
+      const locks = vi.spyOn(server.preemptLocks, "set");
+      const registered = vi.spyOn(server.pendingTurns, "set");
+      try {
+        await postPrompt(client, sessionId, 308, key);
+        await listener.entered;
+        server.notifyTurnActiveSince.set(ZSID, Date.now());
+        await client.send({
+          jsonrpc: "2.0",
+          id: 309,
+          method: "session/close",
+          params: { sessionId: alias },
+        });
+        await vi.waitFor(() => expect(fake.sends).toContain("v4/command"));
+        listener.release();
+        await vi.waitFor(() => expect(locks).toHaveBeenCalled());
+        await withPreemptLock(server, ZSID, async () => {});
+        expect(fake.sends).not.toContain("session/close");
+        expect(registered).not.toHaveBeenCalled();
+        if (held) server.clients.v2Handles()[1]!.attached.add(ZSID);
+        server.notifyTurnActiveSince.delete(ZSID);
+        const closed = await answer(client, 309);
+        const res = await answer(client, 308);
+        if (held) {
+          expect(closed.result).toEqual({});
+          expect(fake.sends).toEqual(["session/stop", "v4/command"]);
+          expect(res.result).toMatchObject({ messageId: "msg_1" });
+          expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(1);
+          expect(lookupPromptKey(ZSID, key)).toBe("msg_1");
+          return;
+        }
+        expect(closed.result).toMatchObject({
+          _meta: { zcode: { retired: true } },
+        });
+        expect(fake.sends).toEqual(["session/stop", "v4/command", "session/close"]);
+        expect(fake.calls).not.toContain("session/send");
+        expect(registered).not.toHaveBeenCalled();
+        expect(res.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        expect(lookupPromptKey(ZSID, key)).toBeUndefined();
+        expect(server.isDiscoveryRetired(sessionId)).toBe(true);
+      } finally {
+        listener.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it.each(["alias", "backend"] as const)(
+    "cross-alias cancel via %s id stops the pre-registration prompt",
+    async (target) => {
+      const server = new ZcodeAcpServer();
+      const { fake, held, waitForMenu } = pauseInitialMenu(server);
+      const client = await connectV2(server);
+      try {
+        const { sessionId: aliasA } = (
+          await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+        ).result as { sessionId: string };
+        const aliasB = "sess_alias_b";
+        await client.send({
+          jsonrpc: "2.0",
+          id: 400,
+          method: "session/prompt",
+          params: {
+            sessionId: aliasA,
+            idempotencyKey: `x-${target}`,
+            prompt: [{ type: "text", text: "hi" }],
+          },
+        });
+        await waitForMenu();
+        server.registerSession(aliasB, ZSID);
+
+        await cancel(server, { sessionId: target === "alias" ? aliasB : ZSID });
+        await vi.waitFor(() => expect(fake.sends).toContain("session/stop"));
+        held.release();
+
+        const res = await answer(client, 400);
+        expect(res.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        expect(fake.calls).not.toContain("session/send");
+        expect(server.sessionSummaries.get(aliasA)?.hasActivity).toBeFalsy();
+      } finally {
+        held.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it("cross-alias close stops the pre-registration prompt", async () => {
+    const server = new ZcodeAcpServer();
+    const { fake, held, waitForMenu } = pauseInitialMenu(server);
+    const client = await connectV2(server);
+    try {
+      const { sessionId: aliasA } = (
+        await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+      ).result as { sessionId: string };
+      const aliasB = "sess_alias_close_b";
+      await client.send({
+        jsonrpc: "2.0",
+        id: 410,
+        method: "session/prompt",
+        params: {
+          sessionId: aliasA,
+          idempotencyKey: "x-close",
+          prompt: [{ type: "text", text: "hi" }],
+        },
+      });
+      await waitForMenu();
+      server.registerSession(aliasB, ZSID);
+
+      const outcome = await retireSession(server, aliasB, { force: true });
+      expect("error" in outcome).toBe(false);
+      await vi.waitFor(() => expect(fake.sends).toContain("session/close"));
+      held.release();
+
+      const res = await answer(client, 410);
+      expect(res.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+      expect(fake.calls).not.toContain("session/send");
+      expect(server.sessionSummaries.get(aliasA)?.hasActivity).toBeFalsy();
+    } finally {
+      held.release();
+      server.dispose();
+    }
+  });
+
+  it("multi-holder V2 session/close does not cancel holder 1's paused pre-registration prompt", async () => {
+    const server = new ZcodeAcpServer();
+    const { fake, held, waitForMenu } = pauseInitialMenu(server);
+    const f = faces(server);
+    const c1 = connect(f);
+    const c2 = connect(f);
+    await c1.request("initialize", {
+      protocolVersion: 2,
+      info: { name: "h1", version: "1.0.0" },
+      capabilities: {},
+    });
+    await c2.request("initialize", {
+      protocolVersion: 2,
+      info: { name: "h2", version: "1.0.0" },
+      capabilities: {},
+    });
+    try {
+      const { sessionId } = (
+        await c1.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+      ).result as { sessionId: string };
+      server.clients.v2Handles()[1]!.attached.add(sessionId);
+
+      await c1.send({
+        jsonrpc: "2.0",
+        id: 500,
+        method: "session/prompt",
+        params: { sessionId, idempotencyKey: "mh-1", prompt: [{ type: "text", text: "keep me" }] },
+      });
+      await waitForMenu();
+
+      const closeRes = await c2.request("session/close", { sessionId });
+      expect(closeRes.result).toEqual({});
+      expect(fake.sends).not.toContain("session/close");
+
+      held.release();
+      const res = await answer(c1, 500);
+      expect(res.result).toMatchObject({
+        messageId: "msg_1",
+        _meta: { zcode: { delivery: "started" } },
+      });
+      expect(fake.calls).toContain("session/send");
+    } finally {
+      held.release();
+      server.dispose();
+    }
+  });
+
+  it("retireSession with force=false returns running and preserves the paused prompt", async () => {
+    const server = new ZcodeAcpServer();
+    const { fake, held, waitForMenu } = pauseInitialMenu(server);
+    const client = await connectV2(server);
+    try {
+      const { sessionId } = (
+        await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+      ).result as { sessionId: string };
+      await client.send({
+        jsonrpc: "2.0",
+        id: 600,
+        method: "session/prompt",
+        params: {
+          sessionId,
+          idempotencyKey: "rf-1",
+          prompt: [{ type: "text", text: "still going" }],
+        },
+      });
+      await waitForMenu();
+
+      const outcome = await retireSession(server, sessionId, { force: false });
+      expect(outcome).toEqual({ error: "running" });
+      expect(fake.sends).not.toContain("session/close");
+
+      held.release();
+      const res = await answer(client, 600);
+      expect(res.result).toMatchObject({
+        messageId: "msg_1",
+        _meta: { zcode: { delivery: "started" } },
+      });
+      expect(fake.calls).toContain("session/send");
+    } finally {
+      held.release();
+      server.dispose();
+    }
+  });
+
+  it("retireSession with force=true checks shouldRetire before cancelling a pre-registration prompt", async () => {
+    const server = new ZcodeAcpServer();
+    const { fake, held, waitForMenu } = pauseInitialMenu(server);
+    const client = await connectV2(server);
+    try {
+      const { sessionId } = (
+        await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+      ).result as { sessionId: string };
+      await client.send({
+        jsonrpc: "2.0",
+        id: 610,
+        method: "session/prompt",
+        params: { sessionId, idempotencyKey: "sr-1", prompt: [{ type: "text", text: "held" }] },
+      });
+      await waitForMenu();
+
+      const outcome = await retireSession(server, sessionId, {
+        force: true,
+        shouldRetire: () => false,
+      });
+      expect(outcome).toEqual({ error: "held" });
+      expect(fake.sends).not.toContain("session/close");
+
+      held.release();
+      const res = await answer(client, 610);
+      expect(res.result).toMatchObject({
+        messageId: "msg_1",
+        _meta: { zcode: { delivery: "started" } },
+      });
+      expect(fake.calls).toContain("session/send");
+    } finally {
+      held.release();
+      server.dispose();
+    }
+  });
+
+  it("cancels a prompt blocked in waitForAutoCompactIdle before send", async () => {
+    const server = new ZcodeAcpServer();
+    const fake = fakeBackend();
+    server.backend = fake.backend;
+    const client = await connectV2(server);
+    try {
+      const { sessionId } = (
+        await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+      ).result as { sessionId: string };
+      server.registerSession(sessionId, ZSID);
+      server.markBackendLoaded(sessionId);
+      server.autoCompactInFlight.add(ZSID);
+
+      await client.send({
+        jsonrpc: "2.0",
+        id: 700,
+        method: "session/prompt",
+        params: {
+          sessionId,
+          idempotencyKey: "ac-1",
+          prompt: [{ type: "text", text: "after compact" }],
+        },
+      });
+      await vi.waitFor(() =>
+        expect(
+          client
+            .sessionUpdates(sessionId)
+            .some((u) => u.update.sessionUpdate === "agent_message_chunk"),
+        ).toBe(true),
+      );
+
+      await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+      server.autoCompactInFlight.delete(ZSID);
+
+      const res = await answer(client, 700);
+      expect(res.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+      expect(fake.calls).not.toContain("session/send");
+      expect(server.sessionSummaries.get(sessionId)?.hasActivity).toBeFalsy();
+      expect(server.pendingTurns.size).toBe(0);
+    } finally {
+      server.autoCompactInFlight.delete(ZSID);
+      server.dispose();
+    }
+  });
+
+  it("cancels a prompt blocked waiting for withPreemptLock before send", async () => {
+    const server = new ZcodeAcpServer();
+    const fake = fakeBackend();
+    server.backend = fake.backend;
+    const client = await connectV2(server);
+    const lockHeld = hold();
+    let lockEntered = false;
+    try {
+      const { sessionId } = (
+        await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+      ).result as { sessionId: string };
+      server.registerSession(sessionId, ZSID);
+      server.markBackendLoaded(sessionId);
+
+      const blocker = withPreemptLock(server, ZSID, async () => {
+        lockEntered = true;
+        await lockHeld.untilReleased;
+      });
+      await vi.waitFor(() => expect(lockEntered).toBe(true));
+
+      const firstLock = server.preemptLocks.get(ZSID);
+      expect(firstLock).toBeDefined();
+
+      await client.send({
+        jsonrpc: "2.0",
+        id: 800,
+        method: "session/prompt",
+        params: {
+          sessionId,
+          idempotencyKey: "pl-1",
+          prompt: [{ type: "text", text: "queued on lock" }],
+        },
+      });
+      await vi.waitFor(() => {
+        const current = server.preemptLocks.get(ZSID);
+        expect(current).toBeDefined();
+        expect(current).not.toBe(firstLock);
+      });
+
+      await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+      await vi.waitFor(() => expect(fake.sends).toContain("session/stop"));
+      lockHeld.release();
+      await blocker;
+
+      const res = await answer(client, 800);
+      expect(res.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+      expect(fake.calls).not.toContain("session/send");
+      expect(server.sessionSummaries.get(sessionId)?.hasActivity).toBeFalsy();
+      expect(server.pendingTurns.size).toBe(0);
+    } finally {
+      lockHeld.release();
+      server.dispose();
+    }
+  });
+
+  it("cancels a prompt during applySandboxFlip without calling ensureBackend", async () => {
+    const server = new ZcodeAcpServer();
+    const fake = fakeBackend();
+    server.backend = fake.backend;
+    const acpSid = "sess_flip";
+    server.registerSession(acpSid, ZSID);
+    server.markBackendLoaded(acpSid);
+    const flipHeld = hold();
+    let flipStarted = false;
+    const flipSpy = vi.spyOn(server, "applySandboxFlip").mockImplementation(async () => {
+      flipStarted = true;
+      await flipHeld.untilReleased;
+    });
+    const ensureSpy = vi.spyOn(server, "ensureBackend");
+    const onCancelledBeforeSend = vi.fn();
+    const cx = {
+      sessionUpdate: vi.fn(async () => undefined),
+      notify: vi.fn(async () => undefined),
+    };
+    try {
+      const pending = prompt(
+        server,
+        { sessionId: acpSid, prompt: [{ type: "text", text: "hello during flip" }] },
+        cx as never,
+        "req-flip",
+        undefined,
+        { onCancelledBeforeSend },
+      );
+      await vi.waitFor(() => expect(flipStarted).toBe(true));
+      expect(ensureSpy).not.toHaveBeenCalled();
+
+      await cancel(server, { sessionId: acpSid });
+      await vi.waitFor(() => expect(fake.sends).toContain("session/stop"));
+      const callsAfterCancel = ensureSpy.mock.calls.length;
+      flipHeld.release();
+
+      const res = await pending;
+      expect(res).toEqual({ stopReason: "cancelled" });
+      expect(flipSpy).toHaveBeenCalledTimes(1);
+      expect(ensureSpy).toHaveBeenCalledTimes(callsAfterCancel);
+      expect(fake.calls).toEqual([]);
+      expect(onCancelledBeforeSend).toHaveBeenCalledTimes(1);
+      expect(server.sessionSummaries.get(acpSid)?.hasActivity).toBeFalsy();
+      expect(server.pendingTurns.size).toBe(0);
+    } finally {
+      flipHeld.release();
+      server.dispose();
+    }
+  });
+
+  it("clears sandboxHandoffs and emits idle without calling onCancelledBeforeSend when a denied continuation is cancelled pre-registration", async () => {
+    const server = new ZcodeAcpServer();
+    const acpSid = "sess_denied_cont";
+    const lockHeld = hold();
+    let firstLock: Promise<void> | undefined;
+    let blocker: Promise<void> | undefined;
+    let sendCount = 0;
+    const fake = fakeBackend({
+      onSend: (content) => {
+        sendCount++;
+        if (sendCount === 1) {
+          server.sandboxContinuations.set(acpSid, "continue after denied");
+          server.sandboxHandoffs.add(ZSID);
+          blocker = withPreemptLock(server, ZSID, async () => {
+            await lockHeld.untilReleased;
+          });
+          firstLock = server.preemptLocks.get(ZSID);
+          return [
+            fake.ev("turn.started", "T1", {
+              messageId: "msg_1",
+              input: content,
+              foregroundExecutionId: "fx_1",
+            }),
+            fake.ev("turn.completed", "T1", { resultType: "cancelled" }),
+          ];
+        }
+        return fake.nextTurn(content);
+      },
+    });
+    server.backend = fake.backend;
+    server.registerSession(acpSid, ZSID);
+    server.markBackendLoaded(acpSid);
+    const onCancelledBeforeSend = vi.fn();
+    const observer = await connectV2(server);
+    server.clients.attach(server.clients.v2Handles()[0]!, acpSid);
+    const states = () =>
+      observer
+        .sessionUpdates(acpSid)
+        .filter(({ update }) => update.sessionUpdate === "state_update")
+        .map(({ update }) => update.state);
+    try {
+      const pending = prompt(
+        server,
+        { sessionId: acpSid, prompt: [{ type: "text", text: "round 0" }] },
+        server.clients.broadcast(),
+        "req-denied",
+        undefined,
+        { onCancelledBeforeSend },
+      );
+      await vi.waitFor(() => {
+        expect(sendCount).toBe(1);
+        expect(firstLock).toBeDefined();
+        const current = server.preemptLocks.get(ZSID);
+        expect(current).toBeDefined();
+        expect(current).not.toBe(firstLock);
+        expect(states().at(-1)).toBe("running");
+      });
+
+      await cancel(server, { sessionId: acpSid });
+      lockHeld.release();
+      await blocker;
+
+      const res = await pending;
+      expect(res).toEqual({ stopReason: "cancelled" });
+      expect(sendCount).toBe(1);
+      expect(onCancelledBeforeSend).not.toHaveBeenCalled();
+      expect(server.sandboxHandoffs.has(ZSID)).toBe(false);
+      expect(server.sandboxContinuations.has(acpSid)).toBe(false);
+      await vi.waitFor(() => expect(states().at(-1)).toBe("idle"));
+      expect(server.pendingTurns.size).toBe(0);
+    } finally {
+      lockHeld.release();
+      server.dispose();
+    }
+  });
+
+  it("rejects a duplicate keyed V2 prompt joining a cancelled pre-registration prompt without storing a prompt key", async () => {
+    const server = new ZcodeAcpServer();
+    const { fake, held, waitForMenu } = pauseInitialMenu(server);
+    const client = await connectV2(server);
+    try {
+      const { sessionId } = (
+        await client.request("session/new", { cwd: process.cwd(), mcpServers: [] })
+      ).result as { sessionId: string };
+      const key = "dup-early-cancel";
+      await client.send({
+        jsonrpc: "2.0",
+        id: 900,
+        method: "session/prompt",
+        params: { sessionId, idempotencyKey: key, prompt: [{ type: "text", text: "first" }] },
+      });
+      await waitForMenu();
+
+      await client.send({
+        jsonrpc: "2.0",
+        id: 901,
+        method: "session/prompt",
+        params: { sessionId, idempotencyKey: key, prompt: [{ type: "text", text: "first" }] },
+      });
+      await client.request("_zcode/ping", {});
+
+      await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+      await vi.waitFor(() => expect(fake.sends).toContain("session/stop"));
+      held.release();
+
+      const [first, duplicate] = await Promise.all([answer(client, 900), answer(client, 901)]);
+      expect(first.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+      expect(duplicate.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+      expect(lookupPromptKey(ZSID, key)).toBeUndefined();
+      expect(fake.calls).not.toContain("session/send");
+      expect(server.sessionSummaries.get(sessionId)?.hasActivity).toBeFalsy();
+      expect(server.pendingTurns.size).toBe(0);
+    } finally {
+      held.release();
+      server.dispose();
+    }
+  });
+});

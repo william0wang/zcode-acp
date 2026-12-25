@@ -83,6 +83,7 @@ import {
   recordAdvertisedModel,
   recordMaterializedSession,
   rememberLazySession,
+  type LazySessionRecord,
 } from "../lazy-sessions.js";
 import { isClosedSessionId } from "../closed-sessions.js";
 import {
@@ -739,12 +740,16 @@ async function ensureBackendResident(
   server: ZcodeAcpServer,
   acpSid: string,
   zcodeSid: string,
+  prompt?: PendingPromptFlight,
   strict = false,
 ): Promise<void> {
   if (server.isBackendSessionLive(acpSid)) return;
   const turnInFlight = [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid);
   if (turnInFlight) return;
   const residency = await probeLifecycleResidency(server, zcodeSid);
+  // The probe may predate a close, even if a new request has reopened the
+  // same session by now. Only the requesting prompt can use its verdict.
+  checkPendingPrompt(prompt);
   if (residency === "ready") {
     log(`ensureRealSession: ${acpSid} still resident per lifecycle getState — stamp refreshed`);
     server.markBackendLoaded(acpSid);
@@ -757,8 +762,10 @@ async function ensureBackendResident(
   }
   try {
     log(`ensureRealSession: ${acpSid} possibly evicted from backend — reloading`);
-    await reloadBackendSession(server, acpSid, zcodeSid);
+    await reloadBackendSession(server, acpSid, zcodeSid, prompt);
   } catch (e) {
+    if (e instanceof PromptSetupCancelled) throw e;
+    checkPendingPrompt(prompt);
     if (isSessionGoneError(e)) {
       warn(`ensureRealSession: ${acpSid} → backend session ${zcodeSid} no longer exists`);
       retireGoneSessionTasks(zcodeSid);
@@ -846,6 +853,25 @@ export async function ensureRealSession(
   return zcodeSid;
 }
 
+/** Serve mode (ADR-0014) accepts only this project's aliases. Editor
+ * bridges can mint aliases with arbitrary cwd. The backend workspace is
+ * verified separately before a stored backend id can become a mapping. */
+function recoverableSession(
+  server: ZcodeAcpServer,
+  acpSid: string,
+  record = lookupLazySession(acpSid),
+): LazySessionRecord | undefined {
+  if (server.serveMode && record && !sameProjectDir(record.cwd, process.cwd())) {
+    log(`ensureRealSession: serve mode ignores a foreign lazy record (${acpSid})`);
+    return undefined;
+  }
+  return record;
+}
+
+function sameStoredSession(a?: LazySessionRecord, b?: LazySessionRecord): boolean {
+  return a?.cwd === b?.cwd && a?.createdAt === b?.createdAt && a?.zcodeSid === b?.zcodeSid;
+}
+
 /**
  * Materialize on first use. Callers sharing the create share its save too.
  * Dispatch immediately and await aliasSaved only before answering success:
@@ -858,15 +884,17 @@ export async function ensureRealSession(
 export async function resolveSessionForRequest(
   server: ZcodeAcpServer,
   acpSid: string,
-  opts: { ensureResident?: boolean } = {},
+  opts: { ensureResident?: boolean; prompt?: PendingPromptFlight } = {},
 ): Promise<{ zcodeSid: string; aliasSaved?: Promise<void> }> {
   const existing = server.resolveSid(acpSid);
   if (existing) {
+    if (opts.prompt) opts.prompt.zcodeSid = existing;
     // The mapping exists, but the backend may have evicted the resident
     // runtime since it was loaded (~10min idle timeout + LRU cap): every
     // session-scoped RPC would then fail with "Session is not active"
     // (-32004). Reload via session/resume when the verification went stale.
-    if (opts.ensureResident !== false) await ensureBackendResident(server, acpSid, existing);
+    if (opts.ensureResident !== false)
+      await ensureBackendResident(server, acpSid, existing, opts.prompt);
     return { zcodeSid: existing };
   }
   let pending = server.pendingSessions.get(acpSid);
@@ -875,21 +903,16 @@ export async function resolveSessionForRequest(
     // store. A record that already carries a zcodeSid maps straight through
     // (the backend session still exists — re-register the alias); one without
     // re-hydrates the pending entry so the create path below runs.
-    const record = lookupLazySession(acpSid);
-    // Serve mode (ADR-0014) honors durable records for ITS OWN project only.
-    // Aliases are minted by editor bridges, which trust their local client's
-    // session/new cwd — a remote client can mint {sid → arbitrary cwd} there
-    // and then resume it here to drag this bridge into a foreign workspace.
-    // Records from another cwd read as unknown ids. The comparison tolerates
-    // spelling differences (symlinked record cwd vs the resolved process cwd)
-    // — same project under another spelling stays resumable.
-    if (server.serveMode && record && !sameProjectDir(record.cwd, process.cwd())) {
-      log(`ensureRealSession: serve mode ignores a foreign lazy record (${acpSid})`);
-      throw new Error(`session ${acpSid} not found`);
+    const record = recoverableSession(server, acpSid);
+    if (opts.prompt && !sameStoredSession(opts.prompt.stored, record)) {
+      throw new PromptSetupCancelled();
     }
     if (record?.zcodeSid) {
       // Serve must validate the backend workspace before publishing an alias.
-      if (!server.serveMode) server.registerSession(acpSid, record.zcodeSid);
+      if (!server.serveMode) {
+        server.registerSession(acpSid, record.zcodeSid);
+        if (opts.prompt) opts.prompt.zcodeSid = record.zcodeSid;
+      }
       // Recover the remembered model/thought choice (bridge restart): the
       // post-resume re-assert needs it to undo the backend's silent revert
       // to the workspace default (see reassertModelChoice).
@@ -927,16 +950,20 @@ export async function resolveSessionForRequest(
           const state = turnInFlight
             ? "unknown"
             : await probeLifecycleResidency(server, record.zcodeSid);
+          checkPendingPrompt(opts.prompt);
           if (state === "gone") {
             retireGoneSessionTasks(record.zcodeSid);
             throw new Error(messages().sessionEvicted(acpSid));
           }
           await verifyServeWorkspace(server, record.zcodeSid);
+          checkPendingPrompt(opts.prompt);
           if (state === "ready") server.markBackendLoaded(acpSid);
-          await ensureBackendResident(server, acpSid, record.zcodeSid, true);
+          await ensureBackendResident(server, acpSid, record.zcodeSid, opts.prompt, true);
+          checkPendingPrompt(opts.prompt);
           server.registerSession(acpSid, record.zcodeSid);
         } else {
-          await ensureBackendResident(server, acpSid, record.zcodeSid);
+          await ensureBackendResident(server, acpSid, record.zcodeSid, opts.prompt);
+          checkPendingPrompt(opts.prompt);
         }
       }
       // Materialization (resume flight) settled the gate — refresh a menu
@@ -951,6 +978,17 @@ export async function resolveSessionForRequest(
       const mcpServers = server.sessionMcpServers.get(acpSid);
       pending = { cwd, mcpServers, advertisedModel: record.advertisedModel };
       server.pendingSessions.set(acpSid, pending);
+      // A peer can restore and finish creating the placeholder while this
+      // prompt stages files. Follow only this create's own materialized id.
+      for (const flight of promptSetups.get(server)?.flights ?? []) {
+        if (
+          flight.acpSid === acpSid &&
+          !flight.pending &&
+          sameStoredSession(flight.stored, record)
+        ) {
+          flight.pending = pending;
+        }
+      }
       if (cwd !== "/") server.sessionCwds.set(acpSid, cwd);
     }
   }
@@ -1928,6 +1966,8 @@ export async function loadSession(
     onReplayComplete?: (meta: ReplayMeta) => Promise<void>;
     /** Let the face finish attaching before it waits for the mapping. */
     aliasWrites?: Promise<void>[];
+    /** V2 attaches before its loading notification, which can yield to a rebind. */
+    resumeView?: OpeningView;
   } = {},
 ): Promise<acp.LoadSessionResponse & { replayMeta: ReplayMeta }> {
   const acpSid = params.sessionId;
@@ -1942,6 +1982,7 @@ export async function loadSession(
   // Same placeholder resolution as resumeSession; alreadyLive targets skip the
   // backend resume RPC (the session is live in this subprocess).
   const { zcodeSid, aliasSaved, alreadyLive, origin } = await resolveResumeTarget(server, acpSid);
+  if (opts.resumeView) opts.resumeView.selectedSid = zcodeSid;
   let modeSnapshot =
     alreadyLive && origin === "placeholder" ? createdModeSnapshot(server, zcodeSid) : undefined;
   // BEFORE the resume flight and the history read: an active background
@@ -2236,7 +2277,7 @@ export interface PromptRunOptions {
    */
   v4Send?: V4PromptSend;
   /** Keyed V2 prompts verify their session identity before materializing it. */
-  ensureSession?: () => Promise<string>;
+  checkSession?: () => void;
   /** Client submission identity carried through to `turn.started.inputId` on V2. */
   inputId?: string;
   /** The v4 delivery outcome (a queued or guided input starts no turn here). */
@@ -2263,9 +2304,26 @@ export async function prompt(
   // the user being at the desk).
   noteUserActivity(server);
   const aliasWrites: Promise<void>[] = [];
+  let cancelledBeforeSend = false;
+  const runOpts: PromptRunOptions = {
+    ...opts,
+    onCancelledBeforeSend: () => {
+      cancelledBeforeSend = true;
+      opts.onCancelledBeforeSend?.();
+    },
+  };
   let result: acp.PromptResponse;
   try {
-    result = await runPrompt(server, params, cx, requestId, aliasWrites, undefined, client, opts);
+    result = await runPrompt(
+      server,
+      params,
+      cx,
+      requestId,
+      aliasWrites,
+      undefined,
+      client,
+      runOpts,
+    );
   } catch (e) {
     // A round that queued a same-backend hand-off before it failed must not
     // leave the session reading busy with no round left to clear it.
@@ -2284,7 +2342,7 @@ export async function prompt(
   const zcodeSid = server.resolveSid(params.sessionId) ?? params.sessionId;
   for (let hop = 0; hop < 3; hop++) {
     const continuation = server.sandboxContinuations.get(params.sessionId);
-    if (!continuation || result.stopReason !== "cancelled") break;
+    if (!continuation || result.stopReason !== "cancelled" || cancelledBeforeSend) break;
     server.sandboxContinuations.delete(params.sessionId);
     // A declined ask continues on the SAME backend: nothing restarted, so no
     // "restarted" status line — and the frozen round above never went idle.
@@ -2302,7 +2360,13 @@ export async function prompt(
         aliasWrites,
         denied ? "denied" : "restarted",
         client,
-        { face: opts.face, onTurnStarted: opts.onTurnStarted },
+        {
+          face: opts.face,
+          onTurnStarted: opts.onTurnStarted,
+          onCancelledBeforeSend: () => {
+            cancelledBeforeSend = true;
+          },
+        },
       );
     } catch (e) {
       // The chained round runs right after a sandbox-allow respawn, inside
@@ -3135,6 +3199,265 @@ export async function runOneTurn(
   }
 }
 
+interface PendingPromptFlight {
+  acpSid: string;
+  owner: unknown;
+  zcodeSid?: string;
+  pending?: { materializedSid?: string };
+  stored?: LazySessionRecord;
+  cancelled: boolean;
+  stillBound(): boolean;
+  finish(): void;
+}
+
+class PromptSetupCancelled extends Error {}
+
+function checkPendingPrompt(flight?: PendingPromptFlight, checkSession?: () => void): void {
+  if (!flight) return;
+  if (flight.cancelled) throw new PromptSetupCancelled();
+  // Before resolution, keyed V2 reports its protocol error for a changed binding.
+  checkSession?.();
+  if (!flight.stillBound()) throw new PromptSetupCancelled();
+}
+
+export interface OpeningView {
+  acpSid: string;
+  /** Stable across the SDK's per-request wrappers on this connection. */
+  owner: unknown;
+  selectedSid?: string;
+}
+
+interface PromptSetup {
+  flights: Set<PendingPromptFlight>;
+  resumes: Set<OpeningView>;
+  closes: Set<{ zcodeSid: string; settled: Promise<void> }>;
+  pendingMenus: Set<string>;
+}
+
+const promptSetups = new WeakMap<ZcodeAcpServer, PromptSetup>();
+
+function promptSetup(server: ZcodeAcpServer): PromptSetup {
+  let setup = promptSetups.get(server);
+  if (!setup) {
+    setup = { flights: new Set(), resumes: new Set(), closes: new Set(), pendingMenus: new Set() };
+    promptSetups.set(server, setup);
+  }
+  return setup;
+}
+
+/** V2 attaches a view before load can publish its alias. Track each request
+ * separately so a failed or completed resume cannot release a peer's view. */
+export function trackResumingAlias(server: ZcodeAcpServer, resume: OpeningView) {
+  const { resumes } = promptSetup(server);
+  resumes.add(resume);
+  return () => resumes.delete(resume);
+}
+
+/** A peer may materialize this very placeholder or restore the original
+ * backend id. A local /resume to another conversation loses the input. */
+function matchesLocalBinding(server: ZcodeAcpServer, flight: PendingPromptFlight): boolean {
+  const current = server.resolveSid(flight.acpSid) ?? server.pendingSessions.get(flight.acpSid);
+  const target = flight.zcodeSid ?? flight.pending?.materializedSid ?? flight.pending;
+  if (target !== undefined) return current === target;
+  return current === undefined || current === flight.stored?.zcodeSid;
+}
+
+/** Track the prompt through async setup, including V2's initial conversation attach. */
+export function registerPromptFlight(
+  server: ZcodeAcpServer,
+  acpSid: string,
+  client: unknown,
+): PendingPromptFlight {
+  const { flights } = promptSetup(server);
+  const zcodeSid = server.resolveSid(acpSid);
+  const pending = zcodeSid === undefined ? server.pendingSessions.get(acpSid) : undefined;
+  const flight: PendingPromptFlight = {
+    acpSid,
+    owner: clientConnectionRoot(client) ?? client,
+    zcodeSid,
+    pending,
+    cancelled: false,
+    stillBound: () => {
+      // A different bridge can rebind a cold alias even while this bridge
+      // is verifying or resuming it. Only a shared placeholder may acquire
+      // its own new id during setup.
+      if (!matchesLocalBinding(server, flight)) return false;
+      if (!flight.stored || flight.pending) return true;
+      return sameStoredSession(flight.stored, recoverableSession(server, acpSid));
+    },
+    finish: () => flights.delete(flight),
+  };
+  flights.add(flight);
+  return flight;
+}
+
+/** Each force-close owns its own signal, even when two closes overlap. */
+export function pausePromptRegistration(server: ZcodeAcpServer, zcodeSid: string): () => void {
+  const { closes } = promptSetup(server);
+  let release!: () => void;
+  const settled = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const close = { zcodeSid, settled };
+  closes.add(close);
+  return () => {
+    closes.delete(close);
+    release();
+  };
+}
+
+export function pendingSessionClose(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+): Promise<void> | undefined {
+  for (const close of promptSetup(server).closes) {
+    if (close.zcodeSid === zcodeSid) return close.settled;
+  }
+  return undefined;
+}
+
+/** Until publication two clients can be opening the same spelling on
+ * different conversations. Keep each opening tied to its connection. */
+function attachingViews(server: ZcodeAcpServer, setup?: PromptSetup): OpeningView[] {
+  const views: OpeningView[] = [];
+  for (const flight of setup?.flights ?? []) {
+    const { acpSid, owner, stored } = flight;
+    if (!stored || flight.pending || server.pendingSessions.has(acpSid)) continue;
+    const mapped = server.resolveSid(acpSid);
+    if (mapped && mapped === stored.zcodeSid) continue;
+    // Another load can publish its own target while this input is staged.
+    // A stale record only reserves the spelling until a mapping exists.
+    const current = sameStoredSession(stored, recoverableSession(server, acpSid));
+    if (current || !mapped) {
+      views.push({ acpSid, owner, selectedSid: current ? stored.zcodeSid : undefined });
+    }
+  }
+  for (const view of setup?.resumes ?? []) {
+    const { acpSid, selectedSid } = view;
+    if (server.pendingSessions.has(acpSid)) continue;
+    // A peer may already have published another mapping while this load waits.
+    if (selectedSid !== undefined) {
+      if (selectedSid !== acpSid) views.push(view);
+    } else if (!server.resolveSid(acpSid)) {
+      const record = lookupLazySession(acpSid);
+      if (record?.zcodeSid && record.zcodeSid !== acpSid) {
+        views.push({ ...view, selectedSid: recoverableSession(server, acpSid, record)?.zcodeSid });
+      }
+    }
+  }
+  return views;
+}
+
+/** A caller without its own view can follow an unpublished alias only
+ * when the requests agree. Never choose a target by insertion order. */
+function sharedTarget(views: OpeningView[]): string | undefined {
+  const targets = new Set(views.map((view) => view.selectedSid));
+  targets.delete(undefined);
+  if (targets.size === 1) return targets.values().next().value;
+  return undefined;
+}
+
+/** Resolve delivery, view ownership and backend authority separately. */
+export function resolveSessionForStop(
+  server: ZcodeAcpServer,
+  sessionId: string,
+  { stoppedSid, client }: { stoppedSid?: string; client?: unknown } = {},
+) {
+  const setup = promptSetups.get(server);
+  const opening = attachingViews(server, setup);
+  const owner = clientConnectionRoot(client) ?? client;
+  const quoted = opening.filter((view) => view.acpSid === sessionId);
+  const own = quoted.filter((view) => view.owner === owner);
+  const isRaw = (sid: string) =>
+    !server.sessionMap?.has(sid) &&
+    !server.pendingSessions?.has(sid) &&
+    !opening.some((view) => view.acpSid === sid);
+
+  // A stop already sent pins the target across the force-settle wait.
+  const mapped = server.resolveSid(sessionId);
+  const raw = isRaw(sessionId);
+  const fallback = mapped ?? (raw ? sessionId : sharedTarget(quoted));
+  const inputSid = stoppedSid ?? (own.length ? sharedTarget(own) : fallback);
+  const live: string[] = [];
+  if (inputSid !== undefined) {
+    for (const [alias, target] of server.sessionMap ?? []) {
+      if (target === inputSid) live.push(alias);
+    }
+  }
+  // Only a published mapping (including one confirming a raw id) can
+  // authorize backend effects. Never stamp an unpublished alias as retired.
+  const published = mapped ?? (raw && live.length ? sessionId : undefined);
+  const zcodeSid = stoppedSid ?? (published === inputSid ? published : undefined);
+  if (inputSid !== undefined && isRaw(inputSid)) live.push(inputSid);
+  // On a conflict the published summary belongs to a different request.
+  // The caller can drop its view, but none of those ids may be retired.
+  const aliases = zcodeSid !== undefined ? live : published ? [] : [sessionId];
+
+  // Intersect per-request targets with the registry's live attachments.
+  const candidates = new Set(inputSid === undefined ? [sessionId] : live);
+  for (const view of opening) {
+    if (inputSid !== undefined && view.selectedSid === inputSid) candidates.add(view.acpSid);
+  }
+  const matchesView = (sid: string, root: unknown) => {
+    const views = opening.filter((view) => view.acpSid === sid && view.owner === root);
+    if (views.length) return views.some((view) => view.selectedSid === inputSid);
+    return inputSid === undefined || live.includes(sid);
+  };
+  const holderIds = [...candidates];
+  const viewIds =
+    zcodeSid === undefined ? [sessionId] : holderIds.filter((sid) => matchesView(sid, owner));
+
+  // Match the input itself, even between two other requests publishing
+  // different mappings. A publication can authorize retirement only while
+  // it agrees with the input. Drafts without a target match by alias alone.
+  const pending: PendingPromptFlight[] = [];
+  let hasBoundInput = false;
+  for (const flight of setup?.flights ?? []) {
+    if (flight.cancelled) continue;
+    const { acpSid, stored } = flight;
+    const selected = flight.zcodeSid ?? flight.pending?.materializedSid ?? stored?.zcodeSid;
+    const bound = server.resolveSid(acpSid);
+    const direct =
+      !stoppedSid &&
+      !bound &&
+      stored &&
+      acpSid === sessionId &&
+      (!own.length || flight.owner === owner);
+    if (!direct && selected !== inputSid) continue;
+    if (selected === undefined && (acpSid !== sessionId || (!flight.pending && !stored))) continue;
+    if ((bound || flight.pending) && matchesLocalBinding(server, flight)) hasBoundInput = true;
+    pending.push(flight);
+  }
+  return {
+    zcodeSid,
+    aliases,
+    closeViews(closeView: (sid: string) => void) {
+      // A resume can outlive its view. Drop its claim before this connection
+      // can reopen the alias. The RPC's finally only deletes its own object.
+      if (setup) {
+        for (const resume of setup.resumes) {
+          if (resume.owner === owner && viewIds.includes(resume.acpSid))
+            setup.resumes.delete(resume);
+        }
+      }
+      for (const sid of viewIds) closeView(sid);
+    },
+    hasHolders() {
+      if (!opening.length) return server.clients.holdersOf(holderIds).length > 0;
+      return holderIds.some((sid) =>
+        server.clients
+          .holdersOf([sid])
+          .some((cx) => matchesView(sid, clientConnectionRoot(cx) ?? cx)),
+      );
+    },
+    hasBoundInput,
+    hasPending: pending.length > 0,
+    cancelPending() {
+      for (const flight of pending) flight.cancelled = true;
+    },
+  };
+}
+
 /** One prompt round: subscribe-before-send, run the event-driven turn loop. */
 async function runPrompt(
   server: ZcodeAcpServer,
@@ -3146,199 +3469,224 @@ async function runPrompt(
   client?: acp.AgentContext,
   opts: PromptRunOptions = {},
 ): Promise<acp.PromptResponse> {
-  // Global sandbox flip: `sandbox.enabled` turned on in the user config (or
-  // ZCODE_ACP_SANDBOX=1 exported) after the backend spawned unsandboxed must
-  // arm on THIS prompt, not on the next bridge restart — kill the old
-  // process; the ensureBackend() below respawns under the profile and the
-  // subscribe-recovery path reloads the session. No-op unless the switch
-  // flipped mid-run.
-  await server.applySandboxFlip();
-  const backend = await server.ensureBackend();
-
-  const { text, attachments } = await convertPromptContent(
-    params.prompt,
-    path.join(zcodeHomeDir(), "v2", "acp-attachments"),
-  );
-  // Staged attachments (file-kind) are referenced by nothing until the turn
-  // commits. Every path below that abandons the prompt BEFORE the send —
-  // slash interception, a thrown gate (evicted session, listener re-arm),
-  // goal-loop rejection, compact-busy — must unlink them or they orphan in
-  // ~/.zcode/v2/acp-attachments, which has no GC (found in review of #315).
-  let stagedDiscarded = false;
+  const flight = registerPromptFlight(server, params.sessionId, client ?? cx);
+  // Staged files have no GC. Until the turn commits, a cancel, rejected
+  // gate or intercepted command must discard the files this prompt owns.
+  let attachments: NativePromptAttachment[] = [];
   const discardStagedFiles = (): void => {
-    if (stagedDiscarded) return;
-    stagedDiscarded = true;
     for (const a of attachments) {
       if (a.localPath) void unlink(a.localPath).catch(() => undefined);
     }
+    attachments = [];
   };
-
-  // Materialize a lazy session/new placeholder on first use. Placed after the
-  // empty-prompt check so an invalid request doesn't create a backend session.
-  // A failure here (evicted session, dead backend) abandons the prompt before
-  // the send — staged files must go with it.
+  const cancelBeforeSend = (): acp.PromptResponse => {
+    discardStagedFiles();
+    opts.onCancelledBeforeSend?.();
+    return { stopReason: "cancelled" };
+  };
+  let backend: ZcodeBackend;
+  let text: string;
   let zcodeSid: string;
-  const wasPending = !server.resolveSid(params.sessionId);
+  let turn: PendingTurn;
+  // Only a preempted prompt can see listener residue from a prior turn.
+  // Otherwise events before turn.started belong to a backend-owned turn.
+  let preempted = false;
+  let parked: Promise<acp.PromptResponse> | undefined;
+  let compactBusy = false;
+
   try {
-    zcodeSid = opts.ensureSession
-      ? await opts.ensureSession()
-      : (await resolveSessionForRequest(server, params.sessionId)).zcodeSid;
-    if (wasPending) {
+    // Snapshot only cold aliases. Do not publish a mapping or placeholder
+    // until after content validation and the normal workspace checks.
+    if (flight.zcodeSid === undefined && !flight.pending) {
+      flight.stored = recoverableSession(server, params.sessionId);
+    }
+    // Global sandbox flip: `sandbox.enabled` turned on in the user config (or
+    // ZCODE_ACP_SANDBOX=1 exported) after the backend spawned unsandboxed must
+    // arm on THIS prompt, not on the next bridge restart — kill the old
+    // process; the ensureBackend() below respawns under the profile and the
+    // subscribe-recovery path reloads the session. No-op unless the switch
+    // flipped mid-run.
+    await server.applySandboxFlip();
+    checkPendingPrompt(flight, opts.checkSession);
+    backend = await server.ensureBackend();
+    checkPendingPrompt(flight, opts.checkSession);
+
+    ({ text, attachments } = await convertPromptContent(
+      params.prompt,
+      path.join(zcodeHomeDir(), "v2", "acp-attachments"),
+    ));
+    checkPendingPrompt(flight, opts.checkSession);
+    // Materialize a lazy session/new placeholder on first use. Placed after the
+    // empty-prompt check so an invalid request doesn't create a backend session.
+    const wasPending = !server.resolveSid(params.sessionId);
+    zcodeSid = (await resolveSessionForRequest(server, params.sessionId, { prompt: flight }))
+      .zcodeSid;
+    flight.zcodeSid = zcodeSid;
+    const shouldCancel = () => flight.cancelled || !flight.stillBound();
+    // Creation installs the mapping even when this prompt was cancelled.
+    // Keep the first live menu due until a prompt actually publishes it.
+    const { pendingMenus } = promptSetup(server);
+    if (wasPending) pendingMenus.add(zcodeSid);
+    if (shouldCancel()) return cancelBeforeSend();
+    if (pendingMenus.has(zcodeSid)) {
       const { emitConfigOptionUpdate } = await import("../config/options.js");
-      await emitConfigOptionUpdate(server, cx, params.sessionId, zcodeSid, "model").catch(
-        () => undefined,
-      );
+      if (shouldCancel()) return cancelBeforeSend();
+      const published = await emitConfigOptionUpdate(
+        server,
+        cx,
+        params.sessionId,
+        zcodeSid,
+        "model",
+      ).catch(() => undefined);
+      // A closed connection silently drops updates even when the publish
+      // resolves. Keep the first menu due if cancellation won during the read.
+      if (shouldCancel()) return cancelBeforeSend();
+      if (published) pendingMenus.delete(zcodeSid);
     }
     // Re-arm the session's out-of-band listeners (background tasks, backend
     // titles): a mid-session backend respawn (sandbox flip, dynamic allow
     // batches, dead-reader recovery) replaces the instance the listeners were
     // registered on — ensureBackgroundListener re-registers on the current one.
     await server.ensureBackgroundListener(zcodeSid);
+    if (shouldCancel()) return cancelBeforeSend();
+
+    // Slash-command interception: dispatches directly to ZCode methods and
+    // returns end_turn without entering the turn loop. Known passthrough
+    // commands and unknown /x both return null for the normal turn loop.
+    const { handleSlashCommand } = await import("./slash.js");
+    if (shouldCancel()) return cancelBeforeSend();
+    // `client` (the requesting connection) rides along so replay-shaped slash
+    // dispatch — /resume's history replay above all — targets that connection
+    // instead of the broadcast cx (see resumeIntoSession).
+    const intercepted = !params.prompt.every((block) => block.type === "text")
+      ? null
+      : await handleSlashCommand(server, cx, params.sessionId, zcodeSid, text, client, aliasWrites);
+    if (intercepted) {
+      discardStagedFiles();
+      await emitSessionTurnState(server, params.sessionId, false, cx);
+      return intercepted;
+    }
+    if (shouldCancel()) return cancelBeforeSend();
+
+    // Register self + preempt others under a per-session lock. The lock
+    // serializes the critical section so that two concurrent prompts (B, C) for
+    // the same session can't both miss each other and register at once: C waits
+    // for B's section, by which point B is in pendingTurns, so C's preempt finds
+    // and cancels B. Registering INSIDE the lock is what makes the new turn
+    // visible to the next prompt's preempt scan.
+    turn = {
+      zcodeSid,
+      cancelled: false,
+      ...(opts.face ? { face: opts.face } : {}),
+      ...(opts.inputId ? { inputId: opts.inputId } : {}),
+      ...(opts.onTurnStarted
+        ? {
+            onTurnStarted: (started: TurnStartedInfo) => {
+              // A backend-owned turn can start between this prompt's send and
+              // its own turn. Adopt a persisted id only when the reported input
+              // matches the text this pipeline actually submitted.
+              if (opts.face === "v2") {
+                if (started.inputSource && started.inputSource !== "user_prompt") return;
+                if (turn.inputId && started.inputId !== undefined) {
+                  if (started.inputId !== turn.inputId) return;
+                } else {
+                  if (started.input === undefined) {
+                    opts.onTurnStarted?.({ ...started, messageId: undefined });
+                    return;
+                  }
+                  if (started.input !== text) return;
+                }
+              }
+              opts.onTurnStarted?.(started);
+            },
+          }
+        : {}),
+    };
+
+    // Compaction hold. A detached auto-compact holds the backend prompt lock for
+    // minutes; queueing BEHIND the lock is fatal for a subscribed listener (the
+    // compaction's internal-turn stream would be dispatched as THIS prompt's
+    // output, its turn.completed ending the turn before the real reply starts).
+    // So the wait happens HERE — before the turn registers, before the listener
+    // subscribes — where it is residue-free by construction: the prompt then
+    // proceeds through the normal send path, and the send-retry loop absorbs the
+    // tail of the lock window if the compaction is still winding down. This is
+    // the same pre-subscribe shape the goal-loop driver and the sandbox
+    // continuations already use; a user-facing prompt now gets it too instead of
+    // being rejected with "resend after the ✓ line" — the message the user typed
+    // is delivered, the session keeps showing as executing, and there is nothing
+    // to resend. Never wait while holding the preempt lock: a long wait would
+    // block other sessions' register/preempt critical sections.
+    if (server.autoCompactInFlight.has(zcodeSid)) {
+      // Tell the user BEFORE the wait, not after: the wait can run for minutes,
+      // and silence for that long is exactly what made the old rejection read as
+      // "my message vanished". Announced here the client shows the hold notice
+      // while the spinner stays live (the turn is not registered yet, so the
+      // notice is the only feedback during the window).
+      await sendTextChunk(cx, params.sessionId, messages().autoCompactHeld, randomUUID());
+      if (shouldCancel()) return cancelBeforeSend();
+      const { waitForAutoCompactIdle } = await import("../config/auto-compact.js");
+      if (shouldCancel()) return cancelBeforeSend();
+      const settled = await waitForAutoCompactIdle(server, zcodeSid);
+      if (shouldCancel()) return cancelBeforeSend();
+      if (!settled) {
+        // The compaction outlived AUTO_COMPACT_SETTLE_MS. Sending anyway would
+        // hit the busy-reject inside runOneTurn and land in the same trap; reject
+        // so the user can resend against a known-settled session.
+        compactBusy = true;
+      } else {
+        log("session/prompt: held for a detached auto-compact, now sending");
+      }
+    }
+    if (continuationRound && server.autoCompactInFlight.has(zcodeSid)) {
+      // A second compaction armed while this continuation waited out the first:
+      // wait again (still pre-subscribe, still residue-free).
+      const { waitForAutoCompactIdle } = await import("../config/auto-compact.js");
+      if (shouldCancel()) return cancelBeforeSend();
+      await waitForAutoCompactIdle(server, zcodeSid);
+      if (shouldCancel()) return cancelBeforeSend();
+    }
+    // Check inside the registration critical section, but wait OUTSIDE it.
+    // A holder can veto the close while the stopped turn is settling. Retry
+    // under the lock in case another close or prompt arrived in the meantime.
+    for (;;) {
+      let closing: Promise<void> | undefined;
+      await withPreemptLock(server, zcodeSid, async () => {
+        if (shouldCancel()) {
+          flight.cancelled = true;
+          return;
+        }
+        closing = pendingSessionClose(server, zcodeSid);
+        if (closing) return;
+        // The goal driver registers through this lock too (ADR-0022 §3).
+        // Park conversational input for its next round without preempting it.
+        const goalLoop = server.goalLoops?.get(zcodeSid);
+        if (goalLoop) {
+          if (attachments.length) {
+            throw new RequestError(-32602, "Pause the goal loop before sending attachments");
+          }
+          parked = goalLoop.parkPrompt(text);
+          flight.finish();
+          return;
+        }
+        server.pendingTurns.set(requestId, turn);
+        flight.finish();
+        // A declined sandbox ask read busy from its frozen round's unwind until
+        // HERE: from this registration the continuation turn carries the session.
+        server.sandboxHandoffs.delete(zcodeSid);
+        preempted = preemptInFlightTurn(server, zcodeSid, requestId);
+      });
+      if (closing && !flight.cancelled) await closing;
+      if (flight.cancelled) return cancelBeforeSend();
+      if (!closing) break;
+    }
   } catch (error) {
+    if (error instanceof PromptSetupCancelled) return cancelBeforeSend();
     discardStagedFiles();
     throw error;
+  } finally {
+    flight.finish();
   }
-
-  // Slash-command interception: dispatches directly to ZCode methods and
-  // returns end_turn without entering the turn loop. Known passthrough
-  // commands and unknown /x both return null for the normal turn loop.
-  const { handleSlashCommand } = await import("./slash.js");
-  // `client` (the requesting connection) rides along so replay-shaped slash
-  // dispatch — /resume's history replay above all — targets that connection
-  // instead of the broadcast cx (see resumeIntoSession).
-  const intercepted = !params.prompt.every((block) => block.type === "text")
-    ? null
-    : await handleSlashCommand(
-        server,
-        cx,
-        params.sessionId,
-        zcodeSid,
-        text,
-        client,
-        aliasWrites,
-      ).catch((error: unknown) => {
-        discardStagedFiles();
-        throw error;
-      });
-  if (intercepted) {
-    discardStagedFiles();
-    await emitSessionTurnState(server, params.sessionId, false, cx);
-    return intercepted;
-  }
-
-  // Wire text for the backend: unknown `/x` prompts pass through unchanged —
-  // the backend's command resolver recognizes only /compact, /fork, /rewind
-  // and treats any other name as a normal prompt. The title/auto-compact
-  // paths below use the raw `text`.
-  const sendText = text;
-
-  // Register self + preempt others under a per-session lock. The lock
-  // serializes the critical section so that two concurrent prompts (B, C) for
-  // the same session can't both miss each other and register at once: C waits
-  // for B's section, by which point B is in pendingTurns, so C's preempt finds
-  // and cancels B. Registering INSIDE the lock is what makes the new turn
-  // visible to the next prompt's preempt scan.
-  const turn: PendingTurn = {
-    zcodeSid,
-    cancelled: false,
-    ...(opts.face ? { face: opts.face } : {}),
-    ...(opts.inputId ? { inputId: opts.inputId } : {}),
-    ...(opts.onTurnStarted
-      ? {
-          onTurnStarted: (started: TurnStartedInfo) => {
-            // A backend-owned turn can start between this prompt's send and
-            // its own turn. Adopt a persisted id only when the reported input
-            // matches the text this pipeline actually submitted.
-            if (opts.face === "v2") {
-              if (started.inputSource && started.inputSource !== "user_prompt") return;
-              if (turn.inputId && started.inputId !== undefined) {
-                if (started.inputId !== turn.inputId) return;
-              } else {
-                if (started.input === undefined) {
-                  opts.onTurnStarted?.({ ...started, messageId: undefined });
-                  return;
-                }
-                if (started.input !== sendText) return;
-              }
-            }
-            opts.onTurnStarted?.(started);
-          },
-        }
-      : {}),
-  };
-  // True when this send cancelled another in-flight prompt (preempt/stop).
-  // Drives the turn-attribution gate: only a preempted prompt can see leftover
-  // events from a prior turn in its listener queue; without preemption any
-  // events before this turn's turn.started belong to a backend-owned turn
-  // (e.g. auto-resumed after compaction) that this send was steered into.
-  let preempted = false;
-  // Goal-loop parking (ADR-0022 §3): a live loop owns this session's turn
-  // cadence. Park the prompt on the driver — its text merges into the next
-  // round, and the parked request resolves when that round completes —
-  // instead of preempting and cancelling the in-flight goal turn. Checked
-  // INSIDE the preempt lock: the check and the registration are one critical
-  // section, so an /auto start racing this prompt can't register its round
-  // after the check yet before the park (the driver registers through the
-  // same lock). Slash commands /auto pause|resume|stop|status were
-  // intercepted above, so anything reaching here is conversational input.
-  let parked: Promise<acp.PromptResponse> | undefined;
-  // Set when the compaction wait below outlived its settle cap: the prompt is
-  // rejected rather than held forever (the bounded fallback path).
-  let compactBusy = false;
-  // Compaction hold. A detached auto-compact holds the backend prompt lock for
-  // minutes; queueing BEHIND the lock is fatal for a subscribed listener (the
-  // compaction's internal-turn stream would be dispatched as THIS prompt's
-  // output, its turn.completed ending the turn before the real reply starts).
-  // So the wait happens HERE — before the turn registers, before the listener
-  // subscribes — where it is residue-free by construction: the prompt then
-  // proceeds through the normal send path, and the send-retry loop absorbs the
-  // tail of the lock window if the compaction is still winding down. This is
-  // the same pre-subscribe shape the goal-loop driver and the sandbox
-  // continuations already use; a user-facing prompt now gets it too instead of
-  // being rejected with "resend after the ✓ line" — the message the user typed
-  // is delivered, the session keeps showing as executing, and there is nothing
-  // to resend. Never wait while holding the preempt lock: a long wait would
-  // block other sessions' register/preempt critical sections.
-  if (server.autoCompactInFlight.has(zcodeSid)) {
-    // Tell the user BEFORE the wait, not after: the wait can run for minutes,
-    // and silence for that long is exactly what made the old rejection read as
-    // "my message vanished". Announced here the client shows the hold notice
-    // while the spinner stays live (the turn is not registered yet, so the
-    // notice is the only feedback during the window).
-    await sendTextChunk(cx, params.sessionId, messages().autoCompactHeld, randomUUID());
-    const { waitForAutoCompactIdle } = await import("../config/auto-compact.js");
-    const settled = await waitForAutoCompactIdle(server, zcodeSid);
-    if (!settled) {
-      // The compaction outlived AUTO_COMPACT_SETTLE_MS. Sending anyway would
-      // hit the busy-reject inside runOneTurn and land in the same trap; reject
-      // so the user can resend against a known-settled session.
-      compactBusy = true;
-    } else {
-      log("session/prompt: held for a detached auto-compact, now sending");
-    }
-  }
-  if (continuationRound && server.autoCompactInFlight.has(zcodeSid)) {
-    // A second compaction armed while this continuation waited out the first:
-    // wait again (still pre-subscribe, still residue-free).
-    const { waitForAutoCompactIdle } = await import("../config/auto-compact.js");
-    await waitForAutoCompactIdle(server, zcodeSid);
-  }
-  await withPreemptLock(server, zcodeSid, async () => {
-    const goalLoop = server.goalLoops?.get(zcodeSid);
-    if (goalLoop) {
-      if (attachments.length) {
-        discardStagedFiles();
-        throw new RequestError(-32602, "Pause the goal loop before sending attachments");
-      }
-      parked = goalLoop.parkPrompt(sendText);
-      return;
-    }
-    server.pendingTurns.set(requestId, turn);
-    // A declined sandbox ask read busy from its frozen round's unwind until
-    // HERE: from this registration the continuation turn carries the session.
-    server.sandboxHandoffs.delete(zcodeSid);
-    preempted = preemptInFlightTurn(server, zcodeSid, requestId);
-  });
   if (parked) return parked;
   if (compactBusy) {
     // Only reachable when the compaction outlived AUTO_COMPACT_SETTLE_MS: the
@@ -3414,7 +3762,7 @@ async function runPrompt(
       requestId,
       turn,
       preempted,
-      sendText,
+      sendText: text,
       attachments,
       continuationRound,
       ...(opts.v4Send
@@ -3542,6 +3890,7 @@ export async function setConfigOptionHandler(
 export async function cancel(
   server: ZcodeAcpServer,
   params: acp.CancelNotification,
+  client?: unknown,
 ): Promise<void> {
   // ESC is the user at the keyboard — stamp presence for the push quiet
   // window (the "turn ended (cancelled)" settle right after must not ping).
@@ -3561,26 +3910,33 @@ export async function cancel(
     }
     return;
   }
-  const zcodeSid = server.resolveSid(params.sessionId);
-  if (!zcodeSid) return;
+  const target = resolveSessionForStop(server, params.sessionId, { client });
+  target.cancelPending();
+  const { zcodeSid } = target;
+  if (!zcodeSid) {
+    if (target.hasPending) {
+      log(`session/cancel → pre-registration prompt on ${params.sessionId}`);
+    }
+    return;
+  }
   cancelSessionTurns(server, zcodeSid);
   log(`session/cancel → ${zcodeSid}`);
 }
 
 /**
- * Flag every in-flight turn of one session cancelled and fire the stop pair.
+ * Flag every registered turn of one session cancelled and fire the stop pair.
+ * ESC also cancels waiting prompts directly. Force-close may cancel them
+ * only after the final holder check, once these registered turns settle.
  * Cancel ALL matching turns (not just the first): while a prior turn is still
  * finalising, pendingTurns holds both it and any newer prompt waiting on the
  * backend's prompt lock; breaking on the first match could leave the live one
  * running. Each turn guards its own stopSent, so multiple matching turns may
  * each fire the stop pair once — the backend treats both as idempotent.
  *
- * When nothing matched, a goal loop on the session gets a pause request
+ * When no pending turn matched, a goal loop on the session gets a pause request
  * instead: ESC during a goal loop's quiet windows (compact()'s internal wait,
  * the judge/announce awaits) has no pendingTurns entry to flag. Best-effort;
- * never breaks the caller for non-goal sessions. Returns whether any turn
- * matched. Exported for the remote force-close path, which needs ESC
- * semantics without a client connection.
+ * never breaks the caller for non-goal sessions. Returns whether any turn matched.
  */
 export function cancelSessionTurns(server: ZcodeAcpServer, zcodeSid: string): boolean {
   let matched = false;
@@ -3979,11 +4335,13 @@ export function preemptInFlightTurn(
 async function resumeBackendSession(
   server: ZcodeAcpServer,
   zcParams: Record<string, unknown>,
+  checkResume: () => void,
 ): Promise<Record<string, unknown>> {
   const backend = await server.ensureBackend();
   const MAX_ATTEMPTS = 2;
   const ATTEMPT_TIMEOUT_MS = 15_000;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    checkResume();
     const resp = await backend.request(
       server.nextId(),
       "session/resume",
@@ -4045,6 +4403,7 @@ export async function reloadBackendSession(
   server: ZcodeAcpServer,
   acpSid: string,
   zcodeSid: string,
+  prompt?: PendingPromptFlight,
 ): Promise<void> {
   const cwd = server.sessionCwds.get(acpSid) ?? process.cwd();
   // Eviction/respawn reload: the backend lost the per-load mcpServers runtime
@@ -4054,6 +4413,7 @@ export async function reloadBackendSession(
     log(`session/resume (reload) carrying ${reloadMcp.length} client MCP server(s)`);
   }
   const zcParams = await resumeParams(server, zcodeSid, cwd, reloadMcp);
+  checkPendingPrompt(prompt);
   // Same pre-resume steps as the ACP resume/load handlers: register the
   // provider registry (a resumed session's history references a model the
   // fresh backend can't process until its provider is registered — sends
@@ -4062,7 +4422,11 @@ export async function reloadBackendSession(
   // these made every backend respawn (sandbox allow-restart, eviction
   // recovery) deaf-fail its first sends.
   await syncProviderRegistry(server);
-  const outcome = await resumePreservingModel(server, zcParams);
+  checkPendingPrompt(prompt);
+  const outcome = await resumePreservingModel(server, zcParams, { prompt });
+  // The shared resume may also serve a load. Discard this caller's
+  // stale result without aborting work that still has a consumer.
+  checkPendingPrompt(prompt);
   server.markBackendLoaded(acpSid);
   await repairUnavailableModel(server, zcodeSid);
   // A V2 holder reads the Plan switch back before the broadcast below —
@@ -4214,6 +4578,9 @@ export function cacheModelAvailability(
   );
 }
 
+// Once another caller joins, the initiating prompt no longer owns the reload.
+const sharedResumes = new WeakSet<object>();
+
 /**
  * Resume WITHOUT pinning a model, so the session keeps its own selection (the
  * backend persists it per session — sessions the user ran on GLM-5.3-Flash
@@ -4237,11 +4604,12 @@ export function cacheModelAvailability(
 async function resumePreservingModel(
   server: ZcodeAcpServer,
   zcParams: Record<string, unknown>,
-  opts: { skipSettle?: boolean } = {},
+  opts: { skipSettle?: boolean; prompt?: PendingPromptFlight } = {},
 ): Promise<ResumeOutcome> {
   const zcodeSid = String(zcParams["sessionId"] ?? "");
   const inFlight = server.resumeInFlight.get(zcodeSid);
   if (inFlight && inFlight.generation === server.backendGeneration) {
+    sharedResumes.add(inFlight);
     // Known limitation (#193): the joiner rides the performer's params as
     // frozen at flight start, so mcpServers the joiner just remembered are
     // NOT delivered by this resume. Window: only right after a bridge
@@ -4260,19 +4628,29 @@ async function resumePreservingModel(
     const generation = server.backendGeneration;
     // A cold spawn can advance the generation while this flight starts.
     if (server.resumeInFlight.get(zcodeSid) === entry) entry.generation = generation;
+    const checkResume = () => {
+      if (generation !== server.backendGeneration)
+        throw new Error("backend generation changed during resume");
+      // A single prompt cancelling cannot abort a shared load. A final
+      // close detaches the flight, including across a subsequent reopen.
+      if (opts.prompt && server.resumeInFlight.get(zcodeSid) !== entry) {
+        throw new PromptSetupCancelled();
+      }
+      if (!sharedResumes.has(entry)) checkPendingPrompt(opts.prompt);
+    };
     // The backend can echo the supplied workspace in its resume snapshot.
     // Verify the stored record before resume itself can load foreign history.
     if (server.serveMode) await verifyServeWorkspace(server, zcodeSid);
+    checkResume();
     // This flight rebuilds the session even if the backend process survived.
     // Retire in-flight reads before the RPC so new-runtime events remain authoritative.
     server.invalidatePlanState(zcodeSid);
     const modeVersion = server.modeVersionOf(zcodeSid);
     let result: unknown;
     try {
-      result = await resumeBackendSession(server, zcParams);
+      result = await resumeBackendSession(server, zcParams, checkResume);
     } catch (err) {
-      if (generation !== server.backendGeneration)
-        throw new Error("backend generation changed during resume");
+      checkResume();
       // A session the backend no longer stores cannot be repaired by ANY
       // overlay — rethrow the honest cause instead of retrying (3.12+
       // backends reject the runtimeModel key outright, so the retry would
@@ -4285,7 +4663,11 @@ async function resumePreservingModel(
           `retrying with default-model overlay`,
       );
       try {
-        result = await resumeBackendSession(server, { ...zcParams, runtimeModel: overlay });
+        result = await resumeBackendSession(
+          server,
+          { ...zcParams, runtimeModel: overlay },
+          checkResume,
+        );
       } catch (overlayErr) {
         // Schema drift (3.12+ "Unrecognized key: runtimeModel"): the overlay
         // fallback is dead on that build — propagate the ORIGINAL failure.
@@ -4295,8 +4677,7 @@ async function resumePreservingModel(
         throw overlayErr;
       }
     }
-    if (generation !== server.backendGeneration)
-      throw new Error("backend generation changed during resume");
+    checkResume();
     // Validate in the shared flight before reading history or marking live.
     const backendWs = workspaceFromResumeResult(result);
     if (server.serveMode) {
@@ -4304,6 +4685,7 @@ async function resumePreservingModel(
       else if (!sameProjectDir(backendWs, process.cwd())) {
         throw new Error("session belongs to another workspace");
       }
+      checkResume();
     }
     // The settle rides the flight (see the docstring): joiners awaiting this
     // promise are ordered after hydration, not merely after the RPC. EXCEPT
@@ -4317,15 +4699,13 @@ async function resumePreservingModel(
     // session/read is hardcoded "current") — refresh the switch-time level
     // lookup for models added after create BEFORE the remembered choice
     // re-asserts (it resolves its level from this cache).
-    if (generation !== server.backendGeneration)
-      throw new Error("backend generation changed during resume");
+    checkResume();
     cacheModelAvailability(server, zcodeSid, result);
     // Re-apply the bridge-remembered model choice (best-effort — never fails
     // the resume): the resumed session may have silently reverted to the
     // workspace default when the backend's own selection entry was lost.
     await reassertModelChoice(server, zcodeSid);
-    if (generation !== server.backendGeneration)
-      throw new Error("backend generation changed during resume");
+    checkResume();
     const settings = settingsFromResult(result);
     return {
       performed: true,

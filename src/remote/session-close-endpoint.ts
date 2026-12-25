@@ -22,7 +22,12 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import process from "node:process";
 
-import { cancelSessionTurns, stopUnownedBackendTurn } from "../handlers/session.js";
+import {
+  cancelSessionTurns,
+  pausePromptRegistration,
+  resolveSessionForStop,
+  stopUnownedBackendTurn,
+} from "../handlers/session.js";
 import { clearV4ConversationState } from "../v2/queue.js";
 import { recordClosedSessionIds } from "../closed-sessions.js";
 import type { ZcodeAcpServer } from "../server.js";
@@ -136,7 +141,7 @@ function terminateAfterFlush(decision: ServeTerminateDecision, res: ServerRespon
 
 /**
  * Retire a session on this bridge — the ADR-0006 close contract, shared by
- * the HTTP endpoint below and the V2 face's `session/close` (ADR-0039 B5):
+ * the HTTP endpoint below and both faces' `session/close` (ADR-0039 B5):
  * cancel and settle in-flight turns (force only), retire from discovery with
  * the durable stamp on every spelling, stop the session's pollers, evict the
  * backend's resident runtime. An unknown session answers `unknown`; a running
@@ -145,73 +150,92 @@ function terminateAfterFlush(decision: ServeTerminateDecision, res: ServerRespon
 export async function retireSession(
   server: ZcodeAcpServer,
   sessionId: string,
-  opts: { force: boolean; shouldRetire?: () => boolean },
+  opts: {
+    force: boolean;
+    /** ACP closes resolve once, before detaching the caller's view of the alias. */
+    target?: ReturnType<typeof resolveSessionForStop>;
+    shouldRetire?: (target: ReturnType<typeof resolveSessionForStop>) => boolean;
+  },
 ): Promise<RetireOutcome | { error: "unknown" | "running" | "held" }> {
-  // An empty REMOTE-created placeholder (no turn yet) has no summary but IS
-  // advertised by discovery — it must be closable too, or it blocks the
-  // last-close CLI termination forever (advertisedSessionCount never drops).
-  if (!server.sessionSummaries.has(sessionId) && !server.remoteCreatedSessions.has(sessionId)) {
+  let target = opts.target ?? resolveSessionForStop(server, sessionId);
+  const { zcodeSid } = target;
+  // Empty remote placeholders are advertised even without a summary. A
+  // local first prompt (or a prompt reopening a retired mapping) can also
+  // precede its summary. A prompt alone cannot make an unknown id closable.
+  if (
+    !target.aliases.some(
+      (sid) => server.sessionSummaries.has(sid) || server.remoteCreatedSessions.has(sid),
+    ) &&
+    !(target.hasBoundInput && (zcodeSid !== undefined || server.pendingSessions.has(sessionId)))
+  ) {
+    // The last view may close before a raw-id resume publishes its mapping.
+    if (opts.force && target.hasPending && (!opts.shouldRetire || opts.shouldRetire(target))) {
+      target.cancelPending();
+    }
     return { error: "unknown" };
   }
-  // Every spelling this bridge knows for the conversation (editor alias(es) +
-  // backend sess_ id), captured before retirement: the `_zcode/session_closed`
-  // fan-out below routes by payload sessionId, and the outcome's `aliases`
-  // lets the HUB tombstone the whole conversation — not just the one spelling
-  // the close URL happened to quote (a reconnect ladder may POST the backend
-  // id while the listing showed the alias).
-  const aliases = server.sessionAliases(sessionId);
-  const zcodeSid = server.resolveSid(sessionId);
   const running =
     zcodeSid !== undefined &&
     [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid);
   const foreignRunning =
     zcodeSid !== undefined &&
     (server.foreignActiveTurns.has(zcodeSid) || server.notifyTurnActiveSince.has(zcodeSid));
-  if (running && !opts.force) return { error: "running" };
-  if (running && zcodeSid !== undefined) {
-    // Force close (ADR-0006 amendment): ESC semantics without a client
-    // connection — flag the turns cancelled, fire the stop pair, then give
-    // them a bounded window to settle (the stop's terminal event persists
-    // partial output cleanly) before the runtime eviction below proceeds
-    // regardless. The eviction kills any generation that ignored the stop.
-    cancelSessionTurns(server, zcodeSid);
-    log(`remote: force close cancelling in-flight turn(s) for ${zcodeSid}`);
-    const deadline = Date.now() + forceSettleMs;
-    while (Date.now() < deadline) {
-      if (![...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid)) break;
-      await sleep(50);
-    }
-  } else if (opts.force && foreignRunning && zcodeSid !== undefined) {
-    // Unowned backend turn (rewind/notification/orphan): await the stop pair so
-    // session/stop + v4 stop land on stdin BEFORE session/close evicts the
-    // runtime, then give the terminal event a brief settle window.
-    await stopUnownedBackendTurn(server, zcodeSid);
-    log(`remote: force close stopping foreign turn(s) for ${zcodeSid}`);
-    const deadline = Date.now() + Math.min(forceSettleMs, 500);
-    while (Date.now() < deadline) {
-      if (!server.foreignActiveTurns.has(zcodeSid) && !server.notifyTurnActiveSince.has(zcodeSid)) {
-        break;
-      }
-      await sleep(50);
-    }
+  if (!opts.force && (running || target.hasPending)) {
+    return { error: "running" };
   }
-  // V2 close is conditional on having no other holder. Recheck after the
-  // force-settle await and before any retirement side effect; HTTP force close
-  // intentionally omits this guard (ADR-0006).
-  if (opts.shouldRetire && !opts.shouldRetire()) return { error: "held" };
+  // Pause registration until the final holder check, including for prompts
+  // arriving while we wait for the stopped turn to settle.
+  const release =
+    opts.force && zcodeSid !== undefined && (running || foreignRunning)
+      ? pausePromptRegistration(server, zcodeSid)
+      : undefined;
+  try {
+    if (running && zcodeSid !== undefined) {
+      // Stop registered turns and allow their terminal events to persist partial output.
+      cancelSessionTurns(server, zcodeSid);
+      log(`remote: force close cancelling in-flight turn(s) for ${zcodeSid}`);
+      const deadline = Date.now() + forceSettleMs;
+      while (Date.now() < deadline) {
+        if (![...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid)) break;
+        await sleep(50);
+      }
+    } else if (opts.force && foreignRunning && zcodeSid !== undefined) {
+      // Await both stop writes before session/close evicts the unowned runtime.
+      await stopUnownedBackendTurn(server, zcodeSid);
+      log(`remote: force close stopping foreign turn(s) for ${zcodeSid}`);
+      const deadline = Date.now() + Math.min(forceSettleMs, 500);
+      while (Date.now() < deadline) {
+        if (
+          !server.foreignActiveTurns.has(zcodeSid) &&
+          !server.notifyTurnActiveSince.has(zcodeSid)
+        ) {
+          break;
+        }
+        await sleep(50);
+      }
+    }
+    // A resume or rebind can change the aliases while the stop settles.
+    // Recheck holders and retire against the same backend we stopped.
+    if (release) target = resolveSessionForStop(server, sessionId, { stoppedSid: zcodeSid });
+    if (opts.shouldRetire && !opts.shouldRetire(target)) return { error: "held" };
+    target.cancelPending();
+  } finally {
+    release?.();
+  }
   // Retire from discovery AND stamp the retirement: a turn that outlives the
   // force-settle bound settles after this point, and its terminal activity
   // must not re-advertise the conversation (the desktop's vanished-then-
   // resurrected row, 2026-10-22). EVERY spelling gets the stamp (hub tombstone
   // parity): a load or close may quote the backend id while the listing showed
   // the alias, and the auto-load retirement gate checks the quoted spelling.
+  const { aliases } = target;
   for (const sid of aliases) server.retireDiscovery(sid);
   // Durable half of the retirement: the in-memory stamp above dies with this
   // process (a serve-origin bridge exits on last close), and the hub-incubated
   // successor must still refuse to resurrect the conversation on a reconnect
   // ladder's auto session/load. Every spelling (aliases + backend id) is
   // recorded; genuine use (markSessionActive) clears the record again.
-  recordClosedSessionIds([...aliases, zcodeSid]);
+  recordClosedSessionIds(aliases);
   // Workflow-run progress pollers address this session's journal — stop them
   // with the teardown (best-effort, never throws) instead of letting them run
   // to the hard cap for a conversation nothing else references anymore.
@@ -222,11 +246,13 @@ export async function retireSession(
   // live backend (or a send failure) still retires discovery, which is the
   // observable contract. The liveness cache must go too, or a later resume
   // would skip the backend's session/resume RPC on a stale "still loaded".
-  server.backendLoadedSessions.delete(sessionId);
+  for (const sid of aliases) server.backendLoadedSessions.delete(sid);
   // The runtime eviction below kills any in-flight FOREIGN turn (background
   // wake / subagent_message) with no terminal event arriving — drop the
   // tracking entry or the retired conversation would keep reporting running.
   if (zcodeSid) {
+    // A genuine reopen must not join the retired runtime's resume.
+    server.resumeInFlight.delete(zcodeSid);
     server.foreignActiveTurns.delete(zcodeSid);
     server.notifyTurnActiveSince.delete(zcodeSid);
     server.invalidateSessionSubscription?.(zcodeSid);
