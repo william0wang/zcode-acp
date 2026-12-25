@@ -707,6 +707,13 @@ export function defaultModelValue(
 }
 
 // ---------- ACP provider metadata (`_meta.zcode`, #400) ----------
+//
+// Ours alone, on purpose. A third-party integrator's client renders its
+// provider picker from this payload (#400, shipped 0.88.0); neither product
+// client reads it. The standard has no carrier for it: 2.16's
+// `providers/list` is UNSTABLE routing config (protocol + base URL) with no
+// name, no selectability reason and no default model. It is not a leftover
+// of the standard migration.
 
 /** One provider entry in the ACP-facing `_meta.zcode.providers` list. */
 export interface ProviderMetadataEntry {

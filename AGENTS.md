@@ -562,7 +562,14 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     cursors and `session_rewound`, plus the client's `session.rewind`; hub
     REST quota → `quota/status` (src/v2/quota.ts); the REST rename of a
     session the bridge knows → `session/set_title`. The client contract:
-    `.zcode/scratch/sdk-upstream/client-contract.md`. Traps:
+    `.zcode/scratch/sdk-upstream/client-contract.md`. **What stays
+    private BY DESIGN — `_meta.zcode.providers` / `currentProviderId`
+    (user, 2026-12-25)**: the standard has no carrier for it (2.16's
+    `providers/list` is UNSTABLE routing config — protocol and base URL,
+    no name, selectability reason or default model) and a third-party
+    integrator's client renders its provider picker from it (#400 by
+    ijry, shipped 0.88.0); neither product client reads it. Do not
+    propose it for deletion as "unread" again. Traps:
     - `Usage.inputTokens` is cache-INCLUSIVE under 2.16.0
       (`totalTokens = inputTokens + outputTokens`); the V1 answer's
       `usage` stays cache-EXCLUSIVE (`toAcpTurnUsage`) — never feed that
