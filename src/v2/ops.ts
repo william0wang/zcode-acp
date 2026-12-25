@@ -16,6 +16,7 @@ import { clearClosedSessionIds } from "../closed-sessions.js";
 import { ZCODE_KIND } from "../engines/registry.js";
 import { fork } from "../handlers/extensions.js";
 import { listSessions } from "../handlers/session.js";
+import { renameSessionCore } from "../handlers/session-titles.js";
 import { closeSessionV2 } from "./session.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
@@ -183,6 +184,35 @@ export async function forkV2(
   };
 }
 
+/**
+ * `session/set_title`: the shared rename behind a V2 answer. The standard
+ * forbids refusing a session merely because this connection does not hold
+ * it, so any session this bridge knows is renamed; an unknown one answers
+ * -32002, a title that normalizes to nothing -32602. The title is stored
+ * before the answer (see renameSessionCore).
+ */
+export async function setSessionTitleV2(
+  server: ZcodeAcpServer,
+  params: v2.SetSessionTitleRequest,
+): Promise<v2.SetSessionTitleResponse> {
+  const acpSid = params.sessionId;
+  const known =
+    server.sessionMap.has(acpSid) ||
+    server.acpSidByZcodeSid.has(acpSid) ||
+    server.pendingSessions.has(acpSid);
+  if (!known) {
+    throw new RequestError(-32002, `session not found: ${acpSid}`, { sessionId: acpSid });
+  }
+  if (typeof params.title !== "string" || !params.title.trim()) {
+    throw new RequestError(-32602, "set_title requires a non-empty title");
+  }
+  try {
+    return await renameSessionCore(server, acpSid, params.title);
+  } catch (e) {
+    throw new RequestError(-32602, e instanceof Error ? e.message : String(e));
+  }
+}
+
 /** The cursor a fork may target after a user message (announced with every one). */
 export function userMessageCursor(
   messageId: string,
@@ -193,4 +223,37 @@ export function userMessageCursor(
     anchor: { type: "user_message", messageId: messageId as v2.MessageId, position: "after" },
     capabilities: { fork: {} },
   };
+}
+
+/** `session/rewind`'s cursor before a user message: the cut removes that message and all after it. */
+export function rewindCursorId(messageId: string): string {
+  return `before:${messageId}`;
+}
+
+/** The user message a rewind cursor cuts before; undefined for any other cursor id. */
+export function rewindCursorMessageId(cursorId: string): string | undefined {
+  return /^before:(.+)$/.exec(cursorId)?.[1];
+}
+
+/**
+ * The cursor `session/rewind` targets before a user message. Announced for
+ * the latest user message alone — the backend edits the latest user query
+ * only — and read by the connections that declared `capabilities.session.rewind`.
+ */
+export function userRewindCursor(
+  messageId: string,
+): WireUpdate & { sessionUpdate: "cursor_update" } {
+  return {
+    sessionUpdate: "cursor_update",
+    cursorId: rewindCursorId(messageId),
+    anchor: { type: "user_message", messageId: messageId as v2.MessageId, position: "before" },
+    capabilities: { rewind: {} },
+  };
+}
+
+/** A later `cursor_update` that takes a cursor's rewind capability back. */
+export function clearRewindCursor(
+  cursorId: string,
+): WireUpdate & { sessionUpdate: "cursor_update" } {
+  return { sessionUpdate: "cursor_update", cursorId, capabilities: { rewind: null } };
 }

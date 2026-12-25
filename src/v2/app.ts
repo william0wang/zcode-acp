@@ -8,20 +8,22 @@
  * so a handler registered here receives `asClientContext(handle)`.
  *
  * Only what a product client calls is registered; an unregistered method
- * answers -32601 by the SDK (session/status, session/options, set_title,
- * delete and auth/* stay off the face).
+ * answers -32601 by the SDK (session/status, session/options, session/delete
+ * and auth/* stay off the face).
  */
 
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import { z } from "zod";
 import { loadEarlier } from "../handlers/replay.js";
-import { editUserMessage, retryTurn } from "../handlers/rewind.js";
+import { rewindSessionV2 } from "../handlers/rewind.js";
 
 import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { AGENT_INFO } from "../utils.js";
 import { initializeV2 } from "./initialize.js";
+import { setSessionTitleV2 } from "./ops.js";
+import { quotaStatusV2 } from "./quota.js";
 import { resumeSessionV2 } from "./resume.js";
 import { cancelV2Background } from "./background.js";
 import { archiveSessionV2, forkV2, listSessionsV2 } from "./ops.js";
@@ -33,13 +35,7 @@ import {
   rewindPreviewV2,
   sideChatCreateV2,
 } from "./tools.js";
-import {
-  cancelV2,
-  closeSessionV2,
-  newSessionV2,
-  promptV2,
-  setConfigOptionV2,
-} from "./session.js";
+import { cancelV2, closeSessionV2, newSessionV2, promptV2, setConfigOptionV2 } from "./session.js";
 
 /** The slash-command list type built by the entry point (static + plugins + skills). */
 export type CommandList = Array<{ name: string; description: string; input?: { hint: string } }>;
@@ -105,6 +101,10 @@ export function buildV2App(server: ZcodeAcpServer, allCommands: CommandList): v2
       await advertiseSessionCommands(handle, result.sessionId, result.availableCommands);
       return result;
     })
+    .onRequest("session/rewind", (ctx) => rewindSessionV2(server, ctx.params))
+    .onRequest("session/set_title", (ctx) => setSessionTitleV2(server, ctx.params))
+    // Account-level: names no session, so it is callable after initialize alone.
+    .onRequest("quota/status", () => quotaStatusV2())
     .onNotification("session/cancel", (ctx) => cancelV2(server, ctx.params))
     .onRequest("terminal/cancel", (ctx) =>
       cancelV2Background(server, { terminalId: ctx.params.terminalId }, ctx.params.sessionId),
@@ -119,21 +119,19 @@ export function buildV2App(server: ZcodeAcpServer, allCommands: CommandList): v2
     // The private surface (ADR-0039 §4.5): what V2 has no carrier for.
     .onRequest(
       "_zcode/session/load_earlier",
-      z.object({ sessionId: z.string().min(1), before: z.string().min(1), limit: z.number().optional() }).passthrough(),
+      z
+        .object({
+          sessionId: z.string().min(1),
+          before: z.string().min(1),
+          limit: z.number().optional(),
+        })
+        .passthrough(),
       (ctx) => loadEarlier(server, ctx.params as never, asClientContext(handleFor(ctx))),
-    )
-    .onRequest("_zcode/session/edit_user_message", extParams, (ctx) =>
-      editUserMessage(server, ctx.params as never),
-    )
-    .onRequest("_zcode/session/retry_turn", extParams, (ctx) =>
-      retryTurn(server, ctx.params as never),
     )
     .onRequest("_zcode/input_prediction", extParams, (ctx) =>
       inputPredictionV2(server, ctx.params as Record<string, unknown>),
     )
-    .onRequest("_zcode/rewind/file_changes", extParams, (ctx) =>
-      fileChangesV2(server, ctx.params),
-    )
+    .onRequest("_zcode/rewind/file_changes", extParams, (ctx) => fileChangesV2(server, ctx.params))
     .onRequest("_zcode/rewind/preview", extParams, (ctx) => rewindPreviewV2(server, ctx.params))
     .onRequest("_zcode/rewind/apply", extParams, (ctx) => rewindApplyV2(server, ctx.params))
     .onRequest("_zcode/side_chat/create", extParams, (ctx) =>
@@ -141,7 +139,9 @@ export function buildV2App(server: ZcodeAcpServer, allCommands: CommandList): v2
     ) as unknown as v2.AgentApp;
   for (const [method, entry] of Object.entries(privateMethods(server))) {
     app.onRequest(method as `_${string}`, entry.parser, (ctx) =>
-      (entry.run as (p: Record<string, unknown>) => Promise<unknown>)(ctx.params as Record<string, unknown>),
+      (entry.run as (p: Record<string, unknown>) => Promise<unknown>)(
+        ctx.params as Record<string, unknown>,
+      ),
     );
   }
   return app;

@@ -1,9 +1,10 @@
 /**
- * `session/edit_user_message` + `session/retry_turn` — the ACP rewind
- * extensions (ADR-0012 in zcode-acp-app): edit-and-resend and regenerate for
- * the latest turn, mapped onto the v4 conversation commands `editUserQuery` /
+ * Rewind for the latest turn — edit-and-resend and regenerate (ADR-0012 in
+ * zcode-acp-app) — mapped onto the v4 conversation commands `editUserQuery` /
  * `retryTurn` (spec: zcode-acp-app .zcode/docs/session-rewind-backend-
- * requirements.md).
+ * requirements.md). The V1 face serves it as its private
+ * `session/edit_user_message` + `session/retry_turn`, the V2 face as the
+ * standard `session/rewind` (see the end of this header).
  *
  * Upstream wire facts these handlers depend on (source-verified against
  * ~/Develop/NoBackup/ZCode @ 3.18.2):
@@ -37,18 +38,34 @@
  *   (`claimRewindTurn`) — the first `turn.started` after the claim is forwarded
  *   like a background notification turn (text deltas + busy window), and the
  *   listener's foreign-turn tracking broadcasts the running transitions.
+ *
+ * The standard V2 `session/rewind` rides on the same command (see
+ * `rewindSessionV2`): the cut is recorded there and the client's next
+ * `session/prompt` carries it as the edit — that turn loop owns the
+ * replacement, so it takes no listener claim.
  */
 
 import { randomUUID } from "node:crypto";
 
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
+import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 
+import type { ZcodeMessage } from "../backend/types.js";
+import { rewindCursorMessageId } from "../v2/ops.js";
+import {
+  forgetPendingRewind,
+  type PendingRewind,
+  pendingRewindOf,
+  setPendingRewind,
+} from "../v2/pending-rewind.js";
+import { emitV2 } from "../v2/state.js";
 import { ProjectionDiffer } from "../translators/projection-differ.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
 import { emitSessionTurnState } from "./io.js";
 import { fetchMessages } from "./replay.js";
-import { resolveSessionForRequest } from "./session.js";
+import { cancel, ensureRealSession, resolveSessionForRequest } from "./session.js";
 
 /** v4/command budget — the edit path includes a preempt stop barrier (the
  * backend waits for a running turn to unwind) before the rewind cut and
@@ -143,6 +160,22 @@ function rowNotFound(messageId: string): RequestError {
   );
 }
 
+/**
+ * The history as a pending rewind leaves it: everything before the rewound
+ * message. A message the store no longer lists cuts nothing — the next
+ * prompt's edit refuses then, and the view heals with it.
+ */
+export function cutAtPendingRewind(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+  messages: ZcodeMessage[],
+): ZcodeMessage[] {
+  const pending = pendingRewindOf(server, zcodeSid);
+  if (!pending) return messages;
+  const index = messages.findIndex((m) => m.info?.id === pending.messageId);
+  return index < 0 ? messages : messages.slice(0, index);
+}
+
 /** Every row of the message a client handle names. A turn's rows share the
  * entityId of the message they belong to — 4.0 leads a turn with a
  * `turnHeader` row under the user message's id, and a reply's reasoning row
@@ -167,6 +200,16 @@ function resolveEditRow(snapshot: RowsRangeSnapshot, messageId: string): RewindR
   return row;
 }
 
+/** The first retryable assistant row after row `from` (the array's order is
+ * the conversation's): the reply a regenerate re-runs, or none. */
+function retryableRowAfter(snapshot: RowsRangeSnapshot, from: number): RewindRow | undefined {
+  for (let i = from + 1; i < snapshot.rows.length; i++) {
+    const row = snapshot.rows[i];
+    if (row.kind === "assistantText" && row.canRetry) return row;
+  }
+  return undefined;
+}
+
 /** The retry target: the client's assistant message handle, or (omitted) the
  * newest retryable assistant row = the latest turn. */
 function resolveRetryRow(snapshot: RowsRangeSnapshot, messageId?: string): RewindRow {
@@ -187,6 +230,26 @@ function resolveRetryRow(snapshot: RowsRangeSnapshot, messageId?: string): Rewin
     throw new RequestError(-32602, "no retryable turn in the current conversation");
   }
   return latest;
+}
+
+/** The text of the user message a rewind names, or null when it cannot be read. */
+async function rewoundText(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+  messageId: string,
+): Promise<string | null> {
+  try {
+    const messages = await fetchMessages(server, zcodeSid);
+    const parts = messages.find((m) => m.info?.id === messageId)?.parts ?? [];
+    return parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
+  } catch (e) {
+    warn(
+      `session/rewind: the rewound message's text could not be read (${
+        e instanceof Error ? e.message : String(e)
+      }) — its prompt is an edit`,
+    );
+    return null;
+  }
 }
 
 /** Send one v4 rewind command envelope and classify the ack. Returns the
@@ -313,6 +376,9 @@ async function runRewind(
       );
       if (ack) {
         accepted = true;
+        // The store is rewritten here and now: a standard rewind waiting for
+        // its prompt was cut against a row that is about to be gone.
+        forgetPendingRewind(server, zcodeSid);
         log(`rewind ${request.type} → accepted (rewound ${request.rewoundMessageId.slice(-8)})`);
         await rebaseAfterRewind(server, zcodeSid);
         await aliasSaved;
@@ -402,4 +468,126 @@ export async function retryTurn(
       rewoundMessageId: row.entityId,
     };
   });
+}
+
+/**
+ * `session/rewind {sessionId, cursorId}` — the standard V2 rewind. The only
+ * cursor that advertises it is `before:<message id>` of the latest user
+ * message, the one row the backend edits. The verdict the next prompt's edit
+ * gets is read first, so a cursor that is no longer rewindable answers -32602
+ * and cancels nothing; then foreground work stops as `session/cancel` would,
+ * the cut is recorded for the client's next prompt, and `session_rewound`
+ * reaches every holder that declared `capabilities.session.rewind` before the
+ * answer. No listener claim: no turn starts here.
+ */
+export async function rewindSessionV2(
+  server: ZcodeAcpServer,
+  params: v2.RewindSessionRequest,
+): Promise<v2.RewindSessionResponse> {
+  const messageId = rewindCursorMessageId(params.cursorId);
+  if (!messageId) {
+    throw new RequestError(-32602, `unknown cursor: ${params.cursorId}`);
+  }
+  const acpSid = params.sessionId;
+  const zcodeSid = await ensureRealSession(server, acpSid);
+  const snapshot = await fetchRowsRange(server, zcodeSid);
+  const row = resolveEditRow(snapshot, messageId);
+  const text = await rewoundText(server, zcodeSid, messageId);
+  // Recorded BEFORE the cancel: the stopped turn's settle-time drain nudge
+  // reads the registry and stands down (nudgeV4QueueDrain) — a queued item
+  // must not run on the branch this rewind is about to cut, or the edit
+  // refuses and the prompt fails with `rewindLost`.
+  setPendingRewind(server, zcodeSid, {
+    messageId,
+    cursorId: params.cursorId,
+    text,
+    // The reply a regenerate re-runs, when the rewound turn already gave one.
+    retry: retryableRowAfter(snapshot, snapshot.rows.indexOf(row))?.entityId ?? null,
+  });
+  try {
+    await cancel(server, { sessionId: acpSid } as acp.CancelNotification);
+  } catch (e) {
+    forgetPendingRewind(server, zcodeSid);
+    throw e;
+  }
+  await emitV2(server, acpSid, { sessionUpdate: "session_rewound", cursorId: params.cursorId });
+  log(
+    `session/rewind [v2]: ${acpSid.slice(0, 8)} before ${messageId.slice(-8)} — the next prompt carries the edit`,
+  );
+  return {};
+}
+
+/**
+ * The edit a pending rewind fuses into a prompt: the text replaces the
+ * rewound user message and the backend starts the replacement turn, which the
+ * caller's loop then runs. Returns at admission with the cut spent and the
+ * differ re-baselined like the private methods.
+ *
+ * A prompt carrying the rewound message's own text is the regenerate — the
+ * standard has no command of its own for it — and is sent as the `retryTurn`
+ * the private method sends: the backend re-runs the turn with its original
+ * input, attachments included, where an edit could carry the text alone. A
+ * turn that gave no reply yet has nothing to retry and is edited instead.
+ *
+ * A refusal leaves nothing pending: the conversation changed after the rewind
+ * (a notification turn, another writer), and the prompt fails with
+ * `rewindLost` — appended, it would land behind a branch the client has cut.
+ */
+export async function sendFusedRewind(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+  pending: PendingRewind,
+  newText: string,
+): Promise<void> {
+  const retry =
+    pending.text !== null && pending.text.trim() === newText.trim() ? pending.retry : null;
+  try {
+    for (let attempt = 0; ; attempt++) {
+      const snapshot = await fetchRowsRange(server, zcodeSid);
+      const row = resolveEditRow(snapshot, pending.messageId);
+      const reply = retry ? snapshot.rows.find((r) => r.entityId === retry) : undefined;
+      const request: RewindRequest = reply
+        ? {
+            type: "retryTurn",
+            payload: { target: { rowId: reply.rowId, entityId: reply.entityId } },
+            rewoundMessageId: pending.messageId,
+          }
+        : {
+            type: "editUserQuery",
+            payload: {
+              target: { rowId: row.rowId, entityId: row.entityId },
+              newText,
+              workspaceMode: "preserve",
+            },
+            rewoundMessageId: pending.messageId,
+          };
+      const ack = await sendRewindCommand(
+        server,
+        zcodeSid,
+        request.type,
+        request.payload,
+        snapshot.atRevision,
+        snapshot.atLogEpoch,
+      );
+      if (ack) {
+        setPendingRewind(server, zcodeSid, null);
+        log(`rewind ${request.type} (fused) → accepted (rewound ${pending.messageId.slice(-8)})`);
+        await rebaseAfterRewind(server, zcodeSid);
+        return;
+      }
+      if (attempt >= REWIND_STALE_RETRIES) {
+        throw new Error("rewind rejected by backend: conversation kept changing (stale)");
+      }
+      log(`rewind ${request.type} (fused) → stale projection, refreshing target and retrying`);
+    }
+  } catch (e) {
+    forgetPendingRewind(server, zcodeSid);
+    throw new RequestError(
+      -32603,
+      `the rewound message can no longer be edited (${
+        e instanceof Error ? e.message : String(e)
+      }) — reload the session`,
+      { type: "zcode_prompt_failed", reasonCode: "rewindLost" },
+    );
+  }
 }

@@ -479,6 +479,53 @@ clocks: an agent that reports no tool `in_progress` (unmeasured for `agy
 acp`) keeps its whole wall time as `llmMs`, and an agent that sends its own
 idle `state_update` gets the clocks on the prompt result alone.
 
+**ACP SDK 2.12.0 → 2.16.0 (2026-12-24 — schema read from the installed
+`@agentclientprotocol/sdk`; the bridge moved its V2 face to the standard
+surface in ONE step, no compat window)**: `Usage.inputTokens` now INCLUDES
+the cache tokens (`totalTokens = inputTokens + outputTokens`, the V1 and V2
+unstable schemas alike), and the per-response usage fields are gone
+(`PromptResponse.usage`, a `state_update`'s `usage`); their standard carriers
+are the session updates `token_usage` and `usage_update.cumulativeUsage`. The
+bridge also serves `session/rewind` + rewind cursors + `session_rewound`
+(client `capabilities.session.rewind`), `quota/status`, `session/set_title`
+(`capabilities.session.title`), `Diff.patch`, `terminal_output_chunk` /
+`exitStatus`. ZCode's own protocol is untouched — this is the ACP side alone,
+and the V1 face keeps its private forms (Gotcha: AGENTS.md "The V2 face speaks
+the ACP standard wherever the standard has a carrier"). Review follow-ups the
+same day: a backend turn no loop reports (a compaction's internal turn, the
+abandoned turn after a cancel) moves `cumulativeUsage` ALONE — never a
+`token_usage`, which was summed into the turn before it; every V2 attach
+closes with the newest user row's rewind cursor (a state-only attach included
+— a tail-unchanged re-entry otherwise offered no rewind); the rewindable
+cursor is tracked per (connection, session); a pending rewind stands the
+settle-time drain nudge down — a queued item drained behind the stopped turn
+made the edit refuse (`rewindLost`). Client review follow-ups: in the
+`quota/status` lane both clients read every value the standard carries from
+the standard alone — the TS WEEK reset card read `_meta.zcode.usageStats`
+(its `windowUsedPercent` call omitted the pools), Rust fell back to the
+legacy snapshot when the GLM pool lacked the meter, and both rendered the
+legacy sections off `_meta` on an answer without a `pools` array; the
+Antigravity Gemini-family rule applies to the standard `antigravity:<group>`
+pools too. The `_meta.zcode.usageStats` that answer first carried (values the
+standard has no field for) was then removed: neither client read it, and what
+it carried stays on the V1 `account/usage_stats` answer.
+
+**Lazy-alias store under the cross-process file lock (2026-12-25, #595 by
+Dopetaiga)**: two bridges sharing `acp-lazy-sessions.json` could lose a
+saved conversation although every replacement was atomic — A paused before
+its rename, B saved a backend id for another alias, A's rename landed and
+restored B's old placeholder; a fresh process then answered
+`session/create` instead of recovering the conversation. `persist()` now
+holds ZCode's lock around the whole read-modify-write (33 new tests with
+real locks under the hermetic HOME, `tests/lazy-session-lock.test.ts`);
+every caller that materializes a placeholder dispatches first and awaits
+the save only before answering success, and a stale menu read is dropped
+before publication. CI note: the "Bun runtime" job failed twice on that PR
+on two DIFFERENT wall-clock tests (`v2-prompt`'s 1 s `vi.waitFor`,
+`hub-proxy`'s fixed 400 ms incubation wait) and passed on the third
+attempt — runner timing, not a Bun defect (that job hosts vitest on Node;
+`.zcode/docs/bun-testing.md`).
+
 **4.2.1 bundle audit (2026-12-16 — desktop `4.2.1.11467`, CLI `0.18.4`;
 public source checkout still at v4.2.0 `82a618d4`; pin added, bundle-audited,
 no protocol drift)**: bundle-only update (upstream `git ls-remote` still has

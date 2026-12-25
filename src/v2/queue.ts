@@ -21,6 +21,7 @@ import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
 import type { RevisionSource } from "./commands.js";
 import { sendV4Command } from "./commands.js";
+import { pendingRewindOf } from "./pending-rewind.js";
 
 /** Per-session v4 conversation state, merged from the snapshot and the patches. */
 export interface ConversationState {
@@ -384,6 +385,11 @@ export function resetV4TrackerForTests(): void {
  * waiting for the drop strands the queued item forever. Upstream itself never
  * promotes a queue behind its own live generation, so arming the drain during
  * the stop's wind-down is safe.
+ *
+ * A pending standard rewind stands the nudge down, a cancelled turn's alike:
+ * the prompt that carries the cut starts the replacement turn, and a queued
+ * item waits for THAT turn's end. Drained now it would run on the branch
+ * being cut, and the edit would then refuse (`rewindLost`).
  */
 export async function nudgeV4QueueDrain(
   server: ZcodeAcpServer,
@@ -392,6 +398,8 @@ export async function nudgeV4QueueDrain(
 ): Promise<void> {
   const eligibleRevision: RevisionSource = () => {
     const state = states.get(zcodeSid);
+    // See the header: the queue waits for the replacement turn.
+    if (pendingRewindOf(server, zcodeSid)) return undefined;
     if (
       state?.queue?.autoDrain !== true ||
       !hasQueuedInput(zcodeSid) ||

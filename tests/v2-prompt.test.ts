@@ -44,6 +44,7 @@ import {
 } from "../src/v2/queue.js";
 import {
   projectRequest,
+  projectToolCallContent,
   projectUpdate,
   v2PrivateMethod,
   wholeFilePatch,
@@ -248,11 +249,12 @@ function plainTurn(
   ev: ReturnType<typeof fakeBackend>["ev"],
   text = "hello reply",
   input = "hello",
+  turnId = "T1",
 ): ZcodeEvent[] {
   return [
-    ev("turn.started", "T1", { messageId: "msg_1", input, foregroundExecutionId: "fx_1" }),
-    ev("model.streaming", "T1", { kind: "text_delta", delta: text, assistantMessageId: "m_a" }),
-    ev("turn.completed", "T1", {
+    ev("turn.started", turnId, { messageId: "msg_1", input, foregroundExecutionId: "fx_1" }),
+    ev("model.streaming", turnId, { kind: "text_delta", delta: text, assistantMessageId: "m_a" }),
+    ev("turn.completed", turnId, {
       resultType: "success",
       usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
     }),
@@ -506,6 +508,81 @@ describe("v2 session/prompt on an idle session", () => {
     expect(client.notifications("$/zcode/turnState")).toHaveLength(0);
     expect(client.notifications("_zcode/turnState")).toHaveLength(0);
     expect(fake.v4Commands).toHaveLength(0);
+  });
+
+  it("reports token_usage and the cumulative usage_update once per turn, ahead of the idle snapshot", async () => {
+    // The backend names each turn once: the ledger tells turns apart by id.
+    let sent = 0;
+    const fake = fakeBackend({
+      onSend: () => plainTurn(fake.ev, "hello reply", "hello", `T${++sent}`),
+    });
+    const server = setup(fake.backend);
+    server.modelCache.set(ZSID, "zai/glm-5.4");
+    const client = await attachedClient(server);
+
+    const run = async () => {
+      await client.request("session/prompt", {
+        sessionId: SESSION,
+        prompt: [{ type: "text", text: "hello" }],
+      });
+      await vi.waitFor(() => {
+        const states = client
+          .sessionUpdates(SESSION)
+          .filter((p) => p.update.sessionUpdate === "state_update");
+        expect(states.at(-1)?.update).toMatchObject({ state: "idle", stopReason: "end_turn" });
+      });
+    };
+    await run();
+    await run();
+
+    // The accounting trail of the two turns: each turn's updates in order,
+    // each ahead of the idle snapshot that closes it.
+    const trail = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "token_usage")
+      .map((p) => p.update);
+    expect(trail).toEqual([
+      {
+        sessionUpdate: "token_usage",
+        usage: { totalTokens: 15, inputTokens: 10, outputTokens: 5 },
+        model: "zai/glm-5.4",
+      },
+      {
+        sessionUpdate: "token_usage",
+        usage: { totalTokens: 15, inputTokens: 10, outputTokens: 5 },
+        model: "zai/glm-5.4",
+      },
+    ]);
+    const relevant = client
+      .sessionUpdates(SESSION)
+      .filter(
+        (p) =>
+          p.update.sessionUpdate === "token_usage" ||
+          (p.update.sessionUpdate === "usage_update" && p.update.cumulativeUsage !== undefined) ||
+          (p.update.sessionUpdate === "state_update" && p.update.state === "idle"),
+      )
+      .map((p) =>
+        p.update.sessionUpdate === "state_update"
+          ? "idle"
+          : p.update.cumulativeUsage !== undefined
+            ? "cumulative"
+            : "token_usage",
+      );
+    expect(relevant).toEqual([
+      "token_usage",
+      "cumulative",
+      "idle",
+      "token_usage",
+      "cumulative",
+      "idle",
+    ]);
+    const totals = client
+      .sessionUpdates(SESSION)
+      .filter(
+        (p) => p.update.sessionUpdate === "usage_update" && p.update.cumulativeUsage !== undefined,
+      )
+      .map((p) => (p.update.cumulativeUsage as { totalTokens: number }).totalTokens);
+    expect(totals).toEqual([15, 30]);
   });
 
   it("matches the submitted block join and outer trim before adopting the backend message id", async () => {
@@ -1882,7 +1959,18 @@ describe("v2 backend-owned turns", () => {
     expect(idle).toMatchObject({
       state: "idle",
       stopReason: "end_turn",
-      usage: { totalTokens: 15, inputTokens: 10, outputTokens: 5 },
+    });
+    expect(idle).not.toHaveProperty("usage");
+    const idleIndex = client.sessionUpdates(SESSION).findIndex((p) => p.update === idle);
+    const tokens = client
+      .sessionUpdates(SESSION)
+      .slice(0, idleIndex)
+      .filter((p) => p.update.sessionUpdate === "token_usage");
+    expect(tokens).toHaveLength(1);
+    expect(tokens[0]?.update.usage).toEqual({
+      totalTokens: 15,
+      inputTokens: 10,
+      outputTokens: 5,
     });
     const meta = (idle as { _meta?: { zcode?: Record<string, unknown> } })._meta?.zcode ?? {};
     expect(meta.turnMs).toBeTypeOf("number");
@@ -2883,7 +2971,7 @@ describe("v2 backend-owned turns", () => {
   async function stoppedPromptThenBackendTurn(second: {
     streamed: boolean;
     reply: string;
-  }): Promise<{ chunksOf: (text: string) => number }> {
+  }): Promise<{ chunksOf: (text: string) => number; client: TestClient }> {
     let ev!: ReturnType<typeof fakeBackend>["ev"];
     const store: ZcodeMessage[] = [];
     const fake = fakeBackend({
@@ -2940,7 +3028,10 @@ describe("v2 backend-owned turns", () => {
     await first;
     store.push(msg("m_u2", "user", "second"), msg("m_a2", "assistant", second.reply));
     fake.push([
-      fake.ev("turn.completed", "T1", { resultType: "cancelled" }),
+      fake.ev("turn.completed", "T1", {
+        resultType: "cancelled",
+        usage: { inputTokens: 7, outputTokens: 3 },
+      }),
       fake.ev("turn.started", "T2", { messageId: "m_u2", input: "second" }),
       ...(second.streamed
         ? [
@@ -2951,14 +3042,17 @@ describe("v2 backend-owned turns", () => {
             }),
           ]
         : []),
-      fake.ev("turn.completed", "T2", { resultType: "success" }),
+      fake.ev("turn.completed", "T2", {
+        resultType: "success",
+        usage: { inputTokens: 11, outputTokens: 4 },
+      }),
     ]);
     await queued;
     await vi.waitFor(() =>
       expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
     );
     await new Promise((resolve) => setTimeout(resolve, 100));
-    return { chunksOf };
+    return { chunksOf, client };
   }
 
   it("does not replay a stopped prompt's reply at the end of the backend-owned turn after it", async () => {
@@ -2981,6 +3075,30 @@ describe("v2 backend-owned turns", () => {
     });
     expect(chunksOf("first reply")).toBe(1);
     expect(chunksOf("second reply")).toBe(1);
+  });
+
+  it("reports the stopped turn's tokens to the session total alone, and the next turn's as its own", async () => {
+    // The stopped turn's terminal reaches no turn loop: the background
+    // listener reports it, to the session total ALONE — it belongs to no
+    // foreground work a client is adding up. The next turn's reaches the
+    // listener AND the loop that adopts it — the ledger keeps that to the
+    // loop's one report, its `token_usage` included.
+    const { client } = await stoppedPromptThenBackendTurn({
+      streamed: true,
+      reply: "second reply",
+    });
+    const tokens = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "token_usage")
+      .map((p) => (p.update.usage as { totalTokens: number }).totalTokens);
+    expect(tokens).toEqual([15]);
+    const cumulative = client
+      .sessionUpdates(SESSION)
+      .filter(
+        (p) => p.update.sessionUpdate === "usage_update" && p.update.cumulativeUsage !== undefined,
+      )
+      .map((p) => (p.update.cumulativeUsage as { totalTokens: number }).totalTokens);
+    expect(cumulative).toEqual([10, 25]);
   });
 });
 
@@ -3082,8 +3200,18 @@ describe("projection", () => {
         {
           type: "diff",
           changes: [{ operation: "modify", path: "/tmp/a.ts" }],
-          patch: { format: "git_patch", text: expect.stringContaining("--- a/tmp/a.ts") },
-          _meta: { zcode: { diff: { path: "/tmp/a.ts", oldText: "x", newText: "y" } } },
+          patch: {
+            format: "git_patch",
+            text: [
+              "diff --git /tmp/a.ts /tmp/a.ts",
+              "--- /tmp/a.ts",
+              "+++ /tmp/a.ts",
+              "@@ -1,1 +1,1 @@",
+              "-x",
+              "+y",
+              "",
+            ].join("\n"),
+          },
         },
       ],
     });
@@ -3128,6 +3256,55 @@ describe("projection", () => {
     expect(v2PrivateMethod("_zcode/turnState")).toBeNull();
     expect(v2PrivateMethod("_zcode/queue_changed")).toBe("_zcode/queue_changed");
     expect(wholeFilePatch("/p", "a\nb", "a\nc")).toContain("@@ -1,2 +1,2 @@");
+  });
+
+  it("renders a hunk's patch where the backend reported it", () => {
+    // A new file: the old side is /dev/null at line 0.
+    expect(
+      projectToolCallContent({
+        type: "diff",
+        path: "/p/new.ts",
+        oldText: null,
+        newText: "a\nb",
+        oldStart: 0,
+        newStart: 1,
+      }),
+    ).toMatchObject({
+      type: "diff",
+      changes: [{ operation: "add", path: "/p/new.ts" }],
+      patch: {
+        text: [
+          "diff --git /p/new.ts /p/new.ts",
+          "--- /dev/null",
+          "+++ /p/new.ts",
+          "@@ -0,0 +1,2 @@",
+          "+a",
+          "+b",
+          "",
+        ].join("\n"),
+      },
+    });
+    // An insertion into an existing file after its third line, a trailing
+    // newline counted as the end of a line and never as an empty one.
+    const inserted = projectToolCallContent({
+      type: "diff",
+      path: "/p/a.ts",
+      oldText: null,
+      newText: "x\n",
+      oldStart: 3,
+      newStart: 4,
+    }) as { changes: unknown; patch: { text: string } };
+    expect(inserted.changes).toEqual([{ operation: "modify", path: "/p/a.ts" }]);
+    expect(inserted.patch.text).toBe(
+      [
+        "diff --git /p/a.ts /p/a.ts",
+        "--- /p/a.ts",
+        "+++ /p/a.ts",
+        "@@ -3,0 +4,1 @@",
+        "+x",
+        "",
+      ].join("\n"),
+    );
   });
 
   it("completes a permission request with title, subject and option kinds", () => {
@@ -3211,8 +3388,8 @@ describe("state store", () => {
     expect(store.snapshot(server, SESSION)).toMatchObject({
       stopReason: "error",
       error: { message: "boom" },
-      usage: { totalTokens: 3 },
     });
+    expect(store.snapshot(server, SESSION)).not.toHaveProperty("usage");
   });
 
   it("merges v4 conversation frames into the session state", () => {

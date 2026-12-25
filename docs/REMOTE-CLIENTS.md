@@ -388,6 +388,15 @@ configured credentials, not to any bridge instance (ADR-0005) — and caches the
 result ~30s server-side, so polling is cheap. A `502` means the upstream query
 failed; retry later.
 
+A V2 connection asks the ACP method `quota/status` instead (the ACP standard,
+`{}` after `initialize` — names no session, pull-only; the agent declares
+`capabilities.quota`): `{ pools: [{ poolId, label, description?, state,
+meters: [{ meterId, label, usedPercent?, used?, limit?, unit?, window?,
+resetsAt?, status? }] }] }` — the payload below in its standard form
+(`src/v2/quota.ts`), and nothing beside the standard; a provider with no pool
+is not configured. The REST route stays for a view that holds no V2 connection
+at all (the history dialog).
+
 The ACP method is `account/usage_stats` (Proposal 0002), useful when a
 conversation is already attached. Plan quota is **account-level**, so it is a
 pull-only request — callable any time after `initialize`, no session required.
@@ -1036,15 +1045,64 @@ updates live. The title is normalized like the auto-title: flattened to one
 line, trimmed, capped at 80 chars; an all-whitespace title is rejected with
 `400`.
 
+A V2 connection renames over ACP instead when its bridge holds the session:
+`session/set_title { sessionId, title }` → `{ title }` (display the returned
+one; the agent declares `capabilities.session.title`, and the holders get the
+same `session_info_update`). `-32002` names a session that bridge does not
+know — use the REST route above then.
+
 Errors: `400` missing/empty title or oversized body (>4 KB), `401` bad token,
 `404` unknown session (or instance), `502` bridge unreachable. Renaming during
 a running turn is allowed — titles are no longer turn-coupled.
 
 ## Editing or regenerating a message (rewind)
 
-Edit-and-resend of the latest user message and regenerate of the latest turn
-ride two ACP extension methods (NOT hub routes — they go over the client's own
-ACP connection, like `session/prompt`):
+**V2 face — the ACP standard.** The client declares
+`capabilities.session.rewind: {}` at `initialize`. The bridge then announces,
+for the LATEST user message alone, a rewind cursor — at the close of EVERY
+attach (after the last row of a tail replay; after the loading marker of a
+state-only attach, which replays no row) and after every live `user_message`
+— and withdraws a session's previous cursor (`capabilities: { "rewind": null }`)
+when that session's next one arrives. A connection holding several sessions
+keeps one rewindable cursor per session. Drop the held cursor with the view it
+was learned with (a session switch): the next attach hands it back.
+
+```json
+{
+  "sessionUpdate": "cursor_update",
+  "cursorId": "before:<messageId>",
+  "anchor": { "type": "user_message", "messageId": "<messageId>", "position": "before" },
+  "capabilities": { "rewind": {} }
+}
+```
+
+`cursorId` is opaque — never parse or construct it.
+
+1. `session/rewind { sessionId, cursorId }` (request, over the client's own
+   ACP connection). Foreground work stops as `session/cancel` would, and every
+   holder that declared `session.rewind` receives
+   `{ "sessionUpdate": "session_rewound", "cursorId": "<the same>" }` BEFORE
+   the `{}` answer. On it, drop the anchored user message and every transcript
+   row after it — messages, tool cards, plan entries — and every cursor
+   anchored to a removed entity. The composer is untouched, and so is the
+   background list: a task the rewound turn started may still be running, and
+   the bridge's task events keep that list true. `-32602` when the cursor is
+   unknown or no longer rewindable: nothing was cancelled or cut.
+2. `session/prompt` with the new text — TEXT BLOCKS ONLY. The bridge fuses it
+   into the edit of the rewound message and the backend starts the replacement
+   turn, which streams like any prompt. The message's ORIGINAL text instead is
+   the regenerate: the backend re-runs the turn with its original input,
+   attachments included.
+   - `-32603` with `error.data.reasonCode === "rewindLost"`: the message could
+     no longer be edited — reload the session and keep the draft in the composer.
+   - `-32603` with `reasonCode === "rewindNeedsText"`: the prompt carried
+     non-text blocks — nothing was sent, the rewind is still pending.
+
+The pending rewind lives in the bridge's memory: a bridge restart drops it,
+and a re-attach then reads the store as it is (the old branch is back).
+
+**V1 face** — two extension methods, unchanged (NOT hub routes — they go over
+the client's own ACP connection, like `session/prompt`):
 
 ```json
 { "method": "session/edit_user_message",

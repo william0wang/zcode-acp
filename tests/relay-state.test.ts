@@ -23,11 +23,11 @@ describe("RelayState (synthesized: the upstream sends no state)", () => {
     const { state, emitted } = harness();
     const turn = state.turnStarted("s1");
     expect(state.phaseOf("s1")).toBe("running");
-    state.turnEnded(turn, "end_turn", { inputTokens: 3 });
+    state.turnEnded(turn, "end_turn");
     expect(state.phaseOf("s1")).toBe("idle");
     expect(emitted).toEqual([
       ["s1", RUNNING],
-      ["s1", { ...IDLE, stopReason: "end_turn", usage: { inputTokens: 3 } }],
+      ["s1", { ...IDLE, stopReason: "end_turn" }],
     ]);
   });
 
@@ -117,33 +117,32 @@ describe("RelayState (synthesized: the upstream sends no state)", () => {
 });
 
 describe("RelayState (turn clocks — ADR-0037's tps denominator)", () => {
-  it("the idle snapshot carries the turn's clocks beside its usage", () => {
+  it("the idle snapshot carries the turn's clocks and no usage field", () => {
     const { state, emitted } = harness();
     const turn = state.turnStarted("s1");
-    state.turnEnded(turn, "end_turn", { outputTokens: 20 }, { turnMs: 4_000, llmMs: 1_000 });
+    state.turnEnded(turn, "end_turn", { turnMs: 4_000, llmMs: 1_000 });
     expect(emitted[1]?.[1]).toEqual({
       ...IDLE,
       stopReason: "end_turn",
-      usage: { outputTokens: 20 },
       _meta: { zcode: { turnMs: 4_000, llmMs: 1_000 } },
     });
+    expect(emitted[1]?.[1]).not.toHaveProperty("usage");
   });
 
   it("the idle snapshot carries the turn rate the relay computed beside them", () => {
     const { state, emitted } = harness();
     const turn = state.turnStarted("s1");
-    state.turnEnded(turn, "end_turn", { outputTokens: 20 }, { turnMs: 4_000, llmMs: 1_000 }, 20);
+    state.turnEnded(turn, "end_turn", { turnMs: 4_000, llmMs: 1_000 }, 20);
     expect(emitted[1]?.[1]).toEqual({
       ...IDLE,
       stopReason: "end_turn",
-      usage: { outputTokens: 20 },
       _meta: { zcode: { turnMs: 4_000, llmMs: 1_000, tps: 20 } },
     });
   });
 
   it("a failed turn publishes no clocks", () => {
     const { state, emitted } = harness();
-    state.turnEnded(state.turnStarted("s1"), "end_turn", {}, { turnMs: 4_000, llmMs: 1_000 });
+    state.turnEnded(state.turnStarted("s1"), "end_turn", { turnMs: 4_000, llmMs: 1_000 });
     state.turnFailed(state.turnStarted("s1"), { message: "boom" });
     expect(emitted.at(-1)?.[1]).not.toHaveProperty("_meta");
   });
@@ -152,7 +151,7 @@ describe("RelayState (turn clocks — ADR-0037's tps denominator)", () => {
     const { state, emitted } = harness();
     const turn = state.turnStarted("s1");
     state.observe("s1", { sessionUpdate: "state_update", state: "idle" });
-    state.turnEnded(turn, "end_turn", {}, { turnMs: 4_000, llmMs: 1_000 });
+    state.turnEnded(turn, "end_turn", { turnMs: 4_000, llmMs: 1_000 });
     expect(emitted).toEqual([["s1", RUNNING]]);
   });
 });
@@ -207,11 +206,10 @@ describe("RelayState (native: the upstream sends its own state_update)", () => {
     const { state, emitted } = harness();
     const turn = state.turnStarted("s1");
     state.observe("s1", { sessionUpdate: "state_update", state: "running" });
-    state.turnEnded(turn, "max_tokens", { outputTokens: 99 });
+    state.turnEnded(turn, "max_tokens");
     expect(emitted[1]?.[1]).toEqual({
       ...IDLE,
       stopReason: "max_tokens",
-      usage: { outputTokens: 99 },
     });
   });
 

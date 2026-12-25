@@ -16,7 +16,8 @@ import type { ClientLike, ClientRegistry } from "../remote/broadcast.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { turnRate } from "../turn-rate.js";
 import { log, warn } from "../utils.js";
-import { userMessageCursor } from "../v2/ops.js";
+import { userMessageCursor, userRewindCursor } from "../v2/ops.js";
+import { forgetPendingRewind } from "../v2/pending-rewind.js";
 import { emitV2, emitV2State, type V2Usage } from "../v2/state.js";
 
 /**
@@ -130,15 +131,23 @@ export async function reportInsertedUserMessage(
   blocks: acp.ContentBlock[],
   text: string,
 ): Promise<void> {
-  // Queued back to back (both enqueue at call time): the turn's own updates
-  // must not land between a message and its fork cursor (ADR-0039 B9).
+  // Every insertion but the fused rewind edit (handlers/rewind.ts, which
+  // spends the cut before its turn starts) means the conversation moved on
+  // past a standard rewind: the cut it promised is void.
+  const zcodeSid = server.resolveSid(acpSid);
+  if (zcodeSid) forgetPendingRewind(server, zcodeSid);
+  // Queued back to back (all enqueue at call time): the turn's own updates
+  // must not land between a message and its cursors (ADR-0039 B9). The rewind
+  // cursor reaches the connections that declared `capabilities.session.rewind`
+  // alone, the previous target giving the capability up first.
   const message = emitV2(server, acpSid, {
     sessionUpdate: "user_message",
     messageId,
     content: blocks,
   });
   const cursor = emitV2(server, acpSid, userMessageCursor(messageId));
-  await Promise.all([message, cursor]);
+  const rewind = emitV2(server, acpSid, userRewindCursor(messageId));
+  await Promise.all([message, cursor, rewind]);
   if (!text) return;
   const echoId = `uprompt_${randomUUID()}`;
   await Promise.all(
@@ -523,7 +532,7 @@ export async function emitSessionTurnState(
   const params: Record<string, unknown> = { sessionId: acpSid, running };
   if (!running && extras?.usage) {
     params.usage = extras.usage;
-    const tps = turnRate(extras.usage.outputTokens, extras.llmMs, extras.turnMs);
+    const tps = turnRate(extras.usage.outputTokens ?? 0, extras.llmMs, extras.turnMs);
     if (tps !== undefined) params.tps = tps;
   }
   if (!running && typeof extras?.turnMs === "number") params.turnMs = extras.turnMs;

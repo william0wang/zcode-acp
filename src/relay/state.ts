@@ -68,21 +68,17 @@ export class RelayState {
 
   /**
    * The upstream's `session/prompt` answered. `clocks` ride the idle snapshot
-   * as `_meta.zcode` next to the usage — the tps denominator the ZCode face
-   * publishes the same way (ADR-0037); the caller passes them only for a
-   * turn that reported usage. `tps` is the turn rate computed off them
-   * (ADR-0037, 2026-12-11 amendment), present when the turn reported output
-   * tokens. A relay publishes no rate while a turn runs: an engine may hand
-   * its thought over once, as a summary, so its tokens cannot be estimated
-   * from the stream.
+   * as `_meta.zcode` — the tps denominator the ZCode face publishes the same
+   * way (ADR-0037); the caller passes them only for a turn that reported
+   * usage. `tps` is the turn rate computed off them (ADR-0037, 2026-12-11
+   * amendment), present when the turn reported output tokens. A relay
+   * publishes no rate while a turn runs: an engine may hand its thought over
+   * once, as a summary, so its tokens cannot be estimated from the stream.
+   * The turn's token counts travel on the standard `token_usage` /
+   * `usage_update.cumulativeUsage` updates ahead of this snapshot, never as
+   * the removed `usage` field.
    */
-  turnEnded(
-    token: TurnToken,
-    stopReason: string,
-    usage?: unknown,
-    clocks?: TurnClocks,
-    tps?: number,
-  ): void {
+  turnEnded(token: TurnToken, stopReason: string, clocks?: TurnClocks, tps?: number): void {
     const turn = this.current(token);
     if (!turn) return;
     this.turns.delete(token.sessionId);
@@ -93,7 +89,6 @@ export class RelayState {
       sessionUpdate: "state_update",
       state: "idle",
       stopReason,
-      ...(usage && typeof usage === "object" ? { usage } : {}),
       ...(clocks ? { _meta: { zcode: { ...clocks, ...(tps !== undefined ? { tps } : {}) } } } : {}),
     });
   }

@@ -126,6 +126,14 @@ export class EventTranslator {
    */
   turnUsage: Record<string, unknown> | null = null;
   /**
+   * The backend turn that just completed, for the standard `token_usage`
+   * update (handlers/token-usage.ts): its id and the usage block straight off
+   * its `turn.completed`, BEFORE the chain merge — from a chain's second
+   * member on, `turnUsage` is the chain's running sum instead. Null until a
+   * turn completes with a usage block.
+   */
+  completedTurn: { id: string | null; usage: Record<string, unknown> } | null = null;
+  /**
    * cacheStats from this turn's `turn.completed` payload (prompt-cache hit
    * counts; `cacheReadTokens` optional). Null when the backend sent none —
    * pre-cacheStats builds omit the field. Consumed by the dispatcher to render
@@ -404,6 +412,7 @@ export class EventTranslator {
     this.turnResultType = null;
     this.turnError = null;
     this.turnUsage = null;
+    this.completedTurn = null;
     this.turnCacheStats = null;
     this.sawPromptCompleted = false;
     this.sawPromptFailed = false;
@@ -497,10 +506,9 @@ export class EventTranslator {
         // Merge with the chain accumulator: for a held-prompt chain the final
         // PromptResponse.usage must SUM the chain's backend turns (numeric
         // token fields); single-turn prompts merge over null = verbatim.
-        this.turnUsage = mergeChainUsage(
-          this.chainUsage,
-          (payload["usage"] as Record<string, unknown>) ?? null,
-        );
+        const completedUsage = (payload["usage"] as Record<string, unknown> | undefined) ?? null;
+        if (completedUsage) this.completedTurn = { id: this.activeTurnId, usage: completedUsage };
+        this.turnUsage = mergeChainUsage(this.chainUsage, completedUsage);
         this.turnCacheStats = parseCacheStats(payload["cacheStats"]);
         // LLM-only clock for THIS chain turn, added on top of the chain's
         // already-summed llmMs (see the field docs). Only when usage exists:

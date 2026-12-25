@@ -526,6 +526,85 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     — the v4 gateway schema is strict and rejected the earlier bare reads;
     `_zcode/turn_summaries {sessionId}` lets a re-entering client read back
     the file-change summaries of the turns already in its row window.
+  - **The V2 face speaks the ACP standard wherever the standard has a
+    carrier (SDK 2.16.0; 2026-12-24, ONE-SHOT — no compat window)**: the
+    rule (user) is that everything the standard can express moves to it,
+    and only what it has no carrier for stays `_zcode/*`. The bridge and
+    both clients ship together: the bridge no longer emits the private
+    form of anything below on V2, and a client reads the standard form
+    ALONE — no "prefer standard, else private" branch, no older-bridge
+    fallback (a new client on an old bridge loses these signals; so does a
+    third-party V2 client built on the private forms). The V1 face is
+    untouched — its private methods and fields stay. Moved: the idle
+    `state_update.usage` → `token_usage` + `usage_update.cumulativeUsage`;
+    `_zcode_loading` + the `loadingState` client capability →
+    `state: "running"` + `_meta.zcode.loading`; `_meta.zcode.diff` →
+    `Diff.patch` (`changes` + `patch.text`); `_meta.zcode.terminalOutput`
+    / `terminalExit` → `terminal_output_chunk` / `exitStatus`;
+    `_zcode/session/{edit_user_message,retry_turn}` and
+    `capabilities._meta.zcode.rewind` → `session/rewind` with rewind
+    cursors and `session_rewound`, plus the client's `session.rewind`; hub
+    REST quota → `quota/status` (src/v2/quota.ts); the REST rename of a
+    session the bridge knows → `session/set_title`. The client contract:
+    `.zcode/scratch/sdk-upstream/client-contract.md`. Traps:
+    - `Usage.inputTokens` is cache-INCLUSIVE under 2.16.0
+      (`totalTokens = inputTokens + outputTokens`); the V1 answer's
+      `usage` stays cache-EXCLUSIVE (`toAcpTurnUsage`) — never feed that
+      to the standard updates (`src/handlers/token-usage.ts`). A
+      `token_usage` is per BACKEND turn, so a held chain sends several
+      before ONE idle snapshot; `cumulativeUsage` REPLACES as a whole. The
+      clients add `token_usage` up per foreground work, so a backend turn
+      NO loop reports in a work's own order (compaction's internal turn,
+      the abandoned turn after a cancel, a foreign wake-up turn) moves the
+      cumulative total ALONE, never as a `token_usage`
+      (`noteUnclaimedTerminal`): an auto-compaction is armed before the
+      turn's END, so the idle snapshot that closes the turn comes only
+      after the compaction window, and the compaction's tokens reported as
+      `token_usage` were counted as that turn's (caught in review
+      2026-12-24). The idle snapshot carries no `usage` (the store keeps
+      it for `tps` alone). The relay engines report the same two updates
+      from their own ledger (`src/relay/usage.ts`, V2 holders only, before
+      their idle snapshot).
+    - The attach marker is foreground work: `state: "running"` with
+      `_meta.zcode.loading`, always — what tells an attach from a turn's
+      end is the closing idle snapshot.
+    - The standard terminal frames are SYNTHESIZED in `projectNotify`
+      (`legacyTerminalFrames`, src/remote/broadcast.ts) from the V1
+      `_meta.terminal_output` carrier, so they reach V2 connections only
+      while a client that declared it (Zed) makes the bridge stream a
+      foreground shell. A background-owned terminal (`bg_*`) is skipped
+      there — the list streams its own bytes and end frame — and the
+      legacy carrier's exit code is stashed for that end frame.
+    - `session/rewind` cuts nothing upstream by itself: upstream has no
+      command that cuts without new input, so the handler records the cut
+      (`pendingRewinds`, in memory — a bridge restart drops it) and the
+      session's next V2 prompt carries it as the edit
+      (`sendFusedRewind`) — forced through the turn pipeline, never the
+      bare v4 `sendText` a running loop would take. A prompt carrying the
+      rewound message's own text is the regenerate (`retryTurn`, its
+      attachments included). The pending cut lives in `v2/pending-rewind.ts`
+      and is written BEFORE `session/rewind` stops the turn, because it stands
+      the settle-time drain nudge down (`nudgeV4QueueDrain` reads it, a
+      cancelled turn's nudge included): the prompt that carries the edit
+      starts the replacement turn, and a queued item drained behind the
+      stopped turn would run on the branch being cut and make the edit refuse
+      (`rewindLost`); the replacement turn's own end nudges again (caught in
+      review 2026-12-24). Rewind cursors go only to connections that
+      declared `session.rewind`, and EVERY V2 attach closes with the newest
+      user row's cursor (`lastReplayableUserMessageId`): a tail replay after
+      its last row, a state-only attach (`replayFrom` omitted) off the same
+      history — the TS client drops the cursor with the view on a session
+      switch and re-learns it from that announce, so without it a
+      tail-unchanged re-entry offered no rewind until its next turn (caught in
+      review 2026-12-24). `projectNotify` tracks the rewindable cursor per
+      (connection, session): a newer cursor withdraws its OWN session's
+      previous one (`clearRewindCursor`, under that session's id) and never
+      another session's (it used to keep one per connection and send the
+      withdrawal under the wrong session); any other insertion voids the
+      pending cut (`forgetPendingRewind`). A refused edit fails the prompt
+      with `rewindLost` (reload, keep the draft), attachments with
+      `rewindNeedsText`. Tests: `tests/v2-standard.test.ts`,
+      `tests/token-usage.test.ts`.
 - **`session.notices` / `session.compaction` are PER-CONNECTION V1 client
   capabilities: gate `notice` and `compaction_update` per receiving
   connection, and never merge `session` into the process-wide capabilities**:
@@ -1381,7 +1460,24 @@ __ZCODE_ACP_STANDALONE__`, read only in src/standalone.ts:
   aliases — the thread then fails with the backend's cryptic "Session ID
   不存在" (observed 2026-09; a vitest run racing a live Zed bridge did exactly
   this). Writes go through `persist()` (temp file + rename + stale-tmp sweep +
-  merge-at-write) — never `writeFileSync` the store path directly. Tests run
+  merge-at-write) — never `writeFileSync` the store path directly.
+  **Since #595 (2026-12-25) `persist()` also holds ZCode's cross-process
+  file lock** (`settings/file-lock.js`, a `<store>.lock/` directory) around
+  the WHOLE fresh read → edit → rename: merge-at-write alone still lost a
+  record — bridge A paused before its rename, bridge B saved a backend id
+  for another alias, A's rename restored B's old placeholder, and a fresh
+  process answered `session/create` instead of recovering the conversation
+  (the PR's two-writer reproducer). The store functions return promises
+  that never reject — a lock timeout (8 s cap) or an unreadable store is a
+  warning, and an unreadable store is never overwritten; lookups stay
+  synchronous, drop expired placeholders at once and prune them under the
+  lock in the background. A request that materializes a placeholder
+  dispatches at once and awaits the save only before answering success
+  (`resolveSessionForRequest` → `aliasSaved`; `ensureRealSession` is the
+  standalone wrapper that waits and re-checks the backend generation) —
+  never await the save ahead of the dispatch, a later request would
+  overtake the first. A bridge still on the unlocked write is outside the
+  guarantee while it lives. Tests run
   under a hermetic temp HOME (`tests/setup/hermetic-home.ts`, set by direct
   `process.env.HOME` assignment so `vi.unstubAllEnvs()` cannot leak back to
   the real HOME), and it FAILS CLOSED — no test of the file runs — when the

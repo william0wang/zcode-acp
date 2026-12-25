@@ -4,13 +4,13 @@
  * The SDK protocol router already fixed this connection's face; what remains
  * is recording the client and declaring what the V2 face serves. Only what a
  * product client calls is declared — an optional method with no caller stays
- * off the face (session/status, session/options, session/set_title,
- * session/delete, auth/* and providers/*).
+ * off the face (session/status, session/options, session/delete, auth/* and
+ * providers/*). `session/rewind` needs no key: its support is advertised on
+ * the cursors themselves, to a client that declared `capabilities.session.rewind`.
  */
 
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 
-import { rewindBundleSupported } from "../config/deferred-probe-capability.js";
 import { PENDING_BACKGROUND_WORK_METHOD } from "../handlers/pending-background-work.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
@@ -31,12 +31,15 @@ export function v2AgentCapabilities(): v2.AgentCapabilities {
       // session/fork at a cursor the bridge announced, session/archive + unarchive.
       fork: {},
       archive: {},
+      // session/set_title: the shared rename behind a V2 answer.
+      title: {},
     },
+    // quota/status: the combined quota as pools and meters (src/v2/quota.ts).
+    quota: {},
     _meta: {
       zcode: {
         // Read-only session file access: the loopback /fs endpoint, hub-proxied.
         fs: true,
-        ...(rewindBundleSupported() ? { rewind: true } : {}),
         // Pending-background-work signal (t3code idle-teardown contract,
         // 2026-11-30): the value IS the read-only query method's name
         // (`_zcode/pendingBackgroundWork`, registered in the V2 private
@@ -72,6 +75,7 @@ export function initializeV2(
       `, elicitation.form=${elicitation?.form == null ? "no" : "yes"}` +
       `, elicitation.url=${elicitation?.url == null ? "no" : "yes"}` +
       `, session.promptSuggestions=${params.capabilities?.session?.promptSuggestions == null ? "no" : "yes"}` +
+      `, session.rewind=${params.capabilities?.session?.rewind == null ? "no" : "yes"}` +
       ` [v2 face]`,
   );
   return {

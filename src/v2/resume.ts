@@ -29,7 +29,7 @@ import { runningZcodeSids } from "../remote/status-endpoint.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { asClientContext, type CommandList } from "./app.js";
 import { parentOfChild, replayBackground } from "./background.js";
-import { projectCommand, projectConfigOption, type WireUpdate } from "./project.js";
+import { loadingStateUpdate, projectCommand, projectConfigOption } from "./project.js";
 import { emitV2To, markV2Resuming } from "./state.js";
 import { attachV4Conversation, checkMcpAuthorization } from "./tools.js";
 
@@ -109,11 +109,7 @@ export async function resumeSessionV2(
   // a turn's end by what came first (zcode-acp-app appStore.ts, `attachLoading`).
   // A replay's copy writes on the load's own channel — through the gate it
   // would wait for the history to be done, which the snapshot exists to precede.
-  const loading: WireUpdate = {
-    sessionUpdate: "state_update",
-    state: "_zcode_loading",
-    loading: { stage: "resume" },
-  };
+  const loading = loadingStateUpdate({ stage: "resume" });
   let stopProgress: (() => void) | undefined;
   let loaded = false;
   const aliasWrites: Promise<void>[] = [];
