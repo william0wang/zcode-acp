@@ -306,7 +306,10 @@ export function buildV1App(
           );
         }
         resendPendingInteractions(server, ctx.client, params.sessionId);
-        return result;
+        // The replay metadata (the history-paging anchor) is no V1 field: the
+        // V2 face reads it off the shared load path (v2/resume.ts).
+        const { replayMeta: _paging, ...answer } = result;
+        return answer;
       })
       // Account-level plan quota, the ACP standard (SDK 2.16.0): pull-only, no
       // session required, answer carries the pools and meters `quota/status`
