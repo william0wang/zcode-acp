@@ -285,7 +285,7 @@ export function flushSandboxGrants(
   // continuation as it returns. A session whose turn already finished
   // naturally during the batch window (or whose only turn was a goal round)
   // has nobody to consume the entry — an orphan would later hijack an
-  // UNRELATED cancelled prompt (ESC, preempt, drain gate) into an automatic
+  // UNRELATED cancelled prompt (ESC, preempt) into an automatic
   // "continue" round.
   const liveZcode = new Set<string>();
   for (const t of target.pendingTurns.values()) {

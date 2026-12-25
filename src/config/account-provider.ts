@@ -900,26 +900,21 @@ const SIGNING_SHAPE_SKIPS = new Set<string>();
  * served: start-plan needs an Aliyun captcha (stays refused, issue #123), and
  * team keys are not entitlement evidence (see storeIndividualCodingPlanKey).
  *
- * `opts.signingShapeGate` (#450, passed by the caller from
- * `desktopBundleAtLeast(CLIENT_SIGNING_BUNDLE_FLOOR)`): on a signing bundle a
- * key the signer cannot parse is WORSE than no key — it fails every model
+ * A key the signer cannot parse is WORSE than no key — it fails every model
  * request closed with no unsigned fallback. Such a rung is skipped (warned
  * once per process) so the ladder falls through to the next source and
  * finally to the OAuth project-token exchange, whose PATs parse by
- * construction. Callers pass the gate explicitly so tests stay
- * machine-independent.
+ * construction.
  */
 export function codingPlanRequestAuthFor(
   accountProviderId: string | undefined,
-  opts: { signingShapeGate?: boolean } = {},
 ): { apiKey: string } | null {
   const legacyId = entitledIndividualPlanLegacyId(accountProviderId);
   if (!legacyId || !accountProviderId) return null;
   const family = /^builtin:([a-z0-9]+)-coding-plan$/u.exec(legacyId)?.[1];
-  const gate = opts.signingShapeGate === true;
   const serve = (apiKey: string | undefined, source: string): { apiKey: string } | null => {
     if (!apiKey) return null;
-    if (!gate || signingCredentialShapeOk(apiKey)) return { apiKey };
+    if (signingCredentialShapeOk(apiKey)) return { apiKey };
     const mark = `${legacyId}:${source}`;
     if (!SIGNING_SHAPE_SKIPS.has(mark)) {
       SIGNING_SHAPE_SKIPS.add(mark);
@@ -1113,8 +1108,7 @@ export function buildAccountProviderConfig(): AccountProviderPayload | null {
 /**
  * Push the account snapshot to the backend. Best-effort: a failure logs and
  * returns false — session creation must proceed regardless (the account
- * providers simply stay absent from the model dropdown). A backend that does
- * not know the method (older CLI) is a quiet no-op, not a warning.
+ * providers simply stay absent from the model dropdown).
  */
 export async function pushAccountProviderConfig(
   backend: ZcodeBackend,
@@ -1130,11 +1124,7 @@ export async function pushAccountProviderConfig(
       10000,
     );
     if (resp.error) {
-      if (resp.error.code === -32601) {
-        log("account-provider: backend has no provider/updateAccountConfig (old CLI) — skipped");
-      } else {
-        warn(`account-provider: push failed: ${resp.error.message}`);
-      }
+      warn(`account-provider: push failed: ${resp.error.message}`);
       return false;
     }
     const result = (resp.result ?? {}) as { providerCount?: number; status?: string };

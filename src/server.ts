@@ -29,7 +29,7 @@ import {
   sandboxActive,
 } from "./backend/sandbox.js";
 import { clearClosedSessionIds } from "./closed-sessions.js";
-import { desktopBundleAtLeast } from "./config/deferred-probe-capability.js";
+import { desktopBundleAtLeast, desktopBundleVersion } from "./config/deferred-probe-capability.js";
 import { resolveOfficialZCodeBaseUrl } from "./config/official-mcp-auth.js";
 import { loadUserConfig, projectMemoryEnabled } from "./config/user-config.js";
 import {
@@ -336,10 +336,9 @@ export class ZcodeAcpServer {
    * (see runAutoCompactDetached in config/auto-compact.ts) AND manual
    * /compact or direct session/compact calls (extensions.ts compact()
    * registers the same flag). The turn that armed it has already returned —
-   * cancel/preempt must not touch the compaction, the drain gate must not
-   * escalate on it, a concurrent prompt HOLDS on this flag instead of racing
-   * the compact lock, and a busy-retry extends its budget to the compaction
-   * settle bound instead of failing.
+   * cancel/preempt must not touch the compaction, a concurrent prompt HOLDS
+   * on this flag instead of racing the compact lock, and a busy-retry extends
+   * its budget to the compaction settle bound instead of failing.
    */
   readonly autoCompactInFlight = new Set<string>();
   readonly compactFlights = new Map<string, Promise<Record<string, unknown>>>();
@@ -395,19 +394,6 @@ export class ZcodeAcpServer {
     { model?: string; thought?: string; at?: number }
   >();
   /**
-   * True once THIS backend process rejected a session/send with the
-   * whole-turn busy error (-32010 "A prompt is already running for this
-   * session"). 0.16.9 source semantics (sendPrompt's activeAbortController
-   * guard, server-operations.ts): the busy window spans the ENTIRE turn, so
-   * a mid-turn send can never be silently accepted as steer — while set, the
-   * prompt path skips the drain gate's pre-send poll and lets the send
-   * busy-retry loop be the single readiness authority. 0.16.5 accepts
-   * mid-generation sends as (silently dropped) steer input, so backends
-   * that never showed the rejection keep the full drain gate. Behavioral
-   * evidence only — no version sniffing. Reset on backend respawn.
-   */
-  observedSendBusyReject = false;
-  /**
    * Dynamic-workflow gate verdict for the CURRENT backend generation
    * (desktop-host parity, src/config/workflow-gate.ts): an anonymous remote
    * read resolved ONCE per backend spawn and pinned to that instance — a
@@ -431,41 +417,17 @@ export class ZcodeAcpServer {
    */
   workflowPolicyPushedMode: "onDemand" | "alwaysOn" | "boolean" | null = null;
   /**
-   * True once this backend generation ACCEPTED a mode-carrying policy push —
-   * only then may session/create·resume carry `dynamicWorkflowMode` (3.15.1;
-   * older strict schemas reject the key with no cheap retry on that path).
-   * Reset at every spawn.
-   */
-  workflowModeOnWire = false;
-  /**
-   * True once this backend generation rejected the per-session `toolDenylist`
-   * key on session/create·resume (pre-toolDenylist strict schema). While set,
-   * the key is omitted up front instead of paying a rejected round-trip per
-   * session — the tool policy is NOT applied on such a backend (warned once).
-   * Reset at every spawn.
-   */
-  toolDenylistRejected = false;
-  /**
-   * True once this backend generation rejected the user-config MCP servers
-   * the bridge unions into a client-declared `mcpServers` list (strict-schema
-   * drift — see mergeUserConfigMcpServers). While set, the union is skipped
-   * up front instead of paying a rejected round-trip per session — the user's
-   * cli/config.json servers are then NOT available on sessions that declare
-   * their own (warned once). Reset at every spawn.
-   */
-  userMcpRejected = false;
-  /**
    * `session/lifecycle/getState` availability on the CURRENT backend build:
    * null = not yet probed, true/false = the pinned verdict (app-server <
-   * 0.17.1 answers method-not-found). Pinned per backend generation like
-   * toolDenylistRejected — a respawned process may be an older build.
+   * 0.17.1 answers method-not-found). Pinned per backend generation — a
+   * respawned process may be an older build.
    */
   backendLifecycleApi: boolean | null = null;
   /**
    * `session/list`'s `sessionIds` key acceptance on the CURRENT backend build:
    * null = not yet probed, true = rejected (strict zod "Unrecognized key" —
    * fall back to per-id lifecycle probes), false = accepted. Pinned per
-   * backend generation like toolDenylistRejected.
+   * backend generation.
    */
   sessionIdsQueryRejected: boolean | null = null;
   /**
@@ -879,7 +841,6 @@ export class ZcodeAcpServer {
     // dies with the runtime.
     this.workflowPolicyPushed = false;
     this.workflowPolicyPushedMode = null;
-    this.workflowModeOnWire = false;
     this.sessionAutoAllows.clear();
     // builtinProviderEnv injects the CLI's built-in provider table the way the
     // desktop host does — a bare .app-bundle CLI cannot find it on its own.
@@ -984,20 +945,20 @@ export class ZcodeAcpServer {
     // 4.0 defaults an omitted `agentAlwaysBackgroundEnabled` to true (Agent
     // calls return at once, the parent turn ends, and each finished subagent
     // triggers a backend-owned follow-up turn) — the posture the held-prompt
-    // chain now supports, so >= 4.0.0 bundles FOLLOW the upstream default
-    // unless the user config opts out (`subagents.alwaysBackground`, read
-    // live at spawn: the preferences answer is fixed per runtime anyway).
-    // Pre-4.0 schemas are strict with no such key, so it is omitted there —
-    // an explicit config value on an older bundle cannot be honored and warns
-    // once per spawn. A bridge with no readable desktop bundle cannot tell
-    // the version and omits the field (same posture as an unknown backend).
+    // chain supports, so the bridge FOLLOWS the upstream default unless the
+    // user config opts out (`subagents.alwaysBackground`, read live at spawn:
+    // the preferences answer is fixed per runtime anyway). The key rides
+    // every 4.x session create/resume; a pre-4.0 bundle gets only the
+    // support-floor warning below.
     const configuredAlwaysBackground = loadUserConfig().subagents?.alwaysBackground;
-    if (configuredAlwaysBackground !== undefined && !desktopBundleAtLeast("4.0.0")) {
-      warn("config: subagents.alwaysBackground needs a >= 4.0.0 backend — ignoring the value");
+    const bundleVersion = desktopBundleVersion();
+    if (bundleVersion !== undefined && !desktopBundleAtLeast("4.0.0")) {
+      warn(
+        `ZCode desktop bundle ${bundleVersion} is not supported — ZCode 4.0+ is required; ` +
+          "continuing best-effort",
+      );
     }
-    backend.agentAlwaysBackgroundEnabled = desktopBundleAtLeast("4.0.0")
-      ? (configuredAlwaysBackground ?? true)
-      : undefined;
+    backend.agentAlwaysBackgroundEnabled = configuredAlwaysBackground ?? true;
     // Project Memory is an explicit opt-in (#423): the desktop host answers
     // `memoryEnabled` from its own settings, and the bridge mirrors the OFF
     // posture until the user opts in (`memory.enabled` in the user config, or
@@ -1163,14 +1124,6 @@ export class ZcodeAcpServer {
     this.hydrationUnsettled.clear();
     this.hydrationWatermark.clear();
     this.compactOutcomes.clear();
-    // …and the send-semantics evidence: the respawned process may be an
-    // older build that still accepts mid-turn sends as steer.
-    this.observedSendBusyReject = false;
-    // …and the toolDenylist schema verdict: the respawned build may accept it.
-    this.toolDenylistRejected = false;
-    // …and the user-config MCP server verdict: the respawned build may
-    // accept them.
-    this.userMcpRejected = false;
     // …and the session/lifecycle/getState verdict: the respawned build may
     // predate the family (0.17.1).
     this.backendLifecycleApi = null;

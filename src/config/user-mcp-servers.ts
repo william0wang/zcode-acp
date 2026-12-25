@@ -16,10 +16,7 @@
  * conversion, the reference, is never swapped for this one's without need.
  *
  * Entries are emitted in the backend's wire shape (`ZcodeMcpServer`; strict
- * zod, so only known keys) and are schema-valid by construction. Should the
- * backend reject them anyway (schema drift), handlers/session.ts retries with
- * the client's own list and latches the verdict per backend generation — a
- * config entry must never brick a session.
+ * zod, so only known keys) and are schema-valid by construction.
  *
  * Best-effort throughout: a malformed config or entry yields fewer (or no)
  * servers and never throws into the create/resume path.
@@ -40,9 +37,6 @@ import type {
 } from "../backend/types.js";
 import { log } from "../utils.js";
 import { readCliConfig, type McpServerConfig } from "./mcp-discovery.js";
-
-/** Merged list → the client list it was built from. */
-const CLIENT_ONLY = new WeakMap<readonly unknown[], readonly unknown[]>();
 
 /** A config value that is present but not in a shape the backend accepts. */
 const INVALID = Symbol("invalid");
@@ -89,26 +83,14 @@ export function loadUserConfigMcpServers(): ZcodeMcpServer[] {
  */
 export function mergeUserConfigMcpServers<T extends { readonly name: string }>(
   clientServers: readonly T[] | undefined,
-  rejected: boolean,
 ): readonly (T | ZcodeMcpServer)[] | undefined {
   // An absent/empty list displaces nothing: the backend loads the user config
   // itself there, which is exactly the behavior to preserve.
-  if (rejected || !clientServers || clientServers.length === 0) return clientServers;
+  if (!clientServers || clientServers.length === 0) return clientServers;
   const taken = new Set(clientServers.map((server) => server.name));
   const added = loadUserConfigMcpServers().filter((server) => !taken.has(server.name));
   if (added.length === 0) return clientServers;
-  const merged: readonly (T | ZcodeMcpServer)[] = [...clientServers, ...added];
-  CLIENT_ONLY.set(merged, clientServers);
-  return merged;
-}
-
-/**
- * The client list behind a list built by mergeUserConfigMcpServers, or null
- * when it carried no config servers (nothing to fall back from).
- */
-export function clientServersOf(servers: unknown): readonly unknown[] | null {
-  if (!Array.isArray(servers)) return null;
-  return CLIENT_ONLY.get(servers) ?? null;
+  return [...clientServers, ...added];
 }
 
 /**

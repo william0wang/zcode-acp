@@ -140,7 +140,7 @@ export interface Messages {
   backendRecovered: (attempt: number, total: number) => string;
   /** Goal-loop level: the round failed on a lost backend but is being retried. */
   goalBackendRecovered: string;
-  /** Prompt queued behind a still-generating turn (drain gate). */
+  /** Prompt queued behind a still-generating turn. */
   promptQueuedBehindTurn: string;
   /** Held prompt chain: an adopted follow-up turn failed after the original
    *  reply completed — the original result stays, the user can just continue. */

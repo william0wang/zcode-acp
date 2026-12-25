@@ -95,7 +95,6 @@ function makeBackend(opts: { holdTurns?: boolean } = {}): {
     request: async (_id: number, method: string) => {
       bump(method);
       switch (method) {
-        case "workspace/updateProviderRegistry":
         case "session/resume":
         case "session/subscribe":
           return { result: {} };
