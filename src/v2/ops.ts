@@ -10,24 +10,20 @@
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
-import { readArchiveFlags, setSessionArchived } from "../archive-store.js";
 import { buildConfigOptions, configPublishedWhileSaving } from "../config/options.js";
-import { clearClosedSessionIds } from "../closed-sessions.js";
-import { ZCODE_KIND } from "../engines/registry.js";
 import { fork } from "../handlers/extensions.js";
-import { listSessions } from "../handlers/session.js";
-import { renameSessionCore } from "../handlers/session-titles.js";
-import { closeSessionV2 } from "./session.js";
+import {
+  archiveSessionCore,
+  listArchivedSessions,
+  setSessionTitleCore,
+  v2LifecycleConnection,
+  type SessionArchiveFilter,
+} from "../handlers/session-lifecycle.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
-import { log } from "../utils.js";
 import type { CommandList } from "./app.js";
-import { emitV2 } from "./state.js";
 import { projectCommand, projectConfigOption, type WireUpdate } from "./project.js";
 import { attachV4Conversation } from "./tools.js";
-
-/** One page on the V2 wire. */
-const LIST_PAGE_SIZE = 50;
 
 /** The V2 command list for a session answer (new / resume / fork). */
 export function commandList(allCommands: CommandList): v2.AvailableCommand[] {
@@ -46,55 +42,15 @@ export async function listSessionsV2(
   server: ZcodeAcpServer,
   params: v2.ListSessionsRequest,
 ): Promise<v2.ListSessionsResponse> {
-  let offset = 0;
-  if (params.cursor !== null && params.cursor !== undefined) {
-    const match = typeof params.cursor === "string" ? /^offset_(\d+)$/.exec(params.cursor) : null;
-    offset = Number(match?.[1]);
-    if (!Number.isSafeInteger(offset)) {
-      throw new RequestError(-32602, "invalid session/list cursor");
-    }
-  }
-  // The backend accepts a limit but no offset and otherwise returns just 50 stored sessions.
-  // Archive filtering and timestamp ties can both move rows across that boundary.
-  const result = await listSessions(
-    server,
-    { cwd: params.cwd ?? undefined },
-    Number.MAX_SAFE_INTEGER,
-  );
-  const filter = params.archived ?? "exclude";
-  const rows = result.sessions as Array<{
-    sessionId: string;
-    cwd: string;
-    title?: string;
-    updatedAt?: string;
-  }>;
-  const isArchived = rows.length > 0 ? readArchiveFlags(ZCODE_KIND) : undefined;
-  const sessions = rows
-    .map((s) => {
-      const sid = server.resolveSid(s.sessionId) ?? s.sessionId;
-      const archived = typeof sid === "string" && sid.length > 0 && isArchived!(sid);
-      return {
-        sessionId: s.sessionId,
-        cwd: s.cwd,
-        ...(s.title !== undefined ? { title: s.title } : {}),
-        ...(s.updatedAt !== undefined ? { updatedAt: s.updatedAt } : {}),
-        archived,
-      } as v2.SessionInfo;
-    })
-    .filter((s) =>
-      filter === "include" ? true : filter === "only" ? s.archived === true : s.archived !== true,
-    );
-  sessions.sort((a, b) => {
-    const newestFirst = String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? ""));
-    if (newestFirst) return newestFirst;
-    if (a.sessionId === b.sessionId) return 0;
-    return a.sessionId < b.sessionId ? -1 : 1;
+  const result = await listArchivedSessions(server, {
+    cwd: params.cwd,
+    cursor: params.cursor,
+    filter: (params.archived ?? "exclude") as SessionArchiveFilter,
   });
-  const nextOffset = offset + LIST_PAGE_SIZE;
   return {
-    sessions: sessions.slice(offset, nextOffset),
-    ...(nextOffset < sessions.length
-      ? { nextCursor: `offset_${nextOffset}` as v2.SessionListCursor }
+    sessions: result.sessions as unknown as v2.SessionInfo[],
+    ...(result.nextCursor !== undefined
+      ? { nextCursor: result.nextCursor as v2.SessionListCursor }
       : {}),
   };
 }
@@ -111,34 +67,7 @@ export async function archiveSessionV2(
   handle: ClientHandle,
   archive: boolean,
 ): Promise<v2.ArchiveSessionResponse> {
-  const acpSid = params.sessionId;
-  const zcodeSid = server.resolveSid(acpSid) ?? acpSid;
-  if (!server.sessionMap.has(acpSid) && !server.acpSidByZcodeSid.has(acpSid)) {
-    throw new RequestError(-32002, `session not found: ${acpSid}`, { sessionId: acpSid });
-  }
-  if (!(await setSessionArchived(zcodeSid, archive))) {
-    throw new RequestError(-32603, "archive store unavailable", { sessionId: acpSid });
-  }
-  if (archive) {
-    // Announced before the close: the close ends this connection's view of
-    // the session, and the client needs to learn why it ended.
-    await emitV2(server, acpSid, {
-      sessionUpdate: "session_info_update",
-      _meta: { zcode: { archived: true } },
-    });
-    await closeSessionV2(server, { sessionId: acpSid }, handle);
-  } else {
-    // Unarchiving re-opens the view this connection had before archiving, and
-    // the conversation itself: the archive's retirement stamp would refuse
-    // its next automatic load.
-    for (const sid of server.sessionAliases(acpSid)) handle.closed.delete(sid);
-    clearClosedSessionIds([...server.sessionAliases(acpSid), zcodeSid]);
-    await emitV2(server, acpSid, {
-      sessionUpdate: "session_info_update",
-      _meta: { zcode: { archived: false } },
-    });
-  }
-  log(`session/${archive ? "archive" : "unarchive"} [v2]: ${acpSid.slice(0, 8)}`);
+  await archiveSessionCore(server, params.sessionId, v2LifecycleConnection(handle), archive);
   return {};
 }
 
@@ -195,22 +124,7 @@ export async function setSessionTitleV2(
   server: ZcodeAcpServer,
   params: v2.SetSessionTitleRequest,
 ): Promise<v2.SetSessionTitleResponse> {
-  const acpSid = params.sessionId;
-  const known =
-    server.sessionMap.has(acpSid) ||
-    server.acpSidByZcodeSid.has(acpSid) ||
-    server.pendingSessions.has(acpSid);
-  if (!known) {
-    throw new RequestError(-32002, `session not found: ${acpSid}`, { sessionId: acpSid });
-  }
-  if (typeof params.title !== "string" || !params.title.trim()) {
-    throw new RequestError(-32602, "set_title requires a non-empty title");
-  }
-  try {
-    return await renameSessionCore(server, acpSid, params.title);
-  } catch (e) {
-    throw new RequestError(-32602, e instanceof Error ? e.message : String(e));
-  }
+  return setSessionTitleCore(server, params.sessionId, params.title);
 }
 
 /** The cursor a fork may target after a user message (announced with every one). */

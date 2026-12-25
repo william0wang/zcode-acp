@@ -122,6 +122,8 @@ src/
 │   └── types.ts          ZCode protocol types
 ├── handlers/             ACP method handlers
 │   ├── session.ts        session/new, session/prompt (turn loop), load, resume
+│   ├── session-lifecycle.ts  Shared close/archive/unarchive/set_title cores and
+│   │                     the archived filter of session/list (both faces)
 │   ├── slash.ts          Slash-command interception (/compact, /mcp, etc.)
 │   ├── account.ts        plan quota pipeline behind quota/status (both faces) + hub /api/quota
 │   ├── extensions.ts     ZCode extensions (fork, compact, goal, model, mode, …)
@@ -163,8 +165,8 @@ src/
 │   ├── state.ts          V2 state store — phase derived from engine facts,
 │   │                    state_update snapshots, loading progress
 │   └── prompt-keys.ts    session/prompt idempotency keys (durable JSON store)
-├── archive-store.ts      Archive flag per backend session (V2 session/list +
-│                         hub heartbeat + /sessions honor it; durable store)
+├── archive-store.ts      Archive flag per backend session (session/list filter
+│                         + hub heartbeat + /sessions honor it; durable store)
 ├── remote/               Remote access (opt-in via ZCODE_ACP_REMOTE=1)
 │   ├── broadcast.ts      ClientRegistry + broadcast proxy (notify fan-out, request first-wins, per-connection session caps)
 │   ├── client-handle.ts  Per-connection V2 ClientHandle (face identity, holders)
@@ -547,15 +549,18 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     `$`-spelled `session_closed`/`workflowListChanged`, the `rewind` /
     `turnState` capability declarations and the private `session/prompt` /
     `load` / `resume` response fields (`_meta.zcode.usage`, `.delivery`,
-    `.sessionClosed`) went with them — the V1 `quota/status` reuses the V2
-    answer, and a losing client's open ask dismisses through the official
+    `.sessionClosed`) went with them. The V1 `quota/status` reuses the V2
+    answer; `session/close`, `session/archive`, `session/unarchive`,
+    `session/set_title` and `session/list`'s `archived` filter/field ride
+    the SAME shared cores as V2 (handlers/session-lifecycle.ts); and a
+    losing client's open ask dismisses through the official
     `$/cancel_request` the SDK sends when the first answer aborts its
     attempt (`handlers/server-requests.ts`; pinned on the wire by
     `tests/interaction.test.ts`). Kept on V1 on purpose: `_meta.zcode.fs` /
-    `pendingBackgroundWork`,
-    the standard `PromptResponse.usage`, `_meta.terminal_*`, `_meta.claudeCode`
-    / `subagent` / `backgroundTask` / `workflowRun` and the update
-    `_meta.zcode.*` the V2 projection still reads. Moved: the idle
+    `pendingBackgroundWork`, the standard `PromptResponse.usage`,
+    `_meta.terminal_*`, `_meta.claudeCode` / `subagent` / `backgroundTask` /
+    `workflowRun` and the update `_meta.zcode.*` the V2 projection still
+    reads. Moved: the idle
     `state_update.usage` → `token_usage` + `usage_update.cumulativeUsage`;
     `_zcode_loading` + the `loadingState` client capability →
     `state: "running"` + `_meta.zcode.loading`; `_meta.zcode.diff` →

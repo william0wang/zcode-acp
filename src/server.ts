@@ -1952,7 +1952,14 @@ export class ZcodeAcpServer {
         // create + resume), which mounts them fine — the declaration was the
         // only blocker keeping clients from sending http servers (#180).
         mcpCapabilities: { http: true, sse: false },
-        sessionCapabilities: { list: {}, resume: {}, fork: {} },
+        sessionCapabilities: {
+          list: {},
+          resume: {},
+          fork: {},
+          close: {},
+          archive: {},
+          title: {},
+        },
         // quota/status (ACP 2.16.0): the combined plan quota as pools and
         // meters, shared with the V2 face (src/v2/quota.ts).
         quota: {},
