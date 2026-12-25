@@ -218,7 +218,10 @@ export interface ZcodeProjection {
 
 export interface ZcodeMessage {
   info: {
+    /** Core-shape spelling the bridge consumes (written by normalizeWireMessages). */
     id?: string;
+    /** Wire spelling `session/messages` actually carries (upstream message-mapper.ts). */
+    messageId?: string;
     role: "user" | "assistant" | "system";
     /**
      * Harness semantics tag (newer backends). Identifies synthetic messages:

@@ -563,10 +563,7 @@ export class BackgroundTaskListener implements EventListener {
   /** `turnId#seq` of an event — its identity across listeners — or null. */
   private deltaKey(event: ZcodeEvent): string | null {
     if (!(event.seq > 0)) return null;
-    const turnId =
-      (event.turnId as string | undefined) ??
-      (event.payload?.["turnId"] as string | undefined) ??
-      "";
+    const turnId = (event.turnId as string | undefined) ?? "";
     return `${turnId}#${event.seq}`;
   }
 
@@ -620,11 +617,7 @@ export class BackgroundTaskListener implements EventListener {
       }
       if (event.type === "turn.started") {
         const inputSource = event.payload?.["inputSource"];
-        // Envelope-first (0.16.9); the payload spelling is the legacy fallback.
-        const turnId =
-          (event.turnId as string | undefined) ??
-          (event.payload?.["turnId"] as string | undefined) ??
-          "";
+        const turnId = (event.turnId as string | undefined) ?? "";
         if (inputSource === "background_task") {
           // Busy window: publish on EVERY notification turn — the prompt path
           // extends its send busy-retry budget while a notification turn (a
@@ -753,8 +746,7 @@ export class BackgroundTaskListener implements EventListener {
       // naming no turn cannot be deduplicated: the loop's alone.
       if (event.type === "turn.completed") {
         const acpSid = this.server.acpSidByZcodeSid.get(this.zcodeSid);
-        const turnId =
-          (event.turnId as string | undefined) ?? (event.payload?.["turnId"] as string | undefined);
+        const turnId = event.turnId as string | undefined;
         if (acpSid && turnId) {
           noteUnclaimedTerminal(this.server, acpSid, {
             id: turnId,
@@ -772,10 +764,7 @@ export class BackgroundTaskListener implements EventListener {
         (event.type === "turn.completed" || event.type === "turn.failed") &&
         this.activeNotifyTurnId === null
       ) {
-        const settleTurnId =
-          (event.turnId as string | undefined) ??
-          (event.payload?.["turnId"] as string | undefined) ??
-          "";
+        const settleTurnId = (event.turnId as string | undefined) ?? "";
         if (
           this.windowTurnId !== null &&
           this.server.notifyTurnActiveSince.has(this.zcodeSid) &&
@@ -788,15 +777,11 @@ export class BackgroundTaskListener implements EventListener {
       }
       // Inside an active background notification turn → forward its text.
       if (this.activeNotifyTurnId) {
-        // Envelope-first turn attribution: an event naming a DIFFERENT turnId
+        // Envelope turn attribution: an event naming a DIFFERENT turnId
         // belongs to another turn (the user's foreground reply above all) —
         // never forward it as background output and never let it close the
-        // busy window (#351). Events without any turnId (legacy backends)
-        // keep the window-open forwarding behavior.
-        const eventTurnId =
-          (event.turnId as string | undefined) ??
-          (event.payload?.["turnId"] as string | undefined) ??
-          "";
+        // busy window (#351).
+        const eventTurnId = (event.turnId as string | undefined) ?? "";
         const foreignTurn = !!eventTurnId && eventTurnId !== this.activeNotifyTurnId;
         if (event.type === "model.streaming") {
           if (foreignTurn) return;
@@ -805,7 +790,8 @@ export class BackgroundTaskListener implements EventListener {
             const delta = (event.payload?.["delta"] as string | undefined) ?? "";
             if (delta) {
               // Prefer the backend's assistantMessageId — replay/history
-              // surfaces key on it; the generated id covers legacy events.
+              // surfaces key on it; the generated id covers a payload that
+              // carries none.
               const backendMessageId = event.payload?.["assistantMessageId"];
               const messageId =
                 typeof backendMessageId === "string" && backendMessageId
@@ -837,10 +823,7 @@ export class BackgroundTaskListener implements EventListener {
       // (subagent_message wake, control-only) ending — close its running
       // state the same way.
       if (event.type === "turn.completed" || event.type === "turn.failed") {
-        const eventTurnId =
-          (event.turnId as string | undefined) ??
-          (event.payload?.["turnId"] as string | undefined) ??
-          "";
+        const eventTurnId = (event.turnId as string | undefined) ?? "";
         this.trackForeignTurn(eventTurnId, false);
       }
     } catch (e) {
@@ -951,10 +934,9 @@ export class BackgroundTaskListener implements EventListener {
    * upstream-side.
    *
    * Terminal deletion is per turnId: interleaved turns' terminals must not
-   * clear a newer active entry; legacy envelopes without a turnId clear
-   * unconditionally. Emission stays gated on the pendingTurns emptiness —
-   * while a turn loop owns the session, its own start/finally emissions are
-   * the only transitions clients see.
+   * clear a newer active entry. Emission stays gated on the pendingTurns
+   * emptiness — while a turn loop owns the session, its own start/finally
+   * emissions are the only transitions clients see.
    */
   private trackForeignTurn(turnId: string, started: boolean): void {
     const turnLoopLive = [...this.server.pendingTurns.values()].some(

@@ -286,15 +286,6 @@ export interface WorkflowPolicyTarget {
 const POLICY_PUSH_TIMEOUT_MS = 10_000;
 
 /**
- * 0.16.9-era strict-zod rejection of the policy push's `mode` key
- * ("Unrecognized key: mode", quoted or bare). Word-bounded so an unrelated
- * unrecognized key does not trigger the boolean-only compat retry.
- */
-function rejectsPolicyModeKey(message: string | undefined): boolean {
-  return !!message && /unrecognized/i.test(message) && /\bmode\b/i.test(message);
-}
-
-/**
  * Push the process-wide dynamic-workflow policy to the backend
  * (`workspace/updateDynamicWorkflowPolicy {enabled:true}`) — the first of the
  * two enable channels (the per-session `dynamicWorkflowEnabled` flag on
@@ -302,19 +293,13 @@ function rejectsPolicyModeKey(message: string | undefined): boolean {
  * echoed only, never used for lookup — the policy applies to the whole
  * backend process and affects sessions created/resumed AFTER the call
  * (upstream dynamic-workflow-policy.ts). Best-effort: never throws, failures
- * only log — the per-session flag keeps working even when the push lands on
- * an older backend.
+ * only log.
  *
- * 3.15.1 pass-through: an `onDemand` verdict additionally carries the mode —
- * under this method's OWN key `mode` (the push schema spells it `mode` while
- * session/create·resume spell it `dynamicWorkflowMode`; upstream
- * dynamic-workflow-policy.ts reads params.mode, absent → preferences →
- * `alwaysOn`, so only onDemand needs the field). A backend whose strict
- * schema rejects the key (0.16.9 — which 3.15.1's app-server still
- * self-reports, so the probe outcome is the only discriminator) gets the
- * upstream-host compat treatment: retry with the boolean alone. Returns true
- * only when a mode-carrying push was ACCEPTED — the per-session channel may
- * then carry the mode too.
+ * An `onDemand` verdict additionally carries the mode under this method's OWN
+ * key `mode` (the push schema spells it `mode` while session/create·resume
+ * spell it `dynamicWorkflowMode`; upstream dynamic-workflow-policy.ts reads
+ * params.mode, absent → preferences → `alwaysOn`, so only onDemand needs the
+ * field). Returns true when a mode-carrying push was accepted.
  */
 export async function pushDynamicWorkflowPolicy(
   backend: WorkflowPolicyTarget,
@@ -334,11 +319,6 @@ export async function pushDynamicWorkflowPolicy(
       { ...base, mode },
       POLICY_PUSH_TIMEOUT_MS,
     );
-    if (resp.error && rejectsPolicyModeKey(resp.error.message)) {
-      log("workflow-gate: backend rejects the mode key — retrying boolean-only");
-      await pushPolicyParams(backend, nextId, base);
-      return false;
-    }
     if (resp.error) {
       logPolicyError(resp.error);
       return false;
@@ -370,8 +350,7 @@ async function pushPolicyParams(
 
 function logPolicyError(error: { code?: number | string; message?: string }): void {
   if (error.code === -32601) {
-    // Backend build without the method — a no-op, not a failure
-    // (precedent: workspace/updateProviderRegistry, handlers/session.ts).
+    // Backend build without the method — a no-op, not a failure.
     log("workflow-gate: backend has no workspace/updateDynamicWorkflowPolicy — skipped");
   } else {
     log(`workflow-gate: policy push failed: ${error.message ?? "unknown error"}`);
@@ -391,12 +370,6 @@ export interface WorkflowPolicyServer extends WorkflowGateHolder {
    * toggle flip between alwaysOn/onDemand reaches the backend process.
    */
   workflowPolicyPushedMode: "onDemand" | "alwaysOn" | "boolean" | null;
-  /**
-   * True once a mode-carrying push was ACCEPTED by this backend generation —
-   * only then may session/create·resume carry `dynamicWorkflowMode` (their
-   * strict schemas reject unknown keys and there is no cheap retry there).
-   */
-  workflowModeOnWire: boolean;
   nextId(): number;
   projectCwd(): string;
 }
@@ -428,7 +401,5 @@ export function ensureWorkflowPolicyPushed(server: WorkflowPolicyServer): void {
     () => server.nextId(),
     server.projectCwd(),
     shape === "onDemand" ? "onDemand" : undefined,
-  ).then((accepted) => {
-    if (accepted) server.workflowModeOnWire = true;
-  });
+  );
 }

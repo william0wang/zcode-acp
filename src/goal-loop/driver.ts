@@ -391,15 +391,12 @@ export class GoalLoopDriver {
 
   /**
    * Wait out in-flight NON-goal turns for this session before the first
-   * round: a send landing mid-generation is accepted as steer input and its
-   * text silently dropped when the old turn finishes (see AGENTS.md) — the
-   * decompose prompt would be injected into the foreign conversation and the
-   * tickets parsed from its reply. Real agent turns run minutes, so on timeout
-   * the wait PRE-EMPTS the editor turn with the same semantics a normal
-   * prompt uses (cancel flag + stop pair via preemptInFlightTurn) — proceeding
-   * would land the decompose send as steer input into the live conversation.
-   * runOneTurn's drain gate, armed by the pre-empt's lastCancelledAt mark,
-   * settles the backend before the decompose send.
+   * round: a send landing mid-generation is rejected busy by the 4.x backend
+   * (see AGENTS.md) — a resend settles only after the old turn ends. Real
+   * agent turns run minutes, so on timeout the wait PRE-EMPTS the editor turn
+   * with the same semantics a normal prompt uses (cancel flag + stop pair via
+   * preemptInFlightTurn). runOneTurn's send busy-retry settles the backend
+   * before the decompose send.
    */
   private async waitForEditorTurnsIdle(myRun: number): Promise<void> {
     const deadline = Date.now() + EDITOR_TURN_WAIT_MS;

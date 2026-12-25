@@ -56,10 +56,6 @@ import {
 } from "../config/account-provider.js";
 import { readSelectedTeamContext } from "../config/team-plan-verdict.js";
 import { credentialCipherOp } from "../backend/credential-store.js";
-import {
-  CLIENT_SIGNING_BUNDLE_FLOOR,
-  desktopBundleAtLeast,
-} from "../config/deferred-probe-capability.js";
 import { resolveOfficialMcpAuthHeaders } from "../config/official-mcp-auth.js";
 import { ProjectTokenError, resolveOAuthProjectToken } from "../config/project-token.js";
 import {
@@ -1572,11 +1568,7 @@ export function answerProviderRuntimeHeaders(
     return true;
   }
 
-  const requestAuth = codingPlanRequestAuthFor(providerId, {
-    // #450: on a signing bundle a non-conforming key is skipped inside the
-    // ladder instead of being served into a fail-closed dead loop.
-    signingShapeGate: desktopBundleAtLeast(CLIENT_SIGNING_BUNDLE_FLOOR),
-  });
+  const requestAuth = codingPlanRequestAuthFor(providerId);
   if (requestAuth) {
     log("  provider runtime headers: serving the coding-plan API key (config.json or store)");
     sendZcodeReply(backend, reqId, { headersApplied: true, requestAuth });

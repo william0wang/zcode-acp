@@ -134,7 +134,6 @@ function fakeBackend(opts: FakeOptions = {}) {
         case "session/create":
           await opts.onCreate?.();
           return { result: { session: { sessionId: ZSID } } };
-        case "workspace/updateProviderRegistry":
         case "session/resume":
         case "session/setThoughtLevel":
           return { result: {} };

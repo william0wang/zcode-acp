@@ -30,7 +30,6 @@ function fakeBackend(): ZcodeBackend {
     isDead: false,
     request: async (_id: number, method: string) => {
       switch (method) {
-        case "workspace/updateProviderRegistry":
         case "session/resume":
           return { result: {} };
         case "session/read":

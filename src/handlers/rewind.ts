@@ -106,9 +106,8 @@ interface RewindAck {
 
 /**
  * Read the conversation row projection's tail window. Read-only, stateless,
- * resend-safe upstream; a backend without the v4 face answers -32601 (older
- * than desktop 3.14.3 — the first tag whose source tree carries the command
- * set), which surfaces as a clean error to the caller.
+ * resend-safe upstream; a backend error surfaces as a clean error to the
+ * caller.
  */
 async function fetchRowsRange(
   server: ZcodeAcpServer,

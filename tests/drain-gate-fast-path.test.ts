@@ -1,15 +1,13 @@
 /**
- * Drain-gate fast path (behavior-adaptive, 0.16.9 semantics): once THIS
- * backend process has rejected a session/send with the whole-turn busy
- * error (-32010 "A prompt is already running for this session" — source
- * sendPrompt: the activeAbortController guard spans the ENTIRE turn, so a
- * mid-turn send can never be accepted as steer), the prompt path skips the
- * drain gate's pre-send poll after a recent cancel and lets the send
- * busy-retry loop be the single authority. Backends that never showed the
- * rejection keep the full gate (0.16.5 accepts mid-generation sends as
- * silently-dropped steer input). Fast-path parity: one queued-note on busy
- * waits, and a post-accept differ re-baseline (the skipped drain used to do
- * it — without it the completion diff replays the abandoned turn's residue).
+ * Send busy semantics (ZCode >= 4.0): a session/send lands only when the
+ * backend's prompt lock is free — sendPrompt's activeAbortController guard
+ * spans the ENTIRE turn, so a mid-turn send is rejected with -32010 "A prompt
+ * is already running for this session", never accepted as steer. The send
+ * loop's busy-retry is therefore the single readiness authority: after a
+ * recent cancel the prompt sends FIRST (no pre-send poll), a busy wait emits
+ * exactly ONE queued note, and a busy-retried accept — or a first attempt
+ * behind a recent cancel — re-baselines the differ (otherwise the completion
+ * diff replays the abandoned turn's residue).
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -31,8 +29,6 @@ afterEach(() => {
 
 interface FakeOptions {
   busySends?: number;
-  /** Extra session/send rejections with a NON-busy -32010 error. */
-  permanentSendError?: { code: number; message: string };
 }
 
 /** Recording fake backend: every RPC method name lands in `calls`, in order. */
@@ -50,7 +46,6 @@ function fakeBackend(opts: FakeOptions = {}): {
     request: async (_id: number, method: string) => {
       calls.push(method);
       switch (method) {
-        case "workspace/updateProviderRegistry":
         case "session/resume":
         case "session/subscribe":
           return { result: {} };
@@ -60,9 +55,6 @@ function fakeBackend(opts: FakeOptions = {}): {
           return { result: { messages: [] } };
         case "session/send": {
           sends += 1;
-          if (opts.permanentSendError && sends === 1) {
-            return { error: { ...opts.permanentSendError } };
-          }
           if (sends <= (opts.busySends ?? 0)) {
             return {
               error: { code: -32010, message: "A prompt is already running for this session" },
@@ -96,13 +88,12 @@ function fakeBackend(opts: FakeOptions = {}): {
   return { backend, calls, notify };
 }
 
-function setup(backend: ZcodeBackend, opts: { recentCancel?: boolean; fastPath?: boolean } = {}) {
+function setup(backend: ZcodeBackend, opts: { recentCancel?: boolean } = {}) {
   const server = new ZcodeAcpServer();
   server.backend = backend;
   server.registerSession("sess_fp", "zs_fp");
   server.markBackendLoaded("sess_fp");
   if (opts.recentCancel) server.lastCancelledAt.set("zs_fp", Date.now());
-  if (opts.fastPath) server.observedSendBusyReject = true;
   return server;
 }
 
@@ -123,23 +114,10 @@ function recordingCx(): { cx: acp.AgentContext; updates: unknown[][] } {
   };
 }
 
-describe("drain-gate fast path (whole-turn busy semantics)", () => {
-  it("legacy backend: a recent cancel drains (session/read) BEFORE the send", async () => {
+describe("send busy semantics (whole-turn lock)", () => {
+  it("recent cancel sends FIRST — no pre-send drain probe", async () => {
     const f = fakeBackend();
-    const server = setup(f.backend, { recentCancel: true }); // flag unset
-
-    const result = await prompt(server, promptParams("next"), recordingCx().cx, 1);
-
-    expect(result).toEqual({ stopReason: "end_turn" });
-    const readAt = f.calls.indexOf("session/read");
-    const sendAt = f.calls.indexOf("session/send");
-    expect(readAt).toBeGreaterThanOrEqual(0);
-    expect(readAt).toBeLessThan(sendAt);
-  });
-
-  it("fast path: recent cancel sends FIRST — no pre-send drain probe", async () => {
-    const f = fakeBackend();
-    const server = setup(f.backend, { recentCancel: true, fastPath: true });
+    const server = setup(f.backend, { recentCancel: true });
 
     const result = await prompt(server, promptParams("next"), recordingCx().cx, 1);
 
@@ -150,31 +128,9 @@ describe("drain-gate fast path (whole-turn busy semantics)", () => {
     expect(f.calls.slice(0, sendAt)).not.toContain("session/read");
   });
 
-  it("a whole-turn busy rejection arms the fast path for the process", async () => {
-    const f = fakeBackend({ busySends: 1 });
-    const server = setup(f.backend); // no recent cancel, flag starts unset
-
-    const result = await prompt(server, promptParams("next"), recordingCx().cx, 1);
-
-    expect(result).toEqual({ stopReason: "end_turn" });
-    expect(server.observedSendBusyReject).toBe(true);
-  });
-
-  it("-32010 with an unrelated message does NOT arm the fast path", async () => {
-    const f = fakeBackend({
-      permanentSendError: { code: -32010, message: "Subagent sessions are read-only" },
-    });
-    const server = setup(f.backend);
-
-    await expect(prompt(server, promptParams("next"), recordingCx().cx, 1)).rejects.toThrow(
-      /Subagent sessions are read-only/,
-    );
-    expect(server.observedSendBusyReject).toBe(false);
-  });
-
-  it("fast path: busy waits emit exactly ONE queued note", async () => {
+  it("busy waits emit exactly ONE queued note", async () => {
     const f = fakeBackend({ busySends: 2 });
-    const server = setup(f.backend, { recentCancel: true, fastPath: true });
+    const server = setup(f.backend, { recentCancel: true });
     const { cx, updates } = recordingCx();
 
     const result = await prompt(server, promptParams("next"), cx, 1);
@@ -184,14 +140,29 @@ describe("drain-gate fast path (whole-turn busy semantics)", () => {
     expect(notes).toHaveLength(1);
   });
 
-  it("fast path: a busy-retried send re-baselines the differ after accept", async () => {
+  it("a first-attempt send behind a recent cancel re-baselines the differ too", async () => {
+    // A turn the v4 face started holds no legacy prompt lock, so the send
+    // behind its stop is accepted at once while its finalisation still lands.
+    const messageReadsAfterSend = async (recentCancel: boolean) => {
+      const f = fakeBackend();
+      const server = setup(f.backend, { recentCancel });
+      await prompt(server, promptParams("next"), recordingCx().cx, 1);
+      return f.calls
+        .slice(f.calls.indexOf("session/send") + 1)
+        .filter((m) => m === "session/messages").length;
+    };
+
+    expect((await messageReadsAfterSend(true)) - (await messageReadsAfterSend(false))).toBe(1);
+  });
+
+  it("a busy-retried send re-baselines the differ after accept", async () => {
     const f = fakeBackend({ busySends: 1 });
-    const server = setup(f.backend, { recentCancel: true, fastPath: true });
+    const server = setup(f.backend, { recentCancel: true });
 
     const result = await prompt(server, promptParams("next"), recordingCx().cx, 1);
 
     expect(result).toEqual({ stopReason: "end_turn" });
-    // Pre-send baseline + post-accept re-baseline (the skipped drain's job).
+    // Pre-send baseline + post-accept re-baseline after the busy retry.
     expect(f.calls.filter((m) => m === "session/messages").length).toBeGreaterThanOrEqual(2);
   });
 });

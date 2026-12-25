@@ -88,7 +88,6 @@ function fakeBackend(opts: FakeOptions = {}): {
     request: async (_id: number, method: string) => {
       calls.push(method);
       switch (method) {
-        case "workspace/updateProviderRegistry":
         case "session/resume":
         case "session/subscribe":
           return { result: {} };

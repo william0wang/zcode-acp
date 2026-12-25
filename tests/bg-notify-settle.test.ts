@@ -61,7 +61,6 @@ function fakeBackend(
     request: async (_id: number, method: string) => {
       switch (method) {
         case "session/resume":
-        case "workspace/updateProviderRegistry":
           return { result: {} };
         case "session/read":
           return { result: { projection: { contextUsed: 0 }, settings: {} } };
