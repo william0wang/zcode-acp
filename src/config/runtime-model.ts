@@ -180,8 +180,10 @@ export async function applyModelSwitch(
   server: ZcodeAcpServer,
   zcodeSid: string,
   value: string,
+  isCurrent?: () => boolean,
 ): Promise<boolean> {
   const backend = await server.ensureBackend();
+  if (isCurrent && !isCurrent()) return false;
   const generation = server.backendGeneration;
   // Resolve the inbound value against the session's registry snapshot (#403):
   // dialect (`builtin:` ↔ `account:`), case, and separator spellings all
@@ -259,7 +261,8 @@ export async function applyModelSwitch(
       { sessionId: zcodeSid, model, persistAsWorkspaceLastUsed: false },
       15000,
     );
-    if (generation !== server.backendGeneration) return false;
+    // A resume can lose its runtime while a level attempt is in flight.
+    if (generation !== server.backendGeneration || (isCurrent && !isCurrent())) return false;
     if (!resp.error) {
       server.currentModelIdentity.set(zcodeSid, { providerId: registryProviderId, modelId });
       invalidateModelCache(server, zcodeSid);
