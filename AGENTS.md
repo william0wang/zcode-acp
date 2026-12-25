@@ -116,6 +116,8 @@ src/
 │   └── types.ts          ZCode protocol types
 ├── handlers/             ACP method handlers
 │   ├── session.ts        session/new, session/prompt (turn loop), load, resume
+│   ├── session-lifecycle.ts  Shared close/archive/unarchive/set_title cores and
+│   │                     the archived filter of session/list (both faces)
 │   ├── slash.ts          Slash-command interception (/compact, /mcp, etc.)
 │   ├── account.ts        plan quota pipeline behind quota/status (both faces) + hub /api/quota
 │   ├── extensions.ts     ZCode extensions (fork, compact, goal, model, mode, …)
@@ -157,8 +159,8 @@ src/
 │   ├── state.ts          V2 state store — phase derived from engine facts,
 │   │                    state_update snapshots, loading progress
 │   └── prompt-keys.ts    session/prompt idempotency keys (durable JSON store)
-├── archive-store.ts      Archive flag per backend session (V2 session/list +
-│                         hub heartbeat + /sessions honor it; durable store)
+├── archive-store.ts      Archive flag per backend session (session/list filter
+│                         + hub heartbeat + /sessions honor it; durable store)
 ├── remote/               Remote access (opt-in via ZCODE_ACP_REMOTE=1)
 │   ├── broadcast.ts      ClientRegistry + broadcast proxy (notify fan-out, request first-wins, per-connection session caps)
 │   ├── client-handle.ts  Per-connection V2 ClientHandle (face identity, holders)
@@ -537,7 +539,10 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     third-party V2 client built on the private forms). The V1 face keeps
     its private fields and `_meta`; its private request routes were dropped
     2026-12-25 (V1 serves the official ACP surface alone — the V1
-    `quota/status` reuses the V2 answer). Moved: the idle
+    `quota/status` reuses the V2 answer, and `session/close`, `session/archive`,
+    `session/unarchive`, `session/set_title` and `session/list`'s `archived`
+    filter/field ride the SAME shared cores as V2, handlers/session-lifecycle.ts).
+    Moved: the idle
     `state_update.usage` → `token_usage` + `usage_update.cumulativeUsage`;
     `_zcode_loading` + the `loadingState` client capability →
     `state: "running"` + `_meta.zcode.loading`; `_meta.zcode.diff` →

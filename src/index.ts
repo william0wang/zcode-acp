@@ -28,13 +28,18 @@ import { installCrashGuards } from "./crash-guards.js";
 import {
   cancel,
   finishSessionMenu,
-  listSessions,
   loadSession,
   newSession,
   prompt,
   resumeSession,
   setConfigOptionHandler,
 } from "./handlers/session.js";
+import {
+  archiveSessionV1,
+  closeSessionV1,
+  listSessionsV1,
+  setSessionTitleV1,
+} from "./handlers/session-lifecycle.js";
 import { forkV1, setMode } from "./handlers/extensions.js";
 import { echoUserPromptToOthers, sendAvailableCommandsDeferred } from "./handlers/io.js";
 import { pendingBackgroundWork } from "./handlers/pending-background-work.js";
@@ -265,7 +270,13 @@ export function buildV1App(
         }
         return result;
       })
-      .onRequest("session/list", (ctx) => listSessions(server, ctx.params))
+      .onRequest("session/list", (ctx) => listSessionsV1(server, ctx.params))
+      .onRequest("session/close", (ctx) => closeSessionV1(server, ctx.params, ctx.client))
+      .onRequest("session/archive", (ctx) => archiveSessionV1(server, ctx.params, ctx.client, true))
+      .onRequest("session/unarchive", (ctx) =>
+        archiveSessionV1(server, ctx.params, ctx.client, false),
+      )
+      .onRequest("session/set_title", (ctx) => setSessionTitleV1(server, ctx.params))
       .onRequest("session/resume", resumeSessionParams, async (ctx) => {
         const params = ctx.params as acp.ResumeSessionRequest;
         // Replays target the REQUESTING connection only (ctx.client, not the

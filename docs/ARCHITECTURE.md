@@ -33,8 +33,8 @@ declares the agent's shape to the editor:
 - **`protocolVersion`** — pinned to `PROTOCOL_VERSION` (currently 1).
 - **`agentInfo`** — name/title/version from `AGENT_INFO` in `utils.ts`.
 - **`agentCapabilities`** — `loadSession`, plus `sessionCapabilities.list /
-resume / fork`. The prompt capabilities (image/audio/embeddedContext) and
-  MCP capabilities are all off.
+resume / fork / close / archive / title`. The prompt capabilities
+  (image/audio/embeddedContext) and MCP capabilities are all off.
 - **`authMethods`** — a single agent-type entry (`zcode-credentials`). The
   bridge reads the GLM API key itself from `~/.zcode/v2/config.json` and
   forwards it to the ZCode subprocess via `ANTHROPIC_API_KEY`; the editor

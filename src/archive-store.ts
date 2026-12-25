@@ -1,13 +1,13 @@
 /**
- * Archive flag per backend session (ACP V2 face, ADR-0039 B9).
+ * Archive flag per backend session (ACP session lifecycle, ADR-0039 B9).
  *
  * Upstream has no archive for its sessions; the bridge keeps the bit in a
  * small JSON file under ~/.zcode/v2 (temp+rename like the other shared
  * stores). `session/archive` sets it after the conversation stopped, and it
  * stays until `session/unarchive` or the hub's delete clears it. Everything
  * that lists sessions honors it: the hub heartbeat skips archived
- * conversations, the bridge's `/sessions` rows carry the flag, and the V2
- * `session/list` filters on it.
+ * conversations, the bridge's `/sessions` rows carry the flag, and both
+ * faces' `session/list` filter on it.
  *
  * Entries are keyed by engine (`sessionKey`, ADR-0040): a ZCode session is its
  * bare id — the spelling of every record written before a second engine

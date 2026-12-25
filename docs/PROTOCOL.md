@@ -725,6 +725,28 @@ plan decline.
 
 ## Extension Methods (0.14.8+)
 
+### Official V1 session lifecycle (`session/close`, `session/archive`, `session/unarchive`, `session/set_title`)
+
+The V1 face also serves the official ACP 2.16.0 session lifecycle methods —
+the same shared cores as the V2 face, declared under `sessionCapabilities`:
+
+- `session/close` (`{ sessionId }` → `{}`): ends this connection's view of
+  the session. The work is cancelled (`session/stop` + the v4 `stop` command)
+  and the session retired when no other connection — either face — still
+  holds it. Closing an unknown session succeeds.
+- `session/archive` / `session/unarchive` (`{ sessionId }` → `{}`): flips the
+  bridge's archive flag (`~/.zcode/v2/acp-archived-sessions.json`). Archiving
+  a session first closes it as above; repeating either direction succeeds.
+  An unknown session answers `-32002` with `data.sessionId`.
+- `session/set_title` (`{ sessionId, title }` → `{ title }`): the same rename
+  as the V2 method (`renameSessionCore`); the answer returns the stored,
+  normalized title. The connection need not hold the session. An unknown
+  session answers `-32002` with `data.sessionId`; an empty title `-32602`.
+- `session/list` honors `archived` (`exclude` default / `include` / `only`;
+  omitted and `null` mean `exclude`) and carries `archived` on every row.
+  An unknown filter value answers `-32602` rather than defaulting to
+  `exclude`.
+
 ### `session/fork`
 
 Fork a new session from a checkpoint. On the ACP V1 face, the method and the
