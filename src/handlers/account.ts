@@ -1,10 +1,12 @@
 /**
- * Account-level usage stats — Proposal 0002 (`account/usage_stats`).
+ * Account-level usage stats — Proposal 0002.
  *
- * Exposes the combined dual-provider quota behind the `zcode-acp quota` CLI
- * (GLM Coding Plan + Opencode Go) to remote clients as a pull-only ACP
- * method, callable any time after `initialize` (no session required — quota
- * is account-level, so it fits no `session/update` kind).
+ * The combined dual-provider quota behind the `zcode-acp quota` CLI (GLM
+ * Coding Plan + Opencode Go), turned into the official `quota/status` pools
+ * and meters by `src/v2/quota.ts` for both faces, and served raw by the hub's
+ * `/api/quota` routes. Pull-only, callable any time after `initialize` (no
+ * session required — quota is account-level, so it fits no `session/update`
+ * kind). The V1 private `account/usage_stats` route was removed 2026-12-25.
  *
  * The response mirrors the CLI card's data model so clients can reproduce it
  * exactly: one GLM section (plan level + per-window items with per-model
@@ -219,7 +221,7 @@ function toZcodeStats(result: StartPlanResult): ZcodeUsageStats {
   };
 }
 
-/** `account/usage_stats` handler — all providers, queried in parallel. */
+/** All providers, queried in parallel — the raw usage-stats payload. */
 export async function accountUsageStats(): Promise<UsageStatsResult> {
   const [{ glm, go, oc }, zcode, antigravity] = await Promise.all([
     queryCombined("all"),
@@ -247,7 +249,7 @@ export async function accountUsageStats(): Promise<UsageStatsResult> {
 const HUB_QUOTA_BUDGET_MS = 2_000;
 
 /**
- * Hub-first `account/usage_stats` — quota traffic converges on the hub's
+ * Hub-first usage stats (the `quota/status` source) — quota converges on the hub's
  * cache whenever one exists (same policy as the hub's dock cache), so many
  * clients/bridges translate to one upstream sweep per TTL window. Any failure
  * (no remote config, hub down, budget exceeded) falls back to the local

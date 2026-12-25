@@ -33,8 +33,8 @@ declares the agent's shape to the editor:
 - **`protocolVersion`** — pinned to `PROTOCOL_VERSION` (currently 1).
 - **`agentInfo`** — name/title/version from `AGENT_INFO` in `utils.ts`.
 - **`agentCapabilities`** — `loadSession`, plus `sessionCapabilities.list /
-resume / fork`. The prompt capabilities (image/audio/embeddedContext) and
-  MCP capabilities are all off.
+resume / fork / close / archive / title`. The prompt capabilities
+  (image/audio/embeddedContext) and MCP capabilities are all off.
 - **`authMethods`** — a single agent-type entry (`zcode-credentials`). The
   bridge reads the GLM API key itself from `~/.zcode/v2/config.json` and
   forwards it to the ZCode subprocess via `ANTHROPIC_API_KEY`; the editor
@@ -175,7 +175,7 @@ API only because the ZCode backend itself sends them for inference.
 | File                  | Responsibility                                                                                                                                                                                                         |
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `session.ts`          | session/new/list/resume/load/prompt/set_config_option/cancel                                                                                                                                                           |
-| `extensions.ts`       | fork/goal/compact/cancelBackgroundTask/setModel/setMode/setThoughtLevel                                                                                                                                                |
+| `extensions.ts`       | fork/goal/compact/cancelBackgroundTask/setMode (V1 private switch routes and `session/cancelBackgroundTask` removed 2026-12-25; V2 `tool_call/cancel` keeps the shared handler)                                        |
 | `steering.ts`         | `_session/steering` — cross-adapter steering extension (codex-acp convention) over `v4/command` sendText guide/queue (#352)                                                                                            |
 | `dispatch.ts`         | dispatchEvent single exit point: InternalEvent → ACP session/update                                                                                                                                                    |
 | `background-tasks.ts` | Session-scoped `BackgroundTaskListener` — forwards background sub-agent status (`session.updated` taskId) + completion-notification turns to the client OUTSIDE request handlers (lives across prompts)                |
@@ -183,7 +183,7 @@ API only because the ZCode backend itself sends them for inference.
 | `server-requests.ts`  | Handle zcode interaction/* requests (tool auth, ExitPlanMode, AskUserQuestion), protocol negotiation routing                                                                                                           |
 | `io.ts`               | ACP notification helpers (including `sendAvailableCommandsDeferred` deferred notification)                                                                                                                             |
 | `slash.ts`            | Interception of `/`-prefixed commands (/compact /goal /fork /rewind /steer /model /mode /thought); non-advertised `/x` prompts are neutralized into plain text (`neutralizeSlashText`)                                 |
-| `account.ts`          | `account/usage_stats` — account-level plan quota for remote clients (Proposal 0002; quota pipeline + graceful error)                                                                                                   |
+| `account.ts`          | Account-level plan quota pipeline (Proposal 0002; graceful per-provider errors) behind `quota/status` on both faces and the hub `GET /api/quota`; V1 `account/usage_stats` removed 2026-12-25                          |
 
 ### `interaction/` — Interaction bridging
 
@@ -217,7 +217,7 @@ API only because the ZCode backend itself sends them for inference.
 
 | File                        | Responsibility                                                                                                                                                                                                                      |
 | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `broadcast.ts`              | ClientRegistry + broadcast proxy: notify fans out to all clients; request is first-response-wins with loser `$/cancel_request`                                                                                                      |
+| `broadcast.ts`              | ClientRegistry + broadcast proxy: notify fans out to all clients (V2-only private notifications to V2 handles); request is first-response-wins with the losers aborted locally                                                      |
 | `config.ts`                 | ENV parsing (gate, mandatory token, hub/bridge ports)                                                                                                                                                                               |
 | `endpoint.ts`               | Loopback ACP endpoint (SDK AcpServer transport, port auto-increment) + hub registration/heartbeat                                                                                                                                   |
 | `file-endpoint.ts`          | Read-only `GET /fs/list` + `GET /fs/file` on the loopback server (ADR-0004): Session Root scoping, byte/line windows, streaming                                                                                                     |
@@ -433,7 +433,7 @@ notify the editor UI:
 
 | Trigger                                | Path                                                           | Notifies UI |
 | -------------------------------------- | -------------------------------------------------------------- | :---------: |
-| `session/setMode` request              | `extensions.ts:setMode`                                        |     yes     |
+| `session/set_mode` request             | `extensions.ts:setMode`                                        |     yes     |
 | `session/set_config_option` (mode)     | `session.ts:setConfigOptionHandler` → `emitConfigOptionUpdate` |     yes     |
 | `/mode` slash command                  | `slash.ts` → `emitConfigOptionUpdate`                          |     yes     |
 | In-turn `EnterPlanMode`/`ExitPlanMode` | reconciled at turn completion                                  |     yes     |

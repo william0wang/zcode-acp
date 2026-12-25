@@ -33,7 +33,7 @@ import { emitV2, noteV2TurnClocks, noteV2TurnEnd } from "./state.js";
 import { offerPromptSuggestions } from "./tools.js";
 
 /** The turn loop entry and the session differ (shared with the prompt path). */
-import { getOrCreateDiffer, runEventTurn } from "../handlers/session.js";
+import { getOrCreateDiffer, runEventTurn, turnFiguresOf } from "../handlers/session.js";
 
 /**
  * Whether a `turn.started` belongs to a compaction / model-only maintenance
@@ -177,10 +177,7 @@ export async function runOrphanTurn(
       );
       stopReason = result.stopReason;
       lastUsage = result.usage ?? undefined;
-      const metaUsage = (
-        result._meta as { zcode?: { usage?: Record<string, unknown> } } | undefined
-      )?.zcode?.usage;
-      lastLlmMs = typeof metaUsage?.llmMs === "number" ? metaUsage.llmMs : undefined;
+      lastLlmMs = turnFiguresOf(result)?.llmMs;
       // The backend chains turns back to back (a queue draining item after
       // item): the next turn.started already sits in this listener's queue.
       if (!listener.hasQueuedTurnStarted()) break;

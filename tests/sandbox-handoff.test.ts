@@ -53,7 +53,6 @@ function fakeBackend(onSend: (round: number) => ZcodeEvent[]): {
     isDead: false,
     request: async (_id: number, method: string, params: Record<string, unknown> = {}) => {
       switch (method) {
-        case "workspace/updateProviderRegistry":
         case "session/resume":
           return { result: {} };
         case "session/subscribe":

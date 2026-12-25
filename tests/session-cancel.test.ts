@@ -105,21 +105,11 @@ describe("session/cancel handler", () => {
   });
 
   it("still fires session/stop + v4 stop when a backend turn runs outside pendingTurns, and settles foreign state", async () => {
-    const turnStates: boolean[] = [];
     const { server, sent } = makeServer([], (sid) => (sid === "acp_a" ? "sess_z" : undefined));
     server.foreignActiveTurns = new Map([["sess_z", "turn_bg"]]);
     server.notifyTurnActiveSince = new Map([["sess_z", Date.now()]]);
     server.acpSidByZcodeSid = new Map([["sess_z", "acp_a"]]);
     server.sessionAliases = (sid: string) => [sid];
-    (server as unknown as { clients: unknown }).clients = {
-      broadcast: () => ({
-        notify: async (method: string, params: { running?: boolean }) => {
-          if (method === "$/zcode/turnState" && typeof params.running === "boolean") {
-            turnStates.push(params.running);
-          }
-        },
-      }),
-    };
 
     await cancel(server, { sessionId: "acp_a" } as acp.CancelNotification);
     await flushAsync();
@@ -129,7 +119,6 @@ describe("session/cancel handler", () => {
     expect(server.foreignActiveTurns.has("sess_z")).toBe(false);
     expect(server.notifyTurnActiveSince.has("sess_z")).toBe(false);
     expect(server.lastCancelledAt.get("sess_z")).toBeGreaterThan(0);
-    expect(turnStates).toEqual([false]);
   });
 
   it("does not stop a detached auto-compact when cancelling with no pending or foreign turn", async () => {

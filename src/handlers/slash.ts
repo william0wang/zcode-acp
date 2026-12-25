@@ -29,10 +29,10 @@
  *
  * Anything else starting with `/` is NOT a command: only the names advertised
  * in the editor's `/` completion menu (plus the passthrough built-ins above)
- * go the command route. Unknown `/x` is sent to the model as plain text via
- * {@link neutralizeSlashText} — the backend's command resolver must never see
- * it, because an unresolvable name can hard-fail the turn and wedge the
- * session (e.g. pasting a directory path like `/Users/me/project`).
+ * go the command route. Unknown `/x` is sent to the model as plain text — the
+ * backend's command resolver treats an unknown name as a normal prompt (it
+ * recognizes only /compact, /fork, /rewind; core/src/runtime/methods/
+ * turn.ts:105-106,240-267), so an unresolvable name does not fail the turn.
  *
  * Returns the PromptResponse when intercepted, or null to let the caller run a
  * normal turn.
@@ -145,27 +145,6 @@ function knownCommandSet(): Set<string> {
     knownCommands = new Set<string>(names);
   }
   return knownCommands;
-}
-
-/**
- * Wire text for `/`-leading prompts. Identity on 0.16.9 — see below.
- *
- * This used to prefix unknown `/x` prompts with a zero-width space, on the
- * reverse-engineered belief that the backend hard-fails a turn whose prompt
- * fails command resolution. The open-sourced runtime disproves that: command
- * parsing recognizes ONLY /compact, /fork, /rewind
- * (core/src/runtime/methods/turn.ts:105-106,240-267), and every other name
- * returns undefined from resolveZCodeCustomCommandPrompt — the input facade
- * then passes the ORIGINAL text to the model as a normal prompt, with no
- * half-expansion and no turn failure (bootstrap/src/custom-command-prompt.ts:31-44,
- * comment at :39-41). The ZWSP injection therefore only corrupted session
- * history and model input.
- *
- * Kept as the single seam where a legacy-build guard would live if a build
- * that DOES hard-fail unknown commands ever needs supporting again.
- */
-export function neutralizeSlashText(text: string): string {
-  return text;
 }
 
 /**
@@ -411,7 +390,7 @@ export async function handleSlashCommand(
         // Lists all configured MCP servers (from config.json + enabled plugins),
         // enriched with live per-server health from the backend `mcp/list` RPC
         // (mode:"status" — reports health WITHOUT connecting). Any RPC failure
-        // (older backend, -32601, timeout) keeps the local-discovery card.
+        // keeps the local-discovery card.
         const servers = loadMcpServers();
         const statuses = await fetchMcpStatuses(server, acpSid);
         return ok(statuses ? formatMcpServerHealth(statuses) : formatMcpServers(servers));

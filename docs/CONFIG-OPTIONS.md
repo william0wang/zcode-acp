@@ -48,6 +48,13 @@ character (use the `custom:` form when constructing values yourself).
 
 ## Provider metadata: `_meta.zcode`
 
+This payload is for third-party ACP clients. It was added for an external
+integrator (issue #400) whose client renders a provider → model picker from
+it; neither product client (`zcode-acp-app`) reads it. It stays private
+because the standard has no equivalent: SDK 2.16's `providers/list` is an
+UNSTABLE routing surface (protocol, base URL) with no name, selectability
+reason or default model.
+
 Two surfaces carry the same payload (issue #400):
 
 1. **`session/new` response `_meta.zcode`** — the boot snapshot.
@@ -117,13 +124,13 @@ The mode indicator and the `mode` item in `configOptions` use the same effective
 ZCode tracks the base permission mode and an independent Plan flag. With a base of
 `build`, the client displays `plan` when Plan is enabled and `build` when Plan is disabled.
 
-| Operation | Example backend state | ACP fields the client receives |
-| --- | --- | --- |
-| `session/new` for a pending session | The configured creation mode is `build`. | `modes.currentModeId` and the mode option's `currentValue` are both `build`. This takes zero session reads. |
-| Successful switch to `edit` | The switch response or a confirming read establishes `edit`. | `config_option_update` carries the mode option with `currentValue: "edit"`. The corresponding `current_mode_update` carries `currentModeId: "edit"`. |
-| Successful `session/load` or `session/resume` | The cold runtime returns only the base `build`; its Plan flag is unknown (no v3 read carries it). | `modes.currentModeId` and the mode option's `currentValue` are both `build`. A plan-active session shows its underlying mode until its first mode event or an explicit switch. |
-| Successful `session/load` or `session/resume` | Neither the resume response nor `session/read` returns `settings.mode.current`. | The response omits `modes` and the `mode` option. History and the remaining options are delivered normally. |
-| Successful `session/set_config_option` for mode | The switch acknowledgement is empty and the subsequent read times out. | The success response includes the required `configOptions` array, with the available options such as `model` and `thought`. Its `mode` item is absent. |
+| Operation                                       | Example backend state                                                                             | ACP fields the client receives                                                                                                                                                 |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `session/new` for a pending session             | The configured creation mode is `build`.                                                          | `modes.currentModeId` and the mode option's `currentValue` are both `build`. This takes zero session reads.                                                                    |
+| Successful switch to `edit`                     | The switch response or a confirming read establishes `edit`.                                      | `config_option_update` carries the mode option with `currentValue: "edit"`. The corresponding `current_mode_update` carries `currentModeId: "edit"`.                           |
+| Successful `session/load` or `session/resume`   | The cold runtime returns only the base `build`; its Plan flag is unknown (no v3 read carries it). | `modes.currentModeId` and the mode option's `currentValue` are both `build`. A plan-active session shows its underlying mode until its first mode event or an explicit switch. |
+| Successful `session/load` or `session/resume`   | Neither the resume response nor `session/read` returns `settings.mode.current`.                   | The response omits `modes` and the `mode` option. History and the remaining options are delivered normally.                                                                    |
+| Successful `session/set_config_option` for mode | The switch acknowledgement is empty and the subsequent read times out.                            | The success response includes the required `configOptions` array, with the available options such as `model` and `thought`. Its `mode` item is absent.                         |
 
 If a mode-only refresh cannot establish the base mode, the bridge skips both
 notifications. Clients can retain their last displayed value until the runtime confirms

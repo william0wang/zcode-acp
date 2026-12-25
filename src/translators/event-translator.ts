@@ -31,9 +31,7 @@ interface ZcodeEventPayload {
   type?: string;
   payload?: Record<string, unknown>;
   /**
-   * Turn attribution from the event ENVELOPE (0.16.9 puts turnId there, not
-   * in the payload — see ZcodeEvent). The payload spelling remains as a
-   * fallback for builds that carried it inside.
+   * Turn attribution from the event ENVELOPE (see ZcodeEvent).
    */
   turnId?: string;
 }
@@ -342,12 +340,10 @@ export class EventTranslator {
    * own turn.started/turn.completed on the SAME session mid-turn: without
    * attribution, their turn.completed flipped turnDone and the bridge ended
    * the user's turn while the backend kept generating (the "ghost completed"
-   * remote-status bug). turnId-less backends keep the old behavior (both ids
-   * must be present for a mismatch to drop an event).
+   * remote-status bug).
    *
-   * Read from the event ENVELOPE (`event.turnId`) — 0.16.9's turn.* payloads
-   * are strict and carry no turnId; a payload-only read silently nulled this
-   * and the whole attribution below was dead code (fixed 2026-09-21).
+   * Read from the event ENVELOPE (`event.turnId`) — the turn.* payloads are
+   * strict and carry no turnId.
    */
   private activeTurnId: string | null = null;
   private skippingForeignTurn = false;
@@ -456,9 +452,7 @@ export class EventTranslator {
         log("  [event] turn.started (background_task) → adopted into held prompt");
       }
       this.skippingBackgroundTurn = false;
-      // Envelope-first (0.16.9 shape); a payload-carried turnId stays valid
-      // for builds that spelled it that way.
-      const turnId = event.turnId ?? (payload["turnId"] as string) ?? null;
+      const turnId = event.turnId ?? null;
       if (!this.turnStarted) {
         this.activeTurnId = turnId;
         this.skippingForeignTurn = false;
@@ -483,7 +477,7 @@ export class EventTranslator {
       // land here and are intentionally NOT used to set turnDone.
       return results;
     } else if (etype === "turn.completed" || etype === "turn.failed") {
-      const evTurnId = event.turnId ?? (payload["turnId"] as string) ?? null;
+      const evTurnId = event.turnId ?? null;
       if (this.skippingForeignTurn) {
         // A turn ended while a foreign (internal) turn was in flight. When it
         // provably belongs to the foreign turn, drop it and resume normal
@@ -541,8 +535,7 @@ export class EventTranslator {
       // the subscription, so neither skippingBackgroundTurn nor
       // skippingForeignTurn caught it — forwarding it here would duplicate
       // text the session-scoped background listener already owns (#393).
-      // Events without any turnId (legacy backends) keep flowing.
-      const streamTurnId = event.turnId ?? (payload["turnId"] as string) ?? null;
+      const streamTurnId = event.turnId ?? null;
       if (streamTurnId && this.activeTurnId && streamTurnId !== this.activeTurnId) {
         log(`  [event] model.streaming (foreign turn ${streamTurnId.slice(-8)}) → ignored`);
         return results;
@@ -550,9 +543,7 @@ export class EventTranslator {
       results.push(...this.translateStreaming(payload));
     } else if (etype === "tool.updated") {
       // The envelope turnId rides along for the clock only (see translateTool).
-      results.push(
-        ...this.translateTool(payload, event.turnId ?? (payload["turnId"] as string) ?? null),
-      );
+      results.push(...this.translateTool(payload, event.turnId ?? null));
     } else if (etype === "permission.requested" || etype === "permission.resolved") {
       const callId = payload["toolCallId"];
       if (typeof callId === "string") {

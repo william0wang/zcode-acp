@@ -82,7 +82,6 @@ import {
 } from "../src/config/account-provider.js";
 import { readCredentialConfig, saveBridgeAccount } from "../src/config/bridge-accounts.js";
 import { buildInitialConfigOptions, loadAllModels } from "../src/config/options.js";
-import { buildProviderRegistry } from "../src/config/provider-registry.js";
 import {
   resetStartPlanVerdictForTests,
   setStartPlanVerdict,
@@ -469,10 +468,6 @@ describe("a desktop layout without legacy config.json (#530)", () => {
     expect(readCredentialConfig(zcodeCfgPath.value)).toEqual({ provider: {} });
   });
 
-  it("builds an empty registry from it, so session creation's sync has nothing to warn about", () => {
-    expect(buildProviderRegistry().providers).toEqual([]);
-  });
-
   it("keeps a saved bridge account standing on its own while the file is absent", async () => {
     vi.stubEnv("ZCODE_HOME", path.join(root, ".zcode"));
     await saveBridgeAccount("zai", "bridge-zai-key");
@@ -490,8 +485,7 @@ describe("a desktop layout without legacy config.json (#530)", () => {
 describe("client-signing shape gate (#450)", () => {
   // Desktop 4.0.0 / CLI 0.18 sign every individual coding-plan model request
   // and parse the served key as the signing credential; a key the parser
-  // rejects kills the request CLOSED before any network IO. The gate is
-  // caller-supplied so these tests never depend on the machine's desktop.
+  // rejects kills the request CLOSED before any network IO.
   const b64url = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const patJwt = (header: object, payload: object) =>
     [b64url(header), b64url(payload), "sig"].join(".");
@@ -510,11 +504,9 @@ describe("client-signing shape gate (#450)", () => {
         },
       },
     ]);
-    expect(
-      codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan", {
-        signingShapeGate: true,
-      }),
-    ).toEqual({ apiKey: "108cdc0e.abcdef0123456789" });
+    expect(codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan")).toEqual({
+      apiKey: "108cdc0e.abcdef0123456789",
+    });
     writePersonalRules([
       {
         providerId: "bigmodel-api",
@@ -524,11 +516,9 @@ describe("client-signing shape gate (#450)", () => {
         },
       },
     ]);
-    expect(
-      codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan", {
-        signingShapeGate: true,
-      }),
-    ).toEqual({ apiKey: VALID_PAT });
+    expect(codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan")).toEqual({
+      apiKey: VALID_PAT,
+    });
   });
 
   it("skips a rung the signer cannot parse and falls through to the next source", async () => {
@@ -546,36 +536,23 @@ describe("client-signing shape gate (#450)", () => {
         },
       },
     ]);
-    expect(
-      codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan", {
-        signingShapeGate: true,
-      }),
-    ).toEqual({ apiKey: "108cdc0e.abcdef0123456789" });
+    expect(codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan")).toEqual({
+      apiKey: "108cdc0e.abcdef0123456789",
+    });
     // A 3-part string that is not a project-access JWT does not fall through
     // to the id.secret path either — the signer rejects it outright.
     await saveBridgeAccount("bigmodel", "x.y.z");
-    expect(
-      codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan", {
-        signingShapeGate: true,
-      }),
-    ).toEqual({ apiKey: "108cdc0e.abcdef0123456789" });
+    expect(codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan")).toEqual({
+      apiKey: "108cdc0e.abcdef0123456789",
+    });
   });
 
-  it("answers null when the gate skipped every rung, instead of serving a doomed key", () => {
+  it("answers null when every rung holds a key the signer cannot parse", () => {
     writeCredentialStore({
       "account-provider:coding-plan:account:bigmodel-individual-coding-plan:account:108:api-key":
         "stored-individual-key",
     });
-    expect(
-      codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan", {
-        signingShapeGate: true,
-      }),
-    ).toBeNull();
-    // Gate off = the pre-#450 behavior: serve whatever the rung holds (older
-    // desktops never sign, so the key may still authenticate as Bearer there).
-    expect(codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan")).toEqual({
-      apiKey: "stored-individual-key",
-    });
+    expect(codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan")).toBeNull();
   });
 });
 
@@ -589,7 +566,7 @@ describe("manual coding-plan keys from provider_config.json (#344)", () => {
     providerId: "zai-api",
     providerName: "Z.AI",
     config: {
-      access: { type: "zhipu-coding-plan-api-key", apiKey: "manual-zai-key" },
+      access: { type: "zhipu-coding-plan-api-key", apiKey: "zai-manual-key.secret" },
       api: { type: "anthropic-messages", baseUrl: "https://api.z.ai/api/anthropic" },
     },
     ...overrides,
@@ -601,27 +578,27 @@ describe("manual coding-plan keys from provider_config.json (#344)", () => {
     expect(providers["account:zai-individual-coding-plan"]!.access.entitled).toBe(true);
     expect(providers["account:bigmodel-individual-coding-plan"]!.access.entitled).toBe(false);
     expect(codingPlanRequestAuthFor("account:zai-individual-coding-plan")).toEqual({
-      apiKey: "manual-zai-key",
+      apiKey: "zai-manual-key.secret",
     });
   });
 
   it("ranks the manual key above the frozen config.json and the encrypted store", () => {
     writeCredentialStore({
       "account-provider:coding-plan:account:bigmodel-individual-coding-plan:account:108:api-key":
-        "stored-individual-key",
+        "stored-individual-key.secret",
     });
     // Trailing slash on purpose: the endpoint match normalizes it away.
     writePersonalRules([
       {
         providerId: "bigmodel-api",
         config: {
-          access: { type: "zhipu-coding-plan-api-key", apiKey: "manual-bigmodel-key" },
+          access: { type: "zhipu-coding-plan-api-key", apiKey: "manual-bigmodel-key.secret" },
           api: { baseUrl: "https://open.bigmodel.cn/api/anthropic/" },
         },
       },
     ]);
     expect(codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan")).toEqual({
-      apiKey: "manual-bigmodel-key",
+      apiKey: "manual-bigmodel-key.secret",
     });
     // A manual rule implies a 3.12+ layout, where config.json is frozen at its
     // pre-3.12 state — the leftover key there must not outrank the fresh rule.
@@ -634,7 +611,7 @@ describe("manual coding-plan keys from provider_config.json (#344)", () => {
       }),
     );
     expect(codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan")).toEqual({
-      apiKey: "manual-bigmodel-key",
+      apiKey: "manual-bigmodel-key.secret",
     });
   });
 
@@ -1135,7 +1112,7 @@ describe("Team Coding Plan entitlement and ACP model exposure", () => {
     writeCredentialStore({
       "oauth:bigmodel:access_token": "team-login-jwt",
       "account-provider:coding-plan:account:bigmodel-individual-coding-plan:account:108:api-key":
-        "stored-individual-key",
+        "stored-individual-key.secret",
     });
     // One selection per family: choosing the team replaced the individual
     // OAuth selection, so the stored key (#320) is the individual plan's only
@@ -1156,7 +1133,7 @@ describe("Team Coding Plan entitlement and ACP model exposure", () => {
       true,
     );
     expect(codingPlanRequestAuthFor("account:bigmodel-individual-coding-plan")).toEqual({
-      apiKey: "stored-individual-key",
+      apiKey: "stored-individual-key.secret",
     });
   });
 

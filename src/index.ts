@@ -23,13 +23,11 @@ import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { z } from "zod";
 
-import { accountUsageStatsViaHub } from "./handlers/account.js";
 import { authenticate } from "./handlers/authenticate.js";
 import { installCrashGuards } from "./crash-guards.js";
 import {
   cancel,
   finishSessionMenu,
-  listSessions,
   loadSession,
   newSession,
   prompt,
@@ -37,18 +35,14 @@ import {
   setConfigOptionHandler,
 } from "./handlers/session.js";
 import {
-  cancelBackgroundTask,
-  compact,
-  forkV1,
-  goal,
-  setMode,
-  setModel,
-  setThoughtLevel,
-} from "./handlers/extensions.js";
+  archiveSessionV1,
+  closeSessionV1,
+  listSessionsV1,
+  setSessionTitleV1,
+} from "./handlers/session-lifecycle.js";
+import { forkV1, setMode } from "./handlers/extensions.js";
 import { echoUserPromptToOthers, sendAvailableCommandsDeferred } from "./handlers/io.js";
 import { pendingBackgroundWork } from "./handlers/pending-background-work.js";
-import { loadEarlier } from "./handlers/replay.js";
-import { editUserMessage, retryTurn } from "./handlers/rewind.js";
 import { steering } from "./handlers/steering.js";
 import { resendPendingInteractions } from "./handlers/server-requests.js";
 import { v1SessionParams } from "./config/client-mcp-servers.js";
@@ -71,6 +65,7 @@ import { messages } from "./i18n.js";
 import { ZcodeAcpServer } from "./server.js";
 import { AGENT_INFO, SLASH_COMMANDS, log, warn } from "./utils.js";
 import { buildV2App } from "./v2/app.js";
+import { quotaStatusV2 } from "./v2/quota.js";
 import { armQuotaResumeWatchdog, hasQuotaResumePendingForCwd } from "./workflow/quota-resume.js";
 
 /**
@@ -275,7 +270,13 @@ export function buildV1App(
         }
         return result;
       })
-      .onRequest("session/list", (ctx) => listSessions(server, ctx.params))
+      .onRequest("session/list", (ctx) => listSessionsV1(server, ctx.params))
+      .onRequest("session/close", (ctx) => closeSessionV1(server, ctx.params, ctx.client))
+      .onRequest("session/archive", (ctx) => archiveSessionV1(server, ctx.params, ctx.client, true))
+      .onRequest("session/unarchive", (ctx) =>
+        archiveSessionV1(server, ctx.params, ctx.client, false),
+      )
+      .onRequest("session/set_title", (ctx) => setSessionTitleV1(server, ctx.params))
       .onRequest("session/resume", resumeSessionParams, async (ctx) => {
         const params = ctx.params as acp.ResumeSessionRequest;
         // Replays target the REQUESTING connection only (ctx.client, not the
@@ -316,24 +317,15 @@ export function buildV1App(
           );
         }
         resendPendingInteractions(server, ctx.client, params.sessionId);
-        return result;
+        // The replay metadata (the history-paging anchor) is no V1 field: the
+        // V2 face reads it off the shared load path (v2/resume.ts).
+        const { replayMeta: _paging, ...answer } = result;
+        return answer;
       })
-      // Tail-replay pagination (non-standard; Proposal 0001) — params stay
-      // top-level because the parser below is ours, unlike spec methods where
-      // bridge extensions must ride in `_meta.zcode`.
-      // Targeted replay — see the session/resume comment above.
-      .onRequest(
-        "session/load_earlier",
-        z
-          .object({ sessionId: z.string(), before: z.string(), limit: z.number().optional() })
-          .passthrough(),
-        (ctx) => loadEarlier(server, ctx.params, ctx.client),
-      )
-      // Account-level plan quota for remote clients (non-standard; Proposal
-      // 0002). Pull-only, no session required; errors carry the failure kind in
-      // `data.kind` so clients can hide the quota UI. Hub-first: converge on
-      // the hub's cached /api/quota when remote is on, local query otherwise.
-      .onRequest("account/usage_stats", z.object({}).passthrough(), () => accountUsageStatsViaHub())
+      // Account-level plan quota, the ACP standard (SDK 2.16.0): pull-only, no
+      // session required, answer carries the pools and meters `quota/status`
+      // defines (src/v2/quota.ts — shared verbatim with the V2 face).
+      .onRequest("quota/status", () => quotaStatusV2())
       .onRequest("session/prompt", (ctx) => {
         // Mirror the user's message to every other client before the turn
         // starts — the prompting client renders it locally, the others only
@@ -358,9 +350,12 @@ export function buildV1App(
       // session/steer, session/rewind, session/rewindCascade were removed in
       // zcode app-server 0.16+ (steer/rewind moved to the v4 conversation API);
       // the bridge dropped its passthroughs accordingly. Steer came back over
-      // v4 sendText (#352, `_session/steering`); rewind comes back as
-      // edit-and-resend / regenerate over v4 editUserQuery / retryTurn
-      // (handlers/rewind.ts), capability-gated by `_meta.zcode.rewind`.
+      // v4 sendText (#352, `_session/steering`). The other V1 private session
+      // methods (load_earlier, edit_user_message, retry_turn, goal, compact,
+      // cancelBackgroundTask, setThoughtLevel, setModel, camelCase setMode and
+      // account/usage_stats) were dropped 2026-12-25: V1 serves the official
+      // ACP surface alone, quota rides `quota/status` and rewind is V2's
+      // standard `session/rewind`.
       // session/fork is the one entry here that is also an ACP draft method:
       // its request takes the draft's params and its response the draft's shape.
       // `mcpServers` is parsed here exactly as session/new's, and the passthrough
@@ -384,33 +379,9 @@ export function buildV1App(
         }
         return result;
       })
-      .onRequest("session/edit_user_message", extParams, (ctx) =>
-        editUserMessage(server, ctx.params),
-      )
-      .onRequest("session/retry_turn", extParams, (ctx) => retryTurn(server, ctx.params))
-      .onRequest("session/goal", extParams, (ctx) => goal(server, ctx.params))
-      .onRequest("session/compact", extParams, (ctx) =>
-        compact(server, ctx.params, server.clients.broadcast()),
-      )
-      .onRequest("session/cancelBackgroundTask", extParams, (ctx) =>
-        cancelBackgroundTask(server, ctx.params),
-      )
-      .onRequest("session/setThoughtLevel", extParams, (ctx) =>
-        setThoughtLevel(server, ctx.params, server.clients.broadcast()),
-      )
-      // session/updateRuntimeModelConfig was removed 2026-09: the method is
-      // absent from the app-server 0.16.9 enum (every call answered -32601);
-      // setModel + applyModelSwitch cover the switch path on all builds.
-      .onRequest("session/setModel", extParams, (ctx) =>
-        setModel(server, ctx.params, server.clients.broadcast()),
-      )
-      .onRequest("session/setMode", extParams, (ctx) =>
-        setMode(server, ctx.params, server.clients.broadcast()),
-      )
-      // Spec spelling of the same call (ACP session-modes uses snake_case with
-      // `modeId`); the handler normalizes the param. Without this route, spec-only
-      // clients (e.g. Paseo) get -32601 and cannot create agents in a non-default
-      // mode.
+      // The spec's session-modes method (snake_case, `modeId`); the handler
+      // normalizes the param. Without this route, spec-only clients (e.g.
+      // Paseo) get -32601 and cannot create agents in a non-default mode.
       .onRequest("session/set_mode", extParams, (ctx) =>
         setMode(server, ctx.params, server.clients.broadcast()),
       )

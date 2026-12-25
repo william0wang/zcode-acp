@@ -154,7 +154,7 @@ export async function retireSession(
     return { error: "unknown" };
   }
   // Every spelling this bridge knows for the conversation (editor alias(es) +
-  // backend sess_ id), captured before retirement: the $/zcode/session_closed
+  // backend sess_ id), captured before retirement: the `_zcode/session_closed`
   // fan-out below routes by payload sessionId, and the outcome's `aliases`
   // lets the HUB tombstone the whole conversation — not just the one spelling
   // the close URL happened to quote (a reconnect ladder may POST the backend
@@ -247,25 +247,26 @@ export async function retireSession(
   return { aliases, terminate: serveTerminateDecision(advertisedSessionCount(server)) };
 }
 
-/** The `$/zcode/session_closed` fan-out that follows a serve-origin retirement. */
+/** The `_zcode/session_closed` fan-out that follows a serve-origin retirement. */
 export async function announceSessionClosed(
   server: Pick<RemoteBridgeTarget, "clients">,
   outcome: RetireOutcome,
 ): Promise<void> {
   if (outcome.terminate === null) return;
   // Serve-origin only: the incubated bridge's conversation was retired.
-  // $/zcode/session_closed lets attached clients drop the session's tab;
+  // `_zcode/session_closed` lets attached V2 clients drop the session's tab;
   // editor-origin bridges stay silent — a remote retire
   // must never close a window the user launched themselves (ADR-0006's
   // self-heal: a touched session reappears). One copy PER session alias:
   // clients route by payload sessionId, and a client may hold the
   // conversation under a different acpSid. Awaited BEFORE the response so
   // it flushes before the terminate path's signals — racedNotify caps the
-  // wait per client, so this cannot hang the close. Clients that don't
-  // know the method ignore it.
+  // wait per client, so this cannot hang the close. V2 connections only: the
+  // V1 face serves the official ACP surface alone and has no consumer for
+  // this private name.
   await Promise.all(
     outcome.aliases.map((sid) =>
-      server.clients.notifyEach("$/zcode/session_closed", () => ({ sessionId: sid })),
+      server.clients.notifyV2("_zcode/session_closed", () => ({ sessionId: sid })),
     ),
   );
 }

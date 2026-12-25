@@ -10,9 +10,7 @@
  *   about and never fails the others.
  * - `request` (permission / elicitation) is sent to every client and the FIRST
  *   response wins. Losing attempts are aborted locally (the SDK ignores the
- *   signal — nothing reaches the wire); the visible dismissal of the losers'
- *   stale dialogs is the bridge's `$/zcode/ask_settled` notification (see
- *   handlers/server-requests.ts emitAskSettled).
+ *   signal — nothing reaches the wire).
  *
  * Loser promises settle late (the peer answers the cancellation eventually) —
  * every raced promise carries a no-op catch so late settlements can't surface
@@ -32,7 +30,6 @@ import {
   readsSessionRewind,
   rewindCursorOf,
   terminalKey,
-  v2PrivateMethod,
   type WireUpdate,
 } from "../v2/project.js";
 import { faceOf, v2ConnectionRoot, type ClientHandle } from "./client-handle.js";
@@ -540,6 +537,25 @@ export class ClientRegistry {
     );
   }
 
+  /**
+   * Fan out a V2-only private notification (`_zcode/*`) to the V2 connections
+   * alone. The V1 face serves the official ACP surface only: these names are
+   * the bridge's own vocabulary and have no V1 consumer.
+   */
+  async notifyV2(
+    method: string,
+    build: (name: string | null) => Record<string, unknown> | null,
+  ): Promise<void> {
+    await Promise.all(
+      this.snapshot()
+        .filter((cx) => faceOf(cx) === "v2")
+        .map((cx) => {
+          const params = build(this.nameOf(cx));
+          return params ? racedNotify(cx, method, cx.notify(method, params)) : Promise.resolve();
+        }),
+    );
+  }
+
   /** Stable broadcast proxy satisfying the `AgentContext` call surface. */
   broadcast(): acp.AgentContext {
     if (!this.proxy) this.proxy = createBroadcastProxy(this);
@@ -654,13 +670,11 @@ type RawRequest = (method: string, params?: unknown, options?: unknown) => Promi
 async function projectNotify(
   handle: ClientHandle,
   sender: v2.AgentContext,
-  method: string,
+  target: string,
   params?: unknown,
   resumes?: Map<string, V2ResumeView>,
   mayWrite: () => boolean = () => true,
 ): Promise<void> {
-  const target = v2PrivateMethod(method);
-  if (!target) return; // turn-state notifications: V2 clients read state_update snapshots
   // Called through the instance: the SDK's context reads its own state.
   const notify = (m: string, p?: unknown) =>
     (sender as unknown as { notify: RawNotify }).notify(m, p);

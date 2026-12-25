@@ -29,7 +29,7 @@ import {
   sandboxActive,
 } from "./backend/sandbox.js";
 import { clearClosedSessionIds } from "./closed-sessions.js";
-import { desktopBundleAtLeast, rewindBundleSupported } from "./config/deferred-probe-capability.js";
+import { desktopBundleAtLeast, desktopBundleVersion } from "./config/deferred-probe-capability.js";
 import { resolveOfficialZCodeBaseUrl } from "./config/official-mcp-auth.js";
 import { loadUserConfig, projectMemoryEnabled } from "./config/user-config.js";
 import {
@@ -42,7 +42,7 @@ import {
 } from "./config/workflow-gate.js";
 import { BackgroundTaskListener } from "./handlers/background-tasks.js";
 import { failBackendCompactions, settleCompaction } from "./handlers/compaction.js";
-import { emitSessionTurnState, enqueueSessionSend, TURN_STATE_METHODS } from "./handlers/io.js";
+import { emitSessionTurnState, enqueueSessionSend } from "./handlers/io.js";
 import { PENDING_BACKGROUND_WORK_METHOD } from "./handlers/pending-background-work.js";
 import { SandboxRestartBatcher, flushSandboxGrants } from "./handlers/sandbox-allow.js";
 import {
@@ -336,10 +336,9 @@ export class ZcodeAcpServer {
    * (see runAutoCompactDetached in config/auto-compact.ts) AND manual
    * /compact or direct session/compact calls (extensions.ts compact()
    * registers the same flag). The turn that armed it has already returned —
-   * cancel/preempt must not touch the compaction, the drain gate must not
-   * escalate on it, a concurrent prompt HOLDS on this flag instead of racing
-   * the compact lock, and a busy-retry extends its budget to the compaction
-   * settle bound instead of failing.
+   * cancel/preempt must not touch the compaction, a concurrent prompt HOLDS
+   * on this flag instead of racing the compact lock, and a busy-retry extends
+   * its budget to the compaction settle bound instead of failing.
    */
   readonly autoCompactInFlight = new Set<string>();
   readonly compactFlights = new Map<string, Promise<Record<string, unknown>>>();
@@ -395,19 +394,6 @@ export class ZcodeAcpServer {
     { model?: string; thought?: string; at?: number }
   >();
   /**
-   * True once THIS backend process rejected a session/send with the
-   * whole-turn busy error (-32010 "A prompt is already running for this
-   * session"). 0.16.9 source semantics (sendPrompt's activeAbortController
-   * guard, server-operations.ts): the busy window spans the ENTIRE turn, so
-   * a mid-turn send can never be silently accepted as steer — while set, the
-   * prompt path skips the drain gate's pre-send poll and lets the send
-   * busy-retry loop be the single readiness authority. 0.16.5 accepts
-   * mid-generation sends as (silently dropped) steer input, so backends
-   * that never showed the rejection keep the full drain gate. Behavioral
-   * evidence only — no version sniffing. Reset on backend respawn.
-   */
-  observedSendBusyReject = false;
-  /**
    * Dynamic-workflow gate verdict for the CURRENT backend generation
    * (desktop-host parity, src/config/workflow-gate.ts): an anonymous remote
    * read resolved ONCE per backend spawn and pinned to that instance — a
@@ -431,41 +417,17 @@ export class ZcodeAcpServer {
    */
   workflowPolicyPushedMode: "onDemand" | "alwaysOn" | "boolean" | null = null;
   /**
-   * True once this backend generation ACCEPTED a mode-carrying policy push —
-   * only then may session/create·resume carry `dynamicWorkflowMode` (3.15.1;
-   * older strict schemas reject the key with no cheap retry on that path).
-   * Reset at every spawn.
-   */
-  workflowModeOnWire = false;
-  /**
-   * True once this backend generation rejected the per-session `toolDenylist`
-   * key on session/create·resume (pre-toolDenylist strict schema). While set,
-   * the key is omitted up front instead of paying a rejected round-trip per
-   * session — the tool policy is NOT applied on such a backend (warned once).
-   * Reset at every spawn.
-   */
-  toolDenylistRejected = false;
-  /**
-   * True once this backend generation rejected the user-config MCP servers
-   * the bridge unions into a client-declared `mcpServers` list (strict-schema
-   * drift — see mergeUserConfigMcpServers). While set, the union is skipped
-   * up front instead of paying a rejected round-trip per session — the user's
-   * cli/config.json servers are then NOT available on sessions that declare
-   * their own (warned once). Reset at every spawn.
-   */
-  userMcpRejected = false;
-  /**
    * `session/lifecycle/getState` availability on the CURRENT backend build:
    * null = not yet probed, true/false = the pinned verdict (app-server <
-   * 0.17.1 answers method-not-found). Pinned per backend generation like
-   * toolDenylistRejected — a respawned process may be an older build.
+   * 0.17.1 answers method-not-found). Pinned per backend generation — a
+   * respawned process may be an older build.
    */
   backendLifecycleApi: boolean | null = null;
   /**
    * `session/list`'s `sessionIds` key acceptance on the CURRENT backend build:
    * null = not yet probed, true = rejected (strict zod "Unrecognized key" —
    * fall back to per-id lifecycle probes), false = accepted. Pinned per
-   * backend generation like toolDenylistRejected.
+   * backend generation.
    */
   sessionIdsQueryRejected: boolean | null = null;
   /**
@@ -684,7 +646,7 @@ export class ZcodeAcpServer {
   /**
    * V2-shaped session state (ADR-0039): phase, last stop reason, usage and
    * background work per session — the source of the V2 `state_update`
-   * snapshots. Fed at the same single emit points the V1 turn-state uses.
+   * snapshots. Fed at the shared turn-transition emit points.
    */
   readonly v2 = new V2StateStore();
   /**
@@ -725,7 +687,7 @@ export class ZcodeAcpServer {
    * turn loop only exists while a bridge-driven prompt is registered, so
    * without this bookkeeping those turns produce messages (via the background
    * listener's forwarding) while every running indicator reads idle: no
-   * `turnState running:true`, `/status` idle, `replayMeta.turnActive` false —
+   * running V2 snapshot, `/status` idle, `replayMeta.turnActive` false —
    * the desktop showed a live streaming conversation as idle (observed live
    * 2026-11-12 on the mapon session: a sub-agent Review returned after the
    * main turn ended, the backend auto-continued for an hour, desktop idle).
@@ -879,7 +841,6 @@ export class ZcodeAcpServer {
     // dies with the runtime.
     this.workflowPolicyPushed = false;
     this.workflowPolicyPushedMode = null;
-    this.workflowModeOnWire = false;
     this.sessionAutoAllows.clear();
     // builtinProviderEnv injects the CLI's built-in provider table the way the
     // desktop host does — a bare .app-bundle CLI cannot find it on its own.
@@ -984,20 +945,20 @@ export class ZcodeAcpServer {
     // 4.0 defaults an omitted `agentAlwaysBackgroundEnabled` to true (Agent
     // calls return at once, the parent turn ends, and each finished subagent
     // triggers a backend-owned follow-up turn) — the posture the held-prompt
-    // chain now supports, so >= 4.0.0 bundles FOLLOW the upstream default
-    // unless the user config opts out (`subagents.alwaysBackground`, read
-    // live at spawn: the preferences answer is fixed per runtime anyway).
-    // Pre-4.0 schemas are strict with no such key, so it is omitted there —
-    // an explicit config value on an older bundle cannot be honored and warns
-    // once per spawn. A bridge with no readable desktop bundle cannot tell
-    // the version and omits the field (same posture as an unknown backend).
+    // chain supports, so the bridge FOLLOWS the upstream default unless the
+    // user config opts out (`subagents.alwaysBackground`, read live at spawn:
+    // the preferences answer is fixed per runtime anyway). The key rides
+    // every 4.x session create/resume; a pre-4.0 bundle gets only the
+    // support-floor warning below.
     const configuredAlwaysBackground = loadUserConfig().subagents?.alwaysBackground;
-    if (configuredAlwaysBackground !== undefined && !desktopBundleAtLeast("4.0.0")) {
-      warn("config: subagents.alwaysBackground needs a >= 4.0.0 backend — ignoring the value");
+    const bundleVersion = desktopBundleVersion();
+    if (bundleVersion !== undefined && !desktopBundleAtLeast("4.0.0")) {
+      warn(
+        `ZCode desktop bundle ${bundleVersion} is not supported — ZCode 4.0+ is required; ` +
+          "continuing best-effort",
+      );
     }
-    backend.agentAlwaysBackgroundEnabled = desktopBundleAtLeast("4.0.0")
-      ? (configuredAlwaysBackground ?? true)
-      : undefined;
+    backend.agentAlwaysBackgroundEnabled = configuredAlwaysBackground ?? true;
     // Project Memory is an explicit opt-in (#423): the desktop host answers
     // `memoryEnabled` from its own settings, and the bridge mirrors the OFF
     // posture until the user opts in (`memory.enabled` in the user config, or
@@ -1163,14 +1124,6 @@ export class ZcodeAcpServer {
     this.hydrationUnsettled.clear();
     this.hydrationWatermark.clear();
     this.compactOutcomes.clear();
-    // …and the send-semantics evidence: the respawned process may be an
-    // older build that still accepts mid-turn sends as steer.
-    this.observedSendBusyReject = false;
-    // …and the toolDenylist schema verdict: the respawned build may accept it.
-    this.toolDenylistRejected = false;
-    // …and the user-config MCP server verdict: the respawned build may
-    // accept them.
-    this.userMcpRejected = false;
     // …and the session/lifecycle/getState verdict: the respawned build may
     // predate the family (0.17.1).
     this.backendLifecycleApi = null;
@@ -1430,8 +1383,8 @@ export class ZcodeAcpServer {
    * True when the session is currently retired from remote discovery — the
    * remote-close stamp an AUTO `session/load` checks so a client reconnect
    * ladder cannot resurrect the conversation (ADR-0006 follow-up): the load
-   * replays history but skips the re-arm and answers
-   * `_meta.zcode.sessionClosed: true`.
+   * replays history but skips the re-arm and answers `_meta.zcode.sessionClosed:
+   * true` on the V2 face.
    */
   isDiscoveryRetired(acpSid: string): boolean {
     return this.discoveryRetiredAt.has(acpSid);
@@ -1849,7 +1802,7 @@ export class ZcodeAcpServer {
    * resumed in another), and clients route session-scoped notifications by
    * the payload sessionId. Anything emitted under the prompting client's id
    * alone is silently dropped by every client holding another alias, so
-   * session-scoped emits (updates, turnState, prompt echo) must loop this
+   * session-scoped emits (updates, V2 state snapshots, prompt echo) must loop this
    * list. A client holding two aliases of one conversation gets both copies —
    * pathological, accepted.
    */
@@ -1999,24 +1952,22 @@ export class ZcodeAcpServer {
         // create + resume), which mounts them fine — the declaration was the
         // only blocker keeping clients from sending http servers (#180).
         mcpCapabilities: { http: true, sse: false },
-        sessionCapabilities: { list: {}, resume: {}, fork: {} },
+        sessionCapabilities: {
+          list: {},
+          resume: {},
+          fork: {},
+          close: {},
+          archive: {},
+          title: {},
+        },
+        // quota/status (ACP 2.16.0): the combined plan quota as pools and
+        // meters, shared with the V2 face (src/v2/quota.ts).
+        quota: {},
         // Read-only session file access lives on the bridge's loopback /fs
         // endpoint, hub-proxied at /api/instances/{id}/fs/* (ADR-0004).
-        // turnState: the out-of-band running notifications this bridge emits,
-        // old and new spellings (#311) — see TURN_STATE_METHODS.
-        // rewind: session/edit_user_message + session/retry_turn (v4
-        // editUserQuery/retryTurn). The floor is source-verified — the v4
-        // rewind command set and rowsRange predate desktop 3.14.3 (the
-        // earliest upstream tag) and were audited additive through 3.18.2 —
-        // so the static bundle version gates at initialize (before any
-        // backend exists to probe), fail closed on unreadable bundles.
-        // Absent (not false) below the floor — the established "unsupported"
-        // spelling, cf. _meta.zcode.fs.
         _meta: {
           zcode: {
             fs: true,
-            turnState: [...TURN_STATE_METHODS],
-            ...(rewindBundleSupported() ? { rewind: true } : {}),
             // Pending-background-work signal (t3code idle-teardown contract,
             // 2026-11-30): the value IS the read-only query method's name
             // (`_zcode/pendingBackgroundWork`, handlers/pending-background-

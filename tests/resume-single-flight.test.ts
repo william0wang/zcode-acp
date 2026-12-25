@@ -69,8 +69,6 @@ function makeBackend(spec: FakeBackendSpec): {
       switch (method) {
         case "session/resume":
           return spec.resumeGate ?? (spec.resumeResult ? { result: spec.resumeResult } : {});
-        case "workspace/updateProviderRegistry":
-          return { result: {} };
         case "session/read":
           return {
             result: { projection: { contextUsed: 0 }, settings: spec.readSettings ?? {} },

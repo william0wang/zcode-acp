@@ -899,7 +899,7 @@ describe("session/prompt (relay face)", () => {
     expect(meta.zcode.tps).toBe(Math.round(500_000 / meta.zcode.llmMs) / 10);
   });
 
-  it("the V1 answer carries the clocks and the rate beside the usage", async () => {
+  it("the V1 answer carries the usage alone, with no private figures", async () => {
     const { relay, upstream } = await startRelay();
     const client = await connectV1(relay);
     const sid = await newSessionV1(client, upstream, "s1");
@@ -910,17 +910,12 @@ describe("session/prompt (relay face)", () => {
     releases[0]({ ok: true, result: { stopReason: "end_turn", usage: { outputTokens: 10 } } });
     const response = await pending;
     expect(response.error).toBeUndefined();
-    // The tokens where ACP puts them; the relay's figures beside them.
+    // The tokens where ACP puts them; the relay's figures ride V2 state snapshots alone.
     expect(response.result).toMatchObject({
       stopReason: "end_turn",
       usage: { outputTokens: 10 },
     });
-    const extras = (response.result as { _meta?: { zcode?: { usage?: Record<string, number> } } })
-      ._meta?.zcode?.usage;
-    // toMatchObject passes an undefined property: presence is asserted apart.
-    expect(extras).toHaveProperty("llmMs");
-    expect(extras).toHaveProperty("tps");
-    expect(extras?.tps).toBe(Math.round(100_000 / (extras?.llmMs as number)) / 10);
+    expect(response.result).not.toHaveProperty("_meta.zcode.usage");
   });
 
   it("an upstream's fork cursor reaches every holder as it came, the sender included", async () => {

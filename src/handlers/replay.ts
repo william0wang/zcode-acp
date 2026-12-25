@@ -1,6 +1,6 @@
 /**
  * Tail replay kernel — slicing, cursor pagination, and the `session/load`
- * replay/`session/load_earlier` handlers (Proposal 0001 / ADR-0003).
+ * replay/`_zcode/session/load_earlier` handlers (Proposal 0001 / ADR-0003).
  *
  * session/load replays history as session/update notifications; for long
  * sessions that cost is O(full history) on every attach and reconnect. The
@@ -51,7 +51,7 @@ export interface ReplayMeta {
    * True when a turn for this session is still in flight on the bridge.
    * Re-attaching clients (mobile reconnect, second editor) restore their
    * "running" UI from this; they did not send the prompt, so only this flag
-   * and the `$/zcode/turnState` notifications tell them a turn is active.
+   * tells a V1 re-attaching client a turn is active.
    */
   turnActive?: boolean;
 }
@@ -61,7 +61,7 @@ export interface ReplaySlice {
   meta: ReplayMeta;
 }
 
-/** `session/load_earlier` params (top-level — our parser, not an ACP spec method). */
+/** `_zcode/session/load_earlier` params (top-level — our parser, not an ACP spec method). */
 export interface LoadEarlierParams {
   sessionId: string;
   before?: string;
@@ -233,40 +233,24 @@ export function readLoadIntent(params: acp.LoadSessionRequest): "auto" | "user" 
 }
 
 /**
- * Normalize the 3.18+ `session/messages` wire shape onto the bridge's
- * `info.id` spelling. 3.18.0 started serving history through the legacy
- * protocol mapper (upstream `message-mapper.ts`), whose message info spells
- * the id `messageId` — the Core shape the bridge was built against carries
+ * Normalize the `session/messages` wire shape onto the bridge's `info.id`
+ * spelling. The backend serves history through the legacy protocol mapper
+ * (upstream `message-mapper.ts`), whose message info spells the id
+ * `messageId` — the Core shape the bridge was built against carries
  * `info.id`. Without this mapping every id-based consumer silently degrades
  * to its id-less fallback (differ dedup/anchor, replay pagination cursors,
  * edit-diff tool lookup), and the turn-completion replay re-dispatches
  * live-streamed text under chunkMsgId — the duplicate-message bug observed
- * live 2026-11-12. Messages that already carry `info.id` (pre-3.18 backends)
- * pass through untouched.
+ * live 2026-11-12.
  */
 export function normalizeWireMessages(messages: ZcodeMessage[]): ZcodeMessage[] {
-  let rewired = false;
   for (const m of messages) {
     const info = m?.info as { id?: unknown; messageId?: unknown } | undefined;
-    if (typeof info?.id !== "string" || !info.id) {
-      if (typeof info?.messageId === "string" && info.messageId) {
-        (m.info as { id?: string }).id = info.messageId;
-        rewired = true;
-      }
+    if (typeof info?.messageId === "string" && info.messageId) {
+      (m.info as { id?: string }).id = info.messageId;
     }
   }
-  if (rewired) warnOnceMessageIdWire();
   return messages;
-}
-
-let messageIdWireWarned = false;
-function warnOnceMessageIdWire(): void {
-  if (messageIdWireWarned) return;
-  messageIdWireWarned = true;
-  warn(
-    "session/messages carries the 3.18+ wire shape (info.messageId, no info.id) — " +
-      "normalized onto info.id for all id-based consumers",
-  );
 }
 
 /**
@@ -774,7 +758,7 @@ export async function replayMessages(
 }
 
 /**
- * `session/load_earlier` — deliver one page of history strictly older than
+ * `_zcode/session/load_earlier` (V2) — deliver one page of history strictly older than
  * the `before` cursor, oldest → newest (clients prepend). Requires the
  * session to already be attached in this bridge; pagination never triggers
  * an implicit backend resume.
@@ -800,7 +784,7 @@ export async function loadEarlier(
     await withReplayBatch(acpSid, () =>
       replayMessages(cx, acpSid, slice.batch, { earlierPage: true }),
     );
-    log(`session/load_earlier: ${slice.meta.replayedMessages} messages before cursor`);
+    log(`_zcode/session/load_earlier: ${slice.meta.replayedMessages} messages before cursor`);
     return { replayMeta: slice.meta };
   } finally {
     finish?.();

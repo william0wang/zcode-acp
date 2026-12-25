@@ -60,7 +60,6 @@ import { warmStartPlanVerdict } from "../quota/startplan.js";
 import { warmTeamPlanVerdict } from "../config/team-plan-verdict.js";
 import { noteUserActivity, pushSettled, pushSourceLabel } from "../push/push.js";
 import { goalLoopModules } from "../goal-loop/lazy.js";
-import { buildProviderRegistry } from "../config/provider-registry.js";
 import { configProviderIdFor, pushAccountProviderConfig } from "../config/account-provider.js";
 import { initialSessionMode, pinAdvertisedModel } from "../config/settings.js";
 import { probeInitialModelCatalog } from "../config/initial-model-catalog.js";
@@ -70,7 +69,7 @@ import {
   lastSwitchedModelValue,
 } from "../config/runtime-model.js";
 import { toWireMcpServers } from "../config/client-mcp-servers.js";
-import { clientServersOf, mergeUserConfigMcpServers } from "../config/user-mcp-servers.js";
+import { mergeUserConfigMcpServers } from "../config/user-mcp-servers.js";
 import {
   effectiveWorkflowGate,
   effectiveWorkflowGateNow,
@@ -96,7 +95,7 @@ import {
   isTransientTurnError,
   ProjectionDiffer,
 } from "../translators/index.js";
-import { TURN_RATE_INTERVAL_MS, turnRate } from "../turn-rate.js";
+import { TURN_RATE_INTERVAL_MS } from "../turn-rate.js";
 import { clientConnectionRoot, log, warn, zcodeHomeDir } from "../utils.js";
 import { cancelV2Background, parentOfChild, replayV1Subagents } from "../v2/background.js";
 import type { PendingTurn, TurnStartedInfo, ZcodeAcpServer } from "../server.js";
@@ -290,18 +289,6 @@ async function initialCatalogForNew(
 }
 
 /**
- * A pre-3.15 backend's strict mode-enum rejection of `guarded` (zod wording:
- * "Invalid enum value. Expected 'plan' | …, received 'guarded'"). Drove the
- * create retry below — the mode is advertised ahead of backend rollouts.
- * The message alone cannot decide it: a 3.15.1 enum error for a DIFFERENT
- * misconfigured mode LISTS `guarded` among the expected values, so the retry
- * additionally gates on the create having actually sent `guarded`.
- */
-function rejectsModeGuarded(message: string | undefined): boolean {
-  return !!message && /guarded/i.test(message) && /invalid/i.test(message);
-}
-
-/**
  * Dynamic-workflow session flags (desktop-host parity, src/config/workflow-gate.ts):
  * `{dynamicWorkflowEnabled:true}` rides every session/create·resume when the
  * EFFECTIVE gate (local override first, else the pinned remote verdict) is
@@ -313,11 +300,8 @@ function rejectsModeGuarded(message: string | undefined): boolean {
  * 6s timeout, well under a backend boot. Fork and sub-agent sessions copy the
  * flag inside the backend — no bridge-side injection point for those.
  *
- * 3.15.1: an onDemand verdict additionally carries `dynamicWorkflowMode` —
- * alwaysOn is the boolean's implied default upstream, so only onDemand needs
- * the field. The mode key rides ONLY after the generation's mode-carrying
- * policy push was ACCEPTED (`server.workflowModeOnWire`): older backends
- * reject the key with "Unrecognized key" and create/resume has no retry.
+ * An onDemand verdict additionally carries `dynamicWorkflowMode` — alwaysOn is
+ * the boolean's implied default upstream, so only onDemand needs the field.
  */
 async function workflowFlag(
   server: ZcodeAcpServer,
@@ -329,7 +313,7 @@ async function workflowFlag(
   ensureWorkflowPolicyPushed(server);
   const gate = await effectiveWorkflowGate(server);
   if (!gate?.enabled) return {};
-  if (gate.mode === "onDemand" && server.workflowModeOnWire) {
+  if (gate.mode === "onDemand") {
     return { dynamicWorkflowEnabled: true, dynamicWorkflowMode: "onDemand" };
   }
   return { dynamicWorkflowEnabled: true };
@@ -352,71 +336,10 @@ async function workflowFlag(
  * which ordinary prompts must not spoof. Residual: session/fork has no
  * tool-face field and its `inherit` does not copy the list, so a fork runs
  * without it until its next resume.
- *
- * Omitted outright once this backend generation rejected the key
- * (`server.toolDenylistRejected`) — see rejectsToolDenylistKey.
  */
-function toolDenylistParam(
-  server: ZcodeAcpServer,
-): { toolDenylist: string[] } | Record<string, never> {
-  if (server.toolDenylistRejected) return {};
+function toolDenylistParam(): { toolDenylist: string[] } | Record<string, never> {
   const list = disallowedToolList();
   return list.length > 0 ? { toolDenylist: list } : {};
-}
-
-/**
- * Pre-toolDenylist backend: strict zod rejects the key ("Unrecognized key:
- * toolDenylist", quoted or bare). Word-bounded so an unrelated unrecognized
- * key does not trigger the drop-and-retry.
- */
-function rejectsToolDenylistKey(message: string | undefined): boolean {
-  return !!message && /unrecognized/i.test(message) && /\btoolDenylist\b/i.test(message);
-}
-
-/**
- * Record a toolDenylist schema rejection for this backend generation and say
- * so ONCE — the user's tool policy is not applied on such a backend, which
- * must not pass silently.
- */
-function noteToolDenylistRejected(server: ZcodeAcpServer, method: string): void {
-  if (!server.toolDenylistRejected) {
-    warn(
-      `${method}: backend rejects toolDenylist — retrying without it; ` +
-        `ZCODE_DISALLOWED_TOOLS / the Cron* default are NOT applied on this backend`,
-    );
-  }
-  server.toolDenylistRejected = true;
-}
-
-/**
- * A backend rejection of the `mcpServers` param — the user-config servers
- * merged into a client list failed its strict schema. Word-bounded like the
- * toolDenylist sibling: an unrelated rejection (an unrecognized key
- * elsewhere, a client entry of its own) must not trigger the drop-and-retry.
- */
-function rejectsMcpServersParam(message: string | undefined): boolean {
-  return !!message && /\bmcpServers\b/i.test(message);
-}
-
-/**
- * Record that rejection for this backend generation and say so ONCE — the
- * user's config.json servers are NOT available on sessions that declare their
- * own while the verdict stands (see mergeUserConfigMcpServers).
- */
-function noteUserMcpRejected(
-  server: ZcodeAcpServer,
-  method: string,
-  message: string | undefined,
-): void {
-  if (!server.userMcpRejected) {
-    warn(
-      `${method}: backend rejects the user-config MCP servers (cli/config.json mcp.servers) — ` +
-        `retrying with the client-provided ones only; they stay off on client-declared sessions ` +
-        `until the backend respawns`,
-    );
-  }
-  log(`${method}: mcpServers rejected — ${message ?? ""}`);
-  server.userMcpRejected = true;
 }
 
 /**
@@ -468,9 +391,9 @@ async function resumeParams(
     sessionId: zcodeSid,
     ...(server.serveMode ? { workspace: workspaceFor(cwd) } : {}),
     ...(await workflowFlag(server)),
-    ...toolDenylistParam(server),
+    ...toolDenylistParam(),
   };
-  const mergedMcp = mergeUserConfigMcpServers(mcpServers, server.userMcpRejected);
+  const mergedMcp = mergeUserConfigMcpServers(mcpServers);
   if (mergedMcp) {
     params.mcpServers = mergedMcp;
     if (mergedMcp !== mcpServers) {
@@ -639,19 +562,20 @@ async function verifyServeWorkspace(server: ZcodeAcpServer, zcodeSid: string): P
 }
 
 /**
- * Push the provider registry to the backend so third-party providers (those in
- * config.json) are recognised. The V4 backend doesn't auto-load them from
- * config.json — without this RPC a session switching to a third-party model
- * fails with `provider_not_configured`. Best-effort: failures are logged, not
- * thrown, so a registry push problem never blocks session creation.
+ * Push the account snapshot to the backend so `account:*` coding-plan
+ * providers are recognised (desktop-host parity). The V4 backend builds its
+ * registry from the bundled table + personal config + that snapshot, so
+ * without this RPC a session switching to a plan model fails with
+ * `provider_not_configured`. Best-effort: failures are logged, not thrown, so
+ * a registry push problem never blocks session creation.
  */
-async function syncProviderRegistry(server: ZcodeAcpServer, cwd: string): Promise<void> {
+async function syncProviderRegistry(server: ZcodeAcpServer): Promise<void> {
   try {
-    // Account-plan providers first: 3.12+ app-servers build their registry from
-    // the bundled table + personal config + an ACCOUNT snapshot the desktop
-    // host pushes (`provider/updateAccountConfig`). Headless launches have no
-    // host, so every `account:*` provider stays entitled:false and the GLM
-    // models the user's config selects never reach `settings.model.available`
+    // Account-plan providers: 3.12+ app-servers build their registry from the
+    // bundled table + personal config + an ACCOUNT snapshot the desktop host
+    // pushes (`provider/updateAccountConfig`). Headless launches have no host,
+    // so every `account:*` provider stays entitled:false and the GLM models
+    // the user's config selects never reach `settings.model.available`
     // (verified 2026-09 — switches then fail with "Provider Registry 中不存在
     // Model"). Pushing the snapshot restores desktop parity. Best-effort.
     //
@@ -662,35 +586,6 @@ async function syncProviderRegistry(server: ZcodeAcpServer, cwd: string): Promis
     // network at all).
     await Promise.all([warmStartPlanVerdict(), warmTeamPlanVerdict()]);
     await pushAccountProviderConfig(await server.ensureBackend(), () => server.nextId());
-    const registry = buildProviderRegistry();
-    if (registry.providers.length === 0) {
-      // Every configured provider lacks models (or none are configured). The
-      // empty payload is schema-valid, but the backend applies registries
-      // replace-style — pushing it would CLEAR providers synced earlier. Most
-      // users configure no third-party provider at all, so this is the common
-      // path, not an error.
-      log("provider-registry: no usable providers — skipping sync");
-      return;
-    }
-    const resp = await (
-      await server.ensureBackend()
-    ).request(
-      server.nextId(),
-      "workspace/updateProviderRegistry",
-      { workspace: workspaceFor(cwd), registry },
-      10000,
-    );
-    if (resp.error) {
-      // 3.12+ removed the method (the registry is built from the bundled table,
-      // personal config, and the account snapshot) — a no-op, not a failure.
-      if (resp.error.code === -32601) {
-        log("provider-registry: backend has no workspace/updateProviderRegistry (3.12+)");
-      } else {
-        warn(`provider-registry: sync failed: ${resp.error.message}`);
-      }
-      return;
-    }
-    log("provider-registry: synced to backend");
   } catch (e) {
     warn(`provider-registry: sync threw (${e instanceof Error ? e.message : String(e)})`);
   }
@@ -890,8 +785,8 @@ const LIFECYCLE_PROBE_TIMEOUT_MS = 5000;
  *   "Session not found: <sid>", which isSessionGoneError already matches); no
  *   reload can fix that.
  * - "unknown" — everything else: method unsupported on this build (verdict
- *   pinned per backend generation via `server.backendLifecycleApi`, mirroring
- *   toolDenylistRejected), a transient RPC failure, or a non-ready state
+ *   pinned per backend generation via `server.backendLifecycleApi`), a
+ *   transient RPC failure, or a non-ready state
  *   (unloaded/starting/stopping/faulted) where the safe move is the existing
  *   reload — its session/resume carries mcpServers (#193) and toolDenylist
  *   (#340), which the lifecycle family's ensureReady does NOT, so ensureReady
@@ -1074,7 +969,7 @@ export async function resolveSessionForRequest(
     // real provider (max/high/low). Also covers third-party providers for
     // later model switches (provider_not_configured). Best-effort — a failed
     // push logs and continues, the session still works over the fallback.
-    await syncProviderRegistry(server, pending.cwd);
+    await syncProviderRegistry(server);
     // Client-provided MCP servers (ACP session/new mcpServers) ride along
     // when the lazy session materializes. The backend accepts the ACP array
     // shape verbatim. They are the session's WHOLE user-level MCP set though:
@@ -1094,7 +989,7 @@ export async function resolveSessionForRequest(
       // Dynamic-workflow enable rides create only when the gate says so —
       // workflowFlag writes nothing otherwise (strict zod).
       ...(await workflowFlag(server)),
-      ...toolDenylistParam(server),
+      ...toolDenylistParam(),
     };
     if (pending.mcpServers && pending.mcpServers.length > 0) {
       createParams.mcpServers = pending.mcpServers;
@@ -1109,7 +1004,7 @@ export async function resolveSessionForRequest(
       }
     }
     const clientMcp = createParams.mcpServers as ZcodeMcpServer[] | undefined;
-    const mergedMcp = mergeUserConfigMcpServers(clientMcp, server.userMcpRejected);
+    const mergedMcp = mergeUserConfigMcpServers(clientMcp);
     if (mergedMcp && mergedMcp !== clientMcp) {
       createParams.mcpServers = mergedMcp;
       log(
@@ -1117,36 +1012,10 @@ export async function resolveSessionForRequest(
           `(${mergedMcp.length - (clientMcp?.length ?? 0)} from user config)`,
       );
     }
-    // Compat retries build on the params ACTUALLY sent last, so a second
-    // rejection does not resurrect a key the first retry already dropped.
-    let sent = createParams;
+    const sent = createParams;
     if (generation !== server.backendGeneration)
       throw new Error("backend generation changed during create");
     let resp = await backend.request(server.nextId(), "session/create", sent, 15000);
-    if (resp.error && sent.mode === "guarded" && rejectsModeGuarded(resp.error.message)) {
-      // 3.15.1's `guarded` on a pre-3.15 backend: the strict mode enum rejects
-      // it and the whole create dies. Retry without the mode key (the backend
-      // default then applies) and say so once — a session that works beats a
-      // configured mode that bricks session/new.
-      warn('session/create: backend rejects mode "guarded" — retrying with its default mode');
-      sent = { ...sent };
-      delete sent.mode;
-      resp = await backend.request(server.nextId(), "session/create", sent, 15000);
-    }
-    if (resp.error && "toolDenylist" in sent && rejectsToolDenylistKey(resp.error.message)) {
-      noteToolDenylistRejected(server, "session/create");
-      sent = { ...sent };
-      delete sent.toolDenylist;
-      resp = await backend.request(server.nextId(), "session/create", sent, 15000);
-    }
-    const userMcpClientOnly = clientServersOf(sent.mcpServers);
-    if (resp.error && userMcpClientOnly !== null && rejectsMcpServersParam(resp.error.message)) {
-      // Schema-compat retry, bounded by construction: the client list alone
-      // can no longer match this guard.
-      noteUserMcpRejected(server, "session/create", resp.error.message);
-      sent = { ...sent, mcpServers: userMcpClientOnly };
-      resp = await backend.request(server.nextId(), "session/create", sent, 15000);
-    }
     if (resp.error) {
       throw new Error(`zcode create failed: ${resp.error.message ?? ""}`);
     }
@@ -1167,7 +1036,6 @@ export async function resolveSessionForRequest(
     server.pendingSessions.delete(acpSid);
     server.registerSession(acpSid, sid);
     // A create that accepted "plan" can echo its underlying "build" mode.
-    // Compatibility retries can also omit the original creation mode.
     const settings = settingsFromResult(result);
     const accepted = typeof sent.mode === "string" ? sent.mode : undefined;
     const base = baseModeFromSettings(settings) ?? accepted;
@@ -1651,7 +1519,7 @@ export async function resumeSession(
     // Push the provider registry BEFORE resume: a resumed session may carry a
     // third-party model in its history, and the backend needs the provider
     // registered to even process the resume turn.
-    await syncProviderRegistry(server, cwd);
+    await syncProviderRegistry(server);
     try {
       const outcome = await resumePreservingModel(server, zcParams);
       resumeResult = outcome.result;
@@ -1839,7 +1707,7 @@ export async function resumeIntoSession(
     // Same settle-before-read as loadSession: the resume flight's history
     // snapshot must not race an active background notification turn's tail.
     await waitForBackgroundTurnIdle(server, zcodeTarget);
-    await syncProviderRegistry(server, cwd);
+    await syncProviderRegistry(server);
     const outcome = await resumePreservingModel(
       server,
       // Session-lifetime MCP set keeps riding every resume (#193).
@@ -2116,8 +1984,9 @@ export async function loadSession(
   // an auto re-arm would re-advertise the sid → the heartbeat reports it →
   // the hub clears the close tombstone group → the conversation resurrects
   // on every surface and the auto-409 gate disarms with it. The response
-  // discloses the suppression via `_meta.zcode.sessionClosed: true` so the
-  // client can retire its tab locally. "user" (the default — old clients)
+  // discloses the suppression via `_meta.zcode.sessionClosed: true` on the V2
+  // answer so the client can retire its tab locally. "user" (the default —
+  // old clients)
   // keeps the manual-reopen re-arm exactly as before. Retirement is checked
   // BOTH in memory AND in the durable close record: a serve-origin bridge
   // EXITS on last close, so the hub-incubated successor process has no
@@ -2141,7 +2010,7 @@ export async function loadSession(
     // Push the provider registry BEFORE resume: a loaded session may carry a
     // third-party model in its history, and the backend needs the provider
     // registered to process the resume turn.
-    await syncProviderRegistry(server, cwd);
+    await syncProviderRegistry(server);
     try {
       const outcome = await resumePreservingModel(server, zcParams, {
         skipSettle: metadataOnly,
@@ -2314,10 +2183,11 @@ export async function loadSession(
     ...sessionOptions,
     // Additive replay metadata — the anchor for load_earlier pagination.
     replayMeta: describeReplay(slice),
-    // The auto-load retirement disclosure (see retiredForAuto above): tells
-    // the reconnecting client the conversation was closed remotely so it can
-    // retire the tab instead of re-attaching next wake.
-    ...(retiredForAuto ? { _meta: { zcode: { sessionClosed: true } } } : {}),
+    // The auto-load retirement disclosure (see retiredForAuto above) is V2's:
+    // the product clients' reconnect ladder reads it to retire the tab
+    // instead of re-attaching next wake. The V1 face serves the official ACP
+    // surface alone, so its answers carry no private `_meta` field for this.
+    ...(retiredForAuto && faceOf(cx) === "v2" ? { _meta: { zcode: { sessionClosed: true } } } : {}),
   };
   if (server.clients.advertisesSubagents(cx)) {
     // Replay live subagents AFTER the load response resolves: during
@@ -2370,7 +2240,10 @@ export interface PromptRunOptions {
   /** Client submission identity carried through to `turn.started.inputId` on V2. */
   inputId?: string;
   /** The v4 delivery outcome (a queued or guided input starts no turn here). */
-  onDelivery?: (delivery: "started" | "queued" | "guided") => void;
+  onDelivery?: (
+    delivery: "started" | "queued" | "guided",
+    info?: { commandId?: string; queueItemId?: string },
+  ) => void;
   /** This prompt was cancelled without a backend accepting its input. */
   onCancelledBeforeSend?: () => void;
   /** Called once the turn's own `turn.started` passed the attribution gate. */
@@ -2405,7 +2278,7 @@ export async function prompt(
   // the first window flushed) cancels the continuation round itself and
   // queues its own continuation — with single-shot consumption that entry
   // would be orphaned and later hijack an UNRELATED cancelled prompt (ESC,
-  // preempt, drain gate). Loop so each cancelled round adopts the newest
+  // preempt). Loop so each cancelled round adopts the newest
   // continuation; the bound keeps a pathological cycle from chaining
   // forever.
   const zcodeSid = server.resolveSid(params.sessionId) ?? params.sessionId;
@@ -2512,15 +2385,18 @@ export interface RunOneTurnOptions {
   /** V2: submit through v4 `sendText` (held queue) instead of legacy `session/send`. */
   v4Send?: V4PromptSend;
   /** V2: the v4 delivery outcome of `v4Send`. */
-  onDelivery?: (delivery: "started" | "queued" | "guided") => void;
+  onDelivery?: (
+    delivery: "started" | "queued" | "guided",
+    info?: { commandId?: string; queueItemId?: string },
+  ) => void;
 }
 
 /**
  * One backend round, shared by the prompt path and the goal-loop driver
  * (ADR-0022): listener + differ baseline, subscribe with -32004 eviction
- * recovery, send-busy retry, drain gate after a recent cancel, the
+ * recovery, send-busy retry, the
  * event-driven turn loop with transient-failure retry, and the finally
- * cleanup (pendingTurns deregistration, discovery/quota refresh, turnState).
+ * cleanup (pendingTurns deregistration, discovery/quota refresh, idle state).
  * Every line here encodes an observed production failure — never reimplement
  * a second send/subscribe/retry path.
  */
@@ -2533,26 +2409,20 @@ export async function runOneTurn(
   // below (respawn swaps the process they are bound to).
   let backend = opts.backend;
   const attachments = opts.attachments ?? [];
-  // Out-of-band running indicator, BROADCAST to every attached client (no
-  // cx): the prompting connection is a registry member too, so it still
-  // receives the transition exactly once. Attach-only clients depend on the
-  // END transition to clear their running state and flush queued follow-ups
-  // — a cx-targeted emit never reached them, so force-sending from an
-  // attached client cancelled the foreign turn but never sent the queued
-  // message (observed 2026-10-21). Emitted per attached alias (see
-  // server.sessionAliases) so a client holding this conversation under a
-  // different ACP id opens its live turn too. Best-effort: a dead client must
-  // not fail the turn. The END transition carries the turn's usage + wall
-  // time (see emitSessionTurnState) so attach-only clients can paint their
-  // cache/speed readouts for turns driven from elsewhere.
+  // Out-of-band V2 state transition (see emitSessionTurnState): V2 holders of
+  // every alias get a fresh snapshot so a client holding this conversation
+  // under another ACP id follows its live turn too. The END transition carries
+  // the turn's usage + wall time so they can paint cache/speed readouts for
+  // turns driven from elsewhere. Best-effort: a dead client must not fail the
+  // turn.
   const emitTurnState = (
     running: boolean,
     extras?: { usage?: acp.Usage; turnMs?: number; llmMs?: number },
   ) => emitSessionTurnState(server, acpSid, running, undefined, extras);
   const turnStartedAt = Date.now();
   let lastUsage: acp.Usage | undefined;
-  // The turn's LLM-only clock (generation rate denominator), lifted from the
-  // published `_meta.zcode.usage.llmMs` — same value every consumer sees.
+  // The turn's LLM-only clock (generation rate denominator), read off the
+  // result's internal figures (turnFiguresOf) — same value every consumer sees.
   let lastLlmMs: number | undefined;
   // Report "running" only while no other turn for the session took over
   // (preempt): the preempting turn's own running:true must survive. A
@@ -2693,43 +2563,11 @@ export async function runOneTurn(
 
       const chunkMsgId = randomUUID();
 
-      // Drain gate: a recent cancel/preempt means the backend side needs
-      // settling before the send — see drainBackendAfterCancel. EXEMPT while a
-      // detached auto-compact runs: it legitimately holds the prompt lock, and
-      // the gate's close escalation would tear down the resident runtime and
-      // kill the compaction — the busy-reject below rejects the send outright
-      // instead of waiting it out.
-      const cancelledRecently =
-        server.lastCancelledAt.get(zcodeSid) !== undefined &&
-        Date.now() - server.lastCancelledAt.get(zcodeSid)! < DRAIN_WINDOW_MS &&
-        !server.autoCompactInFlight.has(zcodeSid);
-      // Drain gate, behavior-adaptive: on a backend that has REJECTED a send
-      // with the whole-turn busy error (0.16.9 — sendPrompt's
-      // activeAbortController guard spans the entire turn), a mid-turn send
-      // is never accepted as steer, so the send loop's busy-retry below is
-      // the authoritative readiness probe and the pre-send poll (with its
-      // close-escalation) is skipped. Backends that never showed the
-      // rejection (0.16.5: a mid-generation send is accepted as steer and
-      // silently dropped) keep the full gate.
-      const drainRan = cancelledRecently && !server.observedSendBusyReject;
-      if (drainRan) {
-        const drained = await drainBackendAfterCancel(server, {
-          acpSid,
-          zcodeSid,
-          turn,
-          listener,
-          monitor: new TurnMonitor(backend, zcodeSid, () => server.nextId()),
-          differ,
-          cx,
-        });
-        if (drained === "cancelled") return { stopReason: "cancelled" };
-      }
-
       // Send the prompt, retrying while the backend reports it's still busy.
       // The backend's prompt lock is the single authoritative readiness signal:
-      // a rejected send (1308 "prompt is running" on 0.16.5; -32010 "A prompt
-      // is already running for this session" spanning the WHOLE turn on
-      // 0.16.9) means a previous turn (cancelled, preempted, or still
+      // a rejected send (-32010 "A prompt is already running for this
+      // session", sendPrompt's activeAbortController guard spanning the WHOLE
+      // turn) means a previous turn (cancelled, preempted, or still
       // finalising) hasn't released the lock yet. Rather than guessing when
       // the backend is ready — or blocking on a local shadow flag — we retry
       // with a fixed delay until the backend accepts. This covers the preempt
@@ -2797,17 +2635,14 @@ export async function runOneTurn(
           turn.face === "v2" ? turn.inputId : undefined,
         );
         if (outcome.kind !== "started") {
-          opts.onDelivery?.(outcome.kind);
-          return {
-            stopReason: "end_turn",
-            _meta: {
-              zcode: {
-                delivery: outcome.kind,
-                commandId: outcome.commandId,
-                ...(outcome.kind === "queued" ? { queueItemId: outcome.queueItemId } : {}),
-              },
-            },
-          };
+          // The V2 face answers at insertion and builds its own delivery meta
+          // (v2/session.ts); the shared pipeline reports the outcome through
+          // the callback alone — no private `_meta` rides the V1 answer.
+          opts.onDelivery?.(outcome.kind, {
+            commandId: outcome.commandId,
+            ...(outcome.kind === "queued" ? { queueItemId: outcome.queueItemId } : {}),
+          });
+          return { stopReason: "end_turn" };
         }
         opts.onDelivery?.("started");
         const droppedBacklog = listener.dropBacklogBeforeOwnTurn();
@@ -2823,18 +2658,9 @@ export async function runOneTurn(
           return { stopReason: "cancelled" };
         }
         sendAttempt++;
-        // Wait before sending when a recent cancel/preempt makes a busy reject
-        // likely — right after stop the backend is in its recovery window and
-        // will reject an immediate send. On the first attempt with no recent
-        // cancel, send immediately so normal prompts aren't delayed.
-        const recentCancel = server.lastCancelledAt.get(zcodeSid);
-        // With whole-turn busy semantics a rejection is cheap and retried —
-        // no need to pre-sleep after a cancel on such backends.
-        const expectBusy =
-          sendAttempt > 1 ||
-          (!server.observedSendBusyReject &&
-            recentCancel !== undefined &&
-            Date.now() - recentCancel < SEND_RETRY_TIMEOUT_MS);
+        // Wait before sending when a retry is due — a rejected send is cheap
+        // and retried, so only a retry pays the delay.
+        const expectBusy = sendAttempt > 1;
         if (expectBusy) {
           await sleep(SEND_RETRY_INTERVAL_MS);
           if (turn.cancelled) {
@@ -2848,15 +2674,20 @@ export async function runOneTurn(
           if (accepted.accepted) {
             // A retried send means another turn (typically the cancelled
             // one) was still unwinding during our attempts and commits its
-            // residue AFTER this turn's pre-send baseline. The drain gate
-            // re-baselines after its wait; the fast path has no wait, so
-            // re-baseline here or the completion diff replays that residue
-            // as this turn's output. Same for a recent cancel whose drain
-            // gate was skipped (busy-reject backend): the cancelled turn's
-            // finalization can still land inside the subscribe round-trip.
-            // The residue is appended after the anchor, so the native
-            // cursor scopes the read to exactly what must be marked seen.
-            if (sendAttempt > 1 || (cancelledRecently && !drainRan)) {
+            // residue AFTER this turn's pre-send baseline. So does a FIRST
+            // attempt sent behind a recent cancel: the legacy prompt lock
+            // covers legacy-sent turns alone, and a turn the v4 face started
+            // (a drained queue item, a held chain's follow-up) is accepted at
+            // once while the stopped turn's finalisation still lands.
+            // Re-baseline here or the completion diff replays that residue as
+            // this turn's output. The residue is appended after the anchor, so
+            // the native cursor scopes the read to exactly what must be marked
+            // seen.
+            const recentCancel = server.lastCancelledAt.get(zcodeSid);
+            if (
+              sendAttempt > 1 ||
+              (recentCancel !== undefined && Date.now() - recentCancel < CANCEL_RESIDUE_WINDOW_MS)
+            ) {
               differ.markSeen(
                 await fetchMessagesSinceAnchor(server, zcodeSid, differ.historyAnchor),
               );
@@ -2887,19 +2718,6 @@ export async function runOneTurn(
           sendErrCode === 1308 ||
           sendErrMsg.includes("prompt is running") ||
           sendErrMsg.includes("already running");
-        // Whole-turn busy rejection observed (code AND message: -32010 is
-        // shared by unrelated errors, e.g. "Subagent sessions are read-only")
-        // — this backend never accepts a mid-turn send as steer. Disarm the
-        // drain gate's pre-send poll for the rest of this backend process.
-        if (
-          isBusy &&
-          sendErrCode === -32010 &&
-          sendErrMsg.includes("already running") &&
-          !server.observedSendBusyReject
-        ) {
-          server.observedSendBusyReject = true;
-          log("  [send] whole-turn busy rejection observed — drain gate disarmed for this backend");
-        }
         const isWarming = isTransientSendError(sendResp.error.message ?? "");
         if (!isBusy && !isWarming) {
           // Permanent error (auth, malformed, …) — don't retry, surface it.
@@ -2968,11 +2786,10 @@ export async function runOneTurn(
             `zcode send failed: ${isBusy ? "backend still busy" : "send keeps being rejected"} after ${Math.round(budget / 1000)}s (${sendResp.error.message ?? ""})`,
           );
         }
-        // Fast-path parity with the drain gate's wait note: the pre-send
-        // poll was skipped (whole-turn busy semantics), so this busy wait is
-        // the first thing telling the user their prompt queues behind a
-        // turn. Legacy backends got the note from the drain itself.
-        if (isBusy && !drainRan && !queuedNoticeSent && !turn.goalLoop) {
+        // This busy wait is the first thing telling the user their prompt
+        // queues behind a turn (the send loop's busy-retry is the readiness
+        // authority — there is no pre-send poll).
+        if (isBusy && !queuedNoticeSent && !turn.goalLoop) {
           queuedNoticeSent = true;
           await sendTextChunk(cx, acpSid, messages().promptQueuedBehindTurn, randomUUID());
         }
@@ -2995,10 +2812,9 @@ export async function runOneTurn(
       try {
         // Event-driven turn loop: translate events via EventTranslator + dispatch.
         // Arm the attribution gate also on a recent cancel: the abandoned turn
-        // is still finalising in the backend (stops are honored on 0.16.9 but
-        // finalisation still trails the stop), and its leftover deltas stream
-        // past the subscribe of this new prompt (see the gate comment in
-        // runEventTurn).
+        // is still finalising in the backend (the stop kills the generation
+        // but finalisation trails it), and its leftover deltas stream past the
+        // subscribe of this new prompt (see the gate comment in runEventTurn).
         const gateArmed =
           preempted ||
           Date.now() - (server.lastCancelledAt.get(zcodeSid) ?? 0) < CANCEL_RESIDUE_WINDOW_MS;
@@ -3034,17 +2850,14 @@ export async function runOneTurn(
         // ARMED here, RUN detached from the finally: awaiting it inside the
         // turn kept the finished turn in pendingTurns for the whole
         // compaction, so any cancel/follow-up preempt killed the compaction's
-        // internal turn (stop + drain close-escalation) while waitForTurnIdle
+        // internal turn (stop) while waitForTurnIdle
         // still reported a false "✓ compressed". Detached, the response
         // returns at once and the running indicator settles before the
         // compaction too.
         autoCompactDue =
           opts.autoCompact !== false && result.stopReason === "end_turn" && !turn.stallRecovered;
         lastUsage = result.usage ?? undefined;
-        const metaUsage = (
-          result._meta as { zcode?: { usage?: Record<string, unknown> } } | undefined
-        )?.zcode?.usage;
-        lastLlmMs = typeof metaUsage?.llmMs === "number" ? metaUsage.llmMs : undefined;
+        lastLlmMs = turnFiguresOf(result)?.llmMs;
 
         return result;
       } catch (e) {
@@ -3285,7 +3098,7 @@ export async function runOneTurn(
         : undefined,
     );
     // Start the armed auto-compact ONLY now, after deregistration and the
-    // running:false turnState: from here on a cancel or follow-up prompt finds
+    // idle state transition: from here on a cancel or follow-up prompt finds
     // no turn to preempt (the compaction is untouchable housekeeping), and a
     // prompt racing it is rejected outright instead of killing it.
     // Armed only when nothing took over the session: the chained hand-off
@@ -3389,7 +3202,7 @@ async function runPrompt(
   // Slash-command interception: dispatches directly to ZCode methods and
   // returns end_turn without entering the turn loop. Known passthrough
   // commands and unknown /x both return null for the normal turn loop.
-  const { handleSlashCommand, neutralizeSlashText } = await import("./slash.js");
+  const { handleSlashCommand } = await import("./slash.js");
   // `client` (the requesting connection) rides along so replay-shaped slash
   // dispatch — /resume's history replay above all — targets that connection
   // instead of the broadcast cx (see resumeIntoSession).
@@ -3413,11 +3226,11 @@ async function runPrompt(
     return intercepted;
   }
 
-  // Wire text for the backend: unknown `/x` prompts (not advertised commands)
-  // are neutralized so the backend's command resolver never sees them — an
-  // unresolvable name can hard-fail the turn. Known commands pass through
-  // unchanged. The title/auto-compact paths below keep using the raw `text`.
-  const sendText = neutralizeSlashText(text);
+  // Wire text for the backend: unknown `/x` prompts pass through unchanged —
+  // the backend's command resolver recognizes only /compact, /fork, /rewind
+  // and treats any other name as a normal prompt. The title/auto-compact
+  // paths below use the raw `text`.
+  const sendText = text;
 
   // Register self + preempt others under a per-session lock. The lock
   // serializes the critical section so that two concurrent prompts (B, C) for
@@ -3591,6 +3404,7 @@ async function runPrompt(
   // is deliberately irrelevant — the turn ending IS the "come back" signal.
   // Goal-loop rounds never reach here (parked prompts resolve via the driver;
   // loop stops push their own `goal` notification at endLoop).
+  let deliveredQueuedOrGuided = false;
   try {
     const result = await runOneTurn(server, {
       backend,
@@ -3603,15 +3417,22 @@ async function runPrompt(
       sendText,
       attachments,
       continuationRound,
-      ...(opts.v4Send ? { v4Send: opts.v4Send, onDelivery: opts.onDelivery } : {}),
+      ...(opts.v4Send
+        ? {
+            v4Send: opts.v4Send,
+            onDelivery: (d, info) => {
+              if (d === "queued" || d === "guided") deliveredQueuedOrGuided = true;
+              opts.onDelivery?.(d, info);
+            },
+          }
+        : {}),
     });
     if (result.stopReason === "cancelled" && !turn.sendAccepted) {
       opts.onCancelledBeforeSend?.();
     }
     // A queued or guided input started no turn: nothing settled, no push.
-    const delivery = (result._meta as { zcode?: { delivery?: unknown } } | undefined)?.zcode
-      ?.delivery;
-    if (delivery === "queued" || delivery === "guided") return result;
+    // The pipeline reports the outcome through the callback alone.
+    if (deliveredQueuedOrGuided) return result;
     // A round unwinding into a same-backend sandbox hand-off is no settle: the
     // continuation round pushes when the turn really ends.
     if (server.sandboxHandoffs.has(zcodeSid)) return result;
@@ -3643,11 +3464,6 @@ async function runPrompt(
 /** How long after a cancel a new prompt's attribution gate stays armed (the
  *  abandoned turn may still be streaming its finalisation into the backend). */
 const CANCEL_RESIDUE_WINDOW_MS = 120_000;
-
-/** How long after a cancel/preempt a new prompt still runs the drain gate
- *  (drainBackendAfterCancel) before sending — same bound as the drain wait
- *  itself, so the gate never waits twice its window. */
-const DRAIN_WINDOW_MS = 90_000;
 
 /**
  * `session/set_config_option` → dispatch model/mode/thought and emit the
@@ -3787,15 +3603,14 @@ export function cancelSessionTurns(server: ZcodeAcpServer, zcodeSid: string): bo
     } catch (e) {
       log(`goal-loop pause request failed: ${e instanceof Error ? e.message : String(e)}`);
     }
-    // A backend-owned turn (rewind replacement, background notification, a
-    // failed orphan adopt, or a turn whose start was never observed) has no
-    // pendingTurns entry, yet is still running upstream. Still send the stop
-    // pair unless detached auto-compact owns the session's prompt lock (ESC
-    // during detached compaction must not kill compaction).
+    // A backend-owned turn (background notification, a failed orphan adopt,
+    // or a turn whose start was never observed) has no pendingTurns entry, yet
+    // is still running upstream. Still send the stop pair unless detached
+    // auto-compact owns the session's prompt lock (ESC during detached
+    // compaction must not kill compaction).
     const foreignOrNotify =
       server.foreignActiveTurns?.has(zcodeSid) === true ||
-      server.notifyTurnActiveSince?.has(zcodeSid) === true ||
-      server.backgroundListeners?.get(zcodeSid)?.hasActiveRewindClaim() === true;
+      server.notifyTurnActiveSince?.has(zcodeSid) === true;
     const compactRunning = server.autoCompactInFlight?.has(zcodeSid) === true;
     if (!compactRunning) {
       void stopBackendTurn(server, zcodeSid, { zcodeSid, cancelled: true, sendAccepted: true });
@@ -3804,7 +3619,7 @@ export function cancelSessionTurns(server: ZcodeAcpServer, zcodeSid: string): bo
     if (foreignOrNotify) {
       server.foreignActiveTurns?.delete(zcodeSid);
       server.notifyTurnActiveSince?.delete(zcodeSid);
-      server.backgroundListeners?.get(zcodeSid)?.clearRewindAndNotifyState();
+      server.backgroundListeners?.get(zcodeSid)?.clearNotifyState();
       const acpSid = server.acpSidByZcodeSid?.get(zcodeSid);
       if (acpSid && !compactRunning) {
         void emitSessionTurnState(server, acpSid, false).catch(() => undefined);
@@ -4055,122 +3870,6 @@ async function stopBackendTurn(
 }
 
 /**
- * Last-resort stop: tear down the session's resident runtime, killing any
- * generation that survived the stop pair (session/stop + v4/command stop).
- *
- * The primary path is stopBackendTurn's v4/command stop — the official one —
- * which kills the generation instantly. This close is the escalation when
- * both stops are ignored (drain gate, 5s grace): `session/close` closes the
- * runtime itself, which kills the generation immediately; the conversation
- * is persisted in the backend's session store, so `session/resume` restores
- * it (verified live: resume succeeds and the partial reply is in the
- * history). Callers reload the session on next use — prompt()'s subscribe
- * recovery and the drain gate's reload both handle the closed window.
- */
-async function closeBackendSession(server: ZcodeAcpServer, zcodeSid: string): Promise<void> {
-  try {
-    const backend = await server.ensureBackend();
-    backend.send("session/close", { sessionId: zcodeSid });
-    log(`  [stop] session/close fired for ${zcodeSid} (backend ignores session/stop)`);
-  } catch (e) {
-    log(
-      `  [stop] session/close send failed (ignored): ${e instanceof Error ? e.message : String(e)}`,
-    );
-  }
-  // The runtime teardown kills any in-flight FOREIGN turn with no terminal
-  // event ever arriving for it — drop the tracking entry or the loop's
-  // finally would read the stale entry as stillBusy (false-running forever).
-  server.foreignActiveTurns.delete(zcodeSid);
-}
-
-/** Dependencies of drainBackendAfterCancel, injectable for tests. */
-interface DrainDeps {
-  acpSid: string;
-  zcodeSid: string;
-  turn: PendingTurn;
-  listener: EventStreamListener;
-  monitor: TurnMonitor;
-  differ: ProjectionDiffer;
-  cx: acp.AgentContext;
-  /** Test hook: override the close-escalation grace (default 5s). */
-  escalateAfterMs?: number;
-}
-
-/**
- * Drain gate: a recent cancel/preempt means the backend side needs settling
- * before the next send. Primary path: stopBackendTurn's v4/command stop kills
- * the generation at once, so the first probe here already sees idle.
- * Fallbacks: on a backend that honours session/stop we poll the projection
- * until idle (a send that lands mid-generation is accepted as a steer whose
- * input the backend silently DROPS when the old turn finishes); if the
- * generation is STILL running after a grace period — both stops ignored —
- * escalate to session/close, which tears down the runtime and kills it
- * outright (the probe then fails into the reload branch). A visible chunk
- * tells the user why the send waits. Bounded: on timeout send anyway — the
- * steer-drop risk returns (the turn.steerQueued guard in runEventTurn reports
- * it), but blocking the prompt forever is worse.
- *
- * Two post-drain repairs, both mirroring established patterns (prompt's
- * eviction recovery / transient-retry re-baseline):
- * - resubscribe: session/close killed the runtime this prompt subscribed to;
- *   the reload revives the session but not the event push, so re-arm it —
- *   without resubscribe the next turn runs deaf (no events at all, and stall
- *   recovery can't engage because it needs turn.started).
- * - re-baseline: the abandoned turn committed messages to the session history
- *   while we waited (and close persisted its partial output); without markSeen
- *   the completion diff replays that residue as this turn's output.
- *
- * Returns "cancelled" when the turn was flagged cancelled during the drain
- * (stop pair fired; caller resolves session/prompt at once).
- */
-export async function drainBackendAfterCancel(
-  server: ZcodeAcpServer,
-  deps: DrainDeps,
-): Promise<"cancelled" | "drained"> {
-  const { acpSid, zcodeSid, turn, listener, monitor, differ, cx } = deps;
-  const DRAIN_TIMEOUT_MS = 90_000;
-  const DRAIN_POLL_MS = 1000;
-  const escalateAfterMs = deps.escalateAfterMs ?? 5_000;
-  const drainT0 = Date.now();
-  let noticed = false;
-  let escalated = false;
-  while (Date.now() - drainT0 < DRAIN_TIMEOUT_MS) {
-    if (turn.cancelled) {
-      void stopBackendTurn(server, zcodeSid, turn);
-      return "cancelled";
-    }
-    const proj = await monitor.pollOnce();
-    if (!proj) {
-      // Probe failed — most likely the session was just closed by the
-      // escalation (close tears down the runtime). Reload it so the send
-      // below doesn't die on "session is not active", then re-arm the event
-      // push (see docstring).
-      try {
-        await reloadBackendSession(server, acpSid, zcodeSid);
-        await listener.resubscribe(() => server.nextId());
-      } catch (e) {
-        warn(
-          `drain gate: reload after close failed: ${e instanceof Error ? e.message : String(e)}`,
-        );
-      }
-      break;
-    }
-    if (proj.status === "idle") break;
-    if (proj.status === "running" && !escalated && Date.now() - drainT0 > escalateAfterMs) {
-      escalated = true;
-      void closeBackendSession(server, zcodeSid);
-    }
-    if (!noticed) {
-      noticed = true;
-      await sendTextChunk(cx, acpSid, messages().promptQueuedBehindTurn, randomUUID());
-    }
-    await sleep(DRAIN_POLL_MS);
-  }
-  differ.markSeen(await fetchMessagesSinceAnchor(server, zcodeSid, differ.historyAnchor));
-  return "drained";
-}
-
-/**
  * Serialize a per-session critical section. Each section awaits the previous
  * one's promise before running, so concurrent prompts for the same session
  * execute register+preempt strictly one after another.
@@ -4292,21 +3991,6 @@ async function resumeBackendSession(
       ATTEMPT_TIMEOUT_MS,
     );
     if (!resp.error) return (resp.result ?? {}) as Record<string, unknown>;
-    if ("toolDenylist" in zcParams && rejectsToolDenylistKey(resp.error.message)) {
-      // Schema-compat retry (pre-toolDenylist backend). Bounded by
-      // construction: the stripped params can no longer match this guard.
-      noteToolDenylistRejected(server, "session/resume");
-      const rest = { ...zcParams };
-      delete rest.toolDenylist;
-      return resumeBackendSession(server, rest);
-    }
-    const userMcpClientOnly = clientServersOf(zcParams.mcpServers);
-    if (userMcpClientOnly !== null && rejectsMcpServersParam(resp.error.message)) {
-      // Same schema-compat retry for the user-config servers merged into the
-      // list, bounded the same way.
-      noteUserMcpRejected(server, "session/resume", resp.error.message);
-      return resumeBackendSession(server, { ...zcParams, mcpServers: userMcpClientOnly });
-    }
     const isTimeout = resp.error.message === "timeout";
     if (!isTimeout || attempt === MAX_ATTEMPTS) {
       throw new Error(`zcode resume failed: ${resp.error.message ?? ""}`);
@@ -4377,7 +4061,7 @@ export async function reloadBackendSession(
   // transient), then repair a model that is no longer enabled. Skipping
   // these made every backend respawn (sandbox allow-restart, eviction
   // recovery) deaf-fail its first sends.
-  await syncProviderRegistry(server, cwd);
+  await syncProviderRegistry(server);
   const outcome = await resumePreservingModel(server, zcParams);
   server.markBackendLoaded(acpSid);
   await repairUnavailableModel(server, zcodeSid);
@@ -4960,16 +4644,24 @@ export function toAcpTurnUsage(u: Record<string, unknown> | null): acp.Usage | u
 export type TurnResult = acp.PromptResponse & { usage?: acp.Usage };
 
 /**
+ * Internal turn figures that no longer ride the wire (V1 `_meta.zcode.usage`
+ * dropped 2026-12-25): non-enumerable on the result, so the V2 state clocks
+ * keep reading the bridge-measured `llmMs` without a private wire field.
+ */
+const TURN_FIGURES: unique symbol = Symbol("zcodeTurnFigures");
+interface TurnFigures {
+  /** The bridge-measured LLM-only turn clock (see `EventTranslator` docs). */
+  llmMs?: number;
+}
+
+export function turnFiguresOf(result: acp.PromptResponse): TurnFigures | undefined {
+  return (result as { [TURN_FIGURES]?: TurnFigures })[TURN_FIGURES];
+}
+
+/**
  * Build the ACP `session/prompt` result for a concluded turn, attaching the
  * turn's usage when the backend reported one (absent otherwise — no synthetic
- * zeros). Spec fields carry the standard counters; backend extras (source,
- * modelRequestCount, web request counts) ride in `_meta.zcode.usage` per the
- * bridge's extension policy, plus `rawInputTokens` whenever normalization
- * changed it (reconciliation/diagnostics), `llmMs` — the bridge-measured
- * LLM-only turn clock (wall time minus the union of tool-execution windows,
- * summed across a held-prompt chain) — and `tps`, the turn rate the bridge
- * computes off it: the clients display that figure, they no longer divide for
- * themselves (ADR-0037 and its 2026-12-11 amendment).
+ * zeros). Spec fields carry the standard counters.
  *
  * `usage` is a LEGACY field under the 2.16.0 schema, which removed it from
  * `PromptResponse`: the standard carriers are the `token_usage` and
@@ -4981,29 +4673,15 @@ export function turnResult(translator: EventTranslator, stopReason: acp.StopReas
   const raw = translator.turnUsage;
   const usage = toAcpTurnUsage(raw);
   if (!usage || !raw) return { stopReason };
-  const extras: Record<string, unknown> = {};
-  for (const k of [
-    "source",
-    "modelRequestCount",
-    "webFetchRequests",
-    "webSearchRequests",
-    "llmMs",
-  ]) {
-    if (raw[k] !== undefined) extras[k] = raw[k];
-  }
-  const tps = turnRate(
-    usage.outputTokens ?? 0,
-    typeof raw["llmMs"] === "number" ? raw["llmMs"] : undefined,
-  );
-  if (tps !== undefined) extras.tps = tps;
-  if (typeof raw["inputTokens"] === "number" && raw["inputTokens"] !== usage.inputTokens) {
-    extras.rawInputTokens = raw["inputTokens"];
-  }
-  return {
-    stopReason,
-    usage,
-    _meta: { zcode: { usage: extras } },
-  };
+  const result: TurnResult = { stopReason, usage };
+  // The LLM-only clock stays internal for the V2 idle snapshot (`noteV2TurnClocks`):
+  // no private `_meta.zcode.usage` rides the V1 response.
+  Object.defineProperty(result, TURN_FIGURES, {
+    value: {
+      llmMs: typeof raw["llmMs"] === "number" ? raw["llmMs"] : undefined,
+    } satisfies TurnFigures,
+  });
+  return result;
 }
 
 /**
@@ -5168,23 +4846,21 @@ export async function runEventTurn(
     hintIdBase = `${chunkMsgId}_c${chainTurnSeq}`;
   };
 
-  // Sub-agent visibility (session/subagents RPC, 0.16.9): the model can run
-  // sub-agents for minutes behind a silent stream — the watermark keeps
-  // moving but the editor shows nothing. Piggyback on the stall-reconcile
-  // cadence (it fires exactly in those quiet phases) to poll the backend's
-  // sub-agent roster and surface CHANGES as one-line text updates, plus a
-  // one-shot terminal summary when the roster drains. Best-effort: probe
-  // failures (old backends answer -32601) are silent and never affect the
-  // turn.
+  // Sub-agent visibility (session/subagents): the model can run sub-agents
+  // for minutes behind a silent stream — the watermark keeps moving but the
+  // editor shows nothing. Piggyback on the stall-reconcile cadence (it fires
+  // exactly in those quiet phases) to poll the backend's sub-agent roster and
+  // surface CHANGES as one-line text updates, plus a one-shot terminal summary
+  // when the roster drains. Best-effort: probe failures are silent and never
+  // affect the turn.
   let lastSubagentLine = "";
   let subagentEndedBaseline: number | null = null;
   let subagentEndedLineSent = false;
   const turnEpoch = Date.now();
   /**
    * Poll the backend's sub-agent roster once. Returns the RUNNING count, or
-   * null when the probe is unavailable (old backend answers -32601, request
-   * failure) — the held-loop safety net keys off the count and must never
-   * fire on a broken probe.
+   * null when the probe is unavailable (request failure) — the held-loop
+   * safety net keys off the count and must never fire on a broken probe.
    */
   const pollSubagentsOnce = async (): Promise<number | null> => {
     if (turn.cancelled) return null;
@@ -5654,8 +5330,7 @@ export async function runEventTurn(
       // (mirrored subagent tool events included — the session-scoped
       // BackgroundTaskListener handles the task cards). Only a turn.started
       // can change the state: adopt it into this prompt, or skip it.
-      const evTurnId =
-        (ev.turnId as string | undefined) ?? (ev.payload?.["turnId"] as string | undefined) ?? "";
+      const evTurnId = (ev.turnId as string | undefined) ?? "";
       if (ev.type === "turn.started") {
         const payload = ev.payload as { inputSource?: string; executionKind?: string } | undefined;
         const skip =
@@ -5666,8 +5341,8 @@ export async function runEventTurn(
           (!!evTurnId &&
             payload?.inputSource !== "background_task" &&
             server.autoCompactInFlight.has(turn.zcodeSid)) ||
-          // A rewind-claimed replacement turn: the notification-forwarding
-          // path owns its text; adopting it would render it twice.
+          // A turn the notification-forwarding path owns: adopting it would
+          // render it twice.
           (!!evTurnId && bgTasks?.isForwardingTurn(evTurnId) === true);
         if (skip) {
           if (evTurnId) skippedTurnIds.add(evTurnId);

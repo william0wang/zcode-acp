@@ -63,8 +63,6 @@ function fakeBackend(opts: {
     request: async (_id: number, method: string, params: Record<string, unknown>) => {
       calls.push({ method, params });
       switch (method) {
-        case "workspace/updateProviderRegistry":
-          return { result: {} };
         case "session/subscribe": {
           subscribeCount++;
           if (subscribeCount <= (opts.subscribeFailures ?? 0)) {

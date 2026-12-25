@@ -8,11 +8,11 @@
  * (`GET /settings/mcp-status`) needs the same data, so the fetch lives here
  * once and both callers share it.
  *
- * Best-effort by design: returns null on ANY failure (older backend
- * answering -32601, timeout, malformed result, empty status map) after at
- * most one warn — the caller decides what "unavailable" looks like (the
- * slash card falls back to local discovery; the settings route answers
- * `available:false` and the client shows unknown status).
+ * Best-effort by design: returns null on ANY failure (errors, timeout,
+ * malformed result, empty status map) after at most one warn — the caller
+ * decides what "unavailable" looks like (the slash card falls back to local
+ * discovery; the settings route answers `available:false` and the client
+ * shows unknown status).
  */
 
 import type { McpServerHealth } from "../config/mcp-discovery.js";

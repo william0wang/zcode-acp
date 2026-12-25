@@ -114,7 +114,7 @@ afterEach(() => {
 /**
  * Fake backend: answers session/create (counting creates), session/resume,
  * session/read (empty projection/settings), session/messages (from `messages`,
- * empty by default), the provider-registry push, and session/list (from
+ * empty by default), and session/list (from
  * `listed`, for title adoption); errors on everything else.
  */
 function fakeBackend(
@@ -150,8 +150,6 @@ function fakeBackend(
               ? { session: { workspace: { workspacePath: resumeWorkspace } } }
               : {},
           };
-        case "workspace/updateProviderRegistry":
-          return { id, result: {} };
         case "provider/updateAccountConfig":
           return {
             id,

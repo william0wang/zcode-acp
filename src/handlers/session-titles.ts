@@ -115,8 +115,7 @@ async function sendBackendRename(
  *     by the 10s command budget): the gateway cold-resumes non-resident
  *     sessions, and the caller's response must not beat the store — the
  *     client's immediate re-read of the list would otherwise flip the fresh
- *     title back (older backends without the command degrade to warn + the
- *     bridge-side pins);
+ *     title back (a backend error degrades to warn + the bridge-side pins);
  *   - the App's tasks-index: `renameSessionTask` pins `title_overridden=1`,
  *     which `adoptStoredTitle` consults to survive bridge restarts;
  *   - attached clients: a `session_info_update` broadcast per alias (the

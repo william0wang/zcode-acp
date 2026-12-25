@@ -29,7 +29,11 @@ import { messages } from "../src/i18n.js";
 import { isClosedSessionId } from "../src/closed-sessions.js";
 import { lookupLazySession } from "../src/lazy-sessions.js";
 import { faceOf } from "../src/remote/client-handle.js";
-import { retireSession, setForceSettleMsForTests } from "../src/remote/session-close-endpoint.js";
+import {
+  announceSessionClosed,
+  retireSession,
+  setForceSettleMsForTests,
+} from "../src/remote/session-close-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import { withFileLock } from "../src/settings/file-lock.js";
 import { zcodeHomeDir } from "../src/utils.js";
@@ -46,7 +50,6 @@ import {
   projectRequest,
   projectToolCallContent,
   projectUpdate,
-  v2PrivateMethod,
   wholeFilePatch,
 } from "../src/v2/project.js";
 import { noteV2TurnClocks, V2StateStore } from "../src/v2/state.js";
@@ -134,7 +137,6 @@ function fakeBackend(opts: FakeOptions = {}) {
         case "session/create":
           await opts.onCreate?.();
           return { result: { session: { sessionId: ZSID } } };
-        case "workspace/updateProviderRegistry":
         case "session/resume":
         case "session/setThoughtLevel":
           return { result: {} };
@@ -3251,10 +3253,7 @@ describe("projection", () => {
     ).toMatchObject({ sessionUpdate: "agent_message_chunk" });
   });
 
-  it("renames private notifications and drops the turn-state pair", () => {
-    expect(v2PrivateMethod("./zcode/x")).toBe("./zcode/x");
-    expect(v2PrivateMethod("_zcode/turnState")).toBeNull();
-    expect(v2PrivateMethod("_zcode/queue_changed")).toBe("_zcode/queue_changed");
+  it("renders a whole-file patch", () => {
     expect(wholeFilePatch("/p", "a\nb", "a\nc")).toContain("@@ -1,2 +1,2 @@");
   });
 
@@ -3523,24 +3522,14 @@ describe("a legacy (V1) client beside V2 clients", () => {
     });
     expect(response.error).toBeUndefined();
 
-    // The legacy wire: the turn-state pair (ended with the usage) and text chunks.
-    const turnStates = () =>
-      legacy
-        .notifications("$/zcode/turnState")
-        .map((m) => m.params as Record<string, unknown>)
-        .filter((p) => p.sessionId === SESSION);
-    await vi.waitFor(() =>
-      expect(turnStates().at(-1)).toMatchObject({
-        running: false,
-        usage: { inputTokens: 10, outputTokens: 5 },
-      }),
-    );
-    expect(turnStates().some((p) => p.running === true)).toBe(true);
-    expect(legacy.updateKinds(SESSION)).toContain("agent_message_chunk");
+    // The legacy wire: text chunks only — no private turn-state pair on V1.
+    await vi.waitFor(() => expect(legacy.updateKinds(SESSION)).toContain("agent_message_chunk"));
+    expect(legacy.notifications("$/zcode/turnState")).toHaveLength(0);
+    expect(legacy.notifications("_zcode/turnState")).toHaveLength(0);
     // Never the V2 projections.
     expect(legacy.updateKinds(SESSION)).not.toContain("state_update");
     expect(legacy.updateKinds(SESSION)).not.toContain("cursor_update");
-    // And the V2 client never sees the V1 turn-state pair.
+    // And the V2 client reads the state snapshots alone.
     expect(v2Client.notifications("$/zcode/turnState")).toHaveLength(0);
     expect(v2Client.notifications("_zcode/turnState")).toHaveLength(0);
     expect(v2Client.updateKinds(SESSION)).toContain("state_update");
@@ -3733,5 +3722,72 @@ describe("v2 live turn rate", () => {
     for (const snapshot of running().slice(before)) {
       expect(metaOf(snapshot)).not.toHaveProperty("tps");
     }
+  });
+});
+
+describe("the V1 face's official surface", () => {
+  it("V1 initialize declares neither rewind nor turnState, keeping fs and pending background work", async () => {
+    const server = new ZcodeAcpServer();
+    const client = connect(faces(server));
+    const response = await client.request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {},
+    });
+    const capabilities = (response.result as { agentCapabilities: Record<string, unknown> })
+      .agentCapabilities;
+    const zcode = (capabilities._meta as { zcode?: Record<string, unknown> }).zcode ?? {};
+    expect(zcode).toMatchObject({
+      fs: true,
+      pendingBackgroundWork: "_zcode/pendingBackgroundWork",
+    });
+    expect(zcode).not.toHaveProperty("rewind");
+    expect(zcode).not.toHaveProperty("turnState");
+  });
+
+  it("V1 session/prompt answers with the stopReason and usage alone, no private delivery or figures", async () => {
+    const fake = fakeBackend({ onSend: () => plainTurn(fake.ev) });
+    const server = setup(fake.backend);
+    const client = connect(faces(server));
+    const initialized = await client.request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {},
+    });
+    expect(initialized.result).toMatchObject({ protocolVersion: 1 });
+    // A V1 client holds the session through session/load's attachment path.
+    server.clients.attach(
+      server.clients.snapshot().find((c) => faceOf(c) === "v1")!,
+      SESSION,
+    );
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+    expect(response.error).toBeUndefined();
+    expect(response.result).toMatchObject({
+      stopReason: "end_turn",
+      usage: { totalTokens: 15, inputTokens: 10, outputTokens: 5 },
+    });
+    expect(response.result).not.toHaveProperty("_meta");
+  });
+
+  it("delivers _zcode/session_closed to V2 connections alone", async () => {
+    const server = setup(fakeBackend().backend);
+    const v2Client = await connectV2(server);
+    const v1Client = connect(faces(server));
+    await v1Client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+
+    await announceSessionClosed(server, {
+      aliases: [SESSION],
+      terminate: { terminate: false },
+    });
+
+    await vi.waitFor(() =>
+      expect(v2Client.notifications("_zcode/session_closed")).toMatchObject([
+        { params: { sessionId: SESSION } },
+      ]),
+    );
+    expect(v1Client.notifications("_zcode/session_closed")).toHaveLength(0);
+    expect(v1Client.notifications("$/zcode/session_closed")).toHaveLength(0);
   });
 });

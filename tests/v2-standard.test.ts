@@ -18,7 +18,7 @@ import { fetchMessages } from "../src/handlers/replay.js";
 import { pendingRewindOf } from "../src/v2/pending-rewind.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import { ingestV4Frame, resetV4TrackerForTests } from "../src/v2/queue.js";
-import { connectV2, V2_INITIALIZE, type TestClient } from "./v2-helpers.js";
+import { connect, connectV2, faces, V2_INITIALIZE, type TestClient } from "./v2-helpers.js";
 
 // A whole factory: with importOriginal the quota module was handed the real
 // function through the import cycle (as in tests/token-usage.test.ts).
@@ -824,6 +824,91 @@ describe("v2 quota/status", () => {
     },
   };
 
+  const POOLS = [
+    {
+      poolId: "glm",
+      label: "GLM Coding Plan",
+      description: "Pro",
+      state: "exhausted",
+      meters: [
+        {
+          meterId: "token_5h",
+          label: "5h",
+          usedPercent: 42,
+          window: "PT5H",
+          resetsAt: "2023-11-14T22:13:20.000Z",
+          status: "ok",
+        },
+        {
+          meterId: "mcp",
+          label: "MCP",
+          usedPercent: 100,
+          used: 10,
+          limit: 10,
+          unit: "requests",
+          status: "exceeded",
+        },
+      ],
+    },
+    {
+      poolId: "opencode",
+      label: "Opencode Go",
+      state: "unavailable",
+      description: "sign in required",
+      meters: [],
+    },
+    {
+      poolId: "ollama",
+      label: "Ollama Cloud",
+      state: "available",
+      meters: [
+        {
+          meterId: "weekly",
+          label: "Week",
+          usedPercent: 12.5,
+          window: "P7D",
+          resetsAt: "2023-11-14T22:13:20.000Z",
+          status: "ok",
+        },
+        {
+          meterId: "spend_30d",
+          label: "Spend, last 30 days",
+          usedPercent: 25,
+          used: 2.5,
+          limit: 10,
+          unit: "USD",
+          window: "P30D",
+          status: "ok",
+        },
+      ],
+    },
+    {
+      poolId: "zcode",
+      label: "BUILD",
+      description: "plan-1",
+      state: "available",
+      meters: [
+        {
+          meterId: "ent-1",
+          label: "BUILD · GLM",
+          usedPercent: 90,
+          used: 90,
+          limit: 100,
+          remaining: 10,
+          unit: "tokens",
+          status: "warning",
+        },
+      ],
+    },
+    {
+      poolId: "antigravity:Gemini",
+      label: "Gemini",
+      description: "The Gemini models",
+      state: "available",
+      meters: [{ meterId: "gemini-weekly", label: "Week", usedPercent: 5, status: "ok" }],
+    },
+  ];
+
   it("answers the providers as pools and meters, nothing beside the standard", async () => {
     const hub = vi.mocked(accountUsageStatsViaHub).mockResolvedValue(STATS);
     const server = setup(fakeBackend().backend);
@@ -832,91 +917,28 @@ describe("v2 quota/status", () => {
     const response = await client.request("quota/status", {});
     expect(response.error).toBeUndefined();
     expect(hub).toHaveBeenCalledTimes(1);
-    expect((response.result as { pools: unknown }).pools).toEqual([
-      {
-        poolId: "glm",
-        label: "GLM Coding Plan",
-        description: "Pro",
-        state: "exhausted",
-        meters: [
-          {
-            meterId: "token_5h",
-            label: "5h",
-            usedPercent: 42,
-            window: "PT5H",
-            resetsAt: "2023-11-14T22:13:20.000Z",
-            status: "ok",
-          },
-          {
-            meterId: "mcp",
-            label: "MCP",
-            usedPercent: 100,
-            used: 10,
-            limit: 10,
-            unit: "requests",
-            status: "exceeded",
-          },
-        ],
-      },
-      {
-        poolId: "opencode",
-        label: "Opencode Go",
-        state: "unavailable",
-        description: "sign in required",
-        meters: [],
-      },
-      {
-        poolId: "ollama",
-        label: "Ollama Cloud",
-        state: "available",
-        meters: [
-          {
-            meterId: "weekly",
-            label: "Week",
-            usedPercent: 12.5,
-            window: "P7D",
-            resetsAt: "2023-11-14T22:13:20.000Z",
-            status: "ok",
-          },
-          {
-            meterId: "spend_30d",
-            label: "Spend, last 30 days",
-            usedPercent: 25,
-            used: 2.5,
-            limit: 10,
-            unit: "USD",
-            window: "P30D",
-            status: "ok",
-          },
-        ],
-      },
-      {
-        poolId: "zcode",
-        label: "BUILD",
-        description: "plan-1",
-        state: "available",
-        meters: [
-          {
-            meterId: "ent-1",
-            label: "BUILD · GLM",
-            usedPercent: 90,
-            used: 90,
-            limit: 100,
-            remaining: 10,
-            unit: "tokens",
-            status: "warning",
-          },
-        ],
-      },
-      {
-        poolId: "antigravity:Gemini",
-        label: "Gemini",
-        description: "The Gemini models",
-        state: "available",
-        meters: [{ meterId: "gemini-weekly", label: "Week", usedPercent: 5, status: "ok" }],
-      },
-    ]);
+    expect((response.result as { pools: unknown }).pools).toEqual(POOLS);
     // Ours alone is gone: no private `_meta` rides beside the standard.
+    expect(response.result).not.toHaveProperty("_meta");
+  });
+
+  it("serves V1 quota/status from the same pools and declares the quota capability", async () => {
+    const hub = vi.mocked(accountUsageStatsViaHub).mockResolvedValue(STATS);
+    const server = setup(fakeBackend().backend);
+    const client = connect(faces(server));
+    const initialized = await client.request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {},
+    });
+    expect(initialized.result).toMatchObject({
+      protocolVersion: 1,
+      agentCapabilities: { quota: {} },
+    });
+
+    const response = await client.request("quota/status", {});
+    expect(response.error).toBeUndefined();
+    expect(hub).toHaveBeenCalledTimes(1);
+    expect((response.result as { pools: unknown }).pools).toEqual(POOLS);
     expect(response.result).not.toHaveProperty("_meta");
   });
 });

@@ -112,6 +112,7 @@ describe("protocol router", () => {
     expect(actual.result).toMatchObject({
       protocolVersion: 1,
       agentInfo: { name: AGENT_INFO.name },
+      agentCapabilities: { quota: {} },
     });
     expect(routed.clients.v2Handles()).toHaveLength(0);
     expect(routed.clients.size).toBe(1);
@@ -266,7 +267,7 @@ describe("protocol router", () => {
     expect(server.clients.size).toBe(2);
   });
 
-  it("serves the legacy method names on the V1 face and the renamed private ones on V2 only", async () => {
+  it("serves the official surface on V1 and the V2-only private names on V2 alone", async () => {
     // Invalid params sort registration without running a handler (no backend
     // in this suite): a registered method answers -32602, an absent one -32601.
     const errorCode = async (client: TestClient, method: string) =>
@@ -279,16 +280,27 @@ describe("protocol router", () => {
 
     for (const method of [
       "session/load",
+      "session/set_mode",
+      "session/set_config_option",
+      "_session/steering",
+    ]) {
+      expect(await errorCode(legacy, method), method).toBe(-32602);
+    }
+    // V1 private extension methods dropped 2026-12-25 (V1 serves the official
+    // ACP surface alone): an absent method answers -32601.
+    for (const method of [
       "session/load_earlier",
       "session/edit_user_message",
       "session/retry_turn",
       "session/setMode",
+      "session/setThoughtLevel",
+      "session/setModel",
       "session/goal",
       "session/compact",
       "session/cancelBackgroundTask",
-      "_session/steering",
+      "account/usage_stats",
     ]) {
-      expect(await errorCode(legacy, method), method).toBe(-32602);
+      expect(await errorCode(legacy, method), method).toBe(-32601);
     }
     // Renamed on V2 (ADR-0039): the bare names are gone there, the `_zcode/`
     // ones were never on V1. The private rewind methods are off the V2 face:

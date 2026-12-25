@@ -1,11 +1,12 @@
 /**
- * `quota/status` (V2, ACP 2.16.0): the combined quota as pools and meters.
+ * `quota/status` (ACP 2.16.0): the combined quota as pools and meters.
+ * Shared verbatim by the V1 and V2 faces.
  *
  * The standard carries what every provider reports — a used percentage, an
  * absolute used / limit / remaining, a reset time — and the answer carries
  * nothing beside it: a value the standard has no field for (a GLM item's
  * per-model breakdown, the Ollama spend detail's token counts) stays on the
- * V1 `account/usage_stats` answer. The plan level is the pool's
+ * raw provider payload (the hub REST routes). The plan level is the pool's
  * `description`, a provider's status line an unavailable pool's, the spend
  * in USD a meter. Pull-only: nothing upstream announces quota changes, so
  * no `quota/status_update` is sent.
@@ -188,7 +189,7 @@ function antigravityPools(result: UsageStatsResult["antigravity"]): v2.QuotaPool
   });
 }
 
-/** The standard pools and meters of one `account/usage_stats` answer. */
+/** The standard pools and meters of one provider usage-stats answer. */
 export function quotaPools(stats: UsageStatsResult): v2.QuotaPool[] {
   const pools = [
     glmPool(stats.glm),

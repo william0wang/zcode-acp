@@ -383,8 +383,8 @@ The turn completed.
 call's usage into one object (per-turn scope, not session-cumulative). It is
 omitted when no model call reported usage. The bridge forwards this object as
 the ACP `session/prompt` result's `usage` field (UNSTABLE in
-agent-client-protocol), with `source`/`modelRequestCount`/web request counts
-riding in the result's `_meta.zcode.usage`.
+agent-client-protocol); V1 carries the standard fields alone (no private
+`_meta.zcode.usage`).
 
 One field is normalized: the backend's `inputTokens` is cache-INCLUSIVE
 (OpenAI-style; verified `totalTokens == inputTokens + outputTokens` on live
@@ -393,12 +393,11 @@ dsh-token-meter four-bucket model) reports `inputTokens` EXCLUDING cache —
 clients compute hit rate as `cachedRead / (input + cachedRead + cachedWrite)`.
 The bridge therefore reports `inputTokens = backend inputTokens − cacheRead −
 cacheWrite` (clamped at 0) and keeps `totalTokens` verbatim (the backend's
-input+output sum equals the convention's four-bucket total). The untouched
-backend value rides in `_meta.zcode.usage.rawInputTokens` — present only when
-normalization actually changed the number. The V2 face reports usage on the
-standard updates instead (`token_usage`, `usage_update.cumulativeUsage`) and
-keeps the backend's cache-INCLUSIVE `inputTokens` there
-(`handlers/token-usage.ts`); the normalization applies to the V1 result alone.
+input+output sum equals the convention's four-bucket total). The V2 face
+reports usage on the standard updates instead (`token_usage`,
+`usage_update.cumulativeUsage`) and keeps the backend's cache-INCLUSIVE
+`inputTokens` there (`handlers/token-usage.ts`); the normalization applies to
+the V1 result alone.
 
 ```json
 {
@@ -633,8 +632,8 @@ offline at that moment never sees them — so when a client completes
 `session/load` / `session/resume` (the reconnect catch-up), the bridge re-sends
 that session's still-unanswered interaction requests to it (after a short
 delay, so the replay renders first). The re-send joins the existing race: if
-another client answers first, the reconnected client receives `$/cancel_request`
-and should drop the dialog.
+another client answers first, the reconnected client's request is aborted
+locally and the client should drop the dialog.
 
 **elicitation form example** (AskUserQuestion):
 
@@ -725,6 +724,28 @@ plan decline.
 
 ## Extension Methods (0.14.8+)
 
+### Official V1 session lifecycle (`session/close`, `session/archive`, `session/unarchive`, `session/set_title`)
+
+The V1 face also serves the official ACP 2.16.0 session lifecycle methods —
+the same shared cores as the V2 face, declared under `sessionCapabilities`:
+
+- `session/close` (`{ sessionId }` → `{}`): ends this connection's view of
+  the session. The work is cancelled (`session/stop` + the v4 `stop` command)
+  and the session retired when no other connection — either face — still
+  holds it. Closing an unknown session succeeds.
+- `session/archive` / `session/unarchive` (`{ sessionId }` → `{}`): flips the
+  bridge's archive flag (`~/.zcode/v2/acp-archived-sessions.json`). Archiving
+  a session first closes it as above; repeating either direction succeeds.
+  An unknown session answers `-32002` with `data.sessionId`.
+- `session/set_title` (`{ sessionId, title }` → `{ title }`): the same rename
+  as the V2 method (`renameSessionCore`); the answer returns the stored,
+  normalized title. The connection need not hold the session. An unknown
+  session answers `-32002` with `data.sessionId`; an empty title `-32602`.
+- `session/list` honors `archived` (`exclude` default / `include` / `only`;
+  omitted and `null` mean `exclude`) and carries `archived` on every row.
+  An unknown filter value answers `-32602` rather than defaulting to
+  `exclude`.
+
 ### `session/fork`
 
 Fork a new session from a checkpoint. On the ACP V1 face, the method and the
@@ -790,110 +811,29 @@ advertise and are ignored (the ACP V2 face handles `cursorId` separately).
 }
 ```
 
-### `session/edit_user_message` / `session/retry_turn` — rewind extensions (V1 face)
+### `session/edit_user_message` / `session/retry_turn` — removed 2026-12-25
 
-Edit-and-resend of the latest user message, and regenerate of the latest
-turn, mapped onto the v4 conversation commands `editUserQuery` / `retryTurn`.
-The old v3 `session/rewind` (and `session/rewindCascade`) existed up to
-app-server 0.15.x; the 0.16 app-server removed them in favor of the v4
-conversation API, and these two methods are that API's ACP surface.
+The V1 face once exposed rewind as two private extension methods, mapped onto
+the v4 conversation commands `editUserQuery` / `retryTurn`. They are removed:
+the V1 face serves the official ACP surface alone. Rewind is the V2 standard
+`session/rewind` (rewind cursors, `session_rewound`, the edit carried by the
+next `session/prompt`) — see
+[REMOTE-CLIENTS.md](REMOTE-CLIENTS.md) §Editing or regenerating a message.
 
-On the V2 face the ACP standard replaces them (`session/rewind`, rewind
-cursors, `session_rewound`, the edit carried by the next `session/prompt`) —
-see [REMOTE-CLIENTS.md](REMOTE-CLIENTS.md) §Editing or regenerating a message.
+**`_meta.zcode.mid`** still rides every REPLAYED update that renders as a
+message (`user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk`,
+and replayed `tool_call`s) on `session/load` (V1) and on V2 replay pages — it
+equals the store row's v4 `entityId`, which is what a rewind cursor addresses.
+Live echo chunks (`uprompt_`/`chunk_` ids) deliberately do NOT carry it.
 
-**Capability:** `initialize` advertises `agentCapabilities._meta.zcode.rewind:
-true` when the desktop bundle is at/above the source-verified floor (3.14.3 —
-the v4 rewind command set and `v4/conversation/rowsRange` predate that tag).
-Below the floor the key is ABSENT (not `false`); the methods then answer a
-clean error. Clients should hide edit/regenerate when the flag is missing and
-degrade to quote-to-composer.
+### `session/goal` / `session/compact` — removed 2026-12-25
 
-**Request (`edit`):**
-
-```json
-{
-  "id": 8,
-  "method": "session/edit_user_message",
-  "params": {
-    "sessionId": "sess_abc123",
-    "messageId": "<_meta.zcode.mid of the user message>",
-    "newText": "replacement text"
-  }
-}
-```
-
-**Request (`retry`; `messageId` optional — omitted retries the latest turn):**
-
-```json
-{
-  "id": 9,
-  "method": "session/retry_turn",
-  "params": {
-    "sessionId": "sess_abc123",
-    "messageId": "<_meta.zcode.mid of the assistant message>"
-  }
-}
-```
-
-**Result** (both): `{ "ok": true, "rewoundMessageId": "<the mid that was rewound>" }`
-
-Semantics:
-
-- Only the latest turn is addressable (upstream guards `latestQueryEditOnly`
-  / `latestAssistantRetryOnly`); a stale/non-matching `messageId` answers
-  `-32602` before any backend round trip. Workspace files are never touched
-  (`workspaceMode: "preserve"` always — file rewind stays a desktop-app concern).
-- The ack returns at ADMISSION: the rewound history is already committed, and
-  the replacement turn runs next. Clients should refetch history
-  (`session/load`) on the ack; the replacement turn itself streams to every
-  attached client as `agent_message_chunk` updates, and the session reports
-  busy (`$/zcode/turnState`) until it terminates.
-- Other clients' cached tails are stale until their next replay (v1: single
-  user, edit happens on the viewed client).
-
-**`_meta.zcode.mid`:** every REPLAYED update that renders as a message
-(`user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk`, and
-replayed `tool_call`s) carries `_meta: { zcode: { mid: "<store message id>" } }`
-on both `session/load` and `session/load_earlier` pages — the value the
-rewind methods address (it equals the store row's v4 `entityId`). Live echo
-chunks (`uprompt_`/`chunk_` ids) deliberately do NOT carry it.
-
-### `session/goal`
-
-Read / set / replace / clear the goal.
-
-**Request:**
-
-```json
-{
-  "id": 10,
-  "method": "session/goal",
-  "params": {
-    "sessionId": "sess_abc123",
-    "action": "set",
-    "objective": "Refactor the auth module"
-  }
-}
-```
-
-`action` can be: `show`, `set`, `replace`, `clear`, `pause`, `resume`
-
-### `session/compact`
-
-Compact the conversation history.
-
-**Request:**
-
-```json
-{
-  "id": 11,
-  "method": "session/compact",
-  "params": {
-    "sessionId": "sess_abc123"
-  }
-}
-```
+Both V1 extension routes (`session/goal` read/set/replace/clear/pause/resume,
+and `session/compact`) are removed: the V1 face serves the official ACP surface
+alone. The bridge still uses both backend RPCs internally — `/goal` and
+`/auto` slash commands and the goal loop for the former, `/compact`, detached
+auto-compact and the goal-loop boundary for the latter (see
+[ARCHITECTURE.md](ARCHITECTURE.md) §Extension methods).
 
 ### `session/steer` — removed in 0.16+
 
@@ -949,39 +889,13 @@ and `@agentclientprotocol/claude-agent-acp`; the agent advertises it via
 Steering a turn owned by another client (the desktop app) works — the liveness
 fallback reads the session projection when no bridge turn is registered.
 
-### `session/setMode`
+### `session/setMode` / `session/setThoughtLevel` / `session/setModel` — removed 2026-12-25
 
-Switch the session mode.
-
-**Request:**
-
-```json
-{
-  "id": 13,
-  "method": "session/setMode",
-  "params": {
-    "sessionId": "sess_abc123",
-    "mode": "build"
-  }
-}
-```
-
-### `session/setThoughtLevel`
-
-Set the thought level.
-
-**Request:**
-
-```json
-{
-  "id": 14,
-  "method": "session/setThoughtLevel",
-  "params": {
-    "sessionId": "sess_abc123",
-    "thoughtLevel": "max"
-  }
-}
-```
+The V1 private switch routes are removed: mode rides the spec's
+`session/set_mode` (and `session/set_config_option`), model and thought level
+ride `session/set_config_option` (see [ARCHITECTURE.md](ARCHITECTURE.md) §Mode
+Reconciliation). The backend RPCs (`session/setMode`, `session/setThoughtLevel`,
+`session/setModel`) remain the carriers under those standard methods.
 
 ## Background Tasks & Sub-Agents
 
@@ -1129,7 +1043,7 @@ The mechanism:
 | `session.updated` (status `completed`, with `outputTail`) | `terminal_output` (final output, if not already streamed) + `tool_call_update` with `terminal_exit` (`status:"completed"`) |
 | `session.updated` (status `failed`)                       | `tool_call_update` with `terminal_exit` (`status:"failed"`, exit_code 1)                                                   |
 
-`session/cancelBackgroundTask` for a background Bash task additionally emits
+Cancelling a background Bash task (V2 `tool_call/cancel` / `terminal/cancel`) additionally emits
 `terminal_exit` with `_meta.backgroundTask.cancelled = true` so the terminal
 UI closes on cancellation.
 
@@ -1206,10 +1120,13 @@ The `/resume` slash command additionally broadcasts the adopted title as a
 which for an adopting thread is the `/resume` command itself — and only a
 pushed title replaces that provisional name.
 
-### `session/cancelBackgroundTask`
+### Background task cancellation
 
-Cancels a background task. The bridge additionally marks the corresponding ACP
-tool card as `failed` with `_meta.backgroundTask.cancelled = true`.
+The V1 `session/cancelBackgroundTask` route is removed 2026-12-25 (the V1 face
+serves the official ACP surface alone). The shared handler still serves V2
+`terminal/cancel` and `tool_call/cancel` (`src/v2/background.ts`); it marks the
+corresponding ACP tool card as `failed` with
+`_meta.backgroundTask.cancelled = true`.
 
 | ZCode CLI version | session/subscribe | Extension methods       | Notes                                                                                                                                                        |
 | ----------------- | ----------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -1232,14 +1149,14 @@ over WebSocket (via the machine-level hub) alongside the stdio editor. All
 clients share the same backend sessions; the rules below define how one agent
 serves many clients.
 
-| Aspect                                             | Behaviour                                                                                                                                                                                |
-| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `session/update` notifications                     | Broadcast to every connected client. A client that never saw a session (e.g. an editor receiving a phone-created session) simply ignores the update.                                     |
-| `session/request_permission`, `elicitation/create` | Sent to every client; the **first response wins**. Losing requests are aborted, which emits `$/cancel_request` so the losing client dismisses its dialog and replies `RequestCancelled`. |
-| Capabilities                                       | OR-merged across clients at each `initialize` (booleans union, `_meta` shallow-merged). A capability any client declares is enabled for interaction routing.                             |
-| Concurrent `session/prompt` on one session         | Serialized by the per-session preempt lock — identical to the single-client case; a second client's prompt preempts or queues the same way.                                              |
-| `session/cancel`                                   | Affects the shared turn regardless of which client sent it.                                                                                                                              |
-| Process lifetime                                   | Follows the stdio client: when the editor disconnects, the bridge (and every remote attachment) exits. Remote clients never extend the lifetime.                                         |
+| Aspect                                             | Behaviour                                                                                                                                                                                                                                   |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `session/update` notifications                     | Broadcast to every connected client. A client that never saw a session (e.g. an editor receiving a phone-created session) simply ignores the update.                                                                                        |
+| `session/request_permission`, `elicitation/create` | Sent to every client; the **first response wins**. Losing requests are aborted locally (the SDK emits no `$/cancel_request`), and the bridge no longer sends a private ask-settled notification; losing clients dismiss by their own means. |
+| Capabilities                                       | OR-merged across clients at each `initialize` (booleans union, `_meta` shallow-merged). A capability any client declares is enabled for interaction routing.                                                                                |
+| Concurrent `session/prompt` on one session         | Serialized by the per-session preempt lock — identical to the single-client case; a second client's prompt preempts or queues the same way.                                                                                                 |
+| `session/cancel`                                   | Affects the shared turn regardless of which client sent it.                                                                                                                                                                                 |
+| Process lifetime                                   | Follows the stdio client: when the editor disconnects, the bridge (and every remote attachment) exits. Remote clients never extend the lifetime.                                                                                            |
 
 Transport details (hub discovery API, token auth, tunnel notes) live in the
 [Remote Access](../README.md#remote-access) section of the README.

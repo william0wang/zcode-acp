@@ -20,15 +20,12 @@
  *      `session/setModel` with both a `model` ref and a `runtimeModel` provider
  *      definition (runtime-only via `persistAsWorkspaceLastUsed:false`).
  *
- * Note: a provider registry push (`workspace/updateProviderRegistry`) is ALSO
- * required for the backend to recognise third-party providers at all — without
- * it the turn fails with `provider_not_configured` before auth is even tried.
- * See provider-registry.ts.
+ * Note: a model ref resolves against the provider registry the backend builds
+ * from the bundled provider table + personal config + the account snapshot.
  */
 
 import { accountProviderIdFor } from "./account-provider.js";
 import { parseModelRefValue, resolveModelTarget } from "./model-resolution.js";
-import { buildModelElement, type ModelEntry } from "./provider-registry.js";
 import {
   defaultModelRef,
   findProviderConfig,
@@ -44,10 +41,45 @@ import type { ZcodeAcpServer } from "../server.js";
 const DEFAULT_KIND = "anthropic";
 const DEFAULT_BASE_URL = "https://open.bigmodel.cn/api/anthropic";
 
+/** A model entry in config.json (`provider.<id>.models.<modelId>`). */
+interface ModelEntry {
+  name?: string;
+  limit?: { context?: number; output?: number };
+  reasoning?: { enabled?: boolean; variants?: string[]; defaultVariant?: string };
+}
+
 /** Map config.json `kind` → backend `apiFormat`. */
 function apiFormatForKind(kind: string | undefined): string {
   if (kind?.includes("anthropic")) return "anthropic-messages";
   return "openai-chat-completions";
+}
+
+/**
+ * Build a single model element from a config.json model entry.
+ *
+ * Beyond `{modelId}`, the backend's schema accepts label / contextWindow /
+ * maxOutputTokens / reasoning. `reasoning` is the important one: without it
+ * the backend falls back to the apiFormat's default thought levels (a 2-state
+ * enabled/disabled for anthropic-messages), losing the provider's real
+ * variants (e.g. max/high/low) — the session then shows a wrong thought-level
+ * dropdown. config.json's `variants`/`defaultVariant` map to the protocol's
+ * `levels`/`defaultLevel`.
+ */
+function buildModelElement(modelId: string, m: ModelEntry): Record<string, unknown> {
+  const el: Record<string, unknown> = { modelId };
+  if (m.name) el.label = m.name;
+  if (m.limit?.context) el.contextWindow = m.limit.context;
+  if (m.limit?.output) el.maxOutputTokens = m.limit.output;
+  const variants = m.reasoning?.variants ?? [];
+  if (m.reasoning?.enabled && variants.length > 0) {
+    const reasoning: Record<string, unknown> = {
+      enabled: true,
+      levels: variants.map((v) => ({ value: v, label: v })),
+    };
+    if (m.reasoning.defaultVariant) reasoning.defaultLevel = m.reasoning.defaultVariant;
+    el.reasoning = reasoning;
+  }
+  return el;
 }
 
 /**

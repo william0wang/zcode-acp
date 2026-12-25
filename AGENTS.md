@@ -69,6 +69,12 @@ reference. Key map:
   entitlement
 - `packages/desktop/` — the Electron host (provider env injection, TCC, v4)
 
+**Supported backend floor: ZCode >= 4.0.0** (user decision, 2026-12-25).
+Compatibility branches for older backends (pre-4.0.0 bundle pins, schema-key
+retries, payload-carried `turnId`, `-32601` fallbacks, the drain gate) were
+removed; `ensureBackend` warns once when the installed bundle is older than
+4.0.0 and continues best-effort. `AUDITED` pins 4.0.0+ only.
+
 **On every backend version bump**: `git -C ~/Develop/NoBackup/ZCode pull` (or
 fetch the matching tag), re-read `packages/shared/src/zcode-protocol/index.ts`
 for schema drift, and diff the behaviors Gotchas depends on (stop, provider
@@ -116,12 +122,14 @@ src/
 │   └── types.ts          ZCode protocol types
 ├── handlers/             ACP method handlers
 │   ├── session.ts        session/new, session/prompt (turn loop), load, resume
+│   ├── session-lifecycle.ts  Shared close/archive/unarchive/set_title cores and
+│   │                     the archived filter of session/list (both faces)
 │   ├── slash.ts          Slash-command interception (/compact, /mcp, etc.)
-│   ├── account.ts        account/usage_stats — plan quota for remote clients
+│   ├── account.ts        plan quota pipeline behind quota/status (both faces) + hub /api/quota
 │   ├── extensions.ts     ZCode extensions (fork, compact, goal, model, mode, …)
 │   ├── compaction.ts     compaction_update lifecycle for both faces (begin / settle / fail)
 │   ├── dispatch.ts       InternalEvent → ACP session/update dispatch
-│   ├── replay.ts         Tail replay: load limit, load_earlier pagination
+│   ├── replay.ts         Tail replay: load limit, _zcode/session/load_earlier pagination (V2)
 │   ├── io.ts             Client notification helpers
 │   └── server-requests.ts  Server→client requests (permission, elicitation)
 ├── config/               Discovery + runtime config
@@ -157,8 +165,8 @@ src/
 │   ├── state.ts          V2 state store — phase derived from engine facts,
 │   │                    state_update snapshots, loading progress
 │   └── prompt-keys.ts    session/prompt idempotency keys (durable JSON store)
-├── archive-store.ts      Archive flag per backend session (V2 session/list +
-│                         hub heartbeat + /sessions honor it; durable store)
+├── archive-store.ts      Archive flag per backend session (session/list filter
+│                         + hub heartbeat + /sessions honor it; durable store)
 ├── remote/               Remote access (opt-in via ZCODE_ACP_REMOTE=1)
 │   ├── broadcast.ts      ClientRegistry + broadcast proxy (notify fan-out, request first-wins, per-connection session caps)
 │   ├── client-handle.ts  Per-connection V2 ClientHandle (face identity, holders)
@@ -266,10 +274,11 @@ ZCode protocol types into ACP notifications directly — always translate.
     (`.zcode/scratch/v2-probes/cancel-repro.mjs`) is the reproducer; run
     it under `REPRO_BUN=<bun>` when touching any cancel/terminal path.
   - **V2 answers `session/prompt` at INSERTION, not at turn end**: the
-    request resolves with the message id (`_meta.zcode.delivery`), the turn
-    itself reports through `state_update` snapshots. Probes and clients
-    must not await the response as "turn finished" (cancel-repro sends the
-    prompt without awaiting for exactly this reason).
+    request resolves with the message id (`_meta.zcode.delivery` on V2
+    alone), the turn itself reports through `state_update` snapshots. The V1
+    `session/prompt` answer carries the `stopReason` and standard `usage` alone.
+    Probes and clients must not await the response as "turn finished"
+    (cancel-repro sends the prompt without awaiting for exactly this reason).
   - **v4 `sendText` CANNOT be a draft session's first input** (probe P5
     delivery finding 2): a legacy-created session is a deferred draft
     until its first input and the v4 ledger write fails "FOREIGN KEY
@@ -534,8 +543,24 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     form of anything below on V2, and a client reads the standard form
     ALONE — no "prefer standard, else private" branch, no older-bridge
     fallback (a new client on an old bridge loses these signals; so does a
-    third-party V2 client built on the private forms). The V1 face is
-    untouched — its private methods and fields stay. Moved: the idle
+    third-party V2 client built on the private forms). The V1 face serves
+    the official ACP surface alone: its private request routes were dropped
+    2026-12-25 and its turn-state notifications, `$/zcode/ask_settled`,
+    `$`-spelled `session_closed`/`workflowListChanged`, the `rewind` /
+    `turnState` capability declarations and the private `session/prompt` /
+    `load` / `resume` response fields (`_meta.zcode.usage`, `.delivery`,
+    `.sessionClosed`) went with them. The V1 `quota/status` reuses the V2
+    answer; `session/close`, `session/archive`, `session/unarchive`,
+    `session/set_title` and `session/list`'s `archived` filter/field ride
+    the SAME shared cores as V2 (handlers/session-lifecycle.ts); and a
+    losing client's open ask dismisses through the official
+    `$/cancel_request` the SDK sends when the first answer aborts its
+    attempt (`handlers/server-requests.ts`; pinned on the wire by
+    `tests/interaction.test.ts`). Kept on V1 on purpose: `_meta.zcode.fs` /
+    `pendingBackgroundWork`, the standard `PromptResponse.usage`,
+    `_meta.terminal_*`, `_meta.claudeCode` / `subagent` / `backgroundTask` /
+    `workflowRun` and the update `_meta.zcode.*` the V2 projection still
+    reads. Moved: the idle
     `state_update.usage` → `token_usage` + `usage_update.cumulativeUsage`;
     `_zcode_loading` + the `loadingState` client capability →
     `state: "running"` + `_meta.zcode.loading`; `_meta.zcode.diff` →
@@ -546,7 +571,14 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     cursors and `session_rewound`, plus the client's `session.rewind`; hub
     REST quota → `quota/status` (src/v2/quota.ts); the REST rename of a
     session the bridge knows → `session/set_title`. The client contract:
-    `.zcode/scratch/sdk-upstream/client-contract.md`. Traps:
+    `.zcode/scratch/sdk-upstream/client-contract.md`. **What stays
+    private BY DESIGN — `_meta.zcode.providers` / `currentProviderId`
+    (user, 2026-12-25)**: the standard has no carrier for it (2.16's
+    `providers/list` is UNSTABLE routing config — protocol and base URL,
+    no name, selectability reason or default model) and a third-party
+    integrator's client renders its provider picker from it (#400 by
+    ijry, shipped 0.88.0); neither product client reads it. Do not
+    propose it for deletion as "unread" again. Traps:
     - `Usage.inputTokens` is cache-INCLUSIVE under 2.16.0
       (`totalTokens = inputTokens + outputTokens`); the V1 answer's
       `usage` stays cache-EXCLUSIVE (`toAcpTurnUsage`) — never feed that
@@ -822,8 +854,9 @@ required for`); any other error aborts. Display side, `buildConfigOptions`
     the orphaned copies had to be stopped with
     `POST /api/instances/{id}/shutdown`). A hub born without a predecessor
     (crash, kill) still starts empty. `workspace/updateProviderRegistry` is
-    GONE in 3.12+ (method-not-found) — the bridge logs it as a no-op, not a
-    failure. Also note `session.model_selection.persist_failed` ("FOREIGN KEY
+    GONE in 3.12+ (method-not-found) — the bridge no longer calls it; the
+    account snapshot push (`provider/updateAccountConfig`) is the whole
+    registry sync on 4.x. Also note `session.model_selection.persist_failed` ("FOREIGN KEY
     constraint failed") — ROOT CAUSE found in source (2026-09-21): the
     per-session model selection is a `session_entry` with a session FK, but
     the session row is only created at FIRST INPUT (`ensureSessionPersisted`,
@@ -1272,12 +1305,13 @@ __ZCODE_ACP_STANDALONE__`, read only in src/standalone.ts:
   personal rule too — a model added after session/create is absent from BOTH
   the captured availability snapshot and config.json, and omitting `options`
   hard-fails a level-bearing `session/setModel`.
-- **The backend ignores `session/stop`** (verified against app-server 0.16.5 —
-  the model stream runs to its natural end no matter what). Cancel is therefore
-  bridge-side only: the turn loop returns `cancelled` at once, and the next
-  prompt's turn-attribution gate (armed on a recent cancel) drops the abandoned
-  turn's leftover stream. Never "wait for the backend terminal event" after a
-  cancel — that made ESC feel dead for the whole remaining generation.
+- **Cancel is bridge-side first**: `session/stop` is honored on 4.x
+  (`stopSession` aborts `activeAbortController`, `server-operations.ts:3054-3071`),
+  but ESC must not wait for the backend's terminal event — the turn loop
+  returns `cancelled` at once, and the next prompt's turn-attribution gate
+  (armed on a recent cancel) drops the abandoned turn's leftover stream. Never
+  "wait for the backend terminal event" after a cancel — that made ESC feel
+  dead for the whole remaining generation.
 - **`session/prompt` ordering**: subscribe to events BEFORE calling `session/send`
   — short turns can complete before a late subscribe catches them.
 - **One-shot gateway failures are resent even when the backend marks them
@@ -1385,8 +1419,8 @@ __ZCODE_ACP_STANDALONE__`, read only in src/standalone.ts:
   `pendingTurns` cleanup + `running:false` (`runAutoCompactDetached`). The old
   blocking shape kept the FINISHED turn registered through the whole
   compaction, so any cancel or follow-up prompt preempted it — stopBackendTurn
-  plus the drain gate's close escalation killed the compaction's internal AI
-  turn, `waitForTurnIdle` read the dead lock as "released", and the bridge
+  killed the compaction's internal AI turn, `waitForTurnIdle` read the dead
+  lock as "released", and the bridge
   reported a FALSE "✓ compressed" while the context never shrank (observed
   from the App 2026-09: compaction "failed" whenever the user stopped or
   resent during the 🔄 window — the reply was done, the spinner wasn't, so
@@ -1404,7 +1438,8 @@ __ZCODE_ACP_STANDALONE__`, read only in src/standalone.ts:
   `session_compact_cancelled` outcome warns "context NOT compressed" instead
   of assuming success from the RPC ack.) Invariants that must stay: single-flight per sid
   (`server.autoCompactInFlight` — keyed by the BACKEND sid and covering manual
-  /compact too, not just auto) and the drain gate exempt while it runs. The
+  /compact too, not just auto), with the busy-retry extended to the compact
+  settle bound instead of failing. The
   flag is set at ARMING, a below-threshold check included, and V2 reads it as
   `running` (`phaseOf` → `busy`): the settled turn's idle-only follow-up —
   `offerPromptSuggestions` — therefore chains on the promise
@@ -1696,9 +1731,8 @@ generation, revision, lastError}` with states unloaded/starting/ready/
   5-min TTL — the blind full-resume reload ran pointlessly on every stale
   stamp), `gone` throws the evicted error before any reload, everything else
   keeps the reload. The availability verdict is pinned per backend generation
-  (`server.backendLifecycleApi`, reset on respawn, mirrors
-  `toolDenylistRejected`) — pre-0.17.1 builds answer -32601 and pay the probe
-  exactly once. The standalone `session/lifecycle/changed` NOTIFICATION (full
+  (`server.backendLifecycleApi`, reset on respawn); an unexpected -32601 is
+  paid once and then skipped. The standalone `session/lifecycle/changed` NOTIFICATION (full
   snapshot payload, NOT a session/event) feeds `applyLifecycleSnapshot`
   (wired via `ZcodeBackend.onLifecycleChanged`) as INVALIDATION only: every
   non-`ready` transition (starting/stopping/unloaded/faulted) voids the
@@ -1732,12 +1766,13 @@ generation, revision, lastError}` with states unloaded/starting/ready/
   unhandledRejection. See `src/remote/broadcast.ts`.
 - **History replays are per-connection, NEVER broadcast** (observed 2026-09-21:
   with editor + TUI + app attached to one bridge through the hub, every
-  client's session/load / resume / load_earlier replay fanned out to ALL of
+  client's session/load / resume / load_earlier (`_zcode/session/load_earlier`
+  on V2) replay fanned out to ALL of
   them — each appended the whole history at the bottom of its transcript,
   reading as "replay disorder: my messages sink below newer output"; the
   backend store and the replay pipeline itself were verified ordered).
-  session/resume, session/load, session/load_earlier and the boot-resume
-  deferred replay must pass the REQUESTING connection's `ctx.client` into the
+  session/resume, session/load, `_zcode/session/load_earlier` and the
+  boot-resume deferred replay must pass the REQUESTING connection's `ctx.client` into the
   handler — not `server.clients.broadcast()`. Live turn updates DO fan out
   (prompt() keeps the broadcast cx); only replay-shaped dispatch is targeted.
 - **Replay history reads are generation-guarded — four aligned facts, do not
@@ -1893,36 +1928,25 @@ generation, revision, lastError}` with states unloaded/starting/ready/
   so existing setups keep working. Token/ports apply when the hub is next
   (re)born. Per-process plumbing (`ZCODE_ACP_REMOTE_ORIGIN`, `_PIN_CWD`) is
   deliberately env-only — per-role state, never file-configurable.
-- **`session/stop` was IGNORED by the Aug-28 0.16.5 build; 0.16.9 FIXED it —
-  keep the dual stop anyway** (source 2026-09-21: `sendPrompt` now registers
-  `record.activeAbortController` synchronously at accept,
-  `server-operations.ts:1952`, and `stopSession` aborts it — the old
-  `hadActivePrompt: false` hole, where the RPC returned `{}` while the
-  stream ran to its natural end, is closed). The v4/command stop
+- **`session/stop` is honored on 4.x — keep the dual stop anyway** (source
+  4.2.0: `sendPrompt` registers `record.activeAbortController` synchronously
+  at accept, `server-operations.ts:2336`, and `stopSession` aborts it,
+  `server-operations.ts:3054-3071`). The v4/command stop
   (`payload.expectedForegroundExecutionId` optional — capture it from
   `turn.started` to make ESC precise against a follow-up turn) remains
   strictly stronger: it reaches the runtime-owned foreground execution,
   holds the queue, and pauses the active goal
   (`session-flow.ts:305-368`). stopBackendTurn sends both. Cancel is
   otherwise bridge-side: the turn loop returns `stopReason: "cancelled"` on
-  the flag. The drain gate after a recent cancel is BEHAVIOR-ADAPTIVE
-  (`server.observedSendBusyReject`): once this backend process has rejected
-  a send with -32010 "A prompt is already running for this session" (code
-  AND message — -32010 is shared by e.g. "Subagent sessions are read-only";
-  source: the busy window spans the WHOLE turn, so a mid-turn send can
-  never be silently swallowed as steer), the pre-send poll is skipped and
-  the send loop's busy-retry is the single authority — with a one-shot
-  queued note and a post-accept differ re-baseline as parity for what the
-  drain used to do (`sendAttempt > 1` means the abandoned turn unwound
-  during our retries and committed residue after our pre-send baseline).
-  Backends that never showed the rejection (0.16.5: mid-generation sends
-  are accepted as steer and silently dropped) keep the full legacy gate:
-  poll-until-idle, `session/close` escalation after a 5s grace, and after a
-  close-escalation reload the gate must resubscribe the event stream (the
-  reload revives the session but not its push — the next turn would run
-  deaf) and re-baseline the projection differ (a stale baseline replays
-  residue as the next reply). `turn.steerQueued` can still fire from OTHER
-  clients attaching to the same backend via v4 delivery.
+  the flag. The send loop's busy-retry is the single readiness authority:
+  the 4.x busy window spans the WHOLE turn, so a mid-turn send fails fast
+  with -32010 "A prompt is already running for this session"
+  (`server-operations.ts:2305-2313`; -32010 is shared by e.g. "Subagent
+  sessions are read-only") and is retried — with a one-shot queued note and
+  a post-accept differ re-baseline (`sendAttempt > 1` means the abandoned
+  turn unwound during our retries and committed residue after our pre-send
+  baseline). `turn.steerQueued` can still fire from OTHER clients attaching
+  to the same backend via v4 delivery.
 - **Prompt lock ≠ turn liveness** — the conclusion holds, the old framing
   does not (source 2026-09-21: the "1308 lock" does NOT exist in 0.16.9 —
   1308 there is a GLM quota business code; the busy error is -32010 and its
@@ -1955,12 +1979,9 @@ generation, revision, lastError}` with states unloaded/starting/ready/
   add it to `session/send` — the per-turn list is a provider-visibility hint
   only, and a turn list holding every Cron mutation tool is upstream's
   "automation turn" signal (`isAutomationMutationRestrictedTurn`), which
-  ordinary prompts must not spoof; (2) a pre-toolDenylist backend rejects
-  the key ("Unrecognized key: toolDenylist") → drop + one retry, verdict
-  pinned per backend generation (`server.toolDenylistRejected`, reset on
-  respawn), warned once — keep every new create/resume site on
-  `resumeParams`/`toolDenylistParam` so the compat path stays single;
-  (3) `session/fork` has no tool-face field and its `inherit` copies
+  ordinary prompts must not spoof; (2) keep every new create/resume site on
+  `resumeParams`/`toolDenylistParam` so the key rides every create and resume
+  alike; (3) `session/fork` has no tool-face field and its `inherit` copies
   memory/toolSearch/shell but not the lists — a fork runs without the policy
   until its next resume (upstream gap; don't "fix" it with a close+resume
   cycle on the fork response). 0.17.1 added `CronPauseSelf` (automation
@@ -1990,10 +2011,8 @@ payload}` for years and the translator read `payload["turnId"]`, which on
   (background-tasks.ts): the notification turn's `activeNotifyTurnId` never
   armed, so its text deltas were never forwarded and the
   `notifyTurnActiveSince` busy window never opened. Reads are now
-  envelope-first with the payload spelling kept as a legacy fallback; the
-  unit tests used to put `turnId` in the payload (a shape production never
-  emits) — they now build the envelope form (fixed 2026-09-21). Any NEW
-  per-event attribution must read the envelope.
+  envelope-only; the unit tests build the envelope form. Any NEW per-event
+  attribution must read the envelope.
 - **SBPL (Seatbelt) resolves overlapping rules by LAST match, not by
   deny-priority** — an `allow` emitted after a `deny` re-permits the write
   (verified via scripts/verify-sandbox.sh; the deny-island test failed until
@@ -2324,21 +2343,16 @@ systemCredentialCipher.ts` in the open-source tree. Wire facts that bite:
   steering liveness read it); the original prompt is NEVER re-sent after the
   first backend turn (`PendingTurn.primaryDone` — a failed adopted turn ends
   with one notice + `end_turn`, goal rounds keep throwing); control-only,
-  manual-`/compact`-internal, and rewind-claimed turns are skipped, never
-  adopted; cancel ends the PROMPT, not the subagents (their later follow-up
+  manual-`/compact`-internal, and forwarding-owned turns (`isForwardingTurn`)
+  are skipped, never adopted; cancel ends the PROMPT, not the subagents (their later follow-up
   falls back to the no-prompt text forwarding); a dropped task-terminal is
   backstopped by the heartbeat's `session/subagents` roster read (two empty
   rosters while tracked state says outstanding → tasks flipped terminal,
   one warn). Companions: `compact()` holds `running:false` while a bridge
   turn is registered; the serve bridge's idle exit counts outstanding
-  subagent work as busy. `ensureBackend` sends the key ONLY on
-  `desktopBundleAtLeast("4.0.0")` (value: `subagents.alwaysBackground` from
-  the user config, default true — the upstream default; on <= 3.18.2 the
-  schema is `.strict()` WITHOUT the key (`fec97590`, index.ts:2189-2205) and
-  sending it fails session create ("Unrecognized key"), so an explicit config
-  value there warns once and is ignored). Known gap: an environment with no
-  readable desktop bundle cannot version-gate and omits the key, so a 4.0
-  backend there runs always-background. Related, same release: a background
+  subagent work as busy. `ensureBackend` always sends the key (value:
+  `subagents.alwaysBackground` from the user config, default true — the
+  upstream default; the 4.x schema `.strict()` has the key). Related, same release: a background
   subagent's own tool calls are mirrored onto the parent session's event
   stream with `source:"subagent"`, envelope `turnId` = the launching turn and
   `toolCallId = tool_subagent_<agentId>_<childToolCallId>`
@@ -2355,23 +2369,23 @@ systemCredentialCipher.ts` in the open-source tree. Wire facts that bite:
   load ("No such built-in module", exit 1 — verified bun 1.4.3 AND 1.4.5,
   2026-11-24); without the probe the ladder burned one dead bun spawn per
   boot on 4.0.
-- **3.18.0 changed the `session/messages` wire shape from Core rows
-  (`info.id`) to the legacy-protocol mapper (`info.messageId`) — the bridge
-  normalizes in `fetchMessages`, and the completion replay additionally
-  content-suppresses already-delivered text** (observed live 2026-11-12, the
-  "整条 assistant 消息重复" duplicate-message bug): 3.18.0's `readMessages`
-  began serving history through upstream `message-mapper.ts` (message info
-  `messageId`/`sessionId`, parts `callId`/`messageId`/`partId`) instead of raw
-  Core rows, while `model.streaming` still carries `assistantMessageId`. The
-  bridge read `info.id` everywhere, so every id-based consumer silently
-  degraded to its id-less fallback — the turn-completion diff replayed EVERY
-  live-streamed turn's full text under `chunkMsgId` (clients render "two ids,
-  same content" as two bubbles; re-attach showed one copy because the journal
-  holds one row), and `dedupeMessages`/`historyAnchor`/replay cursors were
-  equally dead. `normalizeWireMessages` (src/handlers/replay.ts, applied
-  inside `fetchMessages` — the single history seam) maps `info.messageId` →
-  `info.id` and warns ONCE per process on first detection — that warn is the
-  wire-drift signal, not noise. Belt under the id bridge:
+- **`session/messages` serves history through the legacy-protocol mapper
+  (`info.messageId`, no `info.id`) — the bridge normalizes in `fetchMessages`,
+  and the completion replay additionally content-suppresses already-delivered
+  text** (observed live 2026-11-12, the "整条 assistant 消息重复"
+  duplicate-message bug): `readMessages` serves history through upstream
+  `message-mapper.ts` (message info `messageId`/`sessionId`, parts
+  `callId`/`messageId`/`partId`), while `model.streaming` still carries
+  `assistantMessageId`. The bridge consumes `info.id` everywhere
+  (`ZcodeMessage.info.messageId` is the wire spelling in backend/types.ts), so
+  without the mapping every id-based consumer silently degrades to its
+  id-less fallback — the turn-completion diff replays EVERY live-streamed
+  turn's full text under `chunkMsgId` (clients render "two ids, same content"
+  as two bubbles; re-attach showed one copy because the journal holds one
+  row), and `dedupeMessages`/`historyAnchor`/replay cursors are equally dead.
+  `normalizeWireMessages` (src/handlers/replay.ts, applied inside
+  `fetchMessages` — the single history seam) maps `info.messageId` →
+  `info.id`. Belt under the id bridge:
   `ProjectionDiffer.noteLiveTextDelta` accumulates live-delivered
   text/reasoning per turn window (fed by the turn loop's dispatch,
   `fetchLastReply` via `registerFetchedReply`, and background-notification
@@ -2448,13 +2462,10 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   `apiKey`); a malformed 3-part string does NOT fall through to the
   id.secret path — it parses as nothing. `codingPlanRequestAuthFor` therefore
   validates EVERY rung (bridge account, provider_config manual, config.json,
-  store) through `signingCredentialShapeOk` when the caller passes
-  `signingShapeGate: desktopBundleAtLeast(CLIENT_SIGNING_BUNDLE_FLOOR)`
-  ("4.0.0" — signing is proven in that bundle; older desktops keep the old
-  serve-any-key behavior since a failing-parse key may still authenticate
-  as plain Bearer there), skips a non-conforming rung with a once-per-process
-  warn, and falls through to the next rung and finally the OAuth
-  project-token exchange (whose PATs parse by construction). A coding plan
+  store) through `signingCredentialShapeOk` (unconditional on 4.x),
+  skips a non-conforming rung with a once-per-process warn, and falls through
+  to the next rung and finally the OAuth project-token exchange (whose PATs
+  parse by construction). A coding plan
   with NO servable key after the skips now declines with
   `CODING_PLAN_CREDENTIAL_UNUSABLE` instead of the Start Plan captcha text.
   Diagnosis: "Client signing failed closed" in `~/.zcode/cli/log/` means the
@@ -2540,8 +2551,8 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   (`retireTasks`) and is never revived again; triggered proactively by the
   revival pre-pass (`reviveTombstonesOnActivity`'s `probeGone` callback, fed
   by `probeGoneBackendSessions` — `session/list {sessionIds}` batch oracle,
-  64/request schema cap, per-generation verdict `server.sessionIdsQueryRejected`
-  like toolDenylistRejected, per-id `session/lifecycle/getState` fallback,
+  64/request schema cap, per-generation verdict `server.sessionIdsQueryRejected`,
+  per-id `session/lifecycle/getState` fallback,
   EXISTING backend only — never spawns; ANY probe failure = empty set = blind
   revival, the pre-#376 behavior) and lazily by the eviction paths
   (`ensureBackendResident` gone branches + `translateResumeFailure`
@@ -2674,11 +2685,11 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
 - **A relay turn publishes ADR-0037's clocks, measured from the relay's own
   frames** (2026-12-09, `src/relay/turn-clock.ts`): `turnMs` = answer − send,
   `llmMs = turnMs − union(tool windows, open asks, first-output waits)`,
-  published on the idle
-  `state_update` as `_meta.zcode.{turnMs,llmMs}` beside the usage and on the
-  V1 prompt result as `_meta.zcode.usage.llmMs` — only for a turn that
-  reported usage. An upstream that sends its OWN idle `state_update` keeps
-  the turn's end to itself: no second idle is synthesized for the clocks'
+  published on the idle `state_update` as `_meta.zcode.{turnMs,llmMs}` beside
+  the usage (the relay's V2 snapshots alone: the V1 prompt answer carries no
+  private `_meta.zcode.usage`) — only for a turn that reported usage. An
+  upstream that sends its OWN idle `state_update` keeps the turn's end to
+  itself: no second idle is synthesized for the clocks'
   sake (a contradicting `stopReason` is the older risk), so such an engine's
   clocks reach the prompt's sender alone — the pi adapter sends no
   `state_update` and does not hit this. Before this, relay engines showed no
@@ -2713,10 +2724,10 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   (ADR-0037 amendment, 2026-12-11)**: `tps` — `outputTokens` per second of
   `llmMs`, one decimal, of `turnMs` where the LLM clock is not positive
   (`turnRate`, src/turn-rate.ts) — rides where the clocks ride: the idle V2
-  snapshot's `_meta.zcode.tps`, V1's END `turnState.tps`, the prompt answer's
-  `_meta.zcode.usage.tps` (both faces). A turn that reported no output tokens
-  publishes none. A client no longer divides for itself: an old client
-  ignores the field, a new client on an old bridge falls back to its own
+  snapshot's `_meta.zcode.tps` (both faces' V2 snapshots; the V1 face has no
+  turn-state notification and no `_meta.zcode.usage`). A turn that reported no
+  output tokens publishes none. A client no longer divides for itself: an old
+  client ignores the field, a new client on an old bridge falls back to its own
   division off the clocks, which are still there.
   **A live rate is the ZCode face's alone**: while a turn runs, the loop
   republishes the turn's rate so far on the RUNNING V2 snapshot every 5 s

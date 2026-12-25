@@ -1,7 +1,6 @@
 import type { ZcodeBackend } from "../backend/client.js";
 import type { ZcodeCreateResult } from "../backend/types.js";
 import type { ZcodeAcpServer } from "../server.js";
-import { buildProviderRegistry } from "./provider-registry.js";
 import { pushAccountProviderConfig } from "./account-provider.js";
 import { warmTeamPlanVerdict } from "./team-plan-verdict.js";
 import { warmStartPlanVerdict } from "../quota/startplan.js";
@@ -107,18 +106,8 @@ export async function probeInitialModelCatalog(
         await Promise.all([warmStartPlanVerdict(), warmTeamPlanVerdict()]);
         if (expired) return null;
         await pushAccountProviderConfig(backend, () => activeServer.nextId());
-        if (expired) return null;
-        const registry = buildProviderRegistry();
-        if (registry.providers.length) {
-          await backend.request(
-            activeServer.nextId(),
-            "workspace/updateProviderRegistry",
-            { workspace, registry },
-            10000,
-          );
-        }
       } catch {
-        // Match ordinary session creation's best-effort registry sync.
+        // Match ordinary session creation's best-effort account snapshot push.
       }
       if (expired) return null;
       const response = await backend.request(

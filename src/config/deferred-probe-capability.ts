@@ -22,20 +22,19 @@ import {
 } from "../backend/resolve.js";
 import { warn } from "../utils.js";
 
-// Only these desktop bundle version/hash pairs are audited; the CLI version
-// is unrelated. Unknown versions, other platforms, paths and builds fail closed.
+// The bridge supports ZCode >= 4.0.0 and these desktop bundle version/hash
+// pairs are audited; the CLI version is unrelated. Unknown versions, other
+// platforms, paths and builds fail closed.
 // The entry bytes are pinned, not the Node interpreter or dynamically loaded resources.
 // The pins are shared across platforms: the official Linux x64 and arm64
-// packages ship a byte-identical zcode.cjs for 3.18.0, 3.18.2 and 4.0.0 (hashed
-// out of the published deb archives, 2026-11-27; 4.0.0 also matches in the
-// pacman, rpm and AppImage packages).
+// packages ship a byte-identical zcode.cjs for 4.0.0 (hashed out of the
+// published deb archives, 2026-11-27; also matches in the pacman, rpm and
+// AppImage packages).
 // TWO TIERS (proposal 0004): the version gates read whatever desktop bundle
 // ZCODE_BIN or an opted-in Windows PATH selects (validated as an entry), or
 // one of the resolver's published candidates; the deferred catalog probe
 // executes only from the fixed layouts in bundledZcodeProbeCandidates.
 const AUDITED: Readonly<Record<string, string>> = {
-  "3.18.0": "26785f28ab8fb9f8b0f3821f2bf71d294f4d0b8bf28108785292f86c7e14090d",
-  "3.18.2": "08726b5ef69e1e9072828baa4656713cb3aac93bb096938681278c5600312b2c",
   "4.0.0": "0de95ddd65d7712a3beeccc8ee6de53ea0ce96338eb427e52b2717ba2f3afe19",
   "4.1.2": "4d21a0e0fce9d961c80de5f11045cf56d7ccc890aae76f513f3437901e284b1d",
   "4.2.0": "cef22d5b7c8fd5dcc068a6638fe1c588b07c65a1e84b75565d5b221569357c9b",
@@ -653,30 +652,6 @@ function versionAtLeast(version: string, min: string): boolean {
 export function desktopBundleAtLeast(min: string): boolean {
   const version = desktopBundleVersion();
   return version !== undefined && versionAtLeast(version, min);
-}
-
-/**
- * Desktop bundle floor for the rewind extensions (`_meta.zcode.rewind`): the
- * v4 conversation commands editUserQuery/retryTurn and the rowsRange read
- * have existed since the earliest visible upstream tag (3.14.3) and were
- * audited additive through 3.18.2 — see both faces' initialize capability flag.
- */
-export const REWIND_BUNDLE_FLOOR = "3.14.3";
-
-/**
- * Desktop bundle floor for CLIENT REQUEST SIGNING on coding-plan model
- * requests (#450): the 4.0.0 bundle (CLI 0.18.0, build 10870) ships
- * `requiresClientRequestSigning` and fails a coding-plan request CLOSED when
- * the host-served key cannot be parsed as the signing credential. Older
- * desktops keep serving keys unvalidated — their signing floor is unverified,
- * and a key that fails the parse may still authenticate there as a plain
- * Bearer credential.
- */
-export const CLIENT_SIGNING_BUNDLE_FLOOR = "4.0.0";
-
-/** Whether the installed desktop bundle carries the rewind command set. */
-export function rewindBundleSupported(): boolean {
-  return desktopBundleAtLeast(REWIND_BUNDLE_FLOOR);
 }
 
 /** Read-only bundle pin diagnostics; no backend or user state is opened. The

@@ -27,18 +27,17 @@ import {
   type PromptRunOptions,
 } from "../handlers/session.js";
 import { reportInsertedUserMessage } from "../handlers/io.js";
-import { forgetTokenUsage } from "../handlers/token-usage.js";
-import { forgetPendingRewind, pendingRewindOf } from "./pending-rewind.js";
+import { closeSessionCore, v2LifecycleConnection } from "../handlers/session-lifecycle.js";
+import { pendingRewindOf } from "./pending-rewind.js";
 import { noteUserActivity } from "../push/push.js";
 import type { ClientHandle } from "../remote/client-handle.js";
-import { announceSessionClosed, retireSession } from "../remote/session-close-endpoint.js";
 import { asClientContext, type CommandList } from "./app.js";
 import { submitV4Prompt } from "./commands.js";
 import { projectCommand, projectConfigOption } from "./project.js";
 import { lookupPromptKey, rememberPromptKey } from "./prompt-keys.js";
-import { hasQueuedInput, isV4ForegroundActive, releaseV4Conversation } from "./queue.js";
+import { hasQueuedInput, isV4ForegroundActive } from "./queue.js";
 import { attachV4Conversation, checkMcpAuthorization } from "./tools.js";
-import { cancelV2Background, forgetBackground, parentOfChild } from "./background.js";
+import { cancelV2Background, parentOfChild } from "./background.js";
 
 /**
  * How long `session/prompt` waits for the backend's `turn.started` once the
@@ -376,6 +375,7 @@ async function runTurnPrompt(
   let reported = false;
   let cancelledBeforeSend = false;
   let delivery: "started" | "queued" | "guided" | undefined;
+  let deliveryInfo: { commandId?: string; queueItemId?: string } | undefined;
   const blocks = params.prompt as unknown as acp.ContentBlock[];
   const text = textOf(params.prompt);
   const inputId = randomUUID();
@@ -398,8 +398,9 @@ async function runTurnPrompt(
             },
           }
         : {}),
-      onDelivery: (d) => {
+      onDelivery: (d, info) => {
         delivery = d;
+        deliveryInfo = info;
       },
       onCancelledBeforeSend: () => {
         cancelledBeforeSend = true;
@@ -439,15 +440,12 @@ async function runTurnPrompt(
     });
   }
   if (delivery === "queued" || delivery === "guided") {
-    const zcodeMeta = (
-      outcome.result._meta as { zcode?: { commandId?: string; queueItemId?: string } } | undefined
-    )?.zcode;
     return {
-      messageId: provisionalId(zcodeMeta?.commandId),
+      messageId: provisionalId(deliveryInfo?.commandId),
       _meta: {
         zcode: {
           delivery,
-          ...(zcodeMeta?.queueItemId ? { queueItemId: zcodeMeta.queueItemId } : {}),
+          ...(deliveryInfo?.queueItemId ? { queueItemId: deliveryInfo.queueItemId } : {}),
         },
       },
     };
@@ -489,38 +487,10 @@ export async function closeSessionV2(
   params: v2.CloseSessionRequest,
   handle: ClientHandle,
 ): Promise<v2.CloseSessionResponse> {
-  const acpSid = params.sessionId;
-  const aliases = server.sessionAliases(acpSid);
-  for (const sid of aliases) {
-    handle.attached.delete(sid);
-    handle.closed.add(sid);
-  }
-  const others = server.clients.holdersOf(aliases).filter((cx) => cx !== handle);
-  if (others.length > 0) {
-    log(`session/close [v2]: ${acpSid.slice(0, 8)} still held by ${others.length} connection(s)`);
-    return {};
-  }
-  const outcome = await retireSession(server, acpSid, {
-    force: true,
-    // The spellings as they stand at the recheck: a connection attaching in
-    // the settle window is held under the id it quoted — the backend's, a
-    // fresh alias — before the bridge maps it to this conversation.
-    shouldRetire: () => {
-      const zcodeSid = server.resolveSid(acpSid);
-      const live = new Set(server.sessionAliases(acpSid));
-      if (zcodeSid) live.add(zcodeSid);
-      return server.clients.holdersOf([...live]).length === 0;
-    },
-  });
-  if ("error" in outcome) return {};
-  const zcodeSid = server.resolveSid(acpSid);
-  if (zcodeSid) {
-    server.v2.forget(zcodeSid);
-    forgetBackground(zcodeSid);
-    forgetTokenUsage(server, zcodeSid);
-    forgetPendingRewind(server, zcodeSid);
-    await releaseV4Conversation(server, zcodeSid).catch(() => undefined);
-  }
-  await announceSessionClosed(server, outcome);
-  return { _meta: { zcode: { retired: true } } };
+  const { retired } = await closeSessionCore(
+    server,
+    params.sessionId,
+    v2LifecycleConnection(handle),
+  );
+  return retired ? { _meta: { zcode: { retired: true } } } : {};
 }

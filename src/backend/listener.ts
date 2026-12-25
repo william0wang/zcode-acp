@@ -57,10 +57,9 @@ export class EventStreamListener {
    */
   async subscribe(nextId: NextId): Promise<ZcodeSnapshot> {
     // Retry transient timeouts as a lightweight safety net for cold-start /
-    // network blips. The cancel path returns from prompt() at once (the
-    // backend ignores session/stop), so a prompt sent right after a cancel
-    // CAN reach subscribe while the abandoned turn is still generating —
-    // prompt()'s drain gate polls the backend to idle before sending, so
+    // network blips. The cancel path returns from prompt() at once, while
+    // the backend still unwinds the stopped turn — a prompt sent right after
+    // a cancel retries its `session/send` busy rejection until idle, so
     // residue is gone by the time this subscribes. These retries are just a
     // last-resort cushion.
     //
@@ -219,12 +218,8 @@ export class EventStreamListener {
    * started pre-subscribe and is already over); a terminal whose turn DID
    * announce itself here is never cut — it may be our own turn (already
    * started, or even finished if the loop resumed late) or a follow-up turn
-   * the translator defers by its `inputSource`. A terminal with no resolvable
-   * turn id is left alone: legacy backends accept a mid-generation send as
-   * steer input and emit no new `turn.started`, so that running turn's
-   * terminal IS the prompt's terminal (see
-   * shouldDropEventForTurnAttribution). `turn.steerDrained` /
-   * `turn.steerQueued` inside the cut range SURVIVE (head of the queue,
+   * the translator defers by its `inputSource`. A `turn.steerDrained` /
+   * `turn.steerQueued` inside the cut range SURVIVES (head of the queue,
    * original relative order): the turn loop handles both AHEAD of the
    * attribution gate — a drained steer injected a real user message into the
    * session history (its echo must go out even when the surrounding turn is
@@ -234,22 +229,16 @@ export class EventStreamListener {
    * watermark still covers everything the backend pushed.
    */
   dropBacklogBeforeOwnTurn(): number {
-    const turnIdOf = (ev: ZcodeEvent): string | null =>
-      ev.turnId ??
-      ((ev.payload as { turnId?: unknown } | undefined)?.turnId as string | undefined) ??
-      null;
     const announced = new Set<string>();
     for (const ev of this.queue) {
       if (ev.type !== "turn.started") continue;
-      const id = turnIdOf(ev);
-      if (id) announced.add(id);
+      if (ev.turnId) announced.add(ev.turnId);
     }
     let cutAt = -1;
     for (let i = 0; i < this.queue.length; i++) {
       const ev = this.queue[i];
       if (ev.type !== "turn.completed" && ev.type !== "turn.failed") continue;
-      const id = turnIdOf(ev);
-      if (!id || announced.has(id)) continue;
+      if (!ev.turnId || announced.has(ev.turnId)) continue;
       cutAt = i; // keep scanning: the LAST such terminal wins
     }
     if (cutAt < 0) return 0;

@@ -54,7 +54,7 @@ ACP editor ────── stdio ──────────┘
 | `POST /api/instances/{id}/sessions/{sessionId}/close`  | required | Retire a session from remote discovery — see [Closing a session](#closing-a-session).                                                         |
 | `POST /api/instances/{id}/sessions/{sessionId}/rename` | required | Rename a session — see [Renaming a session](#renaming-a-session).                                                                             |
 | `POST /api/instances/{id}/sessions/{sessionId}/delete` | required | Soft-delete (hide) a session from every listing — see [Deleting a project or session](#deleting-a-project-or-session).                        |
-| `GET /api/quota`                                       | required | Account-level usage stats — same payload as `account/usage_stats`, no ACP connection needed.                                                  |
+| `GET /api/quota`                                       | required | Account-level usage stats — raw provider payload; ACP clients ask `quota/status` instead. No ACP connection needed.                           |
 | `POST /api/upgrade`                                    | required | Trigger the hub's own staleness check — see [Hub self-upgrade](#hub-self-upgrade).                                                            |
 | `GET /api/projects`                                    | required | Known-project list (remote session-create whitelist) — see below.                                                                             |
 | `GET /api/fs/list?path=`                               | required | One directory level for the browse-and-create flow — see [Starting a session in a new directory](#starting-a-session-in-a-new-directory).     |
@@ -388,28 +388,29 @@ configured credentials, not to any bridge instance (ADR-0005) — and caches the
 result ~30s server-side, so polling is cheap. A `502` means the upstream query
 failed; retry later.
 
-A V2 connection asks the ACP method `quota/status` instead (the ACP standard,
-`{}` after `initialize` — names no session, pull-only; the agent declares
-`capabilities.quota`): `{ pools: [{ poolId, label, description?, state,
-meters: [{ meterId, label, usedPercent?, used?, limit?, unit?, window?,
-resetsAt?, status? }] }] }` — the payload below in its standard form
-(`src/v2/quota.ts`), and nothing beside the standard; a provider with no pool
-is not configured. The REST route stays for a view that holds no V2 connection
-at all (the history dialog).
+An ACP connection asks the ACP standard method `quota/status` instead
+(`{}` after `initialize` — names no session, pull-only; V1 declares
+`agentCapabilities.quota`, V2 declares `capabilities.quota`):
+`{ pools: [{ poolId, label, description?, state, meters: [{ meterId, label,
+usedPercent?, used?, limit?, unit?, window?, resetsAt?, status? }] }] }` —
+the payload below in its standard form (`src/v2/quota.ts`), shared verbatim
+by both faces, and nothing beside the standard; a provider with no pool is
+not configured. Plan quota is **account-level**, so it is a pull-only request
+— callable any time after `initialize`, no session required. Fetch once after
+attach and on demand; quota changes are slow, there is no push.
 
-The ACP method is `account/usage_stats` (Proposal 0002), useful when a
-conversation is already attached. Plan quota is **account-level**, so it is a
-pull-only request — callable any time after `initialize`, no session required.
-Fetch once after attach and on demand; quota changes are slow, there is no
-push.
+The V1 private `account/usage_stats` method (Proposal 0002) is removed
+2026-12-25: the V1 face serves the official ACP surface alone. The REST route
+stays for a view that holds no ACP connection at all (the history dialog). The
+raw `account/usage_stats` payload (below) no longer rides any ACP answer —
+the standard `quota/status` pools are the ACP form.
 
-Both channels return the same payload, mirroring the `zcode-acp quota` CLI card's
-data model — one GLM section, one Opencode Go section, one Ollama Cloud
-section, and (bridge ≥0.105) one Antigravity section — so clients can
-reproduce the CLI layout exactly:
+The raw provider payload mirrors the `zcode-acp quota` CLI card's data model —
+one GLM section, one Opencode Go section, one Ollama Cloud section, and
+(bridge ≥0.105) one Antigravity section — so clients can reproduce the CLI
+layout exactly:
 
 ```json
-→ { "id": 7, "method": "account/usage_stats", "params": {} }
 ← { "id": 7, "result": {
       "glm": {
         "kind": "success",
@@ -978,9 +979,11 @@ spelling and default): an `"auto"` load — a client reconnect ladder
 replaying its own tab after it missed the close — of a conversation the
 BRIDGE retired still replays the history asked for, but does NOT re-arm
 discovery (no re-advertise, so the hub tombstone above stays armed), and the
-result carries `_meta.zcode.sessionClosed: true`: retire the tab locally and
-do not retry. Omitted (or `"user"`) keeps the manual-reopen behavior — a
-human picking the session on a live bridge re-arms discovery as before.
+V2 result carries `_meta.zcode.sessionClosed: true`: retire the tab locally and
+do not retry (the V1 `session/load` / `session/resume` answer stays on the
+official surface and omits the private field). Omitted (or `"user"`) keeps the
+manual-reopen behavior — a human picking the session on a live bridge re-arms
+discovery as before.
 "Retired" is checked BOTH in the bridge's memory AND in its durable close
 record (`~/.zcode/v2/acp-closed-sessions.json`, every id spelling): a
 serve-origin bridge exits on its last close, and the hub-incubated successor
@@ -1101,29 +1104,11 @@ was learned with (a session switch): the next attach hands it back.
 The pending rewind lives in the bridge's memory: a bridge restart drops it,
 and a re-attach then reads the store as it is (the old branch is back).
 
-**V1 face** — two extension methods, unchanged (NOT hub routes — they go over
-the client's own ACP connection, like `session/prompt`):
-
-```json
-{ "method": "session/edit_user_message",
-  "params": { "sessionId": "…", "messageId": "<_meta.zcode.mid>", "newText": "…" } }
-{ "method": "session/retry_turn",
-  "params": { "sessionId": "…", "messageId": "<_meta.zcode.mid, optional>" } }
-```
-
-Gate on the `initialize` capability `agentCapabilities._meta.zcode.rewind ===
-true` (absent on older bridges/backends — hide the actions and degrade to
-quote-to-composer). Addressing uses the `_meta.zcode.mid` every replayed
-message update carries (see `docs/PROTOCOL.md` §Extension Methods).
-
-Client recipe on the ack (`{ok, rewoundMessageId}`): the rewound tail is
-already committed — refetch history (`session/load`); the replacement turn
-streams to every attached client as `agent_message_chunk` while the session
-reports busy via `$/zcode/turnState`. A second attached client's cached tail
-is stale until its next replay (v1: single user; the edit happens on the
-viewed client). Only the LATEST user message can be edited and the latest
-assistant reply regenerated — anything else answers `-32602` without a
-backend round trip.
+**V1 face** — the two private extension methods (`session/edit_user_message`,
+`session/retry_turn`) are removed 2026-12-25: the V1 face serves the official
+ACP surface alone, which has no rewind carrier in its stable set. A V1 client
+degrades to quote-to-composer (edit or regenerate by prompting the text again).
+Rewind is the V2 standard `session/rewind` described above.
 
 ## Deleting a project or session
 
@@ -1559,8 +1544,8 @@ everything below and you get the full replay):
 
   `lastMessageId` (additive) is the id of the newest message at or below the
   slice's end anchor — on a `session/load` (tail or metadata-only) that is
-  history's newest message, on a `load_earlier` page the last message of the
-  page. It is the preferred reconcile key for a cached re-attach: a client
+  history's newest message, on a `_zcode/session/load_earlier` page the last
+  message of the page. It is the preferred reconcile key for a cached re-attach: a client
   that watched a turn live has the new tail but a stale `totalMessages` (the
   count only refreshes on replay), so comparing counts alone forces a
   redundant full replay on every re-entry. Null on an empty store or an
@@ -1574,15 +1559,19 @@ everything below and you get the full replay):
   means "nothing changed". The follow-up full attach is where the settle
   runs, so it always sees the complete history.
 
-- **`session/load_earlier`** (`{ sessionId, before, limit }`, limit defaults
-  to 50) delivers one page of `session/update`s strictly older than `before`,
-  oldest → newest — prepend them. Same `replayMeta` shape in the result;
-  `hasMore: false` ends pagination. Requires the session to be attached in
-  this bridge; it never triggers an implicit backend resume.
+- **`_zcode/session/load_earlier`** (V2; `{ sessionId, before, limit }`, limit
+  defaults to 50) delivers one page of `session/update`s strictly older than
+  `before`, oldest → newest — prepend them. Same `replayMeta` shape in the
+  result; `hasMore: false` ends pagination. Requires the session to be
+  attached in this bridge; it never triggers an implicit backend resume. The
+  V1 route `session/load_earlier` is removed 2026-12-25 (the V1 face serves
+  the official ACP surface alone): a V1 client re-attaches with a larger
+  `_meta.zcode.limit` to see older history.
 - **Cursor expiry**: a cursor is valid only while the history it points into
   is unchanged — turns appended after it was minted (the session moved on)
-  keep it valid. After the session compacts or truncates, `load_earlier`
-  returns a `"cursor expired"` error — the recovery is a fresh `session/load`.
+  keep it valid. After the session compacts or truncates,
+  `_zcode/session/load_earlier` returns a `"cursor expired"` error — the
+  recovery is a fresh `session/resume` (V2) or `session/load` (V1).
 
 While a replay batch is in flight, live updates for the same session queue
 behind it: batches are atomic and never interleave with the live turn.
@@ -1597,8 +1586,9 @@ The stdio editor and every remote client are peers on the same sessions:
 
 - All agent notifications (`session/update`) are broadcast to every client.
 - Permission and elicitation requests go to **every** client and the **first
-  response wins**. Losers receive `$/cancel_request` for the pending request
-  id — close the dialog and drop it. Never leave a request unanswered forever.
+  response wins**. Losing requests are aborted locally (no `$/cancel_request`
+  reaches the wire, and the bridge sends no private ask-settled notification);
+  close the dialog and drop it. Never leave a request unanswered forever.
 - Capabilities are OR-merged across clients: a remote client advertising e.g.
   `elicitation.form` upgrades the shared interaction for the whole bridge.
 - Concurrent prompts for one session are serialized by the bridge — two

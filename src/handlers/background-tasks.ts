@@ -30,7 +30,7 @@
  * messages into a session every consumer reports as idle. Upstream keys its
  * own running indicators off `turn.started` / `turn.terminal` facts
  * regardless of origin (taskActivityTracker), so the listener mirrors that:
- * foreign `turn.started` → `$/zcode/turnState running:true` broadcast +
+ * foreign `turn.started` → running-state transition +
  * `/status` running + `replayMeta.turnActive`; the terminal clears it.
  *
  * Everything else is ignored — the turn loop handles normal turns and normal
@@ -297,16 +297,6 @@ function backgroundTaskMeta(
   };
 }
 
-/**
- * How long a rewind claim stays claimable. The replacement turn follows its
- * admission within seconds (upstream command FIFO); anything starting later
- * is an unrelated foreign turn and must not be misclaimed.
- */
-const REWIND_CLAIM_TTL_MS = 90_000;
-
-/** Ownership-token sequence for the single rewind-claim slot (per process). */
-let rewindClaimTokenSeq = 0;
-
 /** Ceiling of the forwarded-delta ledger (see `forwardedDelta`). */
 const FORWARDED_DELTA_LEDGER_MAX = 20_000;
 
@@ -341,94 +331,14 @@ export class BackgroundTaskListener implements EventListener {
    * of them go when a turn arms with no loop registered.
    */
   private readonly forwardedDeltas = new Set<string>();
-  /**
-   * Rewind claim (rewind.ts): a bridge-sent v4 editUserQuery/retryTurn admits
-   * its replacement turn through the command channel — no turn loop ever owns
-   * it, so without a claim its text would be silently dropped. Non-null while
-   * a rewind command is in flight or admitted-but-not-yet-started; the first
-   * non-background `turn.started` after it claims the notification-turn
-   * forwarding path. Timestamp (not boolean) so the TTL backstop can expire a
-   * claim whose turn never started (queue-admission edge).
-   */
-  private rewindClaimAt: number | null = null;
-  private rewindClaimToken: number | null = null;
-  private rewindClaimTimer: ReturnType<typeof setTimeout> | null = null;
-
   constructor(server: ZcodeAcpServer, zcodeSid: string) {
     this.server = server;
     this.zcodeSid = zcodeSid;
   }
 
-  /**
-   * Pre-claim the replacement turn of a rewind command (called by rewind.ts
-   * BEFORE the v4 command is sent, so a turn starting while the ack is still
-   * settling is caught too). The claim arms the notification-turn forwarding
-   * path — the busy window is held by `notifyTurnActiveSince` + foreign-turn
-   * tracking, and settles at the turn's terminal. Returns an ownership
-   * token: the claim is single-slot, and a concurrent rewind's claim
-   * supersedes an earlier one — `releaseRewindClaim(token)` is a no-op when
-   * the slot belongs to a newer claim, so a FAILED concurrent call cannot
-   * drop the claim of the one still in flight.
-   */
-  claimRewindTurn(): number {
-    const token = ++rewindClaimTokenSeq;
-    this.rewindClaimAt = Date.now();
-    this.rewindClaimToken = token;
-    if (this.rewindClaimTimer) clearTimeout(this.rewindClaimTimer);
-    // Backstop: an accepted rewind whose replacement turn never starts (queue
-    // admission edge) would otherwise leave the busy window open forever —
-    // the handler deliberately does not settle the accepted path.
-    this.rewindClaimTimer = setTimeout(() => {
-      this.rewindClaimTimer = null;
-      if (this.rewindClaimAt === null) return;
-      this.rewindClaimAt = null;
-      this.rewindClaimToken = null;
-      warn(`  [bg] rewind claim expired without a turn — settling busy state`);
-      // Settle only when nothing else holds the session busy: a later
-      // legitimate turn (prompted while our claim sat unarmed) must not be
-      // unlocked by OUR expired claim.
-      if (this.sessionBusyElsewhere()) return;
-      const acpSid = this.server.acpSidByZcodeSid.get(this.zcodeSid);
-      if (acpSid) void emitSessionTurnState(this.server, acpSid, false);
-    }, REWIND_CLAIM_TTL_MS).unref();
-    return token;
-  }
-
-  /** True while a turn OTHER than our (expired) claim holds the session. */
-  private sessionBusyElsewhere(): boolean {
-    return (
-      [...this.server.pendingTurns.values()].some((t) => t.zcodeSid === this.zcodeSid) ||
-      this.server.foreignActiveTurns.has(this.zcodeSid) ||
-      this.server.notifyTurnActiveSince.has(this.zcodeSid)
-    );
-  }
-
-  /** Drop a claim that never armed (command rejected / errored). No-op when
-   * the slot was re-claimed by a newer rewind call. */
-  releaseRewindClaim(token: number): void {
-    if (this.rewindClaimToken !== token) return;
-    this.rewindClaimAt = null;
-    this.rewindClaimToken = null;
-    if (this.rewindClaimTimer) {
-      clearTimeout(this.rewindClaimTimer);
-      this.rewindClaimTimer = null;
-    }
-  }
-
-  /** True while a rewind command's replacement-turn claim is still open. */
-  hasActiveRewindClaim(): boolean {
-    return this.rewindClaimAt !== null;
-  }
-
-  /** Clear rewind-claim and notification-turn forwarding state after an
-   * explicit user cancel on a session with no pendingTurns entry. */
-  clearRewindAndNotifyState(): void {
-    this.rewindClaimAt = null;
-    this.rewindClaimToken = null;
-    if (this.rewindClaimTimer) {
-      clearTimeout(this.rewindClaimTimer);
-      this.rewindClaimTimer = null;
-    }
+  /** Clear notification-turn forwarding state after an explicit user cancel
+   * on a session with no pendingTurns entry. */
+  clearNotifyState(): void {
     this.activeNotifyTurnId = null;
     this.windowTurnId = null;
     this.firstMessageId = null;
@@ -521,8 +431,8 @@ export class BackgroundTaskListener implements EventListener {
   }
 
   /** Read-only forwarding probe for the held loop: true while `turnId` is the
-   * turn the notification-forwarding path currently owns (a rewind-claimed
-   * replacement turn) — such a turn must NOT be adopted into the chain. */
+   * turn the notification-forwarding path currently owns — such a turn must
+   * NOT be adopted into the chain. */
   isForwardingTurn(turnId: string): boolean {
     return this.activeNotifyTurnId === turnId;
   }
@@ -563,10 +473,7 @@ export class BackgroundTaskListener implements EventListener {
   /** `turnId#seq` of an event — its identity across listeners — or null. */
   private deltaKey(event: ZcodeEvent): string | null {
     if (!(event.seq > 0)) return null;
-    const turnId =
-      (event.turnId as string | undefined) ??
-      (event.payload?.["turnId"] as string | undefined) ??
-      "";
+    const turnId = (event.turnId as string | undefined) ?? "";
     return `${turnId}#${event.seq}`;
   }
 
@@ -620,11 +527,7 @@ export class BackgroundTaskListener implements EventListener {
       }
       if (event.type === "turn.started") {
         const inputSource = event.payload?.["inputSource"];
-        // Envelope-first (0.16.9); the payload spelling is the legacy fallback.
-        const turnId =
-          (event.turnId as string | undefined) ??
-          (event.payload?.["turnId"] as string | undefined) ??
-          "";
+        const turnId = (event.turnId as string | undefined) ?? "";
         if (inputSource === "background_task") {
           // Busy window: publish on EVERY notification turn — the prompt path
           // extends its send busy-retry budget while a notification turn (a
@@ -663,29 +566,6 @@ export class BackgroundTaskListener implements EventListener {
               log(`  [bg] background notification turn started (${turnId.slice(-8)})`);
             }
           }
-        } else if (this.rewindClaimAt !== null && !this.activeNotifyTurnId) {
-          // The replacement turn of a bridge-sent v4 editUserQuery/retryTurn:
-          // admitted through the command channel, so no turn loop owns it and
-          // its inputSource is not "background_task". Claim it into the
-          // notification-turn forwarding path so its text streams to clients;
-          // the busy window and running transitions ride the foreign-turn
-          // tracking below (this branch only owns the text forwarding).
-          //
-          // A registered-but-not-started pendingTurn does NOT block the
-          // claim: upstream serializes turns FIFO, so the replacement always
-          // runs BEFORE a prompt queued behind it — and that prompt's turn
-          // loop drops foreign-turn events anyway (skippingForeignTurn), so
-          // forwarding here can never double-render. Skipping instead would
-          // LOSE the replacement text and strand the claim until the TTL
-          // backstop misfires its busy settle.
-          this.armForwarding(turnId || null);
-          this.firstMessageId = null;
-          // The rewind claim arms BOTH arms (window + forwarding) for a
-          // non-background turn — unchanged by the held-prompt split.
-          this.windowTurnId = turnId || null;
-          this.server.notifyTurnActiveSince.set(this.zcodeSid, Date.now());
-          this.releaseRewindClaim(this.rewindClaimToken!);
-          log(`  [bg] rewind replacement turn claimed (${(turnId || "?").slice(-8)})`);
         } else if (this.activeNotifyTurnId) {
           // A non-background turn starting while a notification is marked
           // active means the notification's terminal event was never observed
@@ -753,8 +633,7 @@ export class BackgroundTaskListener implements EventListener {
       // naming no turn cannot be deduplicated: the loop's alone.
       if (event.type === "turn.completed") {
         const acpSid = this.server.acpSidByZcodeSid.get(this.zcodeSid);
-        const turnId =
-          (event.turnId as string | undefined) ?? (event.payload?.["turnId"] as string | undefined);
+        const turnId = event.turnId as string | undefined;
         if (acpSid && turnId) {
           noteUnclaimedTerminal(this.server, acpSid, {
             id: turnId,
@@ -772,10 +651,7 @@ export class BackgroundTaskListener implements EventListener {
         (event.type === "turn.completed" || event.type === "turn.failed") &&
         this.activeNotifyTurnId === null
       ) {
-        const settleTurnId =
-          (event.turnId as string | undefined) ??
-          (event.payload?.["turnId"] as string | undefined) ??
-          "";
+        const settleTurnId = (event.turnId as string | undefined) ?? "";
         if (
           this.windowTurnId !== null &&
           this.server.notifyTurnActiveSince.has(this.zcodeSid) &&
@@ -788,15 +664,11 @@ export class BackgroundTaskListener implements EventListener {
       }
       // Inside an active background notification turn → forward its text.
       if (this.activeNotifyTurnId) {
-        // Envelope-first turn attribution: an event naming a DIFFERENT turnId
+        // Envelope turn attribution: an event naming a DIFFERENT turnId
         // belongs to another turn (the user's foreground reply above all) —
         // never forward it as background output and never let it close the
-        // busy window (#351). Events without any turnId (legacy backends)
-        // keep the window-open forwarding behavior.
-        const eventTurnId =
-          (event.turnId as string | undefined) ??
-          (event.payload?.["turnId"] as string | undefined) ??
-          "";
+        // busy window (#351).
+        const eventTurnId = (event.turnId as string | undefined) ?? "";
         const foreignTurn = !!eventTurnId && eventTurnId !== this.activeNotifyTurnId;
         if (event.type === "model.streaming") {
           if (foreignTurn) return;
@@ -805,7 +677,8 @@ export class BackgroundTaskListener implements EventListener {
             const delta = (event.payload?.["delta"] as string | undefined) ?? "";
             if (delta) {
               // Prefer the backend's assistantMessageId — replay/history
-              // surfaces key on it; the generated id covers legacy events.
+              // surfaces key on it; the generated id covers a payload that
+              // carries none.
               const backendMessageId = event.payload?.["assistantMessageId"];
               const messageId =
                 typeof backendMessageId === "string" && backendMessageId
@@ -837,10 +710,7 @@ export class BackgroundTaskListener implements EventListener {
       // (subagent_message wake, control-only) ending — close its running
       // state the same way.
       if (event.type === "turn.completed" || event.type === "turn.failed") {
-        const eventTurnId =
-          (event.turnId as string | undefined) ??
-          (event.payload?.["turnId"] as string | undefined) ??
-          "";
+        const eventTurnId = (event.turnId as string | undefined) ?? "";
         this.trackForeignTurn(eventTurnId, false);
       }
     } catch (e) {
@@ -935,8 +805,8 @@ export class BackgroundTaskListener implements EventListener {
 
   /**
    * Maintain `server.foreignActiveTurns` for a turn this bridge did not drive
-   * (no `pendingTurns` entry exists for it) and broadcast the matching
-   * `turnState` transition when no bridge turn loop owns the session.
+   * (no `pendingTurns` entry exists for it) and publish the matching
+   * turn-state transition when no bridge turn loop owns the session.
    *
    * OWNERSHIP IS DECIDED AT START: a turn.started arriving while a
    * bridge-driven turn is registered belongs to the turn loop — it is neither
@@ -951,10 +821,9 @@ export class BackgroundTaskListener implements EventListener {
    * upstream-side.
    *
    * Terminal deletion is per turnId: interleaved turns' terminals must not
-   * clear a newer active entry; legacy envelopes without a turnId clear
-   * unconditionally. Emission stays gated on the pendingTurns emptiness —
-   * while a turn loop owns the session, its own start/finally emissions are
-   * the only transitions clients see.
+   * clear a newer active entry. Emission stays gated on the pendingTurns
+   * emptiness — while a turn loop owns the session, its own start/finally
+   * emissions are the only transitions clients see.
    */
   private trackForeignTurn(turnId: string, started: boolean): void {
     const turnLoopLive = [...this.server.pendingTurns.values()].some(

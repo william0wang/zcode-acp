@@ -88,7 +88,6 @@ function fakeBackend(opts: FakeOptions = {}): {
     request: async (_id: number, method: string) => {
       calls.push(method);
       switch (method) {
-        case "workspace/updateProviderRegistry":
         case "session/resume":
         case "session/subscribe":
           return { result: {} };
@@ -420,19 +419,13 @@ describe("held prompt turn (prompt level)", () => {
     expect(f.calls.filter((m) => m === "session/send")).toHaveLength(1);
   }, 10_000);
 
-  it("controlOnly / compaction-internal / rewind-claimed turns are skipped; a follow-up after them is still adopted", async () => {
+  it("controlOnly / compaction-internal turns are skipped; a follow-up after them is still adopted", async () => {
     const f = fakeBackend({ onSend: () => ownTurn(f.ev) });
     const server = setup(f.backend);
     const { cx, updates } = recordingCx();
 
     const p = prompt(server, promptParams("go"), cx, 1);
     expect(await waitForHolding(server)).toBe(true);
-
-    const listener = server.backgroundListeners.get("zs_held");
-    expect(listener).toBeDefined();
-    // A rewind claim arms the forwarding path for its replacement turn —
-    // the loop must not adopt that one either.
-    const token = listener!.claimRewindTurn();
 
     // The compaction flag must be SET while the loop consumes the internal
     // turn's events; a synchronous batch is consumed within microtasks, so
@@ -447,11 +440,7 @@ describe("held prompt turn (prompt level)", () => {
       f.ev("turn.started", "SK2", {}),
       f.ev("model.streaming", "SK2", { kind: "text_delta", delta: "compact text" }),
       f.ev("turn.completed", "SK2", { resultType: "success" }),
-      // rewind-claimed replacement turn (skipped)
-      f.ev("turn.started", "RW", {}),
-      f.ev("model.streaming", "RW", { kind: "text_delta", delta: "rewind text" }),
-      f.ev("turn.completed", "RW", { resultType: "success" }),
-      // the real follow-up AFTER all the skipped turns → adopted
+      // the real follow-up AFTER the skipped turns → adopted
       ...followUpTurn(f.ev),
       taskTerminal(f.ev),
     ]);
@@ -462,12 +451,7 @@ describe("held prompt turn (prompt level)", () => {
     expect(result.stopReason).toBe("end_turn");
     expect(updatesContaining(updates, "control text")).toBe(0);
     expect(updatesContaining(updates, "compact text")).toBe(0);
-    // The rewind text belongs to the notification-forwarding path (the
-    // recording cx only sees turn-loop dispatches) — the LOOP must not
-    // have sent it.
-    expect(updatesContaining(updates, "rewind text")).toBe(0);
     expect(updatesContaining(updates, "follow-up reply")).toBe(1);
-    listener!.releaseRewindClaim(token);
   }, 10_000);
 
   it("safety net: two consecutive empty rosters end the hold", async () => {
@@ -491,17 +475,11 @@ describe("held prompt turn (prompt level)", () => {
     expect(f.calls.filter((m) => m === "session/subagents")).toHaveLength(2);
   }, 10_000);
 
-  it("compact() keeps the running indicator while a prompt turn is registered", async () => {
+  it("compact() keeps a prompt turn's running state while it is registered", async () => {
     const f = fakeBackend();
     const server = setup(f.backend);
-    const updates: unknown[][] = [];
-    vi.spyOn(server.clients, "broadcast").mockReturnValue({
-      notify: async (...args: unknown[]) => {
-        updates.push(args);
-      },
-    } as never);
     // A bridge prompt turn is registered for the session (a held/running
-    // prompt owns the running indicator).
+    // prompt owns the running state on both faces).
     server.pendingTurns.set("req-x", { zcodeSid: "zs_held", cancelled: false });
 
     await compact(
@@ -512,11 +490,9 @@ describe("held prompt turn (prompt level)", () => {
       } as unknown as acp.AgentContext,
     );
 
-    const turnStates = updates.filter((args) => JSON.stringify(args).includes("turnState"));
-    expect(turnStates.length).toBeGreaterThanOrEqual(1); // the running:true raise
-    expect(
-      turnStates.filter((args) => JSON.stringify(args).includes('"running":false')),
-    ).toHaveLength(0);
+    // The compaction's settle leaves the prompt turn's own running state alone:
+    // its finally owns the V2 idle transition.
+    expect(server.v2.phaseOf(server, "sess_held")).toBe("running");
   }, 10_000);
 });
 
@@ -822,17 +798,13 @@ describe("BackgroundTaskListener: window vs forwarding under a held prompt", () 
     );
   });
 
-  it("isForwardingTurn reads the forwarding arm only (rewind-claimed replacement)", async () => {
+  it("isForwardingTurn reads the forwarding arm only", async () => {
     const { server } = makeListenerServer();
     const l = new BackgroundTaskListener(server, "zs_held");
-    expect(l.isForwardingTurn("RW")).toBe(false);
-    const token = l.claimRewindTurn();
-    // Claimed but not yet started: not forwarding yet.
-    expect(l.isForwardingTurn("RW")).toBe(false);
-    l.handleEvent(bgEvent("turn.started", "RW", {}));
-    expect(l.isForwardingTurn("RW")).toBe(true);
-    l.handleEvent(bgEvent("turn.completed", "RW", { resultType: "success" }));
-    expect(l.isForwardingTurn("RW")).toBe(false);
-    l.releaseRewindClaim(token);
+    expect(l.isForwardingTurn("T1")).toBe(false);
+    l.handleEvent(started);
+    expect(l.isForwardingTurn("T1")).toBe(true);
+    l.handleEvent(ended);
+    expect(l.isForwardingTurn("T1")).toBe(false);
   });
 });

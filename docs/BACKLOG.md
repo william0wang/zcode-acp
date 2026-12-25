@@ -1248,6 +1248,35 @@ cache-read tokens`), non-success resultTypes surface verbatim as a
     `_session/steering` → `sendText requestedDelivery guide|queue` (src/handlers/steering.ts).
     PENDING: rewind/edit-turn/feedback/queue UX.
 
+## Supported backend floor and legacy cleanup (2026-12-25)
+
+The bridge now supports **ZCode >= 4.0.0** only (user decision, 2026-12-25).
+Removed old-backend (< 4.0.0) compatibility branches, verified against the
+v4.2.0 source (`~/Develop/NoBackup/ZCode`, commit `82a618d4`): AUDITED pins
+for 3.18.0/3.18.2 (4.0.0+ pins stay), `REWIND_BUNDLE_FLOOR` /
+`rewindBundleSupported`, `CLIENT_SIGNING_BUNDLE_FLOOR` (client-signing shape
+gate is now unconditional), the `desktopBundleAtLeast("4.0.0")`
+`agentAlwaysBackgroundEnabled` gate, session-create/resume compat switches
+(`rejectsModeGuarded`, `workflowModeOnWire` / `rejectsPolicyModeKey`,
+`toolDenylistRejected` / `rejectsToolDenylistKey`, `rejectsMcpServersParam`,
+`observedSendBusyReject` / `drainBackendAfterCancel` drain gate), the
+pre-3.18 `info.id` pass-through in `normalizeWireMessages`, payload-carried
+`turnId` fallbacks, the `workspace/updateProviderRegistry` and
+`provider/updateAccountConfig` -32601 no-op fallbacks, old `-32601`/no-v4-face
+comment fallbacks, `neutralizeSlashText`, and the `provider-registry.ts`
+builder behind the removed push (`buildModelElement` moved into
+`runtime-model.ts`). `ensureBackend` warns once when the installed desktop
+bundle is older than 4.0.0 and continues best-effort. What the drain gate's
+removal KEPT (review 2026-12-25): the differ re-baseline after an accepted
+send behind a recent cancel — the legacy prompt lock covers legacy-sent turns
+alone, so a send behind the stop of a v4-started turn is accepted at once
+while that turn's finalisation still lands (`runOneTurn`).
+The `enc:v1:` credential read path is **kept**: v4.2.0 still carries the
+legacy cipher and migration (`systemCredentialCipher.ts:32,177-210,524-534`,
+`bridge.ts:48`). Tests: `tests/drain-gate-fast-path.test.ts` rewritten for
+4.x whole-turn busy semantics; `tests/account-provider.test.ts` signing
+fixtures updated to shaped keys.
+
 ## Verification method
 
 The bundled CLI is minified, so a literal `grep "session/rewind"` returns 0
