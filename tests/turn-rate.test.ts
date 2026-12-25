@@ -1,9 +1,7 @@
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { emitSessionTurnState } from "../src/handlers/io.js";
-import { turnResult } from "../src/handlers/session.js";
-import type { ZcodeAcpServer } from "../src/server.js";
+import { turnFiguresOf, turnResult } from "../src/handlers/session.js";
 import { EventTranslator } from "../src/translators/event-translator.js";
 import { estimateOutputTokens, turnRate } from "../src/turn-rate.js";
 
@@ -47,7 +45,7 @@ describe("turnRate", () => {
   });
 });
 
-describe("the figures on the wire", () => {
+describe("the turn figures", () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -65,78 +63,20 @@ describe("the figures on the wire", () => {
     return t;
   }
   const extrasOf = (response: acp.PromptResponse): Record<string, unknown> =>
-    (response._meta as { zcode?: { usage?: Record<string, unknown> } }).zcode?.usage ?? {};
+    (response._meta as { zcode?: { usage?: Record<string, unknown> } } | undefined)?.zcode?.usage ??
+    {};
 
-  it("the prompt answer carries the rate beside the clock, the tokens where ACP puts them", () => {
+  it("the V1 answer carries the usage where ACP puts it and no private figures", () => {
     const result = turnResult(finishedTurn(2_000, { outputTokens: 100 }), "end_turn");
     expect(result).toMatchObject({ stopReason: "end_turn", usage: { outputTokens: 100 } });
-    expect(extrasOf(result)).toEqual({ llmMs: 2_000, tps: 50 });
+    expect(extrasOf(result)).toEqual({});
+    // The LLM clock stays internal for the V2 idle snapshot.
+    expect(turnFiguresOf(result)?.llmMs).toBe(2_000);
   });
 
-  it("an answer without output tokens carries the clock and no rate", () => {
+  it("an answer without output tokens still keeps the internal clock and no private figures", () => {
     const result = turnResult(finishedTurn(2_000, { inputTokens: 30 }), "end_turn");
-    expect(extrasOf(result)).toEqual({ llmMs: 2_000 });
-  });
-
-  it("the END turn state carries the rate on both of its method names", async () => {
-    const notified: Array<{ method: string; params: Record<string, unknown> }> = [];
-    const server = {
-      sessionAliases: (sid: string) => [sid],
-      clients: {
-        broadcast: () => ({
-          notify: async (method: string, params: Record<string, unknown>) => {
-            notified.push({ method, params });
-          },
-        }),
-      },
-    } as unknown as ZcodeAcpServer;
-    const usage = { outputTokens: 100 } as acp.Usage;
-
-    await emitSessionTurnState(server, "acp_a", false, undefined, {
-      usage,
-      turnMs: 4_000,
-      llmMs: 2_000,
-    });
-    // An attach-only client never sees the answer above: this is its copy.
-    expect(notified).toEqual([
-      {
-        method: "$/zcode/turnState",
-        params: { sessionId: "acp_a", running: false, usage, turnMs: 4_000, llmMs: 2_000, tps: 50 },
-      },
-      {
-        method: "_zcode/turnState",
-        params: { sessionId: "acp_a", running: false, usage, turnMs: 4_000, llmMs: 2_000, tps: 50 },
-      },
-    ]);
-  });
-
-  it("a running state carries no figures, and no usage means no rate", async () => {
-    const notified: Array<{ method: string; params: Record<string, unknown> }> = [];
-    const server = {
-      sessionAliases: (sid: string) => [sid],
-      clients: {
-        broadcast: () => ({
-          notify: async (method: string, params: Record<string, unknown>) => {
-            notified.push({ method, params });
-          },
-        }),
-      },
-    } as unknown as ZcodeAcpServer;
-    const usage = { outputTokens: 100 } as acp.Usage;
-
-    await emitSessionTurnState(server, "acp_a", true, undefined, {
-      usage,
-      turnMs: 4_000,
-      llmMs: 2_000,
-    });
-    expect(notified[0]?.params).toEqual({ sessionId: "acp_a", running: true });
-
-    await emitSessionTurnState(server, "acp_a", false, undefined, { turnMs: 4_000, llmMs: 2_000 });
-    expect(notified[2]?.params).toEqual({
-      sessionId: "acp_a",
-      running: false,
-      turnMs: 4_000,
-      llmMs: 2_000,
-    });
+    expect(extrasOf(result)).toEqual({});
+    expect(turnFiguresOf(result)?.llmMs).toBe(2_000);
   });
 });

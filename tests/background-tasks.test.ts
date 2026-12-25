@@ -27,8 +27,6 @@ interface FakeServer {
   calls: Array<{ zcodeSid: string; update: Record<string, unknown> }>;
   /** Broadcast session/updates (echoSteeredInputs path) recorded here. */
   echoes: Array<{ sessionId: string; update: Record<string, unknown> }>;
-  /** Broadcast turnState notifications (foreign-turn tracking) recorded here. */
-  turnStates: Array<{ method: string; sessionId: string; running: boolean }>;
   /** Mirrors ZcodeAcpServer.terminalSentData — set by tests to simulate a
    *  tracked launch card so BackgroundTaskListener reuses it. */
   terminalSentData: Map<string, string>;
@@ -46,12 +44,10 @@ type TestServer = FakeServer & Pick<ZcodeAcpServer, "notifyByZcodeSid">;
 function makeServer(): TestServer {
   const calls: TestServer["calls"] = [];
   const echoes: TestServer["echoes"] = [];
-  const turnStates: TestServer["turnStates"] = [];
   const acpSidByZcodeSid = new Map<string, string>([["sess_test", "acp_test"]]);
   const server = {
     calls,
     echoes,
-    turnStates,
     terminalSentData: new Map<string, string>(),
     notifyTurnActiveSince: new Map<string, number>(),
     foreignActiveTurns: new Map<string, string>(),
@@ -75,14 +71,8 @@ function makeServer(): TestServer {
       size: 0,
       broadcast: () => ({
         notify: async (method: string, params: unknown) => {
-          const p = params as {
-            sessionId: string;
-            update?: Record<string, unknown>;
-            running?: boolean;
-          };
-          if (method.endsWith("turnState")) {
-            turnStates.push({ method, sessionId: p.sessionId, running: p.running === true });
-          } else {
+          const p = params as { sessionId: string; update?: Record<string, unknown> };
+          if (method === "session/update") {
             echoes.push({ sessionId: p.sessionId, update: p.update ?? {} });
           }
         },
@@ -389,16 +379,16 @@ describe("emitShutdownRecords (#194)", () => {
  *
  * The app-server's taskActivityTracker keys its running-session set off
  * turn.started / turn.terminal facts regardless of origin; the bridge mirrors
- * that via server.foreignActiveTurns + turnState broadcasts, because the turn
- * loop only exists while a bridge-driven prompt is registered. Without this,
- * a background-subagent wake turn streams messages into a session every
- * consumer reports as idle (observed live 2026-11-12, the mapon session).
+ * that via server.foreignActiveTurns, because the turn loop only exists while
+ * a bridge-driven prompt is registered. Without this, a background-subagent
+ * wake turn streams messages into a session every consumer reports as idle
+ * (observed live 2026-11-12, the mapon session).
  */
 describe("BackgroundTaskListener foreign turn running state", () => {
-  /** Flush the async turnState broadcast (Promise.allSettled chain). */
+  /** Flush the async emit chain. */
   const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-  it("tracks a background_task notification turn and broadcasts running:true/false", async () => {
+  it("tracks a background_task notification turn and clears it on completion", async () => {
     const server = makeServer();
     const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");
     l.handleEvent(
@@ -406,46 +396,33 @@ describe("BackgroundTaskListener foreign turn running state", () => {
     );
     await flush();
     expect(server.foreignActiveTurns.get("sess_test")).toBe("turn_f1");
-    // Both spellings, running:true, addressed per alias.
-    expect(server.turnStates).toEqual([
-      { method: "$/zcode/turnState", sessionId: "acp_test", running: true },
-      { method: "_zcode/turnState", sessionId: "acp_test", running: true },
-    ]);
     l.handleEvent(zcodeEvent("turn.completed", { resultType: "success" }));
     await flush();
     expect(server.foreignActiveTurns.has("sess_test")).toBe(false);
-    expect(server.turnStates.slice(2)).toEqual([
-      { method: "$/zcode/turnState", sessionId: "acp_test", running: false },
-      { method: "_zcode/turnState", sessionId: "acp_test", running: false },
-    ]);
   });
 
   it("defers to the turn loop while a bridge-driven turn is registered", async () => {
     const server = makeServer();
     const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");
-    // A bridge-driven turn owns the session (the turn loop emits its own
-    // turnState and its finally re-checks this map).
+    // A bridge-driven turn owns the session (its finally re-checks this map).
     server.pendingTurns.set(1, { zcodeSid: "sess_test" });
     l.handleEvent(zcodeEvent("turn.started", {}, { turnId: "turn_loop" }));
     await flush();
     // OWNERSHIP AT START: a loop-owned turn is NOT tracked at all — writing
     // it would poison the loop's stillBusy re-check after an ESC cancel
     // whose terminal never arrives (review 2026-11: a [true,true] sequence
-    // and a permanent running entry). No map write, no broadcast.
+    // and a permanent running entry). No map write, no emission.
     expect(server.foreignActiveTurns.has("sess_test")).toBe(false);
-    expect(server.turnStates).toHaveLength(0);
     // The loop exits (cancel/finalize) WITHOUT a terminal event ever
     // arriving: the map stays clean — /status, turnActive and stillBusy all
     // correctly read idle.
     server.pendingTurns.delete(1);
     await flush();
     expect(server.foreignActiveTurns.has("sess_test")).toBe(false);
-    // A LATE terminal (straggler after the loop exited) settles the clients
-    // with a harmless running:false — the value matches reality.
+    // A LATE terminal (straggler after the loop exited) settles harmless.
     l.handleEvent(zcodeEvent("turn.completed", {}, { turnId: "turn_loop" }));
     await flush();
     expect(server.foreignActiveTurns.has("sess_test")).toBe(false);
-    expect(server.turnStates.map((t) => t.running)).toEqual([false, false]);
   });
 });
 

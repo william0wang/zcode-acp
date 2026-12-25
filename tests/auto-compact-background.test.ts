@@ -30,19 +30,15 @@ vi.mock("../src/tasks-index.js", () => ({
   updateSessionTitle: async () => true,
 }));
 
-/** cx recording turnState payloads and agent_message_chunk texts. */
+/** cx recording agent_message_chunk texts. */
 function collectCx(): {
   cx: acp.AgentContext;
-  turnStates: Array<{ sessionId: string; running: boolean }>;
   texts: string[];
 } {
-  const turnStates: Array<{ sessionId: string; running: boolean }> = [];
   const texts: string[] = [];
   const cx = {
     notify: async (method: string, params: Record<string, unknown>) => {
-      if (method === "$/zcode/turnState") {
-        turnStates.push(params as { sessionId: string; running: boolean });
-      } else if (method === "session/update") {
+      if (method === "session/update") {
         const u = (
           params as {
             update?: { sessionUpdate?: string; content?: { text?: string } };
@@ -53,7 +49,7 @@ function collectCx(): {
     },
     request: async () => ({}),
   } as unknown as acp.AgentContext;
-  return { cx, turnStates, texts };
+  return { cx, texts };
 }
 
 /**
@@ -206,7 +202,7 @@ beforeEach(() => {
 describe("detached auto-compact", () => {
   it("returns the response and settles running:false BEFORE the compaction; the finished turn leaves nothing to preempt", async () => {
     const { backend, counts, sentFrames, releaseGoal } = makeBackend();
-    const { cx, turnStates } = collectCx();
+    const { cx } = collectCx();
     const server = setup(backend, cx);
 
     const result = await prompt(server, promptParams(), cx, 1);
@@ -214,18 +210,6 @@ describe("detached auto-compact", () => {
     // The response returned while the compaction still holds the probe lock —
     // the pre-fix shape parked here for the whole compaction.
     expect(result).toEqual({ stopReason: "end_turn" });
-    // The turn's own pair, then the compaction's own running:true: the session
-    // never reads idle during the compaction window (a client tracking only
-    // turns would drop its spinner and Cancel button for minutes). waitFor:
-    // the raise now lands inside compact() (a couple of microtask hops past
-    // the threshold-read notice), a tick after the prompt response resolves.
-    await vi.waitFor(() =>
-      expect(turnStates).toEqual([
-        { sessionId: "sess_ac", running: true },
-        { sessionId: "sess_ac", running: false },
-        { sessionId: "sess_ac", running: true },
-      ]),
-    );
     expect(server.pendingTurns.size).toBe(0);
 
     // The detached compaction started: threshold read → session/compact.
@@ -240,19 +224,11 @@ describe("detached auto-compact", () => {
     await vi.waitFor(() => expect(server.autoCompactInFlight.has("zs_ac")).toBe(false), {
       timeout: 10_000,
     });
-    // …and the settle of that indicator: the session reads idle again. No turn
-    // was in flight, so nothing suppresses it.
-    await vi.waitFor(() =>
-      expect(turnStates[turnStates.length - 1]).toEqual({
-        sessionId: "sess_ac",
-        running: false,
-      }),
-    );
   }, 15_000);
 
   it("a follow-up prompt during the compaction is HELD and delivered once it settles (no resend, no kill)", async () => {
     const { backend, counts, sentFrames, releaseGoal } = makeBackend();
-    const { cx, texts, turnStates } = collectCx();
+    const { cx, texts } = collectCx();
     const server = setup(backend, cx);
 
     await prompt(server, promptParams(), cx, 1); // turn 1 + detached compaction
@@ -270,13 +246,6 @@ describe("detached auto-compact", () => {
 
     // Nothing fired a stop or close while the prompt waited.
     expect(killFrames(sentFrames)).toEqual([]);
-    // The session reads BUSY the whole window (the compaction's indicator,
-    // then the held turn's own): the client keeps its spinner and Cancel
-    // button, and any text typed meanwhile queues client-side.
-    await vi.waitFor(() =>
-      expect(turnStates).toContainEqual({ sessionId: "sess_ac", running: true }),
-    );
-    expect(turnStates[turnStates.length - 1]).toEqual({ sessionId: "sess_ac", running: true });
 
     // Settle the compaction: the held prompt's send now goes out and its turn
     // runs. Turn 1's response already settled, so only turn 2 registers.
@@ -290,19 +259,6 @@ describe("detached auto-compact", () => {
     // The threshold read on turn 2's end re-arms nothing: the compacted usage
     // (1,000) is far below the threshold.
     expect(counts.get("session/compact")).toBe(1);
-    // The whole window reads BUSY with no flicker: turn 1's pair, the
-    // compaction's pair, turn 2's pair. A settle from the compaction landing
-    // between the hold and turn 2's registration would show up here as an
-    // extra false (observed before COMPACT_SETTLE_GRACE_MS), and an unraised
-    // indicator's settle as a trailing duplicate.
-    expect(turnStates).toEqual([
-      { sessionId: "sess_ac", running: true },
-      { sessionId: "sess_ac", running: false },
-      { sessionId: "sess_ac", running: true },
-      { sessionId: "sess_ac", running: false },
-      { sessionId: "sess_ac", running: true },
-      { sessionId: "sess_ac", running: false },
-    ]);
   }, 30_000);
 
   it("ESC on a turn racing the compaction gate (registered, send never accepted) does not fire the stop pair at the compaction", async () => {
@@ -391,7 +347,7 @@ describe("detached auto-compact", () => {
 
   it("ESC mid-turn arms NO compaction — the stopped session is idle at once and stays idle", async () => {
     const { backend, counts, completeTurn } = makeBackend({ holdTurns: true });
-    const { cx, turnStates, texts } = collectCx();
+    const { cx, texts } = collectCx();
     const server = setup(backend, cx);
 
     const running = prompt(server, promptParams(), cx, 1);
@@ -411,8 +367,6 @@ describe("detached auto-compact", () => {
     expect(counts.get("session/compact")).toBeUndefined();
     expect(server.autoCompactInFlight.has("zs_ac")).toBe(false);
     expect(texts.filter((t) => t.includes("auto-compact"))).toEqual([]);
-    // The client saw ONE busy period — the turn itself — and nothing after.
-    expect(turnStates.map((t) => t.running)).toEqual([true, false]);
   }, 30_000);
 
   it("the context a stop left behind is compacted when the NEXT turn runs to its end", async () => {

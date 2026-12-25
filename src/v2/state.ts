@@ -4,14 +4,14 @@
  * A session is `running` while foreground work runs, `requires_action` while
  * an ask is open, and `idle` once foreground work ends — background items
  * (terminals, tool calls, child sessions) are listed on the snapshot, not
- * folded into running. The V1 face keeps its own turn-state notifications;
- * this store only feeds the V2 `state_update` snapshots.
+ * folded into running. The V1 face carries no turn-state notification; this
+ * store only feeds the V2 `state_update` snapshots.
  *
  * The phase is DERIVED from the engine's own facts on every emission (the
  * registered turn loops, the foreign-turn map, the open asks) rather than
  * counted at the emit points: those points fire more than once per transition
- * on V1 (the prompt path, the foreign-turn tracker and the compaction window
- * all announce "running"), and a counter would drift. What the store keeps is
+ * (the prompt path, the foreign-turn tracker and the compaction window all
+ * announce "running"), and a counter would drift. What the store keeps is
  * what those facts cannot show — how the last foreground work ended, its
  * usage, and the background list.
  */

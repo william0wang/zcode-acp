@@ -51,7 +51,7 @@ export interface ReplayMeta {
    * True when a turn for this session is still in flight on the bridge.
    * Re-attaching clients (mobile reconnect, second editor) restore their
    * "running" UI from this; they did not send the prompt, so only this flag
-   * and the `$/zcode/turnState` notifications tell them a turn is active.
+   * tells a V1 re-attaching client a turn is active.
    */
   turnActive?: boolean;
 }

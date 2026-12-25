@@ -10,7 +10,7 @@
  * Armed by `prompt()` after a successful `end_turn` alone — a turn the user
  * stopped goes idle at once and arms nothing — and run DETACHED via
  * runAutoCompactDetached once the turn's cleanup has landed
- * (pendingTurns delete + running:false turnState): awaiting it inside the
+ * (pendingTurns delete + idle transition): awaiting it inside the
  * turn kept the FINISHED turn registered for the whole compaction, so any
  * cancel or follow-up prompt preempted it — stopBackendTurn plus the drain
  * gate's close escalation killed the compaction's internal AI turn, the dead

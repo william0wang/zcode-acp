@@ -550,7 +550,7 @@ export async function handleSandboxDenial(
   // the ask must HOLD while nobody can answer (zero clients at fire time, or
   // every connection dying mid-wait — the phone-sleep case) and
   // resendPendingInteractions re-fires it at the next client attach; the
-  // watchdog/ask_settled bookkeeping comes with the funnel. Attended asks
+  // watchdog bookkeeping comes with the funnel. Attended asks
   // have NO finite timeout — the escapes are the answer and the turn being
   // cancelled; unattended asks add the configured timeout (timeoutMs above).
   // Wire name is session/request_permission (snake_case — the camelCase

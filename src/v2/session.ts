@@ -376,6 +376,7 @@ async function runTurnPrompt(
   let reported = false;
   let cancelledBeforeSend = false;
   let delivery: "started" | "queued" | "guided" | undefined;
+  let deliveryInfo: { commandId?: string; queueItemId?: string } | undefined;
   const blocks = params.prompt as unknown as acp.ContentBlock[];
   const text = textOf(params.prompt);
   const inputId = randomUUID();
@@ -398,8 +399,9 @@ async function runTurnPrompt(
             },
           }
         : {}),
-      onDelivery: (d) => {
+      onDelivery: (d, info) => {
         delivery = d;
+        deliveryInfo = info;
       },
       onCancelledBeforeSend: () => {
         cancelledBeforeSend = true;
@@ -439,15 +441,12 @@ async function runTurnPrompt(
     });
   }
   if (delivery === "queued" || delivery === "guided") {
-    const zcodeMeta = (
-      outcome.result._meta as { zcode?: { commandId?: string; queueItemId?: string } } | undefined
-    )?.zcode;
     return {
-      messageId: provisionalId(zcodeMeta?.commandId),
+      messageId: provisionalId(deliveryInfo?.commandId),
       _meta: {
         zcode: {
           delivery,
-          ...(zcodeMeta?.queueItemId ? { queueItemId: zcodeMeta.queueItemId } : {}),
+          ...(deliveryInfo?.queueItemId ? { queueItemId: deliveryInfo.queueItemId } : {}),
         },
       },
     };

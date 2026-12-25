@@ -30,7 +30,7 @@
  * messages into a session every consumer reports as idle. Upstream keys its
  * own running indicators off `turn.started` / `turn.terminal` facts
  * regardless of origin (taskActivityTracker), so the listener mirrors that:
- * foreign `turn.started` → `$/zcode/turnState running:true` broadcast +
+ * foreign `turn.started` → running-state transition +
  * `/status` running + `replayMeta.turnActive`; the terminal clears it.
  *
  * Everything else is ignored — the turn loop handles normal turns and normal
@@ -822,8 +822,8 @@ export class BackgroundTaskListener implements EventListener {
 
   /**
    * Maintain `server.foreignActiveTurns` for a turn this bridge did not drive
-   * (no `pendingTurns` entry exists for it) and broadcast the matching
-   * `turnState` transition when no bridge turn loop owns the session.
+   * (no `pendingTurns` entry exists for it) and publish the matching
+   * turn-state transition when no bridge turn loop owns the session.
    *
    * OWNERSHIP IS DECIDED AT START: a turn.started arriving while a
    * bridge-driven turn is registered belongs to the turn loop — it is neither

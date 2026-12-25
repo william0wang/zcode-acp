@@ -476,17 +476,11 @@ describe("held prompt turn (prompt level)", () => {
     expect(f.calls.filter((m) => m === "session/subagents")).toHaveLength(2);
   }, 10_000);
 
-  it("compact() keeps the running indicator while a prompt turn is registered", async () => {
+  it("compact() keeps a prompt turn's running state while it is registered", async () => {
     const f = fakeBackend();
     const server = setup(f.backend);
-    const updates: unknown[][] = [];
-    vi.spyOn(server.clients, "broadcast").mockReturnValue({
-      notify: async (...args: unknown[]) => {
-        updates.push(args);
-      },
-    } as never);
     // A bridge prompt turn is registered for the session (a held/running
-    // prompt owns the running indicator).
+    // prompt owns the running state on both faces).
     server.pendingTurns.set("req-x", { zcodeSid: "zs_held", cancelled: false });
 
     await compact(
@@ -497,11 +491,9 @@ describe("held prompt turn (prompt level)", () => {
       } as unknown as acp.AgentContext,
     );
 
-    const turnStates = updates.filter((args) => JSON.stringify(args).includes("turnState"));
-    expect(turnStates.length).toBeGreaterThanOrEqual(1); // the running:true raise
-    expect(
-      turnStates.filter((args) => JSON.stringify(args).includes('"running":false')),
-    ).toHaveLength(0);
+    // The compaction's settle leaves the prompt turn's own running state alone:
+    // its finally owns the V2 idle transition.
+    expect(server.v2.phaseOf(server, "sess_held")).toBe("running");
   }, 10_000);
 });
 

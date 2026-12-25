@@ -979,9 +979,11 @@ spelling and default): an `"auto"` load — a client reconnect ladder
 replaying its own tab after it missed the close — of a conversation the
 BRIDGE retired still replays the history asked for, but does NOT re-arm
 discovery (no re-advertise, so the hub tombstone above stays armed), and the
-result carries `_meta.zcode.sessionClosed: true`: retire the tab locally and
-do not retry. Omitted (or `"user"`) keeps the manual-reopen behavior — a
-human picking the session on a live bridge re-arms discovery as before.
+V2 result carries `_meta.zcode.sessionClosed: true`: retire the tab locally and
+do not retry (the V1 `session/load` / `session/resume` answer stays on the
+official surface and omits the private field). Omitted (or `"user"`) keeps the
+manual-reopen behavior — a human picking the session on a live bridge re-arms
+discovery as before.
 "Retired" is checked BOTH in the bridge's memory AND in its durable close
 record (`~/.zcode/v2/acp-closed-sessions.json`, every id spelling): a
 serve-origin bridge exits on its last close, and the hub-incubated successor
@@ -1584,8 +1586,9 @@ The stdio editor and every remote client are peers on the same sessions:
 
 - All agent notifications (`session/update`) are broadcast to every client.
 - Permission and elicitation requests go to **every** client and the **first
-  response wins**. Losers receive `$/cancel_request` for the pending request
-  id — close the dialog and drop it. Never leave a request unanswered forever.
+  response wins**. Losing requests are aborted locally (no `$/cancel_request`
+  reaches the wire, and the bridge sends no private ask-settled notification);
+  close the dialog and drop it. Never leave a request unanswered forever.
 - Capabilities are OR-merged across clients: a remote client advertising e.g.
   `elicitation.form` upgrades the shared interaction for the whole bridge.
 - Concurrent prompts for one session are serialized by the bridge — two

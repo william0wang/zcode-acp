@@ -29,7 +29,7 @@ import {
   sandboxActive,
 } from "./backend/sandbox.js";
 import { clearClosedSessionIds } from "./closed-sessions.js";
-import { desktopBundleAtLeast, rewindBundleSupported } from "./config/deferred-probe-capability.js";
+import { desktopBundleAtLeast } from "./config/deferred-probe-capability.js";
 import { resolveOfficialZCodeBaseUrl } from "./config/official-mcp-auth.js";
 import { loadUserConfig, projectMemoryEnabled } from "./config/user-config.js";
 import {
@@ -42,7 +42,7 @@ import {
 } from "./config/workflow-gate.js";
 import { BackgroundTaskListener } from "./handlers/background-tasks.js";
 import { failBackendCompactions, settleCompaction } from "./handlers/compaction.js";
-import { emitSessionTurnState, enqueueSessionSend, TURN_STATE_METHODS } from "./handlers/io.js";
+import { emitSessionTurnState, enqueueSessionSend } from "./handlers/io.js";
 import { PENDING_BACKGROUND_WORK_METHOD } from "./handlers/pending-background-work.js";
 import { SandboxRestartBatcher, flushSandboxGrants } from "./handlers/sandbox-allow.js";
 import {
@@ -684,7 +684,7 @@ export class ZcodeAcpServer {
   /**
    * V2-shaped session state (ADR-0039): phase, last stop reason, usage and
    * background work per session — the source of the V2 `state_update`
-   * snapshots. Fed at the same single emit points the V1 turn-state uses.
+   * snapshots. Fed at the shared turn-transition emit points.
    */
   readonly v2 = new V2StateStore();
   /**
@@ -725,7 +725,7 @@ export class ZcodeAcpServer {
    * turn loop only exists while a bridge-driven prompt is registered, so
    * without this bookkeeping those turns produce messages (via the background
    * listener's forwarding) while every running indicator reads idle: no
-   * `turnState running:true`, `/status` idle, `replayMeta.turnActive` false —
+   * running V2 snapshot, `/status` idle, `replayMeta.turnActive` false —
    * the desktop showed a live streaming conversation as idle (observed live
    * 2026-11-12 on the mapon session: a sub-agent Review returned after the
    * main turn ended, the backend auto-continued for an hour, desktop idle).
@@ -1430,8 +1430,8 @@ export class ZcodeAcpServer {
    * True when the session is currently retired from remote discovery — the
    * remote-close stamp an AUTO `session/load` checks so a client reconnect
    * ladder cannot resurrect the conversation (ADR-0006 follow-up): the load
-   * replays history but skips the re-arm and answers
-   * `_meta.zcode.sessionClosed: true`.
+   * replays history but skips the re-arm and answers `_meta.zcode.sessionClosed:
+   * true` on the V2 face.
    */
   isDiscoveryRetired(acpSid: string): boolean {
     return this.discoveryRetiredAt.has(acpSid);
@@ -1849,7 +1849,7 @@ export class ZcodeAcpServer {
    * resumed in another), and clients route session-scoped notifications by
    * the payload sessionId. Anything emitted under the prompting client's id
    * alone is silently dropped by every client holding another alias, so
-   * session-scoped emits (updates, turnState, prompt echo) must loop this
+   * session-scoped emits (updates, V2 state snapshots, prompt echo) must loop this
    * list. A client holding two aliases of one conversation gets both copies —
    * pathological, accepted.
    */
@@ -2005,21 +2005,9 @@ export class ZcodeAcpServer {
         quota: {},
         // Read-only session file access lives on the bridge's loopback /fs
         // endpoint, hub-proxied at /api/instances/{id}/fs/* (ADR-0004).
-        // turnState: the out-of-band running notifications this bridge emits,
-        // old and new spellings (#311) — see TURN_STATE_METHODS.
-        // rewind: the v4 editUserQuery/retryTurn rewind support behind the
-        // standard session/rewind. The floor is source-verified — the v4
-        // rewind command set and rowsRange predate desktop 3.14.3 (the
-        // earliest upstream tag) and were audited additive through 3.18.2 —
-        // so the static bundle version gates at initialize (before any
-        // backend exists to probe), fail closed on unreadable bundles.
-        // Absent (not false) below the floor — the established "unsupported"
-        // spelling, cf. _meta.zcode.fs.
         _meta: {
           zcode: {
             fs: true,
-            turnState: [...TURN_STATE_METHODS],
-            ...(rewindBundleSupported() ? { rewind: true } : {}),
             // Pending-background-work signal (t3code idle-teardown contract,
             // 2026-11-30): the value IS the read-only query method's name
             // (`_zcode/pendingBackgroundWork`, handlers/pending-background-

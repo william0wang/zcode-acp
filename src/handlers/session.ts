@@ -96,7 +96,7 @@ import {
   isTransientTurnError,
   ProjectionDiffer,
 } from "../translators/index.js";
-import { TURN_RATE_INTERVAL_MS, turnRate } from "../turn-rate.js";
+import { TURN_RATE_INTERVAL_MS } from "../turn-rate.js";
 import { clientConnectionRoot, log, warn, zcodeHomeDir } from "../utils.js";
 import { cancelV2Background, parentOfChild, replayV1Subagents } from "../v2/background.js";
 import type { PendingTurn, TurnStartedInfo, ZcodeAcpServer } from "../server.js";
@@ -2116,8 +2116,9 @@ export async function loadSession(
   // an auto re-arm would re-advertise the sid → the heartbeat reports it →
   // the hub clears the close tombstone group → the conversation resurrects
   // on every surface and the auto-409 gate disarms with it. The response
-  // discloses the suppression via `_meta.zcode.sessionClosed: true` so the
-  // client can retire its tab locally. "user" (the default — old clients)
+  // discloses the suppression via `_meta.zcode.sessionClosed: true` on the V2
+  // answer so the client can retire its tab locally. "user" (the default —
+  // old clients)
   // keeps the manual-reopen re-arm exactly as before. Retirement is checked
   // BOTH in memory AND in the durable close record: a serve-origin bridge
   // EXITS on last close, so the hub-incubated successor process has no
@@ -2314,10 +2315,11 @@ export async function loadSession(
     ...sessionOptions,
     // Additive replay metadata — the anchor for load_earlier pagination.
     replayMeta: describeReplay(slice),
-    // The auto-load retirement disclosure (see retiredForAuto above): tells
-    // the reconnecting client the conversation was closed remotely so it can
-    // retire the tab instead of re-attaching next wake.
-    ...(retiredForAuto ? { _meta: { zcode: { sessionClosed: true } } } : {}),
+    // The auto-load retirement disclosure (see retiredForAuto above) is V2's:
+    // the product clients' reconnect ladder reads it to retire the tab
+    // instead of re-attaching next wake. The V1 face serves the official ACP
+    // surface alone, so its answers carry no private `_meta` field for this.
+    ...(retiredForAuto && faceOf(cx) === "v2" ? { _meta: { zcode: { sessionClosed: true } } } : {}),
   };
   if (server.clients.advertisesSubagents(cx)) {
     // Replay live subagents AFTER the load response resolves: during
@@ -2370,7 +2372,10 @@ export interface PromptRunOptions {
   /** Client submission identity carried through to `turn.started.inputId` on V2. */
   inputId?: string;
   /** The v4 delivery outcome (a queued or guided input starts no turn here). */
-  onDelivery?: (delivery: "started" | "queued" | "guided") => void;
+  onDelivery?: (
+    delivery: "started" | "queued" | "guided",
+    info?: { commandId?: string; queueItemId?: string },
+  ) => void;
   /** This prompt was cancelled without a backend accepting its input. */
   onCancelledBeforeSend?: () => void;
   /** Called once the turn's own `turn.started` passed the attribution gate. */
@@ -2512,7 +2517,10 @@ export interface RunOneTurnOptions {
   /** V2: submit through v4 `sendText` (held queue) instead of legacy `session/send`. */
   v4Send?: V4PromptSend;
   /** V2: the v4 delivery outcome of `v4Send`. */
-  onDelivery?: (delivery: "started" | "queued" | "guided") => void;
+  onDelivery?: (
+    delivery: "started" | "queued" | "guided",
+    info?: { commandId?: string; queueItemId?: string },
+  ) => void;
 }
 
 /**
@@ -2520,7 +2528,7 @@ export interface RunOneTurnOptions {
  * (ADR-0022): listener + differ baseline, subscribe with -32004 eviction
  * recovery, send-busy retry, drain gate after a recent cancel, the
  * event-driven turn loop with transient-failure retry, and the finally
- * cleanup (pendingTurns deregistration, discovery/quota refresh, turnState).
+ * cleanup (pendingTurns deregistration, discovery/quota refresh, idle state).
  * Every line here encodes an observed production failure — never reimplement
  * a second send/subscribe/retry path.
  */
@@ -2533,26 +2541,20 @@ export async function runOneTurn(
   // below (respawn swaps the process they are bound to).
   let backend = opts.backend;
   const attachments = opts.attachments ?? [];
-  // Out-of-band running indicator, BROADCAST to every attached client (no
-  // cx): the prompting connection is a registry member too, so it still
-  // receives the transition exactly once. Attach-only clients depend on the
-  // END transition to clear their running state and flush queued follow-ups
-  // — a cx-targeted emit never reached them, so force-sending from an
-  // attached client cancelled the foreign turn but never sent the queued
-  // message (observed 2026-10-21). Emitted per attached alias (see
-  // server.sessionAliases) so a client holding this conversation under a
-  // different ACP id opens its live turn too. Best-effort: a dead client must
-  // not fail the turn. The END transition carries the turn's usage + wall
-  // time (see emitSessionTurnState) so attach-only clients can paint their
-  // cache/speed readouts for turns driven from elsewhere.
+  // Out-of-band V2 state transition (see emitSessionTurnState): V2 holders of
+  // every alias get a fresh snapshot so a client holding this conversation
+  // under another ACP id follows its live turn too. The END transition carries
+  // the turn's usage + wall time so they can paint cache/speed readouts for
+  // turns driven from elsewhere. Best-effort: a dead client must not fail the
+  // turn.
   const emitTurnState = (
     running: boolean,
     extras?: { usage?: acp.Usage; turnMs?: number; llmMs?: number },
   ) => emitSessionTurnState(server, acpSid, running, undefined, extras);
   const turnStartedAt = Date.now();
   let lastUsage: acp.Usage | undefined;
-  // The turn's LLM-only clock (generation rate denominator), lifted from the
-  // published `_meta.zcode.usage.llmMs` — same value every consumer sees.
+  // The turn's LLM-only clock (generation rate denominator), read off the
+  // result's internal figures (turnFiguresOf) — same value every consumer sees.
   let lastLlmMs: number | undefined;
   // Report "running" only while no other turn for the session took over
   // (preempt): the preempting turn's own running:true must survive. A
@@ -2797,17 +2799,14 @@ export async function runOneTurn(
           turn.face === "v2" ? turn.inputId : undefined,
         );
         if (outcome.kind !== "started") {
-          opts.onDelivery?.(outcome.kind);
-          return {
-            stopReason: "end_turn",
-            _meta: {
-              zcode: {
-                delivery: outcome.kind,
-                commandId: outcome.commandId,
-                ...(outcome.kind === "queued" ? { queueItemId: outcome.queueItemId } : {}),
-              },
-            },
-          };
+          // The V2 face answers at insertion and builds its own delivery meta
+          // (v2/session.ts); the shared pipeline reports the outcome through
+          // the callback alone — no private `_meta` rides the V1 answer.
+          opts.onDelivery?.(outcome.kind, {
+            commandId: outcome.commandId,
+            ...(outcome.kind === "queued" ? { queueItemId: outcome.queueItemId } : {}),
+          });
+          return { stopReason: "end_turn" };
         }
         opts.onDelivery?.("started");
         const droppedBacklog = listener.dropBacklogBeforeOwnTurn();
@@ -3041,10 +3040,7 @@ export async function runOneTurn(
         autoCompactDue =
           opts.autoCompact !== false && result.stopReason === "end_turn" && !turn.stallRecovered;
         lastUsage = result.usage ?? undefined;
-        const metaUsage = (
-          result._meta as { zcode?: { usage?: Record<string, unknown> } } | undefined
-        )?.zcode?.usage;
-        lastLlmMs = typeof metaUsage?.llmMs === "number" ? metaUsage.llmMs : undefined;
+        lastLlmMs = turnFiguresOf(result)?.llmMs;
 
         return result;
       } catch (e) {
@@ -3285,7 +3281,7 @@ export async function runOneTurn(
         : undefined,
     );
     // Start the armed auto-compact ONLY now, after deregistration and the
-    // running:false turnState: from here on a cancel or follow-up prompt finds
+    // idle state transition: from here on a cancel or follow-up prompt finds
     // no turn to preempt (the compaction is untouchable housekeeping), and a
     // prompt racing it is rejected outright instead of killing it.
     // Armed only when nothing took over the session: the chained hand-off
@@ -3591,6 +3587,7 @@ async function runPrompt(
   // is deliberately irrelevant — the turn ending IS the "come back" signal.
   // Goal-loop rounds never reach here (parked prompts resolve via the driver;
   // loop stops push their own `goal` notification at endLoop).
+  let deliveredQueuedOrGuided = false;
   try {
     const result = await runOneTurn(server, {
       backend,
@@ -3603,15 +3600,22 @@ async function runPrompt(
       sendText,
       attachments,
       continuationRound,
-      ...(opts.v4Send ? { v4Send: opts.v4Send, onDelivery: opts.onDelivery } : {}),
+      ...(opts.v4Send
+        ? {
+            v4Send: opts.v4Send,
+            onDelivery: (d, info) => {
+              if (d === "queued" || d === "guided") deliveredQueuedOrGuided = true;
+              opts.onDelivery?.(d, info);
+            },
+          }
+        : {}),
     });
     if (result.stopReason === "cancelled" && !turn.sendAccepted) {
       opts.onCancelledBeforeSend?.();
     }
     // A queued or guided input started no turn: nothing settled, no push.
-    const delivery = (result._meta as { zcode?: { delivery?: unknown } } | undefined)?.zcode
-      ?.delivery;
-    if (delivery === "queued" || delivery === "guided") return result;
+    // The pipeline reports the outcome through the callback alone.
+    if (deliveredQueuedOrGuided) return result;
     // A round unwinding into a same-backend sandbox hand-off is no settle: the
     // continuation round pushes when the turn really ends.
     if (server.sandboxHandoffs.has(zcodeSid)) return result;
@@ -4959,16 +4963,24 @@ export function toAcpTurnUsage(u: Record<string, unknown> | null): acp.Usage | u
 export type TurnResult = acp.PromptResponse & { usage?: acp.Usage };
 
 /**
+ * Internal turn figures that no longer ride the wire (V1 `_meta.zcode.usage`
+ * dropped 2026-12-25): non-enumerable on the result, so the V2 state clocks
+ * keep reading the bridge-measured `llmMs` without a private wire field.
+ */
+const TURN_FIGURES: unique symbol = Symbol("zcodeTurnFigures");
+interface TurnFigures {
+  /** The bridge-measured LLM-only turn clock (see `EventTranslator` docs). */
+  llmMs?: number;
+}
+
+export function turnFiguresOf(result: acp.PromptResponse): TurnFigures | undefined {
+  return (result as { [TURN_FIGURES]?: TurnFigures })[TURN_FIGURES];
+}
+
+/**
  * Build the ACP `session/prompt` result for a concluded turn, attaching the
  * turn's usage when the backend reported one (absent otherwise — no synthetic
- * zeros). Spec fields carry the standard counters; backend extras (source,
- * modelRequestCount, web request counts) ride in `_meta.zcode.usage` per the
- * bridge's extension policy, plus `rawInputTokens` whenever normalization
- * changed it (reconciliation/diagnostics), `llmMs` — the bridge-measured
- * LLM-only turn clock (wall time minus the union of tool-execution windows,
- * summed across a held-prompt chain) — and `tps`, the turn rate the bridge
- * computes off it: the clients display that figure, they no longer divide for
- * themselves (ADR-0037 and its 2026-12-11 amendment).
+ * zeros). Spec fields carry the standard counters.
  *
  * `usage` is a LEGACY field under the 2.16.0 schema, which removed it from
  * `PromptResponse`: the standard carriers are the `token_usage` and
@@ -4980,29 +4992,15 @@ export function turnResult(translator: EventTranslator, stopReason: acp.StopReas
   const raw = translator.turnUsage;
   const usage = toAcpTurnUsage(raw);
   if (!usage || !raw) return { stopReason };
-  const extras: Record<string, unknown> = {};
-  for (const k of [
-    "source",
-    "modelRequestCount",
-    "webFetchRequests",
-    "webSearchRequests",
-    "llmMs",
-  ]) {
-    if (raw[k] !== undefined) extras[k] = raw[k];
-  }
-  const tps = turnRate(
-    usage.outputTokens ?? 0,
-    typeof raw["llmMs"] === "number" ? raw["llmMs"] : undefined,
-  );
-  if (tps !== undefined) extras.tps = tps;
-  if (typeof raw["inputTokens"] === "number" && raw["inputTokens"] !== usage.inputTokens) {
-    extras.rawInputTokens = raw["inputTokens"];
-  }
-  return {
-    stopReason,
-    usage,
-    _meta: { zcode: { usage: extras } },
-  };
+  const result: TurnResult = { stopReason, usage };
+  // The LLM-only clock stays internal for the V2 idle snapshot (`noteV2TurnClocks`):
+  // no private `_meta.zcode.usage` rides the V1 response.
+  Object.defineProperty(result, TURN_FIGURES, {
+    value: {
+      llmMs: typeof raw["llmMs"] === "number" ? raw["llmMs"] : undefined,
+    } satisfies TurnFigures,
+  });
+  return result;
 }
 
 /**

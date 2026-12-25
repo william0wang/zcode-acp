@@ -2,9 +2,11 @@
  * Directory-watch liveness for the workflow lists (desktop hub parity: the
  * desktop host watches the workflow dirs and refreshes its panel; headless,
  * the bridge IS the host, so it watches and broadcasts). One debounced
- * `$/zcode/workflowListChanged` notification fans out to every attached ACP
+ * `_zcode/workflowListChanged` notification fans out to every attached V2
  * client on ANY change source — the save tool, a settings-route write, an
- * editor editing the file directly. Instance-scoped by design: clients of
+ * editor editing the file directly. V1 connections are excluded: the V1 face
+ * serves the official ACP surface alone and has no consumer for this private
+ * name. Instance-scoped by design: clients of
  * THIS bridge hear THIS project's dir plus the machine-global dir; other
  * instances' lists still refresh through the management page's own poll.
  */
@@ -15,7 +17,7 @@ import path from "node:path";
 import type { ZcodeAcpServer } from "../server.js";
 import { log } from "../utils.js";
 
-export const WORKFLOW_LIST_CHANGED = "$/zcode/workflowListChanged";
+export const WORKFLOW_LIST_CHANGED = "_zcode/workflowListChanged";
 
 /** Save bursts (write + rename + meta) collapse into one notification. */
 const DEBOUNCE_MS = 1_500;
@@ -29,10 +31,7 @@ function ping(server: ZcodeAcpServer): void {
   if (timer) clearTimeout(timer);
   timer = setTimeout(() => {
     timer = null;
-    server.clients
-      .broadcast()
-      .notify(WORKFLOW_LIST_CHANGED, {})
-      .catch(() => undefined);
+    server.clients.notifyV2(WORKFLOW_LIST_CHANGED, () => ({})).catch(() => undefined);
   }, DEBOUNCE_MS);
   timer.unref?.();
 }

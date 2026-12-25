@@ -266,10 +266,11 @@ ZCode protocol types into ACP notifications directly — always translate.
     (`.zcode/scratch/v2-probes/cancel-repro.mjs`) is the reproducer; run
     it under `REPRO_BUN=<bun>` when touching any cancel/terminal path.
   - **V2 answers `session/prompt` at INSERTION, not at turn end**: the
-    request resolves with the message id (`_meta.zcode.delivery`), the turn
-    itself reports through `state_update` snapshots. Probes and clients
-    must not await the response as "turn finished" (cancel-repro sends the
-    prompt without awaiting for exactly this reason).
+    request resolves with the message id (`_meta.zcode.delivery` on V2
+    alone), the turn itself reports through `state_update` snapshots. The V1
+    `session/prompt` answer carries the `stopReason` and standard `usage` alone.
+    Probes and clients must not await the response as "turn finished"
+    (cancel-repro sends the prompt without awaiting for exactly this reason).
   - **v4 `sendText` CANNOT be a draft session's first input** (probe P5
     delivery finding 2): a legacy-created session is a deferred draft
     until its first input and the v4 ledger write fails "FOREIGN KEY
@@ -534,10 +535,17 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     form of anything below on V2, and a client reads the standard form
     ALONE — no "prefer standard, else private" branch, no older-bridge
     fallback (a new client on an old bridge loses these signals; so does a
-    third-party V2 client built on the private forms). The V1 face keeps
-    its private fields and `_meta`; its private request routes were dropped
-    2026-12-25 (V1 serves the official ACP surface alone — the V1
-    `quota/status` reuses the V2 answer). Moved: the idle
+    third-party V2 client built on the private forms). The V1 face serves
+    the official ACP surface alone: its private request routes were dropped
+    2026-12-25 and its turn-state notifications, `$/zcode/ask_settled`,
+    `$`-spelled `session_closed`/`workflowListChanged`, the `rewind` /
+    `turnState` capability declarations and the private `session/prompt` /
+    `load` / `resume` response fields (`_meta.zcode.usage`, `.delivery`,
+    `.sessionClosed`) went with them — the V1 `quota/status` reuses the V2
+    answer. Kept on V1 on purpose: `_meta.zcode.fs` / `pendingBackgroundWork`,
+    the standard `PromptResponse.usage`, `_meta.terminal_*`, `_meta.claudeCode`
+    / `subagent` / `backgroundTask` / `workflowRun` and the update
+    `_meta.zcode.*` the V2 projection still reads. Moved: the idle
     `state_update.usage` → `token_usage` + `usage_update.cumulativeUsage`;
     `_zcode_loading` + the `loadingState` client capability →
     `state: "running"` + `_meta.zcode.loading`; `_meta.zcode.diff` →
@@ -2677,11 +2685,11 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
 - **A relay turn publishes ADR-0037's clocks, measured from the relay's own
   frames** (2026-12-09, `src/relay/turn-clock.ts`): `turnMs` = answer − send,
   `llmMs = turnMs − union(tool windows, open asks, first-output waits)`,
-  published on the idle
-  `state_update` as `_meta.zcode.{turnMs,llmMs}` beside the usage and on the
-  V1 prompt result as `_meta.zcode.usage.llmMs` — only for a turn that
-  reported usage. An upstream that sends its OWN idle `state_update` keeps
-  the turn's end to itself: no second idle is synthesized for the clocks'
+  published on the idle `state_update` as `_meta.zcode.{turnMs,llmMs}` beside
+  the usage (the relay's V2 snapshots alone: the V1 prompt answer carries no
+  private `_meta.zcode.usage`) — only for a turn that reported usage. An
+  upstream that sends its OWN idle `state_update` keeps the turn's end to
+  itself: no second idle is synthesized for the clocks'
   sake (a contradicting `stopReason` is the older risk), so such an engine's
   clocks reach the prompt's sender alone — the pi adapter sends no
   `state_update` and does not hit this. Before this, relay engines showed no
@@ -2716,10 +2724,10 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   (ADR-0037 amendment, 2026-12-11)**: `tps` — `outputTokens` per second of
   `llmMs`, one decimal, of `turnMs` where the LLM clock is not positive
   (`turnRate`, src/turn-rate.ts) — rides where the clocks ride: the idle V2
-  snapshot's `_meta.zcode.tps`, V1's END `turnState.tps`, the prompt answer's
-  `_meta.zcode.usage.tps` (both faces). A turn that reported no output tokens
-  publishes none. A client no longer divides for itself: an old client
-  ignores the field, a new client on an old bridge falls back to its own
+  snapshot's `_meta.zcode.tps` (both faces' V2 snapshots; the V1 face has no
+  turn-state notification and no `_meta.zcode.usage`). A turn that reported no
+  output tokens publishes none. A client no longer divides for itself: an old
+  client ignores the field, a new client on an old bridge falls back to its own
   division off the clocks, which are still there.
   **A live rate is the ZCode face's alone**: while a turn runs, the loop
   republishes the turn's rate so far on the RUNNING V2 snapshot every 5 s

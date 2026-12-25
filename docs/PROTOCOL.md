@@ -383,8 +383,8 @@ The turn completed.
 call's usage into one object (per-turn scope, not session-cumulative). It is
 omitted when no model call reported usage. The bridge forwards this object as
 the ACP `session/prompt` result's `usage` field (UNSTABLE in
-agent-client-protocol), with `source`/`modelRequestCount`/web request counts
-riding in the result's `_meta.zcode.usage`.
+agent-client-protocol); V1 carries the standard fields alone (no private
+`_meta.zcode.usage`).
 
 One field is normalized: the backend's `inputTokens` is cache-INCLUSIVE
 (OpenAI-style; verified `totalTokens == inputTokens + outputTokens` on live
@@ -393,12 +393,11 @@ dsh-token-meter four-bucket model) reports `inputTokens` EXCLUDING cache —
 clients compute hit rate as `cachedRead / (input + cachedRead + cachedWrite)`.
 The bridge therefore reports `inputTokens = backend inputTokens − cacheRead −
 cacheWrite` (clamped at 0) and keeps `totalTokens` verbatim (the backend's
-input+output sum equals the convention's four-bucket total). The untouched
-backend value rides in `_meta.zcode.usage.rawInputTokens` — present only when
-normalization actually changed the number. The V2 face reports usage on the
-standard updates instead (`token_usage`, `usage_update.cumulativeUsage`) and
-keeps the backend's cache-INCLUSIVE `inputTokens` there
-(`handlers/token-usage.ts`); the normalization applies to the V1 result alone.
+input+output sum equals the convention's four-bucket total). The V2 face
+reports usage on the standard updates instead (`token_usage`,
+`usage_update.cumulativeUsage`) and keeps the backend's cache-INCLUSIVE
+`inputTokens` there (`handlers/token-usage.ts`); the normalization applies to
+the V1 result alone.
 
 ```json
 {
@@ -633,8 +632,8 @@ offline at that moment never sees them — so when a client completes
 `session/load` / `session/resume` (the reconnect catch-up), the bridge re-sends
 that session's still-unanswered interaction requests to it (after a short
 delay, so the replay renders first). The re-send joins the existing race: if
-another client answers first, the reconnected client receives `$/cancel_request`
-and should drop the dialog.
+another client answers first, the reconnected client's request is aborted
+locally and the client should drop the dialog.
 
 **elicitation form example** (AskUserQuestion):
 
@@ -1128,14 +1127,14 @@ over WebSocket (via the machine-level hub) alongside the stdio editor. All
 clients share the same backend sessions; the rules below define how one agent
 serves many clients.
 
-| Aspect                                             | Behaviour                                                                                                                                                                                |
-| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `session/update` notifications                     | Broadcast to every connected client. A client that never saw a session (e.g. an editor receiving a phone-created session) simply ignores the update.                                     |
-| `session/request_permission`, `elicitation/create` | Sent to every client; the **first response wins**. Losing requests are aborted, which emits `$/cancel_request` so the losing client dismisses its dialog and replies `RequestCancelled`. |
-| Capabilities                                       | OR-merged across clients at each `initialize` (booleans union, `_meta` shallow-merged). A capability any client declares is enabled for interaction routing.                             |
-| Concurrent `session/prompt` on one session         | Serialized by the per-session preempt lock — identical to the single-client case; a second client's prompt preempts or queues the same way.                                              |
-| `session/cancel`                                   | Affects the shared turn regardless of which client sent it.                                                                                                                              |
-| Process lifetime                                   | Follows the stdio client: when the editor disconnects, the bridge (and every remote attachment) exits. Remote clients never extend the lifetime.                                         |
+| Aspect                                             | Behaviour                                                                                                                                                                                                                                   |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `session/update` notifications                     | Broadcast to every connected client. A client that never saw a session (e.g. an editor receiving a phone-created session) simply ignores the update.                                                                                        |
+| `session/request_permission`, `elicitation/create` | Sent to every client; the **first response wins**. Losing requests are aborted locally (the SDK emits no `$/cancel_request`), and the bridge no longer sends a private ask-settled notification; losing clients dismiss by their own means. |
+| Capabilities                                       | OR-merged across clients at each `initialize` (booleans union, `_meta` shallow-merged). A capability any client declares is enabled for interaction routing.                                                                                |
+| Concurrent `session/prompt` on one session         | Serialized by the per-session preempt lock — identical to the single-client case; a second client's prompt preempts or queues the same way.                                                                                                 |
+| `session/cancel`                                   | Affects the shared turn regardless of which client sent it.                                                                                                                                                                                 |
+| Process lifetime                                   | Follows the stdio client: when the editor disconnects, the bridge (and every remote attachment) exits. Remote clients never extend the lifetime.                                                                                            |
 
 Transport details (hub discovery API, token auth, tunnel notes) live in the
 [Remote Access](../README.md#remote-access) section of the README.

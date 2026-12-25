@@ -4,10 +4,10 @@
  * The bridge's handlers, turn loops and replay speak the V1 update vocabulary
  * — they were written for the V1 face and stay untouched. A V2 connection's
  * ClientHandle routes every outgoing message through here: `session/update`
- * updates are mapped kind by kind, turn-state notifications are dropped (V2
- * reads `state_update` snapshots from the state store instead), and the
- * private `$/zcode/*` notifications keep their payload under the `_zcode/*`
- * name (`$/` is reserved by the protocol in V2).
+ * updates are mapped kind by kind and the private `_zcode/*` notifications are
+ * V2's own vocabulary (the bridge only ever sends them to V2 connections);
+ * V1's private notifications were dropped 2026-12-25 — the V1 face serves the
+ * official ACP surface alone.
  */
 
 import { Buffer } from "node:buffer";
@@ -46,24 +46,6 @@ export function rewindCursorOf(update: WireUpdate): string | null {
   if (update.sessionUpdate !== "cursor_update") return null;
   const rewind = (update.capabilities as { rewind?: unknown } | null | undefined)?.rewind;
   return typeof rewind === "object" && rewind !== null ? String(update.cursorId) : null;
-}
-
-/** V2 method name for a private bridge notification (both V1 spellings), null to drop. */
-export function v2PrivateMethod(method: string): string | null {
-  if (
-    isTurnStateMethod(method) ||
-    method === "$/zcode/ask_settled" ||
-    method === "_zcode/ask_settled"
-  ) {
-    return null; // V2 losers get the SDK's own $/cancel_request
-  }
-  const match = /^\$\/zcode\/(.+)$/.exec(method) ?? /^_zcode\/(.+)$/.exec(method);
-  return match ? `_zcode/${match[1]}` : method;
-}
-
-/** Turn-state notifications carry nothing a V2 client reads. */
-export function isTurnStateMethod(method: string): boolean {
-  return method === "$/zcode/turnState" || method === "_zcode/turnState";
 }
 
 /** A diff block as the translators build it: a hunk's old and new line sets. */

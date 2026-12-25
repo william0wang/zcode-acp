@@ -269,27 +269,6 @@ function usageOf(response: Wire): Wire | undefined {
   return usage && typeof usage === "object" ? wire(usage) : undefined;
 }
 
-/**
- * The upstream's prompt answer with the relay's turn figures in
- * `_meta.zcode.usage` — `llmMs`, the LLM-only clock (ADR-0037), and `tps`, the
- * turn rate the relay computes off it (its 2026-12-11 amendment): the
- * sender's copy; the idle snapshot carries both to everyone else.
- */
-function withLlmClock(response: Wire, llmMs: number, tps?: number): Wire {
-  const meta = wire(response["_meta"]);
-  const zcode = wire(meta["zcode"]);
-  return {
-    ...response,
-    _meta: {
-      ...meta,
-      zcode: {
-        ...zcode,
-        usage: { ...wire(zcode["usage"]), llmMs, ...(tps !== undefined ? { tps } : {}) },
-      },
-    },
-  };
-}
-
 export class AcpRelayServer implements RemoteBridgeTarget {
   readonly backendKind: string;
   readonly clients = new ClientRegistry();
@@ -962,11 +941,10 @@ export class AcpRelayServer implements RemoteBridgeTarget {
       stopReason === "end_turn" ? "turn completed" : `turn ended (${stopReason})`,
     );
     // The V1 face's answer: the upstream's own, once every update of the
-    // turn has been queued ahead of it.
-    job.settle({
-      ok: true,
-      result: clocks ? withLlmClock(response, clocks.llmMs, tps) : response,
-    });
+    // turn has been queued ahead of it. The relay's turn figures ride the
+    // V2 state snapshots alone; the V1 face serves the official ACP surface
+    // and carries no private `_meta.zcode.usage`.
+    job.settle({ ok: true, result: response });
     if (stopReason === "end_turn" && this.autoCompactDue(sessionId)) {
       // Behind THIS turn, the queue's running prompt until the runner
       // returns: the queue starts the compaction as the turn settles, ahead
@@ -1627,7 +1605,7 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     // Load intent (ADR-0006, the rule the ZCode face keeps): "auto" is a
     // CLIENT-AUTOMATIC replay — a reconnect ladder re-attaching its own tab
     // after it missed the close. A closed conversation replays its history as
-    // asked but must not come back to life: nothing is re-armed, and the
+    // asked but must not come back to life: nothing is re-armed, and the V2
     // answer says so (`_meta.zcode.sessionClosed`) so the client retires the
     // tab. Read in memory AND in the durable record — a serve relay exits
     // once idle, so a successor process holds the record alone.
@@ -2582,6 +2560,8 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     const wasRetired = this.retired.has(sessionId);
     // Load intent (ADR-0006): an AUTOMATIC attach of a closed conversation
     // replays as asked but must not bring the conversation back to life.
+    // The retirement itself holds on both faces; the disclosure field
+    // (`_meta.zcode.sessionClosed`) rides the V2 answer alone.
     const closedForAuto =
       resumeIntent(params) === "auto" &&
       !alreadyOpen &&
@@ -2649,10 +2629,11 @@ export class AcpRelayServer implements RemoteBridgeTarget {
     // A plain attach of a session this bridge holds asked the upstream for nothing.
     const remembered =
       response["configOptions"] === undefined ? this.configOptions.get(sessionId) : undefined;
+    // The auto-load retirement disclosure (`_meta.zcode.sessionClosed`) is
+    // V2's (resumeSession): the V1 face serves the official ACP surface alone.
     return {
       ...response,
       ...(remembered ? { configOptions: remembered } : {}),
-      ...(closedForAuto ? { _meta: { zcode: { sessionClosed: true } } } : {}),
     } as acp.LoadSessionResponse;
   }
 

@@ -14,7 +14,6 @@ import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
 import type { ClientLike, ClientRegistry } from "../remote/broadcast.js";
 import type { ZcodeAcpServer } from "../server.js";
-import { turnRate } from "../turn-rate.js";
 import { log, warn } from "../utils.js";
 import { userMessageCursor, userRewindCursor } from "../v2/ops.js";
 import { forgetPendingRewind } from "../v2/pending-rewind.js";
@@ -480,93 +479,41 @@ export function throwError(code: number, message: string): never {
 }
 
 /**
- * Turn-state notification method names, old and new.
+ * Publish a turn transition's V2 side effects: the turn that ended drops its
+ * live rate, and every V2 holder gets a fresh state snapshot. V1 has no
+ * turn-state notification (dropped 2026-12-25: the V1 face serves the official
+ * ACP surface alone); `running` is kept as part of the shared call shape and
+ * to settle the idle snapshot's clocks on an END transition.
  *
- * The original `$/zcode/turnState` spelling follows the LSP convention, but
- * ACP reserves `_`-prefixed names for extension notifications (#311) —
- * `_zcode/turnState` is the spec-compliant spelling (strict routers like the
- * Python `agent-client-protocol` library error on `$/`). Both are emitted per
- * transition during the migration window; `$/` is deprecated and will be
- * dropped once consumers (zcode-acp-remote) move over. Clients must
- * subscribe to exactly ONE name or they see every transition twice.
- */
-export const TURN_STATE_METHODS = ["$/zcode/turnState", "_zcode/turnState"] as const;
-
-/**
- * Broadcast the turn-state notification pair for every ACP alias of the
- * session ({@link TURN_STATE_METHODS} — see its doc for the naming story).
+ * The single call site for ALL turn transitions — the turn loop, the
+ * cancel/early-return paths, the auto-compact busy window and the foreign-turn
+ * tracking in BackgroundTaskListener. Failures are logged, never thrown.
  *
- * The single emit path for ALL turn-state reporting — the turn loop, the
- * cancel/early-return paths, the auto-compact busy window (which reports
- * running:true at start and settles it only if this run raised it) and the
- * foreign-turn tracking in BackgroundTaskListener (turns the backend started
- * on its own: background-subagent wakes, subagent_message, control-only) —
- * so a client that tracks only turns reads every busy window, not just model
- * turns the bridge itself prompted.
- * `cx` targets one connection; without it the notification fans out to every
- * attached client. The turn LIFECYCLE transitions (runOneTurn's start/end)
- * must broadcast — attach-only clients clear their running state and flush
- * queued follow-ups off the END transition, which a cx-targeted emit never
- * delivered (force-send from an attached client dead-ended, 2026-10-21);
- * early-return paths keep `cx` so one client's rejected prompt cannot clear
- * another client's genuinely running turn. Failures are per-alias and logged,
- * never thrown.
- *
- * The END transition (running:false) may carry the turn's ACP usage block
- * (`usage`, plus `turnMs` wall time and `llmMs` — the LLM-only clock, wall
- * time minus the union of tool-execution windows, ADR-0037 — and `tps`, the
- * turn rate the bridge computes off them, its 2026-12-11 amendment):
- * PromptResponse.usage reaches only the client that SENT the prompt, so an
- * attach-only client (zcode-acp-remote watching a turn driven from the editor
- * or another remote connection) would never see cache / speed readouts without this.
- * Additive fields — clients that read only `running` are unaffected.
+ * The END transition may carry the turn's usage block, the `turnMs` wall time
+ * and `llmMs` — the LLM-only clock, wall time minus the union of
+ * tool-execution windows (ADR-0037) — which become the idle snapshot's
+ * `_meta.zcode` clocks. The phase itself is derived from the engine, never
+ * from this call's flag alone.
  */
 export async function emitSessionTurnState(
   server: ZcodeAcpServer,
   acpSid: string,
   running: boolean,
-  cx?: acp.AgentContext,
+  _cx?: acp.AgentContext,
   extras?: { usage?: acp.Usage; turnMs?: number; llmMs?: number },
 ): Promise<void> {
-  const targetCx = cx ?? server.clients.broadcast();
-  const params: Record<string, unknown> = { sessionId: acpSid, running };
-  if (!running && extras?.usage) {
-    params.usage = extras.usage;
-    const tps = turnRate(extras.usage.outputTokens ?? 0, extras.llmMs, extras.turnMs);
-    if (tps !== undefined) params.tps = tps;
-  }
-  if (!running && typeof extras?.turnMs === "number") params.turnMs = extras.turnMs;
-  if (!running && typeof extras?.llmMs === "number") params.llmMs = extras.llmMs;
-  const results = await Promise.allSettled(
-    server
-      .sessionAliases(acpSid)
-      .flatMap((sid) =>
-        TURN_STATE_METHODS.map((method) => targetCx.notify(method, { ...params, sessionId: sid })),
-      ),
-  );
-  for (const r of results) {
-    if (r.status === "rejected") {
-      log(
-        `turnState notify failed: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`,
-      );
+  if (!server.v2) return;
+  // The turn that ended takes its live rate with it, holders or not: a
+  // later busy window (a foreign turn, the next prompt) must not open on it.
+  if (!running) server.v2.dropLiveTps(server, acpSid);
+  if (server.v2.held(server, acpSid)) {
+    if (!running) {
+      const state = server.v2.get(server, acpSid);
+      if (typeof extras?.turnMs === "number") state.turnMs = extras.turnMs;
+      if (typeof extras?.llmMs === "number") state.llmMs = extras.llmMs;
+      if (extras?.usage) state.usage = extras.usage as V2Usage;
     }
-  }
-  // V2 clients read state snapshots instead (ADR-0039). The END transition's
-  // extras become the idle snapshot's `_meta.zcode` clocks; the phase itself
-  // is derived from the engine, never from this call's flag alone.
-  if (server.v2) {
-    // The turn that ended takes its live rate with it, holders or not: a
-    // later busy window (a foreign turn, the next prompt) must not open on it.
-    if (!running) server.v2.dropLiveTps(server, acpSid);
-    if (server.v2.held(server, acpSid)) {
-      if (!running) {
-        const state = server.v2.get(server, acpSid);
-        if (typeof extras?.turnMs === "number") state.turnMs = extras.turnMs;
-        if (typeof extras?.llmMs === "number") state.llmMs = extras.llmMs;
-        if (extras?.usage) state.usage = extras.usage as V2Usage;
-      }
-      await emitV2State(server, acpSid).catch(() => undefined);
-    }
+    await emitV2State(server, acpSid).catch(() => undefined);
   }
 }
 
