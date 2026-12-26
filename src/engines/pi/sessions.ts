@@ -416,28 +416,30 @@ function firstLine(content: unknown): string | null {
   return line ? line.slice(0, 80) : null;
 }
 
-/** Up to `length` bytes from `start`, stopping at EOF. */
+/** Up to `length` bytes from `start`, keeping complete lines on a read error. */
 function readRange(file: string, start: number, length: number): string {
   let fd: number;
+  let buffer: Buffer;
   try {
+    buffer = Buffer.alloc(length);
     fd = openSync(file, "r");
   } catch {
     return "";
   }
+  let offset = 0;
   try {
-    const buffer = Buffer.alloc(length);
-    let offset = 0;
     while (offset < length) {
       const bytes = readSync(fd, buffer, offset, length - offset, start + offset);
       if (bytes === 0) break;
       offset += bytes;
     }
-    return buffer.subarray(0, offset).toString("utf8");
   } catch {
-    return "";
+    // Unlike EOF, a failed read cannot confirm an unterminated final record.
+    offset = buffer.subarray(0, offset).lastIndexOf("\n") + 1;
   } finally {
     closeSync(fd);
   }
+  return buffer.subarray(0, offset).toString("utf8");
 }
 
 /** A window's whole lines; the cut first and last lines are dropped when told to. */
