@@ -33,6 +33,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { resolveCredentialSecret } from "../src/backend/credential-store.js";
+import type * as startPlan from "../src/quota/startplan.js";
 
 const { zcodeCfgPath, zcodeStorePath, dataRoot } = vi.hoisted(() => {
   // utils.js computes ZCODE_CREDS_PATH at import time, so the fixture dir is
@@ -67,6 +68,13 @@ vi.mock("../src/backend/resolve.js", () => ({
   builtinProviderEnv,
   BUILTIN_PROVIDER_ENV: "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE",
 }));
+vi.mock("../src/config/initial-model-catalog.js", () => ({
+  probeInitialModelCatalog: vi.fn(async () => null),
+}));
+vi.mock("../src/quota/startplan.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof startPlan>();
+  return { ...actual, warmStartPlanVerdict: vi.fn(async () => {}) };
+});
 
 import {
   accountProviderIdFor,
@@ -91,6 +99,8 @@ import {
   setTeamPlanVerdict,
 } from "../src/config/team-plan-verdict.js";
 import { authenticate } from "../src/handlers/authenticate.js";
+import { newSession } from "../src/handlers/session.js";
+import { warmStartPlanVerdict } from "../src/quota/startplan.js";
 import { ZcodeAcpServer } from "../src/server.js";
 /** Minimal bundled table with two coding-plan providers (one zai, one bigmodel). */
 const TABLE = {
@@ -975,6 +985,33 @@ describe("3.15+ desktop layout — OAuth sign-in + providerFamilyConnectionSelec
         modelId: "GLM-5.3-Flash",
       },
     ]);
+  });
+
+  it("cold session/new warms the Start Plan verdict before projecting the local menu", async () => {
+    writeStartPlanTable();
+    writeCredentialStore({
+      "oauth:zai:access_token": "login-jwt",
+      zcodejwttoken: "start-plan-jwt-token",
+    });
+    writeSetting({ zai: { kind: "individual-coding-plan" } });
+    vi.mocked(warmStartPlanVerdict).mockImplementationOnce(async () => {
+      setStartPlanVerdict({ status: "entitled", modelIds: ["glm-5.3-flash"] });
+    });
+
+    const server = new ZcodeAcpServer();
+    try {
+      const resp = await newSession(server, {
+        cwd: "/tmp/ws",
+      } as Parameters<typeof newSession>[1]);
+      const modelOption = resp.configOptions.find((option) => option.id === "model");
+      if (modelOption?.type !== "select") throw new Error("expected a select model option");
+      expect(modelOption.options).toContainEqual({
+        value: "account:zai-start-plan\\GLM-5.3-Flash",
+        name: "Start Plan › GLM-5.3-Flash",
+      });
+    } finally {
+      server.dispose();
+    }
   });
 
   it("billing `none` suppresses even a start-plan connection selection", () => {
