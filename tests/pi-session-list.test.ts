@@ -1,7 +1,14 @@
 import * as sessions from "../src/engines/pi/sessions.js";
 import { TestClient, duplex } from "./v2-helpers.js";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { mkdirSync, mkdtempSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { PiAgent } from "../src/engines/pi/agent.js";
 import { PiRpcProcess } from "../src/engines/pi/rpc.js";
 import { homedir } from "node:os";
@@ -100,6 +107,64 @@ it("matches a directory alias but not a nested or missing working directory", as
   save("nested", path.join(project, "child"), 2);
   save("unknown", "", 3);
   expect((await list(alias)).ids).toEqual(["real"]);
+});
+
+it.skipIf(process.platform === "win32")(
+  "follows a symlink before a parent step in either cwd",
+  async () => {
+    const { project, other, save, list } = await fixture();
+    const inner = path.join(other, "inner");
+    const actual = path.join(other, "work");
+    const nominal = path.join(project, "work");
+    const link = path.join(project, "link");
+    const via = path.join(project, "via");
+    mkdirSync(inner);
+    mkdirSync(actual);
+    mkdirSync(nominal);
+    symlinkSync(inner, link);
+    const raw = link + "/../work"; // path.join would erase the symlink traversal.
+    symlinkSync(raw, via);
+    save("physical", actual, 3);
+    save("alias", raw, 2);
+    save("unrelated", nominal, 1);
+    for (const cwd of [raw, via, actual]) {
+      expect((await list(cwd)).ids).toEqual(["physical", "alias"]);
+    }
+    expect((await list(nominal)).ids).toEqual(["unrelated"]);
+  },
+);
+
+it.skipIf(process.platform !== "win32").each([false, true])(
+  "recognizes Windows aliases without merging colliding workspaces (shared=%s)",
+  async (shared) => {
+    const { project, other, root, save, list } = await fixture(shared);
+    const dir = shared ? undefined : path.join(root, "sessions", sessions.encodedCwdDir(project));
+    save("one", project, 1, dir);
+    save("two", other, 2, dir);
+    const drive =
+      project[0] === project[0].toUpperCase() ? project[0].toLowerCase() : project[0].toUpperCase();
+    expect((await list(drive + project.slice(1))).ids).toEqual(["one"]);
+    expect((await list(path.join(root, "A-B"))).ids).toEqual(["one"]);
+    if (shared) expect((await list(path.toNamespacedPath(project))).ids).toEqual(["one"]);
+  },
+);
+
+it("rechecks a recorded alias on each request and falls back to paths for missing directories", async () => {
+  const { project, other, root, save, list } = await fixture();
+  const alias = path.join(root, "alias");
+  const type = process.platform === "win32" ? "junction" : "dir";
+  const missing = path.join(root, "missing");
+  save("one", alias, 2);
+  save("two", alias, 1);
+  save("missing", missing);
+  save("another", path.join(root, "another"));
+  expect((await list(missing + path.sep + ".")).ids).toEqual(["missing"]);
+  symlinkSync(project, alias, type);
+  expect((await list(project)).ids).toEqual(["one", "two"]);
+  renameSync(alias, path.join(root, "previous"));
+  symlinkSync(other, alias, type);
+  expect((await list(project)).ids).toEqual([]);
+  expect((await list(other)).ids).toEqual(["one", "two"]);
 });
 
 it("keeps a moved project file reachable by id even if listing omits it", async () => {

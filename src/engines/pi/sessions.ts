@@ -173,6 +173,22 @@ interface CacheEntry {
 const rowCache = new Map<string, CacheEntry>();
 
 /**
+ * Stat the original spelling: resolving "link/.." first can skip the link.
+ * Windows aliases can also name one directory with different realpath strings.
+ */
+function directoryId(cwd: string): string | undefined {
+  try {
+    const stat = statSync(cwd, { bigint: true });
+    if (stat.isDirectory() && stat.dev > 0n && stat.ino > 0n) {
+      return `${stat.dev}:${stat.ino}`;
+    }
+  } catch {
+    // Historical directories can be inaccessible. Keep the path comparison below.
+  }
+  return undefined;
+}
+
+/**
  * List pi sessions, newest file first. A custom store can serve several
  * workspaces, and even the default encoding maps both a/b and a-b to a-b.
  * Match the header cwd before the adapter computes page boundaries.
@@ -187,13 +203,20 @@ export function listSessions(
   const rows = scanSessionFiles(cwd, env);
   if (cwd === undefined) return rows;
 
-  const workspace = resolveCwd(cwd);
+  const workspace = directoryId(cwd);
+  let workspacePath: string | undefined;
   const matches = new Map<string, boolean>([[cwd, true]]);
   return rows.filter((row) => {
     if (!path.isAbsolute(row.cwd)) return false;
     let match = matches.get(row.cwd);
     if (match === undefined) {
-      match = resolveCwd(row.cwd) === workspace;
+      const id = directoryId(row.cwd);
+      if (workspace !== undefined && id !== undefined) {
+        match = id === workspace;
+      } else {
+        workspacePath ??= resolveCwd(cwd);
+        match = resolveCwd(row.cwd) === workspacePath;
+      }
       matches.set(row.cwd, match);
     }
     return match;
