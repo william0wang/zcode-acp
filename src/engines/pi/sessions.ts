@@ -416,7 +416,7 @@ function firstLine(content: unknown): string | null {
   return line ? line.slice(0, 80) : null;
 }
 
-/** `length` bytes of the file from `start`, as text. */
+/** Up to `length` bytes from `start`, stopping at EOF. */
 function readRange(file: string, start: number, length: number): string {
   let fd: number;
   try {
@@ -426,8 +426,13 @@ function readRange(file: string, start: number, length: number): string {
   }
   try {
     const buffer = Buffer.alloc(length);
-    readSync(fd, buffer, 0, length, start);
-    return buffer.toString("utf8");
+    let offset = 0;
+    while (offset < length) {
+      const bytes = readSync(fd, buffer, offset, length - offset, start + offset);
+      if (bytes === 0) break;
+      offset += bytes;
+    }
+    return buffer.subarray(0, offset).toString("utf8");
   } catch {
     return "";
   } finally {
