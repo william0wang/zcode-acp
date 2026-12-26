@@ -135,6 +135,30 @@ it("uses the resume directory even when the file records a previous workspace", 
   expect(copies).toEqual([{ cwd: target, file, command: { type: "clone" } }]);
 });
 
+it.each([
+  { custom: true, cursorId: undefined },
+  { custom: false, cursorId: "after:u1" },
+])(
+  "rejects an empty fork cwd before launching a child (project sessionDir: $custom)",
+  async ({ custom, cursorId }) => {
+    const { source, target, client, save, copies, fork } = await fixture();
+    // The file names a valid previous workspace, not a default fork destination.
+    save(source, custom, target);
+    const resume = await client.request("session/resume", {
+      sessionId: "original",
+      cwd: source,
+      mcpServers: [],
+    });
+    expect(resume.error).toBeUndefined();
+    vi.mocked(PiRpcProcess.launch).mockClear();
+    expect(await fork("", cursorId)).toMatchObject({
+      error: { code: -32602, message: expect.stringContaining("absolute") },
+    });
+    expect(PiRpcProcess.launch).not.toHaveBeenCalled();
+    expect(copies).toEqual([]);
+  },
+);
+
 it("still discovers a session in the requested project without a live child", async () => {
   const { target, save, copies, fork } = await fixture();
   const file = save(target);

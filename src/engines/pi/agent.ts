@@ -739,11 +739,11 @@ export class PiAgent {
     params: acp.ForkSessionRequest,
     client: unknown,
   ): Promise<acp.ForkSessionResponse> {
-    const targetCwd = params.cwd ? requireAbsoluteCwd(params.cwd) : undefined;
+    const cwd = requireAbsoluteCwd(params.cwd);
     // A project's sessionDir is resolved from the source child's working directory.
     // The fork destination may have a different store, even a copy with the same id.
     const held = this.sessions.get(params.sessionId);
-    const sourceCwd = held && !held.closed && held.child.alive ? held.child.cwd : targetCwd;
+    const sourceCwd = held && !held.closed && held.child.alive ? held.child.cwd : cwd;
     const row = findSessionRow(params.sessionId, this.env, sourceCwd);
     if (!row) {
       // pi writes no file for a session that ran no message: there is no branch to copy.
@@ -752,7 +752,6 @@ export class PiAgent {
       }
       throw new acp.RequestError(-32602, `unknown session: ${params.sessionId}`);
     }
-    const cwd = targetCwd ?? row.cwd;
     const cursor =
       typeof params.cursorId === "string" && params.cursorId ? params.cursorId : undefined;
     // A dedicated child on the SOURCE session; the fork or clone command switches
