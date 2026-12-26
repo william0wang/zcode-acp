@@ -1358,6 +1358,113 @@ async function adoptStoredTitle(
   }
 }
 
+interface ResumeOrder {
+  started: number;
+  pending: number;
+  published?: { order: number; zcodeSid: string };
+  switching?: Set<{ target: string }>;
+  loadedGeneration?: Map<string, number>;
+}
+
+const resumeOrders = new WeakMap<ZcodeAcpServer, Map<string, ResumeOrder>>();
+
+/** A teardown can land after the resume RPC but before the alias is registered. */
+export function invalidatePendingResumes(server: ZcodeAcpServer, zcodeSid: string): void {
+  const loaded = server.loadedResumeFlights.get(zcodeSid);
+  if (loaded) {
+    // Retire a stale history read, but leave a newer activation in flight.
+    server.loadedResumeFlights.delete(zcodeSid);
+    if (server.resumeInFlight.get(zcodeSid) === loaded) server.resumeInFlight.delete(zcodeSid);
+  }
+  for (const order of resumeOrders.get(server)?.values() ?? []) {
+    order.loadedGeneration?.delete(zcodeSid);
+  }
+}
+
+/**
+ * Serve validates a durable alias before registering it. Two restores can thus
+ * resolve the same alias to different targets. Only a successful publication
+ * supersedes an older restore: if A lands first, the later B can still replace
+ * it, and if B fails, A can still finish. Track explicit /resume too: it
+ * drops the old mapping before adopting its target, and can switch away
+ * and back to the same id. Keep the order only while requests overlap.
+ */
+function trackResume(server: ZcodeAcpServer, acpSid: string, rebind?: { target: string }) {
+  const orders = resumeOrders.get(server) ?? new Map<string, ResumeOrder>();
+  resumeOrders.set(server, orders);
+  const state: ResumeOrder = orders.get(acpSid) ?? { started: 0, pending: 0 };
+  orders.set(acpSid, state);
+  state.pending++;
+  if (rebind) (state.switching ??= new Set()).add(rebind);
+
+  // A refresh borrows the current binding, even when eviction forces a new
+  // RPC. Only an independently resolved target can supersede another restore.
+  const mapped = server.resolveSid(acpSid);
+  const order = mapped || rebind ? undefined : ++state.started;
+
+  function checkTarget(zcodeSid: string) {
+    const current = server.resolveSid(acpSid);
+    if (rebind) return current;
+    const { published, switching } = state;
+    // A missing mapping during /resume does not undo an earlier publication
+    // or let a competing restore fill the gap with the old on-disk target.
+    const switchingElsewhere = switching && [...switching].some((s) => s.target !== zcodeSid);
+    const canReplace =
+      order !== undefined &&
+      (!published || order > published.order) &&
+      (!current || current === published?.zcodeSid);
+    if (!switchingElsewhere && (current === zcodeSid || canReplace)) return current;
+    throw new RequestError(-32002, `session changed during resume: ${acpSid}`, {
+      sessionId: acpSid,
+    });
+  }
+
+  return {
+    [Symbol.dispose]() {
+      if (rebind) state.switching?.delete(rebind);
+      if (--state.pending === 0) orders.delete(acpSid);
+    },
+    resolveTarget: () => resolveResumeTarget(server, acpSid, mapped, checkTarget),
+    checkTarget,
+    onSettled(zcodeSid: string, loaded: boolean) {
+      const current = checkTarget(zcodeSid);
+      if (!loaded) return;
+      // Keep the original stamp timing for an existing mapping. Otherwise the
+      // stamp would vouch for whichever target owns the alias during repair.
+      if (current === zcodeSid) server.markBackendLoaded(acpSid);
+      // Across a restart, either restore of the same target can register
+      // first. Share the latest successful flight only for that target.
+      (state.loadedGeneration ??= new Map()).set(zcodeSid, server.backendGeneration);
+    },
+    register(zcodeSid: string) {
+      const previous = checkTarget(zcodeSid);
+      if (previous && previous !== zcodeSid) {
+        // An unload must survive a later switch back to this target.
+        if (!server.isBackendSessionLive(acpSid)) state.loadedGeneration?.delete(previous);
+        if (server.resolveAcpSid(previous) === acpSid) {
+          const sibling = server.sessionAliases(acpSid).find((sid) => sid !== acpSid);
+          if (sibling) server.acpSidByZcodeSid.set(previous, sibling);
+          else server.acpSidByZcodeSid.delete(previous);
+        }
+      }
+      server.registerSession(acpSid, zcodeSid);
+      if (rebind) {
+        state.switching?.delete(rebind);
+        // The explicit choice wins over all restores started before it landed.
+        state.published = { order: ++state.started, zcodeSid };
+      } else if (order !== undefined && (!state.published || order > state.published.order)) {
+        state.published = { order, zcodeSid };
+      }
+      if (previous !== zcodeSid) {
+        // A restart during repair can leave a fresh stamp for the *previous* target.
+        if (state.loadedGeneration?.get(zcodeSid) === server.backendGeneration)
+          server.markBackendLoaded(acpSid);
+        else server.backendLoadedSessions.delete(acpSid);
+      }
+    },
+  };
+}
+
 /**
  * Resolve the backend session id for `session/resume` / `session/load`.
  *
@@ -1382,13 +1489,14 @@ async function adoptStoredTitle(
 async function resolveResumeTarget(
   server: ZcodeAcpServer,
   acpSid: string,
+  mapped: string | undefined,
+  checkTarget: (zcodeSid: string) => void,
 ): Promise<{
   zcodeSid: string;
   aliasSaved?: Promise<void>;
   alreadyLive: boolean;
   origin: "mapped" | "placeholder" | "raw";
 }> {
-  const mapped = server.resolveSid(acpSid);
   if (mapped) {
     return { zcodeSid: mapped, alreadyLive: server.isBackendSessionLive(acpSid), origin: "mapped" };
   }
@@ -1401,6 +1509,8 @@ async function resolveResumeTarget(
   }
   const record = lookupLazySession(acpSid);
   if (record) {
+    // Outside serve mode, durable recovery itself can register the alias.
+    checkTarget(record.zcodeSid ?? acpSid);
     // resolveSessionForRequest recovers the record: with a zcodeSid it re-registers
     // the alias (no create), without one it materializes a fresh session.
     // The eviction guard is SKIPPED here ({ensureResident:false}): this
@@ -1453,6 +1563,8 @@ function translateResumeFailure(
   zcodeSid: string,
   e: unknown,
 ): never {
+  // A superseded alias isn't a missing backend session, whatever its id contains.
+  if (e instanceof RequestError && e.code === -32002) throw e;
   const raw = e instanceof Error ? e.message : String(e);
   if (!/不存在|not\s*found/i.test(raw)) throw e;
   if (origin === "raw") {
@@ -1484,7 +1596,8 @@ export async function resumeSession(
   // Lazy placeholders (session/new) resolve to their real backend session
   // here; alreadyLive targets skip the resume RPC because the session is live
   // in this backend subprocess.
-  const { zcodeSid, aliasSaved, alreadyLive, origin } = await resolveResumeTarget(server, acpSid);
+  using resume = trackResume(server, acpSid);
+  const { zcodeSid, aliasSaved, alreadyLive, origin } = await resume.resolveTarget();
   let modeSnapshot =
     alreadyLive && origin === "placeholder" ? createdModeSnapshot(server, zcodeSid) : undefined;
   // Resolving a durable alias may restore its recorded cwd; read it afterward.
@@ -1494,11 +1607,8 @@ export async function resumeSession(
   // fetches right after this returns; an active notification turn's final
   // text only persists at its completion).
   await waitForBackgroundTurnIdle(server, zcodeSid);
+  resume.checkTarget(zcodeSid);
 
-  // Set when THIS call performed the resume flight — its result carries the
-  // trusted settings snapshot (mode + model + thoughtLevel) the mode
-  // resolution below reuses instead of re-reading.
-  let resumeResult: unknown;
   if (!alreadyLive) {
     // No runtimeModel pinning here: the session keeps its own persisted
     // model (see resumePreservingModel — an overlay is a FALLBACK only, when
@@ -1520,31 +1630,27 @@ export async function resumeSession(
     // third-party model in its history, and the backend needs the provider
     // registered to even process the resume turn.
     await syncProviderRegistry(server);
+    let outcome: ResumeOutcome;
     try {
-      const outcome = await resumePreservingModel(server, zcParams);
-      resumeResult = outcome.result;
-      modeSnapshot = outcome.modeSnapshot;
+      outcome = await resumePreservingModel(server, zcParams, resume.onSettled);
     } catch (e) {
       translateResumeFailure("session/resume", acpSid, origin, zcodeSid, e);
     }
-    // The resume RPC succeeded — the session is now loaded in this backend.
-    server.markBackendLoaded(acpSid);
-    // The session kept its own model — repair it only if it's no longer enabled.
-    await repairUnavailableModel(server, zcodeSid);
+    modeSnapshot = outcome.modeSnapshot;
     // The backend's session record is the root authority: adopt its
     // workspace as the session root (heals any stale/polluted entry).
     // Serve mode keeps its pinned cwd (see above) — and a session that
     // genuinely lives in ANOTHER workspace is refused outright: a raw
     // backend id from session/list elsewhere must not be replayed through
     // a serve bridge pinned to one project.
-    const backendWs = workspaceFromResumeResult(resumeResult);
+    const backendWs = workspaceFromResumeResult(outcome.result);
     if (backendWs && !server.serveMode) cwd = backendWs;
     if (server.serveMode && backendWs && !sameProjectDir(backendWs, process.cwd())) {
       throw new Error("session belongs to another workspace");
     }
   }
 
-  server.registerSession(acpSid, zcodeSid);
+  resume.register(zcodeSid);
   // The session root for remote file access — backend-authoritative (see
   // above); without this, a loaded session has no readable root.
   server.sessionCwds.set(acpSid, cwd);
@@ -1680,6 +1786,7 @@ export async function resumeIntoSession(
       server.sessionMap.delete(acpSid);
       server.acpSidByZcodeSid.delete(current);
       server.backendLoadedSessions.delete(acpSid);
+      resumeOrders.get(server)?.get(acpSid)?.loadedGeneration?.delete(current);
     }
   } else {
     // Never-materialized placeholder: the lazy record re-attaches below via
@@ -1704,6 +1811,7 @@ export async function resumeIntoSession(
   let recoveredMode: Awaited<ReturnType<typeof resolveSessionMode>> | undefined;
   let aliasSaved: Promise<void>;
   try {
+    using rebind = trackResume(server, acpSid, { target: zcodeTarget });
     // Same settle-before-read as loadSession: the resume flight's history
     // snapshot must not race an active background notification turn's tail.
     await waitForBackgroundTurnIdle(server, zcodeTarget);
@@ -1712,11 +1820,10 @@ export async function resumeIntoSession(
       server,
       // Session-lifetime MCP set keeps riding every resume (#193).
       await resumeParams(server, zcodeTarget, cwd, server.sessionMcpServers.get(acpSid)),
+      rebind.onSettled,
     );
     settledHistory = outcome.history;
-    server.markBackendLoaded(acpSid);
-    await repairUnavailableModel(server, zcodeTarget);
-    server.registerSession(acpSid, zcodeTarget);
+    rebind.register(zcodeTarget);
     // Use the adopted conversation's own snapshot for the mode announcement.
     recoveredMode = await resolveSessionMode(server, zcodeTarget, {
       snapshot: outcome.modeSnapshot,
@@ -1941,22 +2048,21 @@ export async function loadSession(
 
   // Same placeholder resolution as resumeSession; alreadyLive targets skip the
   // backend resume RPC (the session is live in this subprocess).
-  const { zcodeSid, aliasSaved, alreadyLive, origin } = await resolveResumeTarget(server, acpSid);
+  using resume = trackResume(server, acpSid);
+  const { zcodeSid, aliasSaved, alreadyLive, origin } = await resume.resolveTarget();
   let modeSnapshot =
     alreadyLive && origin === "placeholder" ? createdModeSnapshot(server, zcodeSid) : undefined;
   // BEFORE the resume flight and the history read: an active background
   // notification turn persists its final text only at completion, so a fetch
   // racing its tail ships an empty-shell last reply (see waitForBackgroundTurnIdle).
   await waitForBackgroundTurnIdle(server, zcodeSid);
+  resume.checkTarget(zcodeSid);
   // Resolving a durable alias may restore its recorded cwd; read it afterward.
   let cwd = server.serveMode ? process.cwd() : authoritativeSessionCwd(server, acpSid);
   // Settled history from a resume flight THIS call took part in (performer or
   // joiner — the flight settles hydration before resolving, so using its
   // snapshot is the mid-hydration guard; undefined = alreadyLive).
   let settledHistory: ZcodeMessage[] | undefined;
-  // Set when THIS call performed the resume flight — its result carries the
-  // trusted settings snapshot the mode resolution below reuses.
-  let resumeResult: unknown;
 
   // Tail replay (Proposal 0001): a `_meta.zcode.limit` replays only the last
   // N messages aligned to turn boundaries — the full replay stays the default
@@ -2011,25 +2117,21 @@ export async function loadSession(
     // third-party model in its history, and the backend needs the provider
     // registered to process the resume turn.
     await syncProviderRegistry(server);
+    let outcome: ResumeOutcome;
     try {
-      const outcome = await resumePreservingModel(server, zcParams, {
+      outcome = await resumePreservingModel(server, zcParams, resume.onSettled, {
         skipSettle: metadataOnly,
       });
-      resumeResult = outcome.result;
-      modeSnapshot = outcome.modeSnapshot;
-      settledHistory = outcome.history;
     } catch (e) {
       translateResumeFailure("session/load", acpSid, origin, zcodeSid, e);
     }
-    // The resume RPC succeeded — the session is now loaded in this backend.
-    server.markBackendLoaded(acpSid);
-    // The session kept its own model — repair it only if it's no longer enabled.
-    await repairUnavailableModel(server, zcodeSid);
+    modeSnapshot = outcome.modeSnapshot;
+    settledHistory = outcome.history;
     // The backend's session record is the root authority: adopt its
     // workspace as the session root (heals any stale/polluted entry).
     // Serve mode keeps its pinned cwd (see above) — and refuses sessions
     // from another workspace outright (same rule as resumeSession).
-    const backendWs = workspaceFromResumeResult(resumeResult);
+    const backendWs = workspaceFromResumeResult(outcome.result);
     if (backendWs && !server.serveMode) cwd = backendWs;
     if (server.serveMode && backendWs && !sameProjectDir(backendWs, process.cwd())) {
       throw new Error("session belongs to another workspace");
@@ -2040,7 +2142,7 @@ export async function loadSession(
       await seedPlanAfterFlight(
         server,
         zcodeSid,
-        baseModeFromSettings(settingsFromResult(resumeResult)),
+        baseModeFromSettings(settingsFromResult(outcome.result)),
       ).catch((e: unknown) =>
         log(
           `session/load ${acpSid}: Plan seed skipped (${e instanceof Error ? e.message : String(e)})`,
@@ -2048,7 +2150,7 @@ export async function loadSession(
       );
     }
   }
-  server.registerSession(acpSid, zcodeSid);
+  resume.register(zcodeSid);
   // Same as resumeSession: backend-authoritative session root for file access.
   server.sessionCwds.set(acpSid, cwd);
   log(`session/load → ${zcodeSid}`);
@@ -3979,18 +4081,29 @@ export function preemptInFlightTurn(
 async function resumeBackendSession(
   server: ZcodeAcpServer,
   zcParams: Record<string, unknown>,
+  onSuccess: () => void,
 ): Promise<Record<string, unknown>> {
   const backend = await server.ensureBackend();
   const MAX_ATTEMPTS = 2;
   const ATTEMPT_TIMEOUT_MS = 15_000;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    let acknowledged = false;
     const resp = await backend.request(
       server.nextId(),
       "session/resume",
       zcParams,
       ATTEMPT_TIMEOUT_MS,
+      () => {
+        acknowledged = true;
+        onSuccess();
+      },
     );
-    if (!resp.error) return (resp.result ?? {}) as Record<string, unknown>;
+    if (!resp.error) {
+      // A promise-only backend reports success here. Never undo a teardown
+      // the reader already saw after the response in the same chunk.
+      if (!acknowledged) onSuccess();
+      return (resp.result ?? {}) as Record<string, unknown>;
+    }
     const isTimeout = resp.error.message === "timeout";
     if (!isTimeout || attempt === MAX_ATTEMPTS) {
       throw new Error(`zcode resume failed: ${resp.error.message ?? ""}`);
@@ -4062,9 +4175,12 @@ export async function reloadBackendSession(
   // these made every backend respawn (sandbox allow-restart, eviction
   // recovery) deaf-fail its first sends.
   await syncProviderRegistry(server);
-  const outcome = await resumePreservingModel(server, zcParams);
-  server.markBackendLoaded(acpSid);
-  await repairUnavailableModel(server, zcodeSid);
+  const outcome = await resumePreservingModel(server, zcParams, (target, loaded) => {
+    // A reload can share a restore's flight while serve is still validating
+    // the alias. An intervening replacement owns its own stamp.
+    const current = server.resolveSid(acpSid);
+    if (loaded && (!current || current === target)) server.markBackendLoaded(acpSid);
+  });
   // A V2 holder reads the Plan switch back before the broadcast below —
   // without it a reloaded Plan session is announced at its base mode.
   if (server.clients.holdersOf(server.sessionAliases(acpSid)).some((c) => faceOf(c) === "v2")) {
@@ -4088,11 +4204,16 @@ export async function reloadBackendSession(
   }
 }
 
+/** Joinable through hydration. Its load remains revocable through model repair. */
+export interface ResumeFlight {
+  generation: number;
+  promise: Promise<ResumeOutcome>;
+  waiters: number;
+}
+
 /** Outcome of a (possibly shared) resume flight. */
 interface ResumeOutcome {
   modeSnapshot?: TrustedSessionSettings;
-  /** True when THIS call performed the backend RPC (joiners waited on another). */
-  performed: boolean;
   /** The resume RPC result — shared with joiners (cwd adoption is uniform). */
   result?: unknown;
   /** Settled history read (fresh flights only) — ordering guarantee vs
@@ -4119,10 +4240,14 @@ interface ResumeOutcome {
  * intended stickiness; a backend-side switch made outside this bridge is
  * deliberately overridden. Silent (no config_option_update — clients already
  * show this value) and best-effort: a failed re-assert never fails the
- * resume, and repairUnavailableModel (run after the flight by reload callers)
+ * resume, and repairUnavailableModel (run after hydration for each caller)
  * still wins when the remembered model is no longer enabled.
  */
-async function reassertModelChoice(server: ZcodeAcpServer, zcodeSid: string): Promise<void> {
+async function reassertModelChoice(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+  isCurrent: () => boolean,
+): Promise<void> {
   // Everything inside the try: a best-effort re-assert (and a stub server
   // without every map) must never fail the resume flight it rides on.
   try {
@@ -4133,15 +4258,18 @@ async function reassertModelChoice(server: ZcodeAcpServer, zcodeSid: string): Pr
     // naturally skips it instead of resurrecting the old level.
     if (!model && !thought) return;
     const { setConfigOption } = await import("../config/options.js");
+    if (!isCurrent()) return;
+    const reapply = (key: string, value: string) =>
+      setConfigOption(server, zcodeSid, key, value, undefined, undefined, isCurrent);
     // Model and thought are independent settings: a failed model re-assert
     // must not drop the thought level (and a thought-only session — the
     // model was never switched — still gets its level back).
-    if (model && !(await setConfigOption(server, zcodeSid, "model", model))) {
+    if (model && !(await reapply("model", model))) {
+      if (!isCurrent()) return;
       warn(`resume: re-asserting model choice failed (${model}) — keeping backend default`);
     }
-    if (thought) {
-      await setConfigOption(server, zcodeSid, "thought", thought);
-    }
+    if (thought && isCurrent()) await reapply("thought", thought);
+    if (!isCurrent()) return;
     const parts = [model ? `model ${model}` : "", thought ? `thought ${thought}` : ""].filter(
       Boolean,
     );
@@ -4234,12 +4362,31 @@ export function cacheModelAvailability(
  * outcome — including the backend-authoritative workspace, so a joiner never
  * overwrites the performer's corrected session root with its own stale cwd.
  */
-async function resumePreservingModel(
+function resumePreservingModel(
   server: ZcodeAcpServer,
   zcParams: Record<string, unknown>,
+  onSettled: (sid: string, loaded: boolean) => void,
   opts: { skipSettle?: boolean } = {},
 ): Promise<ResumeOutcome> {
   const zcodeSid = String(zcParams["sessionId"] ?? "");
+  // An unload or another restore can replace the runtime while a waiter
+  // reads its model. Only the flight that loaded this runtime may change it.
+  function isCurrent(entry: ResumeFlight) {
+    return server.loadedResumeFlights.get(zcodeSid) === entry;
+  }
+  async function waitForFlight(entry: ResumeFlight) {
+    entry.waiters++;
+    try {
+      const outcome = await entry.promise;
+      onSettled(zcodeSid, isCurrent(entry));
+      await repairUnavailableModel(server, zcodeSid, () => isCurrent(entry));
+      return outcome;
+    } finally {
+      if (--entry.waiters === 0 && isCurrent(entry)) {
+        server.loadedResumeFlights.delete(zcodeSid);
+      }
+    }
+  }
   const inFlight = server.resumeInFlight.get(zcodeSid);
   if (inFlight && inFlight.generation === server.backendGeneration) {
     // Known limitation (#193): the joiner rides the performer's params as
@@ -4248,14 +4395,19 @@ async function resumePreservingModel(
     // restart (map empty) with two clients loading the same session; the
     // next eviction reload re-sends the set. Re-issuing a second resume
     // here would break the single-flight dehydration guarantee.
-    const shared = (await inFlight.promise) as ResumeOutcome; // rethrows the first flight's failure
-    return { ...shared, performed: false };
+    return waitForFlight(inFlight);
   }
-  const entry: { generation: number; promise: Promise<unknown> } = {
+  const entry: ResumeFlight = {
     generation: server.backendGeneration,
-    promise: Promise.resolve(),
+    promise: runFlight().finally(() => {
+      if (server.resumeInFlight.get(zcodeSid) === entry) server.resumeInFlight.delete(zcodeSid);
+    }),
+    waiters: 0,
   };
-  const flight = (async (): Promise<ResumeOutcome> => {
+  server.resumeInFlight.set(zcodeSid, entry);
+  return waitForFlight(entry);
+
+  async function runFlight(): Promise<ResumeOutcome> {
     await server.ensureBackend();
     const generation = server.backendGeneration;
     // A cold spawn can advance the generation while this flight starts.
@@ -4267,9 +4419,17 @@ async function resumePreservingModel(
     // Retire in-flight reads before the RPC so new-runtime events remain authoritative.
     server.invalidatePlanState(zcodeSid);
     const modeVersion = server.modeVersionOf(zcodeSid);
+    function noteSuccess() {
+      if (
+        generation === server.backendGeneration &&
+        server.resumeInFlight.get(zcodeSid) === entry
+      ) {
+        server.loadedResumeFlights.set(zcodeSid, entry);
+      }
+    }
     let result: unknown;
     try {
-      result = await resumeBackendSession(server, zcParams);
+      result = await resumeBackendSession(server, zcParams, noteSuccess);
     } catch (err) {
       if (generation !== server.backendGeneration)
         throw new Error("backend generation changed during resume");
@@ -4285,7 +4445,11 @@ async function resumePreservingModel(
           `retrying with default-model overlay`,
       );
       try {
-        result = await resumeBackendSession(server, { ...zcParams, runtimeModel: overlay });
+        result = await resumeBackendSession(
+          server,
+          { ...zcParams, runtimeModel: overlay },
+          noteSuccess,
+        );
       } catch (overlayErr) {
         // Schema drift (3.12+ "Unrecognized key: runtimeModel"): the overlay
         // fallback is dead on that build — propagate the ORIGINAL failure.
@@ -4319,28 +4483,21 @@ async function resumePreservingModel(
     // re-asserts (it resolves its level from this cache).
     if (generation !== server.backendGeneration)
       throw new Error("backend generation changed during resume");
-    cacheModelAvailability(server, zcodeSid, result);
-    // Re-apply the bridge-remembered model choice (best-effort — never fails
-    // the resume): the resumed session may have silently reverted to the
-    // workspace default when the backend's own selection entry was lost.
-    await reassertModelChoice(server, zcodeSid);
+    if (isCurrent(entry)) {
+      cacheModelAvailability(server, zcodeSid, result);
+      // Re-apply the bridge-remembered model choice (best-effort — never fails
+      // the resume): the resumed session may have silently reverted to the
+      // workspace default when the backend's own selection entry was lost.
+      await reassertModelChoice(server, zcodeSid, () => isCurrent(entry));
+    }
     if (generation !== server.backendGeneration)
       throw new Error("backend generation changed during resume");
     const settings = settingsFromResult(result);
     return {
-      performed: true,
       modeSnapshot: settings ? { settings, ...modeVersion } : undefined,
       result,
       history,
     };
-  })();
-  entry.promise = flight;
-  server.resumeInFlight.set(zcodeSid, entry);
-  try {
-    return await flight;
-  } finally {
-    // Guarded delete: only the owner removes its own entry.
-    if (server.resumeInFlight.get(zcodeSid) === entry) server.resumeInFlight.delete(zcodeSid);
   }
 }
 
@@ -4497,6 +4654,7 @@ async function fetchMessagesForReplay(
 export async function repairUnavailableModel(
   server: ZcodeAcpServer,
   zcodeSid: string,
+  isCurrent?: () => boolean,
 ): Promise<void> {
   try {
     const backend = await server.ensureBackend();
@@ -4508,7 +4666,9 @@ export async function repairUnavailableModel(
       { sessionId: zcodeSid, messageLimit: 1 },
       5000,
     );
-    if (resp.error) return;
+    // A reactivated runtime can answer this read even though the resume's
+    // registry snapshot no longer applies. Never repin it from local config.
+    if (resp.error || (isCurrent && !isCurrent())) return;
     const settings = (
       (resp.result ?? {}) as {
         settings?: { model?: { current?: { providerId?: string; modelId?: string } } };
@@ -4544,6 +4704,7 @@ export async function repairUnavailableModel(
     const { applyModelSwitch } = await import("../config/runtime-model.js");
     const candidates = defaultModelCandidates(usable, cur?.providerId);
     for (const fallback of candidates) {
+      if (isCurrent && !isCurrent()) return;
       warn(
         `session ${zcodeSid} model ${cur?.providerId ? `${cur.providerId}/${cur.modelId}` : "(none)"} is no longer available; trying ${fallback.providerId}/${fallback.modelId}`,
       );
@@ -4552,6 +4713,7 @@ export async function repairUnavailableModel(
           server,
           zcodeSid,
           formatModelValue(fallback.providerId, fallback.modelId),
+          isCurrent,
         )
       ) {
         return;

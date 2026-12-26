@@ -1675,6 +1675,8 @@ export async function buildInitialConfigOptions(
  * A caller publishing a menu or finishing a create can collect the writes
  * and await them at response time. Waiting here could delay publication of
  * this snapshot until after a newer switch.
+ * A resume reapplying a remembered choice supplies `isCurrent` so it cannot
+ * write to a runtime that replaced the one it loaded.
  */
 export async function setConfigOption(
   server: ZcodeAcpServer,
@@ -1683,6 +1685,7 @@ export async function setConfigOption(
   value: string,
   acpSid?: string,
   writes?: Promise<void>[],
+  isCurrent?: () => boolean,
 ): Promise<{
   kind: "model" | "mode" | "thought";
   currentValue: string;
@@ -1690,8 +1693,8 @@ export async function setConfigOption(
 } | null> {
   if (configId === "model") {
     const { applyModelSwitch, lastSwitchedModelValue } = await import("./runtime-model.js");
-    const ok = await applyModelSwitch(server, zcodeSid, value);
-    if (!ok) return null;
+    const ok = await applyModelSwitch(server, zcodeSid, value, isCurrent);
+    if (!ok || (isCurrent && !isCurrent())) return null;
     // Remember the registry-dialect identity the switch LANDED on (#403) —
     // the inbound value may be a stale-dialect ref that only resolved via
     // model-resolution, and the post-resume re-assert replays this record.
@@ -1704,6 +1707,7 @@ export async function setConfigOption(
   const dispatch = CONFIG_DISPATCH[configId];
   if (!dispatch) return null;
   const backend = await server.ensureBackend();
+  if (isCurrent && !isCurrent()) return null;
   const version = server.modeVersionOf(zcodeSid);
   const resp = await backend.request(
     server.nextId(),
@@ -1711,7 +1715,7 @@ export async function setConfigOption(
     { sessionId: zcodeSid, [dispatch.paramKey]: value },
     15000,
   );
-  if (resp.error) return null;
+  if (resp.error || (isCurrent && !isCurrent())) return null;
   if (configId === "thought") {
     const saved = rememberModelChoice(server, acpSid, zcodeSid, { thought: value });
     if (writes) writes.push(saved);
