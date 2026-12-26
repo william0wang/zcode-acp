@@ -175,17 +175,19 @@ const rowCache = new Map<string, CacheEntry>();
 /**
  * Stat the original spelling: resolving "link/.." first can skip the link.
  * Windows aliases can also name one directory with different realpath strings.
+ * A fallback path can match only another fallback path. A missing directory
+ * must never make us discard a known identity on the other side.
  */
-function directoryId(cwd: string): string | undefined {
+function directoryKey(cwd: string): string {
   try {
     const stat = statSync(cwd, { bigint: true });
     if (stat.isDirectory() && stat.dev > 0n && stat.ino > 0n) {
-      return `${stat.dev}:${stat.ino}`;
+      return `dir:${stat.dev}:${stat.ino}`;
     }
   } catch {
-    // Historical directories can be inaccessible. Keep the path comparison below.
+    // A historical directory may have moved or become inaccessible.
   }
-  return undefined;
+  return `path:${resolveCwd(cwd)}`;
 }
 
 /**
@@ -203,20 +205,13 @@ export function listSessions(
   const rows = scanSessionFiles(cwd, env);
   if (cwd === undefined) return rows;
 
-  const workspace = directoryId(cwd);
-  let workspacePath: string | undefined;
+  const workspace = directoryKey(cwd);
   const matches = new Map<string, boolean>([[cwd, true]]);
   return rows.filter((row) => {
     if (!path.isAbsolute(row.cwd)) return false;
     let match = matches.get(row.cwd);
     if (match === undefined) {
-      const id = directoryId(row.cwd);
-      if (workspace !== undefined && id !== undefined) {
-        match = id === workspace;
-      } else {
-        workspacePath ??= resolveCwd(cwd);
-        match = resolveCwd(row.cwd) === workspacePath;
-      }
+      match = directoryKey(row.cwd) === workspace;
       matches.set(row.cwd, match);
     }
     return match;

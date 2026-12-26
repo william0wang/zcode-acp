@@ -109,20 +109,25 @@ it("matches a directory alias but not a nested or missing working directory", as
   expect((await list(alias)).ids).toEqual(["real"]);
 });
 
+function linkedWorkspaces(project: string, other: string) {
+  const inner = path.join(other, "inner");
+  const actual = path.join(other, "work");
+  const nominal = path.join(project, "work");
+  const link = path.join(project, "link");
+  mkdirSync(inner);
+  mkdirSync(actual);
+  mkdirSync(nominal);
+  symlinkSync(inner, link);
+  const raw = link + "/../work"; // path.join would erase the symlink traversal.
+  return { actual, nominal, raw };
+}
+
 it.skipIf(process.platform === "win32")(
   "follows a symlink before a parent step in either cwd",
   async () => {
     const { project, other, save, list } = await fixture();
-    const inner = path.join(other, "inner");
-    const actual = path.join(other, "work");
-    const nominal = path.join(project, "work");
-    const link = path.join(project, "link");
+    const { actual, nominal, raw } = linkedWorkspaces(project, other);
     const via = path.join(project, "via");
-    mkdirSync(inner);
-    mkdirSync(actual);
-    mkdirSync(nominal);
-    symlinkSync(inner, link);
-    const raw = link + "/../work"; // path.join would erase the symlink traversal.
     symlinkSync(raw, via);
     save("physical", actual, 3);
     save("alias", raw, 2);
@@ -131,6 +136,23 @@ it.skipIf(process.platform === "win32")(
       expect((await list(cwd)).ids).toEqual(["physical", "alias"]);
     }
     expect((await list(nominal)).ids).toEqual(["unrelated"]);
+    renameSync(nominal, path.join(project, "moved"));
+    expect((await list(nominal)).ids).toEqual(["unrelated"]);
+    expect((await list(raw)).ids).toEqual(["physical", "alias"]);
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "excludes a moved workspace before paginating a live directory alias",
+  async () => {
+    const { project, other, save, list } = await fixture();
+    const { actual, nominal, raw } = linkedWorkspaces(project, other);
+    save("live", actual);
+    for (let i = 0; i < 50; i++) save("old-" + i, nominal, i + 1);
+    renameSync(nominal, path.join(project, "moved"));
+    expect(await list(raw)).toEqual({ ids: ["live"], nextCursor: undefined });
+    writeFileSync(nominal, "");
+    expect(await list(raw)).toEqual({ ids: ["live"], nextCursor: undefined });
   },
 );
 
