@@ -348,9 +348,10 @@ function readTitle(file: string): string | null {
   }
   const window = Math.min(size, TITLE_WINDOW_BYTES);
   const head = readRange(file, 0, window);
-  // A window cut out of a larger file starts and ends mid-line: the partial line is dropped.
   const headLines = splitLines(head, false, size > window);
-  const tail = size > window ? readRange(file, size - window, window) : "";
+  // Include the preceding byte so dropping the first fragment discards only
+  // an empty string when the tail starts immediately after a newline.
+  const tail = size > window ? readRange(file, size - window - 1, window + 1) : "";
   const tailLines = splitLines(tail, true, false);
   // Chronological order is head then tail (the tail is the LATER part of the
   // file), so its reverse walks back from the newest entry: the latest
