@@ -6,13 +6,14 @@ import path from "node:path";
 
 const windowBytes = 64 * 1024;
 
+const headLimit = vi.hoisted(() => vi.fn<() => number | undefined>());
 const tailLimit = vi.hoisted(() => vi.fn<() => number | undefined>());
 vi.mock("node:fs", async (load) => {
   const fs = await load<typeof import("node:fs")>();
   return {
     ...fs,
     readSync(fd: number, buffer: Buffer, offset: number, length: number, position: number | null) {
-      const limit = position ? tailLimit() : undefined;
+      const limit = position === null ? undefined : position === offset ? headLimit() : tailLimit();
       return fs.readSync(fd, buffer, offset, Math.min(length, limit ?? length), position);
     },
   };
@@ -109,3 +110,50 @@ it.each([
   utimesSync(file, changed, changed);
   expect(titles()).toEqual([name || "First prompt"]);
 });
+
+// Absolute byte offsets. The 98,305-byte file's tail read starts at 32,768.
+it.each([
+  { headEnd: 65536, tailEnd: 49152, renameAt: 53248, name: "新名", eol: "\n", stop: "EIO" },
+  { headEnd: 65536, tailEnd: 49152, renameAt: 53248, name: "", eol: "\r\n", stop: "EOF" },
+  { headEnd: 57344, tailEnd: 49152, renameAt: 53248, name: "", eol: "\n", stop: "EIO" },
+  { headEnd: 57344, tailEnd: 57344, renameAt: 53248, name: "新名", eol: "\r\n", stop: "EIO" },
+  { headEnd: 49152, tailEnd: 57344, renameAt: 53248, name: "新名", eol: "\n", stop: "EOF" },
+  { headEnd: 65536, tailEnd: 73728, renameAt: 65504, name: "新名", eol: "\n", stop: "EIO" },
+  { headEnd: 65536, tailEnd: 81920, renameAt: 73728, name: "", eol: "\r\n", stop: "EOF" },
+])(
+  "orders overlapping pi titles at $renameAt with head ending at $headEnd and tail $stop at $tailEnd",
+  ({ headEnd, tailEnd, renameAt, name, eol, stop }) => {
+    const dir = mkdtempSync(path.join(homedir(), "pi-title-"));
+    const line = (entry: unknown) => JSON.stringify(entry) + eol;
+    let body =
+      line({ type: "session", version: 3, id: "test", cwd: dir }) +
+      line({ type: "message", message: { role: "user", content: "First prompt" } });
+    const padTo = (end: number) => {
+      const bytes = end - Buffer.byteLength(body) - eol.length - 2;
+      body += line("界".repeat(Math.floor(bytes / 3)) + "x".repeat(bytes % 3));
+    };
+    padTo(45056);
+    body += line({ type: "session_info", name: "Old name" });
+    padTo(renameAt);
+    body += line({ type: "session_info", name });
+    padTo(98305);
+    writeFileSync(path.join(dir, "test.jsonl"), body);
+
+    const interrupt = () => {
+      if (stop === "EOF") return 0;
+      throw Object.assign(new Error("read failed"), { code: "EIO" });
+    };
+    headLimit.mockReset();
+    if (headEnd < windowBytes)
+      headLimit.mockReturnValueOnce(headEnd).mockImplementationOnce(interrupt);
+    tailLimit
+      .mockReset()
+      .mockReturnValueOnce(tailEnd - 32768)
+      .mockImplementationOnce(interrupt);
+    const options = { env: { PI_CODING_AGENT_SESSION_DIR: dir } };
+    expect(listSessions(options)[0]?.title).toBe(name || "First prompt");
+    expect(listSessions(options)[0]?.title).toBe(name || "First prompt");
+    expect(headLimit).toHaveBeenCalledTimes(headEnd < windowBytes ? 2 : 1);
+    expect(tailLimit).toHaveBeenCalledTimes(2);
+  },
+);
