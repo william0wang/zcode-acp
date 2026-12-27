@@ -356,10 +356,10 @@ function readTitle(file: string): string | null {
     const start = size - window - 1;
     const tail = readRange(file, start, window + 1);
     const firstLF = tail.indexOf("\n");
-    // A shorter tail contained in the head adds no records. Otherwise skip
-    // both its leading fragment and all complete head lines, in file bytes.
-    if (firstLF >= 0 && start + tail.length >= head.length) {
-      const from = Math.max(firstLF + 1, headEnd - start);
+    // Skip the leading fragment and only the complete lines consumed by the head.
+    // Even a shorter tail can finish the head's last partial line at EOF.
+    const from = Math.max(firstLF + 1, headEnd - start);
+    if (firstLF >= 0 && from < tail.length) {
       tailLines = tail.toString("utf8", from).split("\n");
     }
   }

@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { mkdtempSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { listSessions } from "../src/engines/pi/sessions.js";
 import path from "node:path";
@@ -13,7 +13,9 @@ vi.mock("node:fs", async (load) => {
   return {
     ...fs,
     readSync(fd: number, buffer: Buffer, offset: number, length: number, position: number | null) {
-      const limit = position === null ? undefined : position === offset ? headLimit() : tailLimit();
+      // A tail with its extra boundary byte can start at the same offset as the head.
+      const limit =
+        position === null ? undefined : offset + length > windowBytes ? tailLimit() : headLimit();
       return fs.readSync(fd, buffer, offset, Math.min(length, limit ?? length), position);
     },
   };
@@ -109,6 +111,41 @@ it.each([
   const changed = statSync(file).mtimeMs / 1000 + 10;
   utimesSync(file, changed, changed);
   expect(titles()).toEqual([name || "First prompt"]);
+});
+
+it.each([
+  ["Changed", "truncate"],
+  ["", "truncate"],
+  ["Changed", "zero"],
+  ["", "zero"],
+] as const)("keeps %j at tail EOF before the head's final CR (%s)", (name, mode) => {
+  const dir = mkdtempSync(path.join(homedir(), "pi-title-"));
+  const file = path.join(dir, "test.jsonl");
+  const prefix = [
+    { type: "session", version: 3, id: "test", cwd: dir },
+    { type: "message", message: { role: "user", content: "First prompt" } },
+    { type: "session_info", name: "Old name" },
+  ]
+    .map((entry) => JSON.stringify(entry))
+    .join("\r\n");
+  const last = "\r\n" + JSON.stringify({ type: "session_info", name });
+  const end = windowBytes - 1;
+  // The head reads through CR but misses LF. The tail reaches EOF just after '}'.
+  const padding = " ".repeat(end - Buffer.byteLength(prefix + last));
+  writeFileSync(file, prefix + padding + last + "\r\n");
+  tailLimit.mockReset();
+  if (mode === "truncate") {
+    tailLimit.mockImplementationOnce(() => {
+      truncateSync(file, end);
+      return undefined;
+    });
+  } else {
+    tailLimit.mockReturnValueOnce(end).mockReturnValueOnce(0);
+  }
+  const options = { env: { PI_CODING_AGENT_SESSION_DIR: dir } };
+  expect(listSessions(options)[0]?.title).toBe(name || "First prompt");
+  expect(tailLimit).toHaveBeenCalledTimes(2);
+  expect(statSync(file).size).toBe(mode === "truncate" ? end : windowBytes + 1);
 });
 
 // Absolute byte offsets. The 98,305-byte file's tail read starts at 32,768.
