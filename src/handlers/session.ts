@@ -3240,6 +3240,7 @@ async function runPrompt(
   // visible to the next prompt's preempt scan.
   const turn: PendingTurn = {
     zcodeSid,
+    acpSid: params.sessionId,
     cancelled: false,
     ...(opts.face ? { face: opts.face } : {}),
     ...(opts.inputId ? { inputId: opts.inputId } : {}),
