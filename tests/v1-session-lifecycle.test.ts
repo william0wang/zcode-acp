@@ -126,7 +126,7 @@ describe("V1 session/close", () => {
     const { client, connection } = await connectV1(server);
     server.clients.attach(connection as never, SESSION);
     server.markSessionActive(SESSION);
-    const turn = { zcodeSid: ZSID, cancelled: false, stopSent: false };
+    const turn = { zcodeSid: ZSID, acpSid: SESSION, cancelled: false, stopSent: false };
     server.pendingTurns.set("turn-1", turn as never);
     setForceSettleMsForTests(20);
 
@@ -138,6 +138,30 @@ describe("V1 session/close", () => {
     expect(fake.sends.map((s) => s.method)).toContain("session/stop");
     expect(fake.sends).toContainEqual({ method: "session/close", params: { sessionId: ZSID } });
     expect(server.clients.holdersOf([SESSION])).toHaveLength(0);
+  });
+
+  it("keeps a live turn running when a non-owner alias is closed on the same connection", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake);
+    const { client, connection } = await connectV1(server);
+    // A history indexer loading the backend spelling registers a second alias.
+    server.registerSession(ZSID, ZSID);
+    server.clients.attach(connection as never, SESSION);
+    server.clients.attach(connection as never, ZSID);
+    server.markSessionActive(SESSION);
+    const turn = { zcodeSid: ZSID, acpSid: SESSION, cancelled: false, stopSent: false };
+    server.pendingTurns.set("turn-1", turn as never);
+    setForceSettleMsForTests(20);
+
+    const response = await client.request("session/close", { sessionId: ZSID });
+    expect(response.error).toBeUndefined();
+    expect(response.result).toEqual({});
+
+    expect(turn.cancelled).toBe(false);
+    expect(fake.sends.map((s) => s.method)).not.toContain("session/stop");
+    expect(fake.sends.map((s) => s.method)).not.toContain("session/close");
+    expect(server.clients.holdersOf([SESSION])).toHaveLength(1);
+    expect(server.clients.holdersOf([ZSID])).toHaveLength(0);
   });
 
   it("keeps the work when another connection still holds the session", async () => {

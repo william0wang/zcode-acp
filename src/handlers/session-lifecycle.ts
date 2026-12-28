@@ -82,6 +82,26 @@ export async function closeSessionCore(
   acpSid: string,
   conn: LifecycleConnection,
 ): Promise<{ retired: boolean }> {
+  // Closing a non-owner alias of a live conversation (e.g. a history indexer
+  // that loaded the conversation under its backend `sess_*` id and now closes
+  // it) must only detach that alias view — retiring the conversation would
+  // cancel the in-flight turn owned by another alias on the same connection.
+  const liveZcodeSid = server.resolveSid(acpSid);
+  const liveTurnAliases =
+    liveZcodeSid === undefined
+      ? []
+      : [...server.pendingTurns.values()]
+          .filter((t) => t.zcodeSid === liveZcodeSid && typeof t.acpSid === "string")
+          .map((t) => t.acpSid as string);
+  if (liveTurnAliases.length > 0 && !liveTurnAliases.includes(acpSid)) {
+    conn.closeView(acpSid);
+    const owners = liveTurnAliases.map((sid) => sid.slice(0, 8)).join(",");
+    log(
+      `session/close: ${acpSid.slice(0, 8)} is a non-owner alias of a live conversation ` +
+        `(turn owner ${owners}) — detach only`,
+    );
+    return { retired: false };
+  }
   const aliases = server.sessionAliases(acpSid);
   for (const sid of aliases) conn.closeView(sid);
   const others = server.clients.holdersOf(aliases).filter((cx) => !sameConnection(cx, conn.client));

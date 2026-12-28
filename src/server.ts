@@ -86,6 +86,8 @@ export interface SessionPlanRecord {
 /** A pending prompt turn. */
 export interface PendingTurn {
   zcodeSid: string;
+  /** ACP session id that submitted this turn (the view owning the work). */
+  acpSid?: string;
   cancelled: boolean;
   /** Set once session/stop has been fired for this turn, to avoid re-sending. */
   stopSent?: boolean;
