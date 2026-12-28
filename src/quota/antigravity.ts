@@ -19,14 +19,33 @@
  * Serving the aged answer first would not do here — the quota card is read
  * on demand and no client polls for a later update, so that answer would
  * stay on screen until the next open.
+ *
+ * The read runs by default and nothing checks the login ahead of it (owner,
+ * 2026-12-28): a run that answers nothing IS the login check. When the CLI
+ * could not sign itself in, the periodic read STOPS — no CLI starts again
+ * before {@link SIGNED_OUT_RECHECK_MS}; any other failure keeps the default
+ * re-ask. And the run must never be able to open a browser: a print mode
+ * whose silent auth fails starts an interactive OAuth flow — the browser
+ * FIRST, the controlling-terminal check after — so a stored login whose
+ * token expired and whose refresh could not reach Google popped a sign-in
+ * page even from a `detached` child with stdin ignored (the "not logged in
+ * and no controlling terminal" exit guards a CLI with no stored login at
+ * all). Re-asked every 30 s, that was a tab a minute (CLI 1.5.21, its own
+ * `cli-*.log`). The CLI opens that browser with a BARE command name resolved
+ * on the run's PATH — `open` on macOS, `xdg-open` on Linux — so the run's
+ * PATH starts with a directory whose `open` and `xdg-open` exit at once
+ * ({@link withoutBrowser}). `agy acp` never logs in by itself: it answers
+ * `initialize` with `authMethods` and waits for the client.
  */
 
 import { spawn } from "node:child_process";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import path from "node:path";
 
 import { ANTIGRAVITY_KIND, loadEngineRegistry } from "../engines/registry.js";
 import { envWithLoginShell } from "../remote/login-shell-env.js";
-import { warn } from "../utils.js";
+import { warn, zcodeHomeDir } from "../utils.js";
 
 /** The headless form of the CLI's `/usage` command (alias `/quota`). */
 const USAGE_ARGS = ["-p", "/usage", "--print-timeout", "20s", "--output-format", "json"];
@@ -38,12 +57,18 @@ const USAGE_ARGS = ["-p", "/usage", "--print-timeout", "20s", "--output-format",
  */
 export const ANTIGRAVITY_TTL_MS = 30 * 60_000;
 /**
- * How long an answer that carries nothing stands. `unavailable` (a login or
- * network blip) and `not_configured` (the CLI may just have been installed —
- * the engine's profile exists on every machine, so that is every one without
- * it) are re-asked soon: a retry is one process start.
+ * How long an answer that carries nothing stands. `unavailable` (a network
+ * blip after the CLI signed in) and `not_configured` (the CLI may just have
+ * been installed — the engine's profile exists on every machine, so that is
+ * every one without it) are re-asked soon: a retry is one process start.
  */
 const UNANSWERED_TTL_MS = 30_000;
+/**
+ * How long the read stays stopped after the login check failed. Signed out
+ * is a state a human changes, and nothing tells this process when — so the
+ * only way back is to ask again, at the cadence of a healthy read.
+ */
+const SIGNED_OUT_RECHECK_MS = 30 * 60_000;
 /**
  * How long a requester waits for the CLI, with nothing cached or an aged
  * answer: under the clients' 10 s deadline. Past it the previous answer is
@@ -78,13 +103,21 @@ export interface AntigravityGroup {
 }
 
 /**
- * `not_configured` is the engine's CLI missing from this machine — the
- * client omits the section, as it does for an unconfigured provider.
+ * The section's answer on the wire. `not_configured` is the engine's CLI
+ * missing from this machine — the client omits the section, as it does for
+ * an unconfigured provider.
  */
 export type AntigravityQueryResult =
   | { kind: "success"; groups: AntigravityGroup[] }
   | { kind: "not_configured" }
   | { kind: "unavailable" };
+
+/**
+ * What one run established, on top of the wire's vocabulary. `signed_out` is
+ * the login check's verdict — the CLI could not sign ITSELF in — and it never
+ * leaves this module: the wire gets `unavailable`.
+ */
+export type AntigravityRunOutcome = AntigravityQueryResult | { kind: "signed_out" };
 
 /** Row labels in the card's vocabulary (`5h` / `Week`, like the GLM card's). */
 const WINDOW_LABELS: Record<string, string> = { weekly: "Week", monthly: "Month", "5h": "5h" };
@@ -146,7 +179,10 @@ export function parseAntigravityUsage(stdout: string): AntigravityQueryResult | 
 
 let warned = false;
 
-/** One warning per failure streak: a broken CLI re-asked every half minute must not flood the log. */
+/**
+ * One warning per failure streak: a CLI that stays signed out is checked
+ * every half hour, and no check may log again.
+ */
 function warnFailure(reason: string): void {
   if (warned) return;
   warned = true;
@@ -155,6 +191,7 @@ function warnFailure(reason: string): void {
 
 interface CommandOutcome {
   stdout: string;
+  stderr: string;
   /** The executable could not be started. */
   missing: boolean;
   /** Why the answer cannot be used, when it cannot: the exit, the deadline, stderr's last line. */
@@ -162,15 +199,91 @@ interface CommandOutcome {
 }
 
 /**
+ * The login check: whether a run that answered nothing failed to SIGN IN,
+ * read off the CLI's own words. A print mode that cannot authenticate
+ * headlessly prints "Authentication required. Please visit the URL to log
+ * in" and waits for a human (1.5.21: an expired login whose refresh could
+ * not reach Google), or exits with "Error: authentication required. Run
+ * 'agy' to log in" (no stored login and no terminal). Anything else is not
+ * a login problem — signed in and offline, the CLI answers `status: "ERROR"`
+ * with the command's own failure — and keeps the default re-ask.
+ */
+const LOGIN_REQUIRED = /authentication required/iu;
+
+function signedOut(run: CommandOutcome): boolean {
+  return LOGIN_REQUIRED.test(`${run.stderr}\n${run.stdout}`);
+}
+
+/**
+ * What the CLI's OAuth flow runs to open a browser, by BARE name, resolved
+ * on its PATH: `open` on macOS, `xdg-open` on Linux (read off
+ * `auth.browserCommand` in the 1.5.21 binary, disassembled 2026-12-28 after
+ * a `BROWSER` no-op was not consulted — it reads no such variable). An
+ * opener that exits at once answers the flow like a browser that opened.
+ * POSIX only: the Windows opener is `rundll32 url.dll,FileProtocolHandler`
+ * behind a `cmd` line, and no stand-in for it is written.
+ */
+const BROWSER_OPENERS = ["open", "xdg-open"];
+const NOOP_OPENER =
+  "#!/bin/sh\n# zcode-acp: the Antigravity CLI's browser opener must open nothing (src/quota/antigravity.ts)\nexit 0\n";
+
+/** The stand-ins, once per directory per process: `ok` false means they could not be written. */
+let noBrowser: { dir: string; ok: boolean } | null = null;
+
+/**
+ * `env` with the stand-ins' directory FIRST on `PATH` — under the ZCode
+ * home, never a shared temp dir: whatever sits there is executed. Nothing
+ * else on `PATH` changes. Without them (POSIX only, and a home that cannot
+ * be written) the run goes on as it is; the stopped read then bounds the
+ * damage to one page per {@link SIGNED_OUT_RECHECK_MS}.
+ */
+function withoutBrowser(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (process.platform === "win32") return env;
+  const dir = path.join(zcodeHomeDir(), "v2", "agy-no-browser");
+  if (noBrowser?.dir !== dir) noBrowser = { dir, ok: installNoopOpeners(dir) };
+  return noBrowser.ok
+    ? { ...env, PATH: [dir, env.PATH].filter(Boolean).join(path.delimiter) }
+    : env;
+}
+
+function installNoopOpeners(dir: string): boolean {
+  try {
+    mkdirSync(dir, { recursive: true });
+    for (const name of BROWSER_OPENERS) {
+      const file = path.join(dir, name);
+      let installed = false;
+      try {
+        installed = readFileSync(file, "utf8") === NOOP_OPENER;
+      } catch {
+        // not written yet
+      }
+      if (installed) continue;
+      // Several bridges may get here together: each writes its own temp and renames over.
+      const temp = `${file}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
+      writeFileSync(temp, NOOP_OPENER, { mode: 0o755 });
+      renameSync(temp, file);
+    }
+    return true;
+  } catch (error) {
+    warn(
+      `quota: antigravity usage — browser stand-ins could not be written to ${dir} ` +
+        `(${error instanceof Error ? error.message : String(error)}); a signed-out run may open a browser`,
+    );
+    return false;
+  }
+}
+
+/**
  * Run the CLI once, collecting stdout. Settles at `timeoutMs` whatever the
  * process is doing — an answer held up by a child keeping the pipes open
  * would keep the cache from refreshing — and kills the whole process group
- * then (`detached` makes the CLI one of its own).
+ * then (`detached` makes the CLI one of its own). A run that asks for an
+ * interactive login ends the same way at once: nothing more will come of it,
+ * and the CLI would sit out its 60 s login wait.
  *
- * `detached` plus an ignored stdin also leave the CLI WITHOUT a controlling
- * terminal, and that must stay: not logged in, its print mode reports
- * "cannot complete interactive login" and exits — with a terminal it would
- * start one (a prompt, a browser) from a background bridge.
+ * `detached` plus an ignored stdin leave the CLI without a controlling
+ * terminal; that alone does NOT keep it from opening a browser (the module
+ * comment says why) — the stand-ins first on `PATH` do.
  */
 function runUsageCommand(
   command: string,
@@ -179,7 +292,7 @@ function runUsageCommand(
 ): Promise<CommandOutcome> {
   return new Promise((resolve) => {
     const child = spawn(command, USAGE_ARGS, {
-      env,
+      env: withoutBrowser(env),
       // The home dir: the hub's own cwd may be long gone, and a missing cwd
       // reads as the same ENOENT as a missing binary.
       cwd: homedir(),
@@ -189,18 +302,21 @@ function runUsageCommand(
     let stdout = "";
     let stderr = "";
     let settled = false;
-    const finish = (failure?: string): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ stdout, missing: false, ...(failure && { failure }) });
-    };
-    const timer = setTimeout(() => {
+    const kill = (): void => {
       try {
         if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
       } catch {
         // already gone
       }
+    };
+    const finish = (failure?: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ stdout, stderr, missing: false, ...(failure && { failure }) });
+    };
+    const timer = setTimeout(() => {
+      kill();
       finish(`no answer within ${timeoutMs} ms`);
     }, timeoutMs);
     child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
@@ -208,12 +324,16 @@ function runUsageCommand(
     });
     child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
       if (stderr.length < MAX_OUTPUT_CHARS) stderr += chunk;
+      if (LOGIN_REQUIRED.test(stderr)) {
+        kill();
+        finish("the CLI asked for an interactive login");
+      }
     });
     // ENOENT and friends: no process ever started.
     child.once("error", (e: NodeJS.ErrnoException) => {
       settled = true;
       clearTimeout(timer);
-      resolve({ stdout: "", missing: e.code === "ENOENT", failure: e.message });
+      resolve({ stdout: "", stderr: "", missing: e.code === "ENOENT", failure: e.message });
     });
     child.once("close", (code, signal) => {
       if (code === 0) return finish();
@@ -230,7 +350,7 @@ function runUsageCommand(
  */
 export async function queryAntigravityUsage(
   options: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
-): Promise<AntigravityQueryResult> {
+): Promise<AntigravityRunOutcome> {
   // An unmocked test path must not reach this machine's real CLI — and
   // through it the user's account. The tests that exercise the query name
   // their own environment.
@@ -242,21 +362,31 @@ export async function queryAntigravityUsage(
   const run = await runUsageCommand(spawnSpec.command, env, options.timeoutMs ?? QUERY_TIMEOUT_MS);
   if (run.missing) return { kind: "not_configured" };
   const parsed = run.failure ? null : parseAntigravityUsage(run.stdout);
-  if (!parsed) {
-    warnFailure(run.failure ?? "the CLI's answer is not the usage command's");
-    return { kind: "unavailable" };
+  if (parsed) {
+    warned = false;
+    return parsed;
   }
-  warned = false;
-  return parsed;
+  const reason = run.failure ?? "the CLI's answer is not the usage command's";
+  if (signedOut(run)) {
+    warnFailure(`not signed in — ${reason}; the read stops until its next check`);
+    return { kind: "signed_out" };
+  }
+  warnFailure(reason);
+  return { kind: "unavailable" };
 }
 
 let cached: { result: AntigravityQueryResult; at: number } | null = null;
 let inflight: Promise<AntigravityQueryResult> | null = null;
 let query: typeof queryAntigravityUsage = queryAntigravityUsage;
+/**
+ * Epoch ms before which no run starts: set when the login check failed — the
+ * periodic read is stopped until then.
+ */
+let stoppedUntil = 0;
 
 /** Test seams: swap the query, drop the cache. */
 export function setAntigravityQueryForTests(
-  fn: (() => Promise<AntigravityQueryResult>) | null,
+  fn: (() => Promise<AntigravityRunOutcome>) | null,
 ): void {
   query = fn === null ? queryAntigravityUsage : fn;
 }
@@ -265,14 +395,19 @@ export function resetAntigravityCacheForTests(): void {
   cached = null;
   inflight = null;
   warned = false;
+  stoppedUntil = 0;
+  noBrowser = null;
 }
 
 function refresh(): Promise<AntigravityQueryResult> {
   if (!inflight) {
     inflight = query()
-      .catch((): AntigravityQueryResult => ({ kind: "unavailable" }))
-      .then((result) => {
+      .catch((): AntigravityRunOutcome => ({ kind: "unavailable" }))
+      .then((outcome) => {
+        const result: AntigravityQueryResult =
+          outcome.kind === "signed_out" ? { kind: "unavailable" } : outcome;
         cached = { result, at: Date.now() };
+        stoppedUntil = outcome.kind === "signed_out" ? cached.at + SIGNED_OUT_RECHECK_MS : 0;
         return result;
       })
       .finally(() => {
@@ -303,10 +438,15 @@ function within<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
  * The section's answer: the cached one at once while it stands, otherwise a
  * new query's — the requester waits for it (one query at a time), and only
  * past `ANTIGRAVITY_WAIT_MS` gets the previous answer instead.
+ *
+ * While the read is stopped by the login check, every ask gets that verdict
+ * at once and no CLI starts.
  */
 export function antigravityUsageStats(): Promise<AntigravityQueryResult> {
+  const now = Date.now();
   const ttl = cached?.result.kind === "success" ? ANTIGRAVITY_TTL_MS : UNANSWERED_TTL_MS;
-  if (cached && Date.now() - cached.at < ttl) return Promise.resolve(cached.result);
+  if (cached && now - cached.at < ttl) return Promise.resolve(cached.result);
+  if (now < stoppedUntil) return Promise.resolve(cached?.result ?? { kind: "unavailable" });
   // The query runs on and fills the cache whichever way this answers.
   return within(refresh(), ANTIGRAVITY_WAIT_MS, cached?.result ?? { kind: "unavailable" });
 }
