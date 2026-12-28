@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.120.1](https://github.com/william0wang/zcode-acp/compare/v0.120.0...v0.120.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* isolate the catalog probe from the process-wide v4 tracker ([#602](https://github.com/william0wang/zcode-acp/issues/602)) ([051b6ad](https://github.com/william0wang/zcode-acp/commit/051b6addd98459a735350b2251d9414ed61dd50f))
+* keep live turn running when a non-owner session alias closes ([#609](https://github.com/william0wang/zcode-acp/issues/609)) ([211cab8](https://github.com/william0wang/zcode-acp/commit/211cab8e278d7ac7144dcb181d9c955eaa3eddad))
+* **pi:** filter sessions by working directory before pagination ([#608](https://github.com/william0wang/zcode-acp/issues/608)) ([78216f1](https://github.com/william0wang/zcode-acp/commit/78216f1b0645382846c1e2a06350a04ebd17223d))
+* **pi:** preserve session renames and clears at title window boundaries ([#606](https://github.com/william0wang/zcode-acp/issues/606)) ([bec6c4a](https://github.com/william0wang/zcode-acp/commit/bec6c4ae21a574cf1f24f822704655e37a10e9cc))
+* **pi:** resolve a live fork source in its own working directory ([#607](https://github.com/william0wang/zcode-acp/issues/607)) ([49a454f](https://github.com/william0wang/zcode-acp/commit/49a454fc23c059d39ef7563f67f76c48291355fd))
+* **quota:** keep the antigravity usage run from opening a browser and stop the read when signed out ([#610](https://github.com/william0wang/zcode-acp/issues/610)) ([af5776a](https://github.com/william0wang/zcode-acp/commit/af5776a690a1addbf303b0065061fcdf9da21b8b))
+* **session:** preserve newer alias bindings across overlapping restores ([#605](https://github.com/william0wang/zcode-acp/issues/605)) ([b858235](https://github.com/william0wang/zcode-acp/commit/b8582355811197207646ba723a239ba123133bc3))
+* **session:** warm plan verdicts for the cold session/new model menu ([#604](https://github.com/william0wang/zcode-acp/issues/604)) ([0bc3bc2](https://github.com/william0wang/zcode-acp/commit/0bc3bc273b988f7bdff684132f5c89c811ea9f8e))
+
 ## [0.120.0](https://github.com/william0wang/zcode-acp/compare/v0.119.0...v0.120.0) (2026-12-25)
 
 
