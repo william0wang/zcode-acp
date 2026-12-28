@@ -37,6 +37,7 @@ interface PendingRequest {
   resolve: (resp: ZcodeResponse) => void;
   timer?: ReturnType<typeof setTimeout>;
   method: string;
+  onSuccess?: () => void;
 }
 
 /** Ring cap for the backend's stderr (~256KB — a crash tail always fits). */
@@ -470,6 +471,15 @@ export abstract class JsonRpcChild implements BackendAdapter {
     clearTimeout(p.timer);
     this.pending.delete(id);
     p.resolve(resp);
+    // The next notification can share this chunk, ahead of any promise
+    // continuation. Observe only a matched success, never an expired reply.
+    if (p.onSuccess && !resp.error) {
+      try {
+        p.onSuccess();
+      } catch (e) {
+        warn(`backend: onSuccess threw: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
     if (this.writerError && !this.pending.size) this.markReaderDead(this.writerError);
   }
 
@@ -619,6 +629,7 @@ export abstract class JsonRpcChild implements BackendAdapter {
     method: string,
     params?: Record<string, unknown>,
     timeoutMs = 30000,
+    onSuccess?: () => void,
   ): Promise<ZcodeResponse> {
     if (this.readerDead || this.writerError) {
       return {
@@ -641,7 +652,7 @@ export abstract class JsonRpcChild implements BackendAdapter {
                 if (this.writerError && !this.pending.size) this.markReaderDead(this.writerError);
               }
             }, timeoutMs);
-      this.pending.set(id, { resolve, timer, method });
+      this.pending.set(id, { resolve, timer, method, onSuccess });
     });
     try {
       // Fast-fail a closed pipe BEFORE the pending wait: writeFrame only
