@@ -348,14 +348,22 @@ function readTitle(file: string): string | null {
   }
   const window = Math.min(size, TITLE_WINDOW_BYTES);
   const head = readRange(file, 0, window);
-  // A window cut out of a larger file starts and ends mid-line: the partial line is dropped.
-  const headLines = splitLines(head, false, size > window);
-  const tail = size > window ? readRange(file, size - window, window) : "";
-  const tailLines = splitLines(tail, true, false);
-  // Chronological order is head then tail (the tail is the LATER part of the
-  // file), so its reverse walks back from the newest entry: the latest
-  // `session_info` decides, and an empty name clears the title (pi's rule)
-  // rather than un-covering an older one.
+  const headEnd = size > window ? head.lastIndexOf("\n") + 1 : head.length;
+  const headLines = head.toString("utf8", 0, headEnd).split("\n");
+  let tailLines: string[] = [];
+  if (size > window) {
+    // Include the preceding byte to recognize a line starting exactly at the boundary.
+    const start = size - window - 1;
+    const tail = readRange(file, start, window + 1);
+    const firstLF = tail.indexOf("\n");
+    // Skip the leading fragment and only the complete lines consumed by the head.
+    // Even a shorter tail can finish the head's last partial line at EOF.
+    const from = Math.max(firstLF + 1, headEnd - start);
+    if (firstLF >= 0 && from < tail.length) {
+      tailLines = tail.toString("utf8", from).split("\n");
+    }
+  }
+  // The latest name wins. An empty name clears it rather than reviving an older one.
   for (const line of [...headLines, ...tailLines].reverse()) {
     const name = sessionInfoName(line);
     if (name === undefined) continue;
@@ -415,31 +423,30 @@ function firstLine(content: unknown): string | null {
   return line ? line.slice(0, 80) : null;
 }
 
-/** `length` bytes of the file from `start`, as text. */
-function readRange(file: string, start: number, length: number): string {
+/** Up to `length` bytes from `start`, keeping complete lines on a read error. */
+function readRange(file: string, start: number, length: number): Buffer {
   let fd: number;
+  let buffer: Buffer;
   try {
+    buffer = Buffer.alloc(length);
     fd = openSync(file, "r");
   } catch {
-    return "";
+    return Buffer.alloc(0);
   }
+  let offset = 0;
   try {
-    const buffer = Buffer.alloc(length);
-    readSync(fd, buffer, 0, length, start);
-    return buffer.toString("utf8");
+    while (offset < length) {
+      const bytes = readSync(fd, buffer, offset, length - offset, start + offset);
+      if (bytes === 0) break;
+      offset += bytes;
+    }
   } catch {
-    return "";
+    // Unlike EOF, a failed read cannot confirm an unterminated final record.
+    offset = buffer.subarray(0, offset).lastIndexOf("\n") + 1;
   } finally {
     closeSync(fd);
   }
-}
-
-/** A window's whole lines; the cut first and last lines are dropped when told to. */
-function splitLines(text: string, dropFirst: boolean, dropLast: boolean): string[] {
-  const lines = text.split("\n");
-  if (dropLast && text.length > 0 && !text.endsWith("\n")) lines.pop();
-  if (dropFirst) lines.shift();
-  return lines.filter((line) => line.trim() !== "");
+  return buffer.subarray(0, offset);
 }
 
 function expandTilde(value: string, env: NodeJS.ProcessEnv): string {
