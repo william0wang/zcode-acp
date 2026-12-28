@@ -348,17 +348,21 @@ rewind clears the record explicitly (it re-delivers the old branch on
 purpose). Regression tests: `tests/turn-attribution.test.ts` ("resetTurn
 keeps the live-delivery window; resetLiveDelivery clears it"; "a cancelled
 turn's late-persisted row is not replayed by the NEXT turn's diff").
-The same probes exposed a further, UNFIXED hazard: the catalog probe's
-throwaway `ZcodeAcpServer` (`initial-model-catalog.ts`) shares this
-process's v4 tracker module, and its `ensureBackend` →
-`resetBackendGeneration` wipes the tracker GLOBALLY — a probe re-run
-mid-conversation (observed when an adopted turn's flight re-probed) empties
-the live session's queue/control state until the next frame repopulates it,
-and a nudge racing the wipe sends a bare command upstream rejects ("CAS
-commands require baseRevision and baseLogEpoch"). Regression tests:
-`tests/v2-prompt.test.ts` ("nudges the queue drain on a cancel despite the
-tracker still reading the turn as running"; "still skips the queue drain for
-a natural end while the tracker reads a foreground phase").
+The same probes exposed a further hazard (fixed on `fix/catalog-probe-v4-isolation`):
+the catalog probe's throwaway `ZcodeAcpServer` (`initial-model-catalog.ts`)
+shares this process's v4 tracker module, and its `ensureBackend` →
+`resetBackendGeneration` wiped the tracker GLOBALLY — a probe re-run
+mid-conversation (observed when an adopted turn's flight re-probed) emptied
+the live session's queue/control state until the next frame repopulated it,
+and a nudge racing the wipe sent a bare command upstream rejects ("CAS
+commands require baseRevision and baseLogEpoch"). `ZcodeAcpServer` now skips
+`clearV4ConversationState()` (in `resetBackendGeneration` and
+`applyLifecycleSnapshot`) and `backend.onV4Frame` wiring (in
+`wireBackendHooks`) when `catalogProbe` is true. Regression tests:
+`tests/catalog-probe-v4-isolation.test.ts` (alongside the existing drain
+nudge tests in `tests/v2-prompt.test.ts`: "nudges the queue drain on a cancel
+despite the tracker still reading the turn as running"; "still skips the
+queue drain for a natural end while the tracker reads a foreground phase").
 
 **Two loops streamed one turn (2026-12-24, fixed — the third duplicate-text
 incident after #527 and the 12-11 replay above)**: "实时输出时候还是会出现

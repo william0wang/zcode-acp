@@ -1043,9 +1043,13 @@ export class ZcodeAcpServer {
     };
     // v4 conversation frames (queue, routing, control patches) feed the V2
     // queue tracker — a respawned backend needs its own wiring, like the rest.
-    backend.onV4Frame = (params) => {
-      ingestV4Frame(params);
-    };
+    // A catalog probe runs a throwaway backend: keep its frames out of the
+    // live bridge's process-wide v4 tracker.
+    if (!this.catalogProbe) {
+      backend.onV4Frame = (params) => {
+        ingestV4Frame(params);
+      };
+    }
     // Startup progress (storage, plugins) reaches V2 clients waiting on a resume.
     backend.onStartupProgress = (method, params) => {
       void noteStartupProgress(this, method, params).catch(() => undefined);
@@ -1144,7 +1148,7 @@ export class ZcodeAcpServer {
     // or a prefix when a sibling client's re-resume was still hydrating.
     this.backendLoadedSessions.clear();
     this.invalidateSessionSubscription();
-    clearV4ConversationState();
+    if (!this.catalogProbe) clearV4ConversationState();
     // …and the foreign-turn tracking: the turns it holds ran on the dead
     // process and no terminal event will ever arrive for them. Best-effort
     // settle broadcast so a client left mid-"running" by the crash doesn't
@@ -1293,7 +1297,7 @@ export class ZcodeAcpServer {
   applyLifecycleSnapshot(snap: ZcodeLifecycleSnapshot): void {
     if (snap.state === "ready") return;
     this.invalidateSessionSubscription(snap.sessionId);
-    clearV4ConversationState(snap.sessionId);
+    if (!this.catalogProbe) clearV4ConversationState(snap.sessionId);
     let touched = false;
     for (const [acpSid, zcodeSid] of this.sessionMap) {
       if (zcodeSid !== snap.sessionId) continue;
