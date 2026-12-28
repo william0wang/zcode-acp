@@ -719,7 +719,8 @@ export class PiAgent {
   }
 
   private handleListSessions(params: acp.ListSessionsRequest): acp.ListSessionsResponse {
-    const rows = listSessions({ cwd: params.cwd ?? undefined, env: this.env });
+    const cwd = params.cwd == null ? undefined : requireAbsoluteCwd(params.cwd);
+    const rows = listSessions({ cwd, env: this.env });
     const offset = decodeCursor(params.cursor ?? undefined);
     const page = rows.slice(offset, offset + PAGE_SIZE);
     const nextCursor =

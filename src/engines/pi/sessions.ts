@@ -107,16 +107,19 @@ export interface PiSessionLocation {
   nested: boolean;
 }
 
-/** The per-cwd directory name: `--<cwd with [/\\:] → - and leading / stripped>--`. */
-export function encodedCwdDir(cwd: string): string {
+function resolveCwd(cwd: string): string {
   // pi encodes the cwd of its own process (`process.cwd()`): resolved, and
   // with symlinks followed — a client's symlinked cwd names the same place.
-  let resolved: string;
   try {
-    resolved = realpathSync(cwd);
+    return realpathSync(cwd);
   } catch {
-    resolved = path.resolve(cwd);
+    return path.resolve(cwd);
   }
+}
+
+/** The per-cwd directory name: `--<cwd with [/\\:] → - and leading / stripped>--`. */
+export function encodedCwdDir(cwd: string): string {
+  const resolved = resolveCwd(cwd);
   return `--${resolved.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }
 
@@ -170,9 +173,27 @@ interface CacheEntry {
 const rowCache = new Map<string, CacheEntry>();
 
 /**
- * List pi sessions, newest file first. With `cwd`, the directories that
- * cwd's sessions may live in; without, every cwd directory under the default
- * root plus any absolute custom dir.
+ * Stat the original spelling: resolving "link/.." first can skip the link.
+ * Windows aliases can also name one directory with different realpath strings.
+ * A fallback path can match only another fallback path. A missing directory
+ * must never make us discard a known identity on the other side.
+ */
+function directoryKey(cwd: string): string {
+  try {
+    const stat = statSync(cwd, { bigint: true });
+    if (stat.isDirectory() && stat.dev > 0n && stat.ino > 0n) {
+      return `dir:${stat.dev}:${stat.ino}`;
+    }
+  } catch {
+    // A historical directory may have moved or become inaccessible.
+  }
+  return `path:${resolveCwd(cwd)}`;
+}
+
+/**
+ * List pi sessions, newest file first. A custom store can serve several
+ * workspaces, and even the default encoding maps both a/b and a-b to a-b.
+ * Match the header cwd before the adapter computes page boundaries.
  */
 export function listSessions(
   options: {
@@ -180,10 +201,28 @@ export function listSessions(
     env?: NodeJS.ProcessEnv;
   } = {},
 ): PiSessionRow[] {
-  const env = options.env ?? processEnv;
+  const { cwd, env = processEnv } = options;
+  const rows = scanSessionFiles(cwd, env);
+  if (cwd === undefined) return rows;
+
+  const workspace = directoryKey(cwd);
+  const matches = new Map<string, boolean>([[cwd, true]]);
+  return rows.filter((row) => {
+    if (!path.isAbsolute(row.cwd)) return false;
+    let match = matches.get(row.cwd);
+    if (match === undefined) {
+      match = directoryKey(row.cwd) === workspace;
+      matches.set(row.cwd, match);
+    }
+    return match;
+  });
+}
+
+/** An id lookup still needs files whose recorded workspace has since moved. */
+function scanSessionFiles(cwd: string | undefined, env: NodeJS.ProcessEnv): PiSessionRow[] {
   const rows: PiSessionRow[] = [];
   const scanned = new Set<string>();
-  for (const location of sessionLocations(options.cwd, env)) {
+  for (const location of sessionLocations(cwd, env)) {
     for (const dir of sessionDirs(location)) {
       if (scanned.has(dir)) continue;
       scanned.add(dir);
@@ -229,10 +268,10 @@ export function findSessionRow(
   env: NodeJS.ProcessEnv = processEnv,
   cwd?: string,
 ): PiSessionRow | undefined {
-  const scoped = listSessions({ cwd, env });
+  const scoped = scanSessionFiles(cwd, env);
   const hit = scoped.find((row) => row.sessionId === sessionId);
   if (hit || !cwd) return hit;
-  return listSessions({ env }).find((row) => row.sessionId === sessionId);
+  return scanSessionFiles(undefined, env).find((row) => row.sessionId === sessionId);
 }
 
 /**
