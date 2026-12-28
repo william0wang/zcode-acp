@@ -1643,16 +1643,35 @@ __ZCODE_ACP_STANDALONE__`, read only in src/standalone.ts:
   both clients (fetched when the quota card or page mounts, on the refresh
   tap, after a reset card is spent, after a hub switch — nothing polls it),
   so an aged answer served first stayed on screen until the next open. The
-  desktop's 60 s quota poll is the DOCK line, a different endpoint
-  (`getQuotaDock`), composed from GLM / Go / Ollama alone — it never reaches
-  this section. A reply that is not the usage command's answer (a CLI too
+  desktop's 60 s poll is the DOCK line (`getQuotaDock`, 15 s TTL), and it
+  reads this section too (`formatAgyDockSegment`) — with the 30 s re-ask
+  that was a CLI run a minute for as long as the login stayed unusable. A
+  reply that is not the usage command's answer (a CLI too
   old for the headless command sends the prompt to the model) reads as
-  `unavailable`, never as quota. Not logged in, print mode only REPORTS
-  "cannot complete interactive login" when it has no controlling terminal;
-  the query spawns `detached` with stdin ignored for exactly that, so a
-  bridge running inside a TUI window never gets a login prompt or a browser
-  (1.5.21's binary strings, not a live logged-out run — the test pins the
-  no-terminal spawn).
+  `unavailable`, never as quota. **The read runs by default and checks the
+  login only AFTER a failure** (owner, 2026-12-28): a run that answered
+  nothing is read for the CLI's own verdict — `authentication required`
+  means it could not sign ITSELF in, the periodic read STOPS, and no CLI
+  starts for 30 min (`SIGNED_OUT_RECHECK_MS`: signed out is a state a human
+  changes, so the next run is the next check); every ask in between gets
+  `unavailable` at once. Any other failure keeps the 30 s re-ask — signed
+  in and offline, the CLI answers `status: "ERROR"` with the command's own
+  failure. And **the run must never be able to open a browser** (2026-12-28,
+  live on 1.5.21): a stored login whose token expired and whose refresh
+  cannot reach Google fails print mode's silent auth, and the CLI then
+  starts an interactive OAuth flow — the browser FIRST, the
+  controlling-terminal check after ("triggering interactive OAuth" in its
+  `cli-*.log`). `detached` + stdin ignored do not prevent it: the "not
+  logged in and no controlling terminal; cannot complete interactive login"
+  exit guards a CLI with NO stored login at all (the earlier note here read
+  that off the binary strings, without a live expired login). The query
+  therefore sets `BROWSER` to a no-op for the run (the CLI resolves its
+  opener through it — `backend/auth/auth.browserCommand` in the binary;
+  POSIX only, its Windows opener was not read), on top of the no-terminal
+  spawn. `agy acp` never logs in by itself: `initialize` answers
+  `authMethods`, and the relay's `authenticate` is the client's explicit call
+  alone (no interactive flow in any of the machine's 172 `acp-server-*.log`).
+  Tests: `tests/quota-antigravity.test.ts`.
 - **Quota exhaustion (1308 family) is WAITED OUT bridge-side — no component
   upstream ever schedules the "after the reset" continuation** (2026-10-02,
   source-verified): both the workflow policy (`workflow-model-failure-policy.ts`
