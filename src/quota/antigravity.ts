@@ -31,20 +31,21 @@
  * page even from a `detached` child with stdin ignored (the "not logged in
  * and no controlling terminal" exit guards a CLI with no stored login at
  * all). Re-asked every 30 s, that was a tab a minute (CLI 1.5.21, its own
- * `cli-*.log`). The run therefore names a browser that opens nothing
- * (`BROWSER`; the CLI resolves its opener through it —
- * `backend/auth/auth.browserCommand` in the binary). `agy acp` never logs in
- * by itself: it answers `initialize` with `authMethods` and waits for the
- * client.
+ * `cli-*.log`). The CLI opens that browser with a BARE command name resolved
+ * on the run's PATH — `open` on macOS, `xdg-open` on Linux — so the run's
+ * PATH starts with a directory whose `open` and `xdg-open` exit at once
+ * ({@link withoutBrowser}). `agy acp` never logs in by itself: it answers
+ * `initialize` with `authMethods` and waits for the client.
  */
 
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import path from "node:path";
 
 import { ANTIGRAVITY_KIND, loadEngineRegistry } from "../engines/registry.js";
 import { envWithLoginShell } from "../remote/login-shell-env.js";
-import { warn } from "../utils.js";
+import { warn, zcodeHomeDir } from "../utils.js";
 
 /** The headless form of the CLI's `/usage` command (alias `/quota`). */
 const USAGE_ARGS = ["-p", "/usage", "--print-timeout", "20s", "--output-format", "json"];
@@ -200,36 +201,89 @@ interface CommandOutcome {
 /**
  * The login check: whether a run that answered nothing failed to SIGN IN,
  * read off the CLI's own words. A print mode that cannot authenticate
- * headlessly exits with "authentication required" (1.5.21: no stored login
- * and no terminal, or an expired one whose interactive flow cannot complete).
- * Anything else is not a login problem — signed in and offline, the CLI
- * answers `status: "ERROR"` with the command's own failure — and keeps the
- * default re-ask.
+ * headlessly prints "Authentication required. Please visit the URL to log
+ * in" and waits for a human (1.5.21: an expired login whose refresh could
+ * not reach Google), or exits with "Error: authentication required. Run
+ * 'agy' to log in" (no stored login and no terminal). Anything else is not
+ * a login problem — signed in and offline, the CLI answers `status: "ERROR"`
+ * with the command's own failure — and keeps the default re-ask.
  */
+const LOGIN_REQUIRED = /authentication required/iu;
+
 function signedOut(run: CommandOutcome): boolean {
-  return /authentication required/iu.test(`${run.stderr}\n${run.stdout}`);
+  return LOGIN_REQUIRED.test(`${run.stderr}\n${run.stdout}`);
 }
 
 /**
- * What the CLI's OAuth flow is told to open instead of the user's browser: a
- * program that exits at once, whatever URL it is handed. POSIX only — the
- * CLI's Windows opener was not read. A system with neither file keeps the
- * CLI's own opener.
+ * What the CLI's OAuth flow runs to open a browser, by BARE name, resolved
+ * on its PATH: `open` on macOS, `xdg-open` on Linux (read off
+ * `auth.browserCommand` in the 1.5.21 binary, disassembled 2026-12-28 after
+ * a `BROWSER` no-op was not consulted — it reads no such variable). An
+ * opener that exits at once answers the flow like a browser that opened.
+ * POSIX only: the Windows opener is `rundll32 url.dll,FileProtocolHandler`
+ * behind a `cmd` line, and no stand-in for it is written.
  */
-const NO_BROWSER =
-  process.platform === "win32"
-    ? undefined
-    : ["/usr/bin/true", "/bin/true"].find((file) => existsSync(file));
+const BROWSER_OPENERS = ["open", "xdg-open"];
+const NOOP_OPENER =
+  "#!/bin/sh\n# zcode-acp: the Antigravity CLI's browser opener must open nothing (src/quota/antigravity.ts)\nexit 0\n";
+
+/** The stand-ins, once per directory per process: `ok` false means they could not be written. */
+let noBrowser: { dir: string; ok: boolean } | null = null;
+
+/**
+ * `env` with the stand-ins' directory FIRST on `PATH` — under the ZCode
+ * home, never a shared temp dir: whatever sits there is executed. Nothing
+ * else on `PATH` changes. Without them (POSIX only, and a home that cannot
+ * be written) the run goes on as it is; the stopped read then bounds the
+ * damage to one page per {@link SIGNED_OUT_RECHECK_MS}.
+ */
+function withoutBrowser(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (process.platform === "win32") return env;
+  const dir = path.join(zcodeHomeDir(), "v2", "agy-no-browser");
+  if (noBrowser?.dir !== dir) noBrowser = { dir, ok: installNoopOpeners(dir) };
+  return noBrowser.ok
+    ? { ...env, PATH: [dir, env.PATH].filter(Boolean).join(path.delimiter) }
+    : env;
+}
+
+function installNoopOpeners(dir: string): boolean {
+  try {
+    mkdirSync(dir, { recursive: true });
+    for (const name of BROWSER_OPENERS) {
+      const file = path.join(dir, name);
+      let installed = false;
+      try {
+        installed = readFileSync(file, "utf8") === NOOP_OPENER;
+      } catch {
+        // not written yet
+      }
+      if (installed) continue;
+      // Several bridges may get here together: each writes its own temp and renames over.
+      const temp = `${file}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
+      writeFileSync(temp, NOOP_OPENER, { mode: 0o755 });
+      renameSync(temp, file);
+    }
+    return true;
+  } catch (error) {
+    warn(
+      `quota: antigravity usage — browser stand-ins could not be written to ${dir} ` +
+        `(${error instanceof Error ? error.message : String(error)}); a signed-out run may open a browser`,
+    );
+    return false;
+  }
+}
 
 /**
  * Run the CLI once, collecting stdout. Settles at `timeoutMs` whatever the
  * process is doing — an answer held up by a child keeping the pipes open
  * would keep the cache from refreshing — and kills the whole process group
- * then (`detached` makes the CLI one of its own).
+ * then (`detached` makes the CLI one of its own). A run that asks for an
+ * interactive login ends the same way at once: nothing more will come of it,
+ * and the CLI would sit out its 60 s login wait.
  *
  * `detached` plus an ignored stdin leave the CLI without a controlling
  * terminal; that alone does NOT keep it from opening a browser (the module
- * comment says why) — `BROWSER` does.
+ * comment says why) — the stand-ins first on `PATH` do.
  */
 function runUsageCommand(
   command: string,
@@ -238,7 +292,7 @@ function runUsageCommand(
 ): Promise<CommandOutcome> {
   return new Promise((resolve) => {
     const child = spawn(command, USAGE_ARGS, {
-      env: NO_BROWSER ? { ...env, BROWSER: NO_BROWSER } : env,
+      env: withoutBrowser(env),
       // The home dir: the hub's own cwd may be long gone, and a missing cwd
       // reads as the same ENOENT as a missing binary.
       cwd: homedir(),
@@ -248,6 +302,13 @@ function runUsageCommand(
     let stdout = "";
     let stderr = "";
     let settled = false;
+    const kill = (): void => {
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    };
     const finish = (failure?: string): void => {
       if (settled) return;
       settled = true;
@@ -255,11 +316,7 @@ function runUsageCommand(
       resolve({ stdout, stderr, missing: false, ...(failure && { failure }) });
     };
     const timer = setTimeout(() => {
-      try {
-        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
-      } catch {
-        // already gone
-      }
+      kill();
       finish(`no answer within ${timeoutMs} ms`);
     }, timeoutMs);
     child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
@@ -267,6 +324,10 @@ function runUsageCommand(
     });
     child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
       if (stderr.length < MAX_OUTPUT_CHARS) stderr += chunk;
+      if (LOGIN_REQUIRED.test(stderr)) {
+        kill();
+        finish("the CLI asked for an interactive login");
+      }
     });
     // ENOENT and friends: no process ever started.
     child.once("error", (e: NodeJS.ErrnoException) => {
@@ -335,6 +396,7 @@ export function resetAntigravityCacheForTests(): void {
   inflight = null;
   warned = false;
   stoppedUntil = 0;
+  noBrowser = null;
 }
 
 function refresh(): Promise<AntigravityQueryResult> {

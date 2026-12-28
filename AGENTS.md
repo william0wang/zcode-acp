@@ -1664,14 +1664,27 @@ __ZCODE_ACP_STANDALONE__`, read only in src/standalone.ts:
   `cli-*.log`). `detached` + stdin ignored do not prevent it: the "not
   logged in and no controlling terminal; cannot complete interactive login"
   exit guards a CLI with NO stored login at all (the earlier note here read
-  that off the binary strings, without a live expired login). The query
-  therefore sets `BROWSER` to a no-op for the run (the CLI resolves its
-  opener through it — `backend/auth/auth.browserCommand` in the binary;
-  POSIX only, its Windows opener was not read), on top of the no-terminal
-  spawn. `agy acp` never logs in by itself: `initialize` answers
-  `authMethods`, and the relay's `authenticate` is the client's explicit call
-  alone (no interactive flow in any of the machine's 172 `acp-server-*.log`).
-  Tests: `tests/quota-antigravity.test.ts`.
+  that off the binary strings, without a live expired login). **The opener is
+  a BARE command name resolved on the run's PATH — `BROWSER` is not read at
+  all** (2026-12-28): a live expired login under a dead proxy, `BROWSER`
+  pointed at a recording stub, went into the interactive flow and never
+  called the stub. `auth.browserCommand`, disassembled from the 1.5.21
+  binary (it is stripped — `go tool objdump` answers nothing; the pclntab
+  sits in `__TEXT,__lrodata_gopcln` and reads through `debug/gosym`),
+  answers `["open", url]` on darwin, `["xdg-open", url]` on linux,
+  `LookPath` over `termux-open-url` / `xdg-open` on android and
+  `[..., "url.dll,FileProtocolHandler", url]` on windows; the `BROWSER`
+  string in the binary belongs to something else. The run's `PATH` therefore
+  starts with `<zcode home>/v2/agy-no-browser/`, whose `open` and `xdg-open`
+  scripts exit at once (`withoutBrowser`; POSIX only — a home that cannot be
+  written leaves `PATH` alone with one warning, and the stopped read then
+  bounds the damage to one page per re-check), on top of the no-terminal
+  spawn. A run that prints "Authentication required. Please visit the URL to
+  log in" is killed and classified at once — left alone it sits out the
+  CLI's 60 s login wait. `agy acp` never logs in by itself: `initialize`
+  answers `authMethods`, and the relay's `authenticate` is the client's
+  explicit call alone (no interactive flow in any of the machine's 172
+  `acp-server-*.log`). Tests: `tests/quota-antigravity.test.ts`.
 - **Quota exhaustion (1308 family) is WAITED OUT bridge-side — no component
   upstream ever schedules the "after the reset" continuation** (2026-10-02,
   source-verified): both the workflow policy (`workflow-model-failure-policy.ts`

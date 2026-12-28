@@ -10,7 +10,17 @@
  */
 
 import { EventEmitter } from "node:events";
-import { homedir } from "node:os";
+import {
+  accessSync,
+  constants,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
@@ -54,6 +64,8 @@ class FakeChild extends EventEmitter {
 }
 
 const spawned: Spawned[] = [];
+/** `process.kill` as the runs see it: a fake child's pid names no real process group. */
+let kill: Mock<typeof process.kill>;
 
 beforeEach(() => {
   spawned.length = 0;
@@ -63,6 +75,7 @@ beforeEach(() => {
     spawned.push({ command, args, options, child });
     return child;
   });
+  kill = vi.spyOn(process, "kill").mockReturnValue(true);
   resetAntigravityCacheForTests();
   setAntigravityQueryForTests(null);
 });
@@ -70,6 +83,8 @@ beforeEach(() => {
 afterEach(() => {
   resetAntigravityCacheForTests();
   setAntigravityQueryForTests(null);
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.useRealTimers();
 });
 
@@ -173,11 +188,19 @@ describe("parseAntigravityUsage", () => {
 });
 
 describe("queryAntigravityUsage", () => {
+  let home: string;
+  beforeEach(() => {
+    // The browser stand-ins are written under the ZCode home: a scratch one.
+    home = mkdtempSync(path.join(tmpdir(), "zcode-acp-agy-"));
+    vi.stubEnv("ZCODE_HOME", home);
+  });
+  afterEach(() => rmSync(home, { recursive: true, force: true }));
+
   it.skipIf(process.platform === "win32")(
-    "runs the CLI's usage command headless, with a browser that opens nothing",
+    "runs the CLI's usage command headless, with browser openers that open nothing first on PATH",
     async () => {
-      // Skipped on Windows: no no-op is set there (NO_BROWSER in the module).
-      const run = queryAntigravityUsage({ env: { PATH: "/usr/bin", BROWSER: "firefox" } });
+      // Skipped on Windows: no stand-ins are written there (withoutBrowser in the module).
+      const run = queryAntigravityUsage({ env: { PATH: "/usr/bin:/bin" } });
       await vi.waitFor(() => expect(spawned).toHaveLength(1));
       const [{ command, args, options }] = spawned;
       expect(command).toBe("agy");
@@ -188,9 +211,39 @@ describe("queryAntigravityUsage", () => {
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       });
-      // the run never opens the user's browser, whatever it is set to
-      expect(["/usr/bin/true", "/bin/true"]).toContain(options.env.BROWSER);
-      expect(options.env.PATH).toBe("/usr/bin");
+      // The CLI opens its browser with a bare `open` (macOS) / `xdg-open`
+      // (Linux) resolved on PATH: executables that exit at once come first,
+      // and the rest of PATH is untouched.
+      const dir = path.join(home, "v2", "agy-no-browser");
+      expect(options.env.PATH).toBe(`${dir}:/usr/bin:/bin`);
+      expect(readdirSync(dir).sort()).toEqual(["open", "xdg-open"]);
+      for (const opener of ["open", "xdg-open"]) {
+        const file = path.join(dir, opener);
+        expect(readFileSync(file, "utf8")).toMatch(/^#!\/bin\/sh\n.*\nexit 0\n$/);
+        expect(() => accessSync(file, constants.X_OK)).not.toThrow();
+      }
+      exit(USAGE_JSON, 0);
+      expect(await run).toMatchObject({ kind: "success" });
+
+      // The next run finds them written and starts the same way.
+      const again = queryAntigravityUsage({ env: { PATH: "/usr/bin:/bin" } });
+      await vi.waitFor(() => expect(spawned).toHaveLength(2));
+      expect(spawned[1].options.env.PATH).toBe(`${dir}:/usr/bin:/bin`);
+      expect(readdirSync(dir).sort()).toEqual(["open", "xdg-open"]);
+      exit(USAGE_JSON, 0);
+      expect(await again).toMatchObject({ kind: "success" });
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "a home the stand-ins cannot be written to leaves PATH alone — the run goes on",
+    async () => {
+      const blocker = path.join(home, "not-a-directory");
+      writeFileSync(blocker, "");
+      vi.stubEnv("ZCODE_HOME", path.join(blocker, ".zcode"));
+      const run = queryAntigravityUsage({ env: { PATH: "/usr/bin:/bin" } });
+      await vi.waitFor(() => expect(spawned).toHaveLength(1));
+      expect(spawned[0].options.env.PATH).toBe("/usr/bin:/bin");
       exit(USAGE_JSON, 0);
       expect(await run).toMatchObject({ kind: "success" });
     },
@@ -201,6 +254,20 @@ describe("queryAntigravityUsage", () => {
     await vi.waitFor(() => expect(spawned).toHaveLength(1));
     exit("", 1, "Error: authentication required. Run 'agy' to log in, then retry.\n");
     expect(await run).toEqual({ kind: "signed_out" });
+  });
+
+  it("a run that starts an interactive login is ended at once, its process group killed", async () => {
+    const run = queryAntigravityUsage({ env: {} });
+    await vi.waitFor(() => expect(spawned).toHaveLength(1));
+    // What the CLI prints once its silent auth failed (1.5.21) — it then
+    // waits a minute for a human to sign in. No exit follows this write.
+    spawned[0].child.stderr.write(
+      "Authentication required. Please visit the URL to log in:\n" +
+        "  https://accounts.google.com/o/oauth2/auth?client_id=…\n\n" +
+        "Waiting for authentication (timeout 60s)...\n",
+    );
+    expect(await run).toEqual({ kind: "signed_out" });
+    expect(kill).toHaveBeenCalledWith(-4242, "SIGKILL");
   });
 
   it("any other failure is `unavailable` — signed in and offline, a non-answer, a CLI that never answered", async () => {
