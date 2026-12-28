@@ -697,6 +697,11 @@ export async function newSession(
   const modes = await pendingModes(server);
   server.lastMode.set(acpSid, modes.currentModeId);
   const catalog = await initialCatalogForNew(server, cwd);
+  // When the audited catalog probe is skipped, the menu below is the
+  // synchronous local projection, whose entitlement reads only see a warmed
+  // verdict cache. Warm within the bounded budget so the cold menu matches
+  // the materialized provider registry.
+  if (!catalog) await Promise.all([warmStartPlanVerdict(), warmTeamPlanVerdict()]);
   const configOptions = await buildInitialConfigOptions(
     server,
     clientConnectionRoot(client),
