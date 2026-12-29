@@ -95,7 +95,11 @@ export async function closeSessionCore(
   const detached = nonOwner ? [acpSid] : target.viewIds;
   for (const sid of detached) closeView(sid);
   target.recheckRetained(detached);
+  const held = target.keepForHolders();
   if (nonOwner) {
+    // Only the registered turn is protected. A staged input left with
+    // no views must not send later or preempt that very turn.
+    if (!held) target.cancelPending();
     const owners = liveTurnAliases.map((sid) => sid.slice(0, 8)).join(",");
     log(
       `session/close: ${acpSid.slice(0, 8)} is a non-owner alias of a live conversation ` +
@@ -103,7 +107,7 @@ export async function closeSessionCore(
     );
     return { retired: false };
   }
-  if (target.keepForHolders()) {
+  if (held) {
     log(`session/close: ${acpSid.slice(0, 8)} still held`);
     return { retired: false };
   }

@@ -3504,7 +3504,10 @@ function attachingViews(server: ZcodeAcpServer, setup?: PromptSetup): OpeningVie
           }
         }
       } else if (request.selectedSid !== undefined) {
-        if (request.selectedSid === acpSid) current.delete(acpSid);
+        // A raw-id resume has also selected a target. Until publication,
+        // another bridge can repoint that spelling on disk without changing
+        // the request already sent to the backend.
+        if (request.selectedSid === mapped) current.delete(acpSid);
         else current.set(acpSid, request);
       } else if (!mapped) {
         const record = lookupLazySession(acpSid);
@@ -3523,12 +3526,17 @@ function attachingViews(server: ZcodeAcpServer, setup?: PromptSetup): OpeningVie
 }
 
 /** A caller without its own view can follow an unpublished alias only
- * when the requests agree. Never choose a target by insertion order. */
+ * when the requests agree. A raw selection cannot override a different
+ * stored alias on another connection. Raw fallback uses isRawSession. */
 function sharedTarget(views: OpeningView[]): string | undefined {
-  const targets = new Set(views.map((view) => view.selectedSid));
-  targets.delete(undefined);
-  if (targets.size === 1) return targets.values().next().value;
-  return undefined;
+  let shared: string | undefined;
+  for (const { acpSid, selectedSid } of views) {
+    if (selectedSid === undefined) continue;
+    if (selectedSid === acpSid || (shared !== undefined && shared !== selectedSid))
+      return undefined;
+    shared = selectedSid;
+  }
+  return shared;
 }
 
 function isRawSession(server: ZcodeAcpServer, opening: OpeningView[], sid: string) {
@@ -3539,7 +3547,7 @@ function isRawSession(server: ZcodeAcpServer, opening: OpeningView[], sid: strin
   for (const flight of promptSetups.get(server)?.flights ?? []) {
     if (flight.acpSid === sid && flight.stored) return false;
   }
-  if (opening.some((view) => view.acpSid === sid)) return false;
+  if (opening.some((view) => view.acpSid === sid && view.selectedSid !== sid)) return false;
   // The alias survives a failed or cancelled workspace check. Its record
   // rules out an unrelated raw id, but cannot authorize a stop on its own.
   const stored = lookupLazySession(sid);
@@ -3613,7 +3621,10 @@ export function resolveSessionForStop(
   );
   // Only a published mapping (including one confirming a raw id) can
   // authorize backend effects. Never stamp an unpublished alias as retired.
-  const published = mapped ?? (raw && hasMapping ? sessionId : undefined);
+  // A raw selection belongs to its own connection. It does not let a
+  // different caller bypass a stored alias with the same spelling.
+  const selectedRaw = own?.selectedSid === sessionId;
+  const published = mapped ?? ((raw || selectedRaw) && hasMapping ? sessionId : undefined);
   const zcodeSid = stoppedSid ?? (published === inputSid ? published : undefined);
   // On a conflict the published summary belongs to a different request.
   // The caller can drop its view, but none of those ids may be retired.

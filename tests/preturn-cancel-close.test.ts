@@ -184,7 +184,7 @@ function fakeBackend(
       if (idx >= 0) listeners.splice(idx, 1);
     },
   } as unknown as ZcodeBackend;
-  return { backend, calls, sends, ev, nextTurn };
+  return { backend, calls, sends, ev, nextTurn, push };
 }
 
 function answer(client: TestClient, id: number): Promise<Record<string, unknown>> {
@@ -357,18 +357,22 @@ async function cancelFromWindow(client: TestClient, sessionId: string, face = "V
   await client.request(face === "V1" ? "session/list" : "_zcode/ping", {});
 }
 
-/** Keep the turn on ZSID running while a separate attachment targets HISTORY_SID. */
-function twoConversations(name: string) {
+/** Keep the first turn on ZSID running until its owner stops or completes it. */
+function twoConversations(name: string, onResume?: (sid: string) => Promise<void>) {
   vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), name));
   const server = new ZcodeAcpServer({ serveMode: true });
+  let rest: ZcodeEvent[] | undefined;
   const fake = fakeBackend({
     listedSid: [ZSID, HISTORY_SID],
     model: { providerId: "custom:live", modelId: "actual" },
+    onResume,
     onProbe: async () => "ready",
     onSubscribe: async (topic) => publishSnapshot(topic),
     onSend: (text, sid) => {
       const events = fake.nextTurn(text).map((event) => ({ ...event, sessionId: sid }));
-      return sid === ZSID ? events.slice(0, 1) : events;
+      if (sid !== ZSID || rest) return events;
+      rest = events.slice(1);
+      return events.slice(0, 1);
     },
   });
   server.backend = fake.backend;
@@ -380,7 +384,7 @@ function twoConversations(name: string) {
     });
     expect(reply.error).toBeUndefined();
   };
-  return { server, fake, resume };
+  return { server, fake, resume, finishTurn: () => fake.push(rest!) };
 }
 
 function pauseInitialMenu(server: ZcodeAcpServer, fake = fakeBackend()) {
@@ -1736,6 +1740,155 @@ describe("pre-registration prompt cancel and close", () => {
         lock.release();
         verify?.release();
         if (server.pendingTurns.size) await cancel(server, { sessionId: ZSID });
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["waiting", "close"],
+    ["running", "close"],
+    ["waiting", "cancel"],
+    ["running", "cancel"],
+    ["waiting", "cancel from another view"],
+    ["running", "cancel from another view"],
+    ["waiting", "already rebound"],
+    ["running", "already rebound"],
+  ])(
+    "uses the restore target selected before a peer changes the raw id on disk (%s, %s)",
+    async (phase, action) => {
+      const gate = hold();
+      const onResume = vi.fn(async (_sid: string) => {});
+      const { server, fake, resume } = twoConversations(phase + action, onResume);
+      const owner = await connectV2(server);
+      const peer = await connectV2(server);
+      const alias = "sender";
+      const running = phase === "running";
+      const rebound = action === "already rebound";
+      const stop = rebound || action === "cancel";
+      let lock: ReturnType<typeof pauseRegistration> | undefined;
+      try {
+        await recordMaterializedSession(alias, ZSID, process.cwd());
+        await resume(owner, alias);
+        if (!running) lock = pauseRegistration(server);
+        await postFile(owner, alias, 260, "file-key");
+        if (lock) await lock.wait();
+        else expect((await answer(owner, 260)).result).toMatchObject({ messageId: "msg_1" });
+        const [turn] = server.pendingTurns.values();
+
+        if (rebound) await recordMaterializedSession(ZSID, HISTORY_SID, process.cwd());
+        onResume.mockClear().mockImplementationOnce(() => gate.untilReleased);
+        await peer.send({
+          jsonrpc: "2.0",
+          id: 261,
+          method: "session/resume",
+          params: { sessionId: ZSID, cwd: process.cwd(), mcpServers: [] },
+        });
+        const selected = rebound ? HISTORY_SID : ZSID;
+        await vi.waitFor(() => expect(onResume).toHaveBeenCalledWith(selected));
+        if (!rebound) await recordMaterializedSession(ZSID, HISTORY_SID, process.cwd());
+        expect(server.resolveSid(ZSID)).toBeUndefined();
+        expect(lookupLazySession(ZSID)?.zcodeSid).toBe(HISTORY_SID);
+        expect(server.clients.holdersOf([alias, ZSID])).toHaveLength(2);
+        if (action === "cancel from another view") {
+          // A third connection only knows the new alias. Rejection of
+          // its attachment must not give it the peer's raw selection.
+          const other = await connectV2(server);
+          const check = pauseWorkspaceCheck(fake.backend, HISTORY_SID, true);
+          await postFile(other, ZSID, 264);
+          check.release();
+          const rejected = await answer(other, 264);
+          if (running)
+            expect(rejected.error).toMatchObject({ data: { reasonCode: "attachmentsNotQueued" } });
+          else
+            expect(rejected.error).toMatchObject({
+              message: "cannot verify session workspace: timeout",
+            });
+          expect(server.clients.holdersOf([ZSID])).toHaveLength(2);
+          await cancelFromWindow(other, ZSID);
+        } else if (action === "cancel") await cancelFromWindow(peer, ZSID);
+        else await owner.request("session/close", { sessionId: alias });
+        if (running) expect(turn!.cancelled).toBe(stop);
+        expect(server.isDiscoveryRetired(alias)).toBe(rebound);
+        if (!stop) expect(fake.sends).toEqual([]);
+        lock?.release();
+        const reply = await answer(owner, 260);
+        const sent = running || !stop;
+        if (sent) expect(reply.result).toMatchObject({ messageId: "msg_1" });
+        else expect(reply.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(Number(sent));
+        expect(lookupPromptKey(ZSID, "file-key")).toBe(sent ? "msg_1" : undefined);
+        gate.release();
+        expect((await answer(peer, 261)).error).toBeUndefined();
+        expect(server.resolveSid(ZSID)).toBe(selected);
+      } finally {
+        gate.release();
+        lock?.release();
+        if (server.pendingTurns.size) await cancel(server, { sessionId: alias });
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["V1", "raw", "owner first"],
+    ["V2", "raw", "owner first"],
+    ["V1", "alias", "owner first"],
+    ["V2", "alias", "owner first"],
+    ["V2", "raw", "release while running"],
+    ["V2", "raw", "owner last"],
+    ["V2", "raw", "keep sender"],
+  ])(
+    "checks staged input separately from the registered owner on final detach (%s, %s, %s)",
+    async (face, spelling, order) => {
+      const { server, fake, resume, finishTurn } = twoConversations(face + spelling + order);
+      const sender = await (face === "V1" ? connectV1(server) : connectV2(server));
+      const owner = await connectV2(server);
+      const alias = "other-view";
+      const own = spelling === "raw" ? ZSID : alias;
+      const pending = spelling === "raw" ? alias : ZSID;
+      const keep = order === "keep sender";
+      const ownerLast = order === "owner last";
+      const stage = pauseFileStaging();
+      let file = "";
+      try {
+        await recordMaterializedSession(alias, ZSID, process.cwd());
+        await resume(sender, pending);
+        await resume(owner, own);
+        await postFile(sender, pending, 262, face === "V2" ? "file-key" : undefined);
+        file = await stage.waitForFile();
+        await postPrompt(owner, own, 263, "owner-key");
+        expect((await answer(owner, 263)).result).toMatchObject({ messageId: "msg_1" });
+        const [turn] = server.pendingTurns.values();
+        expect(turn).toMatchObject({ acpSid: own, cancelled: false });
+        const closeSender = () => sender.request("session/close", { sessionId: pending });
+        if (ownerLast) await closeSender();
+        await owner.request("session/close", { sessionId: own });
+        if (!ownerLast && !keep) await closeSender();
+        expect(server.clients.holdersOf([alias, ZSID])).toHaveLength(keep ? 1 : 0);
+        expect(turn!.cancelled).toBe(ownerLast);
+        expect(server.isDiscoveryRetired(own)).toBe(ownerLast);
+        if (!ownerLast && order !== "release while running") {
+          finishTurn();
+          await vi.waitFor(() => expect(server.pendingTurns.size).toBe(0));
+        }
+        stage.release();
+        const result = await answer(sender, 262);
+        if (keep) expect(result.result).toMatchObject({ messageId: "msg_2" });
+        else if (face === "V1") expect(result.result).toMatchObject({ stopReason: "cancelled" });
+        else expect(result.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        if (!ownerLast) {
+          expect(turn!.cancelled).toBe(false);
+          expect(fake.sends).toEqual([]);
+        }
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(keep ? 2 : 1);
+        expect(lookupPromptKey(ZSID, "file-key")).toBe(keep ? "msg_2" : undefined);
+        expect(lookupPromptKey(ZSID, "owner-key")).toBe("msg_1");
+        if (!keep) await vi.waitFor(() => expect(existsSync(file)).toBe(false));
+      } finally {
+        stage.release();
+        if (file) rmSync(file, { force: true });
+        if (server.pendingTurns.size) await cancel(server, { sessionId: own });
         server.dispose();
       }
     },
