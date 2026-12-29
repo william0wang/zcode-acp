@@ -268,8 +268,10 @@ async function submitPrompt(
   flight = registerPromptFlight(server, params.sessionId, handle),
 ): Promise<v2.PromptResponse> {
   const acpSid = params.sessionId;
-  // The V4 subscription can block before the shared prompt pipeline even
-  // starts. Keep setup cancellable up to the synchronous hand-off below.
+  const meta = promptMetaOf(params);
+  let handedOff = false;
+  // Carry the same input through subscription and registration. A window
+  // can close during either wait and leave another view holding this input.
   try {
     if (flight.cancelled) return cancelledPrompt(params);
     server.clients.attach(handle, acpSid);
@@ -283,100 +285,96 @@ async function submitPrompt(
       }
       if (flight.cancelled) return cancelledPrompt(params);
     }
-    // The shared pipeline captures its own binding at hand-off. Check the
-    // original one first, including for a direct v4 queue submission.
+    // Check the original binding even for a direct v4 queue submission.
     checkSession?.();
     if (!flight.stillBound()) return cancelledPrompt(params);
+    const bridgeTurnRunning =
+      zcodeSid !== undefined &&
+      [...server.pendingTurns.values()].some(
+        (t) => t.zcodeSid === zcodeSid && !(t.face === "v2" && t.holding),
+      );
+    const held =
+      (zcodeSid !== undefined && (hasQueuedInput(zcodeSid) || isV4ForegroundActive(zcodeSid))) ||
+      server.v2.busy(server, acpSid);
+    // A standard rewind waits for this prompt: it must run the turn pipeline,
+    // where the text is sent as the edit of the rewound message (runOneTurn's
+    // send step) — never the bare v4 command a running loop would take.
+    const pendingRewind = zcodeSid ? pendingRewindOf(server, zcodeSid) : undefined;
+    // The v4 `sendText` carries text alone — its attachments are host-registered
+    // refs the bridge cannot mint — so an input with images that would ride it
+    // is refused rather than stripped: the client keeps it for the legacy send
+    // once the session is free.
+    if ((bridgeTurnRunning || held) && hasNonTextBlocks(params.prompt)) {
+      throw new RequestError(
+        -32603,
+        "attachments cannot be queued or preempt; send them once the session is free",
+        {
+          type: "zcode_prompt_failed",
+          reasonCode: "attachmentsNotQueued",
+        },
+      );
+    }
+    // An edit replaces the rewound message with text alone too.
+    if (pendingRewind && hasNonTextBlocks(params.prompt)) {
+      throw new RequestError(
+        -32603,
+        "the rewound message is replaced by your next prompt, which carries text alone",
+        { type: "zcode_prompt_failed", reasonCode: "rewindNeedsText" },
+      );
+    }
+
+    if (!bridgeTurnRunning || !zcodeSid || pendingRewind) {
+      const v4Send = held
+        ? {
+            requestedDelivery: meta.requestedDelivery,
+            heldQueueDisposition: meta.heldQueueDisposition,
+            expectedHeldQueueItemIds: meta.expectedHeldQueueItemIds,
+          }
+        : undefined;
+      handedOff = true;
+      return runTurnPrompt(server, params, handle, { flight, checkSession, v4Send });
+    }
   } finally {
-    flight.finish();
+    if (!handedOff) flight.finish();
   }
 
-  const meta = promptMetaOf(params);
-  const bridgeTurnRunning =
-    zcodeSid !== undefined &&
-    [...server.pendingTurns.values()].some(
-      (t) => t.zcodeSid === zcodeSid && !(t.face === "v2" && t.holding),
-    );
-  const held =
-    (zcodeSid !== undefined && (hasQueuedInput(zcodeSid) || isV4ForegroundActive(zcodeSid))) ||
-    server.v2.busy(server, acpSid);
-  // A standard rewind waits for this prompt: it must run the turn pipeline,
-  // where the text is sent as the edit of the rewound message (runOneTurn's
-  // send step) — never the bare v4 command a running loop would take.
-  const pendingRewind = zcodeSid ? pendingRewindOf(server, zcodeSid) : undefined;
-  // The v4 `sendText` carries text alone — its attachments are host-registered
-  // refs the bridge cannot mint — so an input with images that would ride it
-  // is refused rather than stripped: the client keeps it for the legacy send
-  // once the session is free.
-  if ((bridgeTurnRunning || held) && hasNonTextBlocks(params.prompt)) {
-    throw new RequestError(
-      -32603,
-      "attachments cannot be queued or preempt; send them once the session is free",
-      {
-        type: "zcode_prompt_failed",
-        reasonCode: "attachmentsNotQueued",
-      },
-    );
+  // A loop owns the session: the v4 command alone carries the input. The
+  // waiter is armed BEFORE the command — the turn can start at once.
+  const expectedInput = textOf(params.prompt);
+  const inputId = randomUUID();
+  const started = server.waitForTurnStarted(
+    zcodeSid,
+    INSERTED_TIMEOUT_MS,
+    (info) =>
+      (info.inputSource === undefined || info.inputSource === "user_prompt") &&
+      (info.inputId === inputId || (info.inputId === undefined && info.input === expectedInput)),
+  );
+  let outcome;
+  try {
+    outcome = await submitV4Prompt(server, zcodeSid, expectedInput, meta, inputId);
+  } catch (e) {
+    started.cancel();
+    throw e;
   }
-  // An edit replaces the rewound message with text alone too.
-  if (pendingRewind && hasNonTextBlocks(params.prompt)) {
-    throw new RequestError(
-      -32603,
-      "the rewound message is replaced by your next prompt, which carries text alone",
-      { type: "zcode_prompt_failed", reasonCode: "rewindNeedsText" },
-    );
-  }
-
-  if (bridgeTurnRunning && zcodeSid && !pendingRewind) {
-    // A loop owns the session: the v4 command alone carries the input. The
-    // waiter is armed BEFORE the command — the turn can start at once.
-    const expectedInput = textOf(params.prompt);
-    const inputId = randomUUID();
-    const started = server.waitForTurnStarted(
-      zcodeSid,
-      INSERTED_TIMEOUT_MS,
-      (info) =>
-        (info.inputSource === undefined || info.inputSource === "user_prompt") &&
-        (info.inputId === inputId || (info.inputId === undefined && info.input === expectedInput)),
-    );
-    let outcome;
-    try {
-      outcome = await submitV4Prompt(server, zcodeSid, expectedInput, meta, inputId);
-    } catch (e) {
-      started.cancel();
-      throw e;
-    }
-    if (outcome.kind === "queued") {
-      started.cancel();
-      return {
-        messageId: provisionalId(outcome.commandId),
-        _meta: { zcode: { delivery: "queued", queueItemId: outcome.queueItemId } },
-      };
-    }
-    if (outcome.kind === "guided") {
-      started.cancel();
-      return {
-        messageId: provisionalId(outcome.commandId),
-        _meta: { zcode: { delivery: "guided" } },
-      };
-    }
-    const info = await started.promise;
+  if (outcome.kind === "queued") {
+    started.cancel();
     return {
-      messageId: info?.messageId ?? provisionalId(outcome.commandId),
-      _meta: { zcode: { delivery: "started" } },
+      messageId: provisionalId(outcome.commandId),
+      _meta: { zcode: { delivery: "queued", queueItemId: outcome.queueItemId } },
     };
   }
-
-  // No loop to carry it: the shared prompt pipeline. Through the v4 command
-  // when the session is not plainly idle (a paused queue, backend-owned work).
-  const v4Send: PromptRunOptions["v4Send"] = held
-    ? {
-        requestedDelivery: meta.requestedDelivery,
-        heldQueueDisposition: meta.heldQueueDisposition,
-        expectedHeldQueueItemIds: meta.expectedHeldQueueItemIds,
-      }
-    : undefined;
-  return runTurnPrompt(server, params, handle, v4Send, checkSession);
+  if (outcome.kind === "guided") {
+    started.cancel();
+    return {
+      messageId: provisionalId(outcome.commandId),
+      _meta: { zcode: { delivery: "guided" } },
+    };
+  }
+  const info = await started.promise;
+  return {
+    messageId: info?.messageId ?? provisionalId(outcome.commandId),
+    _meta: { zcode: { delivery: "started" } },
+  };
 }
 
 /** True when the prompt carries anything but text (an image, a resource). */
@@ -397,8 +395,7 @@ async function runTurnPrompt(
   server: ZcodeAcpServer,
   params: v2.PromptRequest,
   handle: ClientHandle,
-  v4Send: PromptRunOptions["v4Send"],
-  checkSession: PromptRunOptions["checkSession"],
+  setup: Pick<PromptRunOptions, "flight" | "checkSession" | "v4Send">,
 ): Promise<v2.PromptResponse> {
   const acpSid = params.sessionId;
   let inserted!: (messageId: string) => void;
@@ -421,16 +418,7 @@ async function runTurnPrompt(
     {
       face: "v2",
       inputId,
-      checkSession,
-      ...(v4Send
-        ? {
-            v4Send: {
-              requestedDelivery: v4Send.requestedDelivery,
-              heldQueueDisposition: v4Send.heldQueueDisposition,
-              expectedHeldQueueItemIds: v4Send.expectedHeldQueueItemIds,
-            },
-          }
-        : {}),
+      ...setup,
       onDelivery: (d, info) => {
         delivery = d;
         deliveryInfo = info;

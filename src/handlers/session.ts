@@ -2374,6 +2374,8 @@ export async function loadSession(
  * behavior, untouched.
  */
 export interface PromptRunOptions {
+  /** A V2 submission already tracked while attaching its conversation. */
+  flight?: PendingPromptFlight;
   /** A V2 turn goes idle between chain members and reports its message id. */
   face?: "v1" | "v2";
   /**
@@ -3309,10 +3311,13 @@ export async function runOneTurn(
 interface PendingPromptFlight {
   acpSid: string;
   owner: unknown;
+  /** The views that kept this delivery alive across an explicit close. */
+  retainedBy?: OpeningView[];
   zcodeSid?: string;
   pending?: { materializedSid?: string };
   stored?: LazySessionRecord;
   cancelled: boolean;
+  cancel(): void;
   stillBound(): boolean;
   finish(): void;
 }
@@ -3427,6 +3432,12 @@ export function registerPromptFlight(
     zcodeSid,
     pending,
     cancelled: false,
+    cancel: () => {
+      flight.cancelled = true;
+      // A slow workspace check can outlive the cancel. Give the view back
+      // now, without waiting for the cancelled request to unwind.
+      releaseView(hasPublishedTarget(server, flight));
+    },
     stillBound: () => {
       // A different bridge can rebind a cold alias even while this bridge
       // is verifying or resuming it. Only a shared placeholder may acquire
@@ -3520,41 +3531,33 @@ function sharedTarget(views: OpeningView[]): string | undefined {
   return undefined;
 }
 
-/** Resolve delivery, view ownership and backend authority separately. */
-export function resolveSessionForStop(
-  server: ZcodeAcpServer,
-  sessionId: string,
-  { stoppedSid, client }: { stoppedSid?: string; client?: unknown } = {},
-) {
-  const setup = promptSetups.get(server);
-  const opening = attachingViews(server, setup);
-  const owner = clientConnectionRoot(client) ?? client;
-  const quoted = opening.filter((view) => view.acpSid === sessionId);
-  const own = quoted.find((view) => view.owner === owner);
-  const isRaw = (sid: string) =>
-    !server.sessionMap?.has(sid) &&
-    !server.pendingSessions?.has(sid) &&
-    !opening.some((view) => view.acpSid === sid);
+function isRawSession(server: ZcodeAcpServer, opening: OpeningView[], sid: string) {
+  if (server.sessionMap?.has(sid) || server.pendingSessions?.has(sid)) return false;
+  // Cancelling a staged input releases its view immediately. Its stored
+  // alias still names that input until cleanup, even if a different
+  // conversation happens to use the same string as its backend id.
+  for (const flight of promptSetups.get(server)?.flights ?? []) {
+    if (flight.acpSid === sid && flight.stored) return false;
+  }
+  return !opening.some((view) => view.acpSid === sid);
+}
 
-  // A stop already sent pins the target across the force-settle wait.
-  const mapped = server.resolveSid(sessionId);
-  const raw = isRaw(sessionId);
-  const fallback = mapped ?? (raw ? sessionId : sharedTarget(quoted));
-  const inputSid = stoppedSid ?? (own ? own.selectedSid : fallback);
+/** Match an input's original conversation against the views that still hold it.
+ * This lookup never grants authority to stop or retire a backend session. */
+function conversationViews(
+  server: ZcodeAcpServer,
+  opening: OpeningView[],
+  sessionId: string,
+  inputSid: string | undefined,
+) {
   const live: string[] = [];
   if (inputSid !== undefined) {
     for (const [alias, target] of server.sessionMap ?? []) {
       if (target === inputSid) live.push(alias);
     }
   }
-  // Only a published mapping (including one confirming a raw id) can
-  // authorize backend effects. Never stamp an unpublished alias as retired.
-  const published = mapped ?? (raw && live.length ? sessionId : undefined);
-  const zcodeSid = stoppedSid ?? (published === inputSid ? published : undefined);
-  if (inputSid !== undefined && isRaw(inputSid)) live.push(inputSid);
-  // On a conflict the published summary belongs to a different request.
-  // The caller can drop its view, but none of those ids may be retired.
-  const aliases = zcodeSid !== undefined ? live : published ? [] : [sessionId];
+  const hasMapping = live.length > 0;
+  if (inputSid !== undefined && isRawSession(server, opening, inputSid)) live.push(inputSid);
 
   // Intersect per-request targets with the registry's live attachments.
   const candidates = new Set(inputSid === undefined ? [sessionId] : live);
@@ -3567,6 +3570,48 @@ export function resolveSessionForStop(
     return inputSid === undefined || live.includes(sid);
   };
   const holderIds = [...candidates];
+  const holders = (): OpeningView[] => {
+    const held: OpeningView[] = [];
+    for (const acpSid of holderIds) {
+      for (const cx of server.clients.holdersOf([acpSid])) {
+        const owner = clientConnectionRoot(cx) ?? cx;
+        if (matchesView(acpSid, owner)) held.push({ acpSid, owner });
+      }
+    }
+    return held;
+  };
+  return { live, hasMapping, holderIds, matchesView, holders };
+}
+
+/** Resolve delivery, view ownership and backend authority separately. */
+export function resolveSessionForStop(
+  server: ZcodeAcpServer,
+  sessionId: string,
+  { stoppedSid, client }: { stoppedSid?: string; client?: unknown } = {},
+) {
+  const setup = promptSetups.get(server);
+  const opening = attachingViews(server, setup);
+  const owner = clientConnectionRoot(client) ?? client;
+  const quoted = opening.filter((view) => view.acpSid === sessionId);
+  const own = quoted.find((view) => view.owner === owner);
+  const mapped = server.resolveSid(sessionId);
+  const raw = isRawSession(server, opening, sessionId);
+  const fallback = mapped ?? (raw ? sessionId : sharedTarget(quoted));
+  // A stop already sent pins the target across the force-settle wait.
+  const inputSid = stoppedSid ?? (own ? own.selectedSid : fallback);
+  const { live, hasMapping, holderIds, matchesView, holders } = conversationViews(
+    server,
+    opening,
+    sessionId,
+    inputSid,
+  );
+  // Only a published mapping (including one confirming a raw id) can
+  // authorize backend effects. Never stamp an unpublished alias as retired.
+  const published = mapped ?? (raw && hasMapping ? sessionId : undefined);
+  const zcodeSid = stoppedSid ?? (published === inputSid ? published : undefined);
+  // On a conflict the published summary belongs to a different request.
+  // The caller can drop its view, but none of those ids may be retired.
+  const aliases = zcodeSid !== undefined ? live : published ? [] : [sessionId];
   const viewIds =
     zcodeSid === undefined ? [sessionId] : holderIds.filter((sid) => matchesView(sid, owner));
 
@@ -3574,6 +3619,7 @@ export function resolveSessionForStop(
   // different mappings. A publication can authorize retirement only while
   // it agrees with the input. Drafts without a target match by alias alone.
   const pending: PendingPromptFlight[] = [];
+  const retained: PendingPromptFlight[] = [];
   let hasBoundInput = false;
   for (const flight of setup?.flights ?? []) {
     if (flight.cancelled) continue;
@@ -3582,7 +3628,14 @@ export function resolveSessionForStop(
     const bound = server.resolveSid(acpSid);
     const direct =
       !stoppedSid && !bound && stored && acpSid === sessionId && (!own || flight.owner === owner);
-    if (!direct && selected !== inputSid) continue;
+    if (!direct && selected !== inputSid) {
+      if (
+        flight.retainedBy?.some((view) => view.owner === owner && viewIds.includes(view.acpSid))
+      ) {
+        retained.push(flight);
+      }
+      continue;
+    }
     if (selected === undefined && (acpSid !== sessionId || (!flight.pending && !stored))) continue;
     if ((bound || flight.pending) && matchesLocalBinding(server, flight)) hasBoundInput = true;
     pending.push(flight);
@@ -3591,18 +3644,26 @@ export function resolveSessionForStop(
     zcodeSid,
     aliases,
     viewIds,
-    hasHolders() {
-      if (!opening.length) return server.clients.holdersOf(holderIds).length > 0;
-      return holderIds.some((sid) =>
-        server.clients
-          .holdersOf([sid])
-          .some((cx) => matchesView(sid, clientConnectionRoot(cx) ?? cx)),
-      );
+    keepForHolders() {
+      // The closing window may have changed its selection since it kept
+      // an earlier delivery alive. Check that input's own holders without
+      // stopping a different backend. The current target still gets the
+      // normal post-settle recheck below.
+      for (const flight of retained) {
+        const views = conversationViews(server, opening, flight.acpSid, promptTarget(flight));
+        flight.retainedBy = views.holders();
+        if (!flight.retainedBy.length) flight.cancel();
+      }
+      if (!pending.length && !opening.length) return server.clients.holdersOf(holderIds).length > 0;
+      const remaining = holders();
+      if (!remaining.length) return false;
+      for (const flight of pending) flight.retainedBy = remaining;
+      return true;
     },
     hasBoundInput,
     hasPending: pending.length > 0,
     cancelPending() {
-      for (const flight of pending) flight.cancelled = true;
+      for (const flight of pending) flight.cancel();
     },
   };
 }
@@ -3618,7 +3679,7 @@ async function runPrompt(
   client?: acp.AgentContext,
   opts: PromptRunOptions = {},
 ): Promise<acp.PromptResponse> {
-  const flight = registerPromptFlight(server, params.sessionId, client ?? cx);
+  const flight = opts.flight ?? registerPromptFlight(server, params.sessionId, client ?? cx);
   // Staged files have no GC. Until the turn commits, a cancel, rejected
   // gate or intercepted command must discard the files this prompt owns.
   let attachments: NativePromptAttachment[] = [];
@@ -3803,7 +3864,7 @@ async function runPrompt(
       let closing: Promise<void> | undefined;
       await withPreemptLock(server, zcodeSid, async () => {
         if (shouldCancel()) {
-          flight.cancelled = true;
+          flight.cancel();
           return;
         }
         closing = pendingSessionClose(server, zcodeSid);

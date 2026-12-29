@@ -250,7 +250,7 @@ function pauseFileStaging() {
 }
 
 /** Each client selects the alias as written by another bridge at that instant. */
-function overlappingResumes(keepRunning = false) {
+function overlappingResumes(keepRunning = false, waitForSubscribe?: Promise<void>) {
   const alias = "overlap";
   vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), alias));
   const server = new ZcodeAcpServer({ serveMode: true });
@@ -263,6 +263,7 @@ function overlappingResumes(keepRunning = false) {
     onResume,
     onSend: keepRunning ? (text) => fake.nextTurn(text).slice(0, 1) : undefined,
     onSubscribe: async (topic) => {
+      if (waitForSubscribe) await waitForSubscribe;
       const snapshot = {
         logEpoch: "epoch",
         revision: 1,
@@ -279,6 +280,7 @@ function overlappingResumes(keepRunning = false) {
     await recordMaterializedSession(alias, target, process.cwd());
     const gate = hold();
     gates.set(target, gate);
+    onResume.mockClear();
     await client.send({
       jsonrpc: "2.0",
       id,
@@ -344,6 +346,11 @@ function pauseRegistration(server: ZcodeAcpServer) {
         expect(server.preemptLocks.get(ZSID)).not.toBe(lock);
       }),
   };
+}
+
+async function cancelFromWindow(client: TestClient, sessionId: string) {
+  await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+  await client.request("_zcode/ping", {});
 }
 
 function pauseInitialMenu(server: ZcodeAcpServer, fake = fakeBackend()) {
@@ -633,6 +640,7 @@ describe("pre-registration prompt cancel and close", () => {
     ["V1", true, "raw held"],
     ["V2", true, "raw final"],
     ["V1", true, "cold alias shadows raw"],
+    ["V2", true, "cold alias shadows raw"],
     ["V1", true, "unknown"],
     ["V1", true, "foreign"],
   ] as const)(
@@ -1413,6 +1421,157 @@ describe("pre-registration prompt cancel and close", () => {
         expect(server.resolveSid(alias)).toBe(ZSID);
         if (running && held) await cancelOwner();
         await vi.waitFor(() => expect(server.pendingTurns.size).toBe(0));
+      } finally {
+        lock?.release();
+        verify.release();
+        if (server.pendingTurns.size) await cancel(server, { sessionId: ZSID });
+        dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["V1", "close"],
+    ["V2", "close"],
+    ["V1", "cancel then close"],
+    ["V2", "cancel then close"],
+    ["V2", "restore then close"],
+    ["V2", "sender closes during subscription"],
+    ["V2", "keep third window"],
+    ["V2", "cancel only"],
+  ])(
+    "rechecks the last view after the sender has already closed (%s, %s)",
+    async (face, action) => {
+      vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), face + action));
+      const subscribe = action === "sender closes during subscription" ? hold() : undefined;
+      const { alias, server, fake, start, dispose } = overlappingResumes(
+        false,
+        subscribe?.untilReleased,
+      );
+      const sender = await (face === "V1" ? connectV1(server) : connectV2(server));
+      const key = face === "V2" ? "raw-key" : undefined;
+      const keepThird = action === "keep third window";
+      const keepAlias = action === "cancel only";
+      const restored = action === "restore then close";
+      const lock = pauseRegistration(server);
+      const verify = pauseWorkspaceCheck(fake.backend, HISTORY_SID);
+      try {
+        if (keepThird) {
+          const third = await connectV2(server);
+          const reply = await third.request("session/resume", {
+            sessionId: ZSID,
+            cwd: process.cwd(),
+            mcpServers: [],
+          });
+          expect(reply.error).toBeUndefined();
+        }
+        await postFile(sender, ZSID, 248, key);
+        if (subscribe)
+          await vi.waitFor(() => expect(fake.calls).toContain("v4/conversation/subscribe"));
+        else await lock.wait();
+        const last = await start(ZSID, 249);
+        await sender.request("session/close", { sessionId: ZSID });
+        if (subscribe) {
+          subscribe.release();
+          await lock.wait();
+        }
+        expect(server.clients.holdersOf([alias])).toHaveLength(1);
+        expect(server.clients.holdersOf([ZSID])).toHaveLength(keepThird ? 1 : 0);
+        expect(fake.sends).toEqual([]);
+
+        await recordMaterializedSession(alias, HISTORY_SID, process.cwd());
+        await postFile(last.client, alias, 250);
+        await verify.wait();
+        expect(stagingFiles()).toHaveLength(2);
+        if (action === "cancel then close" || keepAlias) await cancelFromWindow(last.client, alias);
+        if (restored) await last.finish();
+        if (!keepAlias) await last.client.request("session/close", { sessionId: alias });
+        const send = keepThird || keepAlias;
+        expect(server.clients.holdersOf([alias, ZSID])).toHaveLength(send ? 1 : 0);
+        lock.release();
+        const response = await answer(sender, 248);
+        if (!key) expect(response.result).toMatchObject({ stopReason: "cancelled" });
+        else if (send) expect(response.result).toMatchObject({ messageId: "msg_1" });
+        else expect(response.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        expect(lookupPromptKey(ZSID, "raw-key")).toBe(send ? "msg_1" : undefined);
+        verify.release();
+        await answer(last.client, 250);
+        if (!restored) await last.finish();
+        expect(server.resolveSid(alias)).toBe(ZSID);
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(send ? 1 : 0);
+        if (!send) await vi.waitFor(() => expect(stagingFiles()).toEqual([]));
+      } finally {
+        subscribe?.release();
+        verify.release();
+        lock.release();
+        dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["waiting", "close during restore"],
+    ["running", "close during restore"],
+    ["waiting", "close after restore"],
+    ["running", "close after restore"],
+    ["waiting", "cancel again"],
+    ["running", "cancel again"],
+  ])(
+    "releases a cancelled selection before verification returns (%s, %s)",
+    async (phase, action) => {
+      vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), phase + action));
+      const running = phase === "running";
+      const { alias, server, fake, start, dispose } = overlappingResumes(running);
+      const sender = await connectV2(server);
+      const during = action === "close during restore";
+      const cancelAgain = action === "cancel again";
+      const sid = during ? ZSID : alias;
+      const verify = pauseWorkspaceCheck(fake.backend, HISTORY_SID);
+      const lock = running ? undefined : pauseRegistration(server);
+      const submit = async () => {
+        await postFile(sender, sid, 251, "live-key");
+        if (lock) await lock.wait();
+        else expect((await answer(sender, 251)).result).toMatchObject({ messageId: "msg_1" });
+      };
+      try {
+        if (during) await submit();
+        const view = await start(ZSID, 252);
+        await recordMaterializedSession(alias, HISTORY_SID, process.cwd());
+        await postFile(view.client, alias, 253);
+        await verify.wait();
+        await cancelFromWindow(view.client, alias);
+        if (!during) {
+          await view.finish();
+          const reply = await sender.request("session/resume", {
+            sessionId: alias,
+            cwd: process.cwd(),
+            mcpServers: [],
+          });
+          expect(reply.error).toBeUndefined();
+          expect(server.resolveSid(alias)).toBe(ZSID);
+          await submit();
+        }
+        expect(server.clients.holdersOf([alias, ZSID])).toHaveLength(2);
+        expect(fake.sends).toEqual([]);
+        if (cancelAgain) await cancelFromWindow(view.client, alias);
+        else await sender.request("session/close", { sessionId: sid });
+        expect(server.isDiscoveryRetired(sid)).toBe(false);
+        if (cancelAgain && running) expect(fake.sends).toContain("session/stop");
+        else if (!cancelAgain) expect(fake.sends).toEqual([]);
+        lock?.release();
+        if (!running) {
+          const reply = await answer(sender, 251);
+          if (cancelAgain)
+            expect(reply.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+          else expect(reply.result).toMatchObject({ messageId: "msg_1" });
+        }
+        verify.release();
+        await answer(view.client, 253);
+        if (during) await view.finish();
+        expect(server.resolveSid(alias)).toBe(ZSID);
+        const sent = running || !cancelAgain;
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(sent ? 1 : 0);
+        expect(lookupPromptKey(ZSID, "live-key")).toBe(sent ? "msg_1" : undefined);
       } finally {
         lock?.release();
         verify.release();

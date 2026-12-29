@@ -101,7 +101,7 @@ export async function closeSessionCore(
     return { retired: false };
   }
   for (const sid of target.viewIds) closeView(sid);
-  if (target.hasHolders()) {
+  if (target.keepForHolders()) {
     log(`session/close: ${acpSid.slice(0, 8)} still held`);
     return { retired: false };
   }
@@ -109,7 +109,7 @@ export async function closeSessionCore(
     force: true,
     target,
     // A connection may have attached or reopened the session while the stop settled.
-    shouldRetire: (current) => !current.hasHolders(),
+    shouldRetire: (current) => !current.keepForHolders(),
   });
   if ("error" in outcome) return { retired: false };
   if (zcodeSid) {
