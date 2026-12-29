@@ -3311,6 +3311,8 @@ export async function runOneTurn(
 interface PendingPromptFlight {
   acpSid: string;
   owner: unknown;
+  /** A successful resume replaces a selection, but only close ends the submitting view. */
+  senderClosed?: boolean;
   /** The views that kept this delivery alive across an explicit close. */
   retainedBy?: OpeningView[];
   zcodeSid?: string;
@@ -3626,9 +3628,11 @@ function recheckRetainedInputs(
   let opening: OpeningView[] | undefined;
   const affected = (view: OpeningView) => view.owner === owner && aliases.includes(view.acpSid);
   for (const flight of setup.flights) {
+    const senderClosing = closing && affected(flight);
+    if (senderClosing) flight.senderClosed = true;
     // The primary conversation gets its own check after any forced stop settles.
     if (flight.cancelled || closing?.has(flight)) continue;
-    if (!(closing && affected(flight)) && !flight.retainedBy?.some(affected)) continue;
+    if (!senderClosing && !flight.retainedBy?.some(affected)) continue;
     opening ??= attachingViews(server, setup);
     refreshInputHolders(server, flight, opening);
   }
@@ -3688,12 +3692,13 @@ export function resolveSessionForStop(
     const { acpSid, stored } = flight;
     const selected = promptTarget(flight);
     const bound = server.resolveSid(acpSid);
-    // The sender can withdraw its own unpublished input even while the
-    // stored alias changes. A peer needs a matching conversation instead.
+    // /resume can remove and replace a mapping before restoring it. The
+    // sender's cancel and a bridge close still address the submitted id.
+    // Once that view closes, only the original conversation can withdraw
+    // its retained input. Reopening the id does not inherit the old request.
     const direct =
       !stoppedSid &&
-      !bound &&
-      stored &&
+      !flight.senderClosed &&
       acpSid === sessionId &&
       (client === undefined || (operation === "cancel" && flight.owner === owner));
     if (!direct && selected !== inputSid) continue;
@@ -3926,12 +3931,7 @@ async function runPrompt(
         if (closing) return;
         // After the sender closed, a provisional holder can disappear or
         // switch targets. Transport loss alone does not withdraw an input.
-        if (
-          flight.retainedBy &&
-          !flight.retainedBy.some(
-            (view) => view.owner === flight.owner && view.acpSid === flight.acpSid,
-          )
-        ) {
+        if (flight.senderClosed && flight.retainedBy) {
           refreshInputHolders(server, flight);
           if (flight.cancelled) return;
         }

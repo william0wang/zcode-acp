@@ -672,6 +672,141 @@ describe("pre-registration prompt cancel and close", () => {
   );
 
   it.each([
+    ["V1", "menu", "during"],
+    ["V2", "menu", "failed"],
+    ["V2", "refreshed menu", "failed"],
+    ["V1", "menu", "plain"],
+    ["V2", "menu", "force"],
+    ["V1", "menu", "plain after switch"],
+    ["V2", "menu", "force after switch"],
+    ["V2", "menu", "no cancel"],
+    ["V1", "staging", "failed"],
+    ["V2", "staging", "during"],
+    ["V1", "staging", "published"],
+    ["V2", "staging", "published"],
+    ["V2", "staging", "peer on new binding"],
+    ["V1", "staging", "reopened"],
+    ["V2", "staging", "reopened"],
+    ["V2", "staging", "no cancel"],
+  ])("remembers a stop across /resume and restoration (%s, %s, %s)", async (face, step, action) => {
+    vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), face + step + action));
+    const server = new ZcodeAcpServer();
+    const switching = hold();
+    let started = false;
+    const publish =
+      action.endsWith("after switch") ||
+      ["published", "peer on new binding", "reopened"].includes(action);
+    const fake = fakeBackend({
+      listedSid: [ZSID, HISTORY_SID],
+      model: { providerId: "custom:live", modelId: "actual" },
+      onProbe: async () => "ready",
+      onSubscribe: async (topic) => publishSnapshot(topic),
+      onResume: async (sid) => {
+        if (sid !== HISTORY_SID) return;
+        started = true;
+        await switching.untilReleased;
+        if (!publish) throw new Error("session busy");
+      },
+    });
+    server.backend = fake.backend;
+    const requests = vi.spyOn(fake.backend, "request");
+    const sender = await (face === "V1" ? connectV1(server) : connectV2(server));
+    const peer = await connectV1(server);
+    const open = { cwd: process.cwd(), mcpServers: [] };
+    let staging: ReturnType<typeof pauseFileStaging> | undefined;
+    let menu: ReturnType<typeof pauseInitialMenu> | undefined;
+    try {
+      const { sessionId } = (await sender.request("session/new", open)).result as {
+        sessionId: string;
+      };
+      const restore = async (client: TestClient) => {
+        const reply = await client.request("session/resume", { sessionId, ...open });
+        expect(reply.error).toBeUndefined();
+        expect(server.resolveSid(sessionId)).toBe(ZSID);
+      };
+      if (step === "staging") {
+        await restore(sender);
+        staging = pauseFileStaging();
+      } else menu = pauseInitialMenu(server, fake);
+      await postFile(sender, sessionId, 274, face === "V2" ? "saved" : undefined);
+      if (staging) await staging.waitForFile();
+      else await menu!.waitForMenu();
+      await vi.waitFor(() => expect(lookupLazySession(sessionId)?.zcodeSid).toBe(ZSID));
+      if (step === "refreshed menu") await restore(sender);
+      if (menu) await restore(peer);
+      expect(stagingFiles()).toHaveLength(1);
+      if (action === "reopened") {
+        // A separate window keeps the original input. Reopening the same
+        // spelling on another target must not inherit that pending input.
+        const holder = await connectV1(server);
+        expect(
+          (await holder.request("session/resume", { sessionId: ZSID, ...open })).error,
+        ).toBeUndefined();
+        expect((await sender.request("session/close", { sessionId })).error).toBeUndefined();
+        expect(server.clients.holdersOf([ZSID])).toHaveLength(1);
+      }
+      const adopt = (sid: string) =>
+        peer.request("session/prompt", {
+          sessionId,
+          prompt: [{ type: "text", text: "/resume " + sid }],
+        });
+      const change = adopt(HISTORY_SID);
+      await vi.waitFor(() => expect(started).toBe(true));
+      expect(server.resolveSid(sessionId)).toBeUndefined();
+      expect(server.pendingTurns.size).toBe(0);
+      if (action === "during") await cancelFromWindow(sender, sessionId, face);
+      switching.release();
+      expect((await change).error).toBeUndefined();
+      expect(server.resolveSid(sessionId)).toBe(publish ? HISTORY_SID : undefined);
+      if (action === "failed" || action === "published")
+        await cancelFromWindow(sender, sessionId, face);
+      if (action === "peer on new binding") await cancelFromWindow(peer, sessionId, "V1");
+      if (action === "reopened") {
+        expect(
+          (await sender.request("session/resume", { sessionId, ...open })).error,
+        ).toBeUndefined();
+        expect(server.resolveSid(sessionId)).toBe(HISTORY_SID);
+        await cancelFromWindow(sender, sessionId, face);
+      }
+      if (action.startsWith("plain") || action.startsWith("force")) {
+        const force = action.startsWith("force");
+        const outcome = await retireSession(server, sessionId, { force });
+        expect(outcome).toMatchObject(
+          force ? { aliases: expect.arrayContaining([sessionId]) } : { error: "running" },
+        );
+        expect(server.isDiscoveryRetired(sessionId)).toBe(force);
+      }
+      if (publish) expect((await adopt(ZSID)).error).toBeUndefined();
+      else await restore(peer);
+      expect(server.resolveSid(sessionId)).toBe(ZSID);
+      expect(fake.calls).not.toContain("session/send");
+      menu?.held.release();
+      staging?.release();
+      const reply = await answer(sender, 274);
+      const send =
+        action.startsWith("plain") ||
+        ["no cancel", "peer on new binding", "reopened"].includes(action);
+      const sent = requests.mock.calls.filter(([, method]) => method === "session/send");
+      expect(sent).toHaveLength(Number(send));
+      if (send)
+        expect(sent[0][2]).toMatchObject({ sessionId: ZSID, attachments: [expect.anything()] });
+      else await vi.waitFor(() => expect(stagingFiles()).toEqual([]));
+      if (face === "V1")
+        expect(reply.result).toMatchObject({ stopReason: send ? "end_turn" : "cancelled" });
+      else {
+        if (send) expect(reply.result).toMatchObject({ messageId: "msg_1" });
+        else expect(reply.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        expect(lookupPromptKey(ZSID, "saved")).toBe(send ? "msg_1" : undefined);
+      }
+    } finally {
+      switching.release();
+      menu?.held.release();
+      staging?.release();
+      server.dispose();
+    }
+  });
+
+  it.each([
     ["V1", false, "close"],
     ["V2", true, "close"],
     ["V1", true, "force"],
