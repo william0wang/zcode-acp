@@ -3360,6 +3360,17 @@ export function trackResumingAlias(server: ZcodeAcpServer, resume: OpeningView) 
   return () => resumes.delete(resume);
 }
 
+/** A close or a fresh attachment ends this resume's claim on the view, even
+ * if the RPC is still waiting for its original backend session. */
+export function forgetResumingView(server: ZcodeAcpServer, acpSid: string, client: unknown): void {
+  const resumes = promptSetups.get(server)?.resumes;
+  if (!resumes?.size) return;
+  const owner = clientConnectionRoot(client) ?? client;
+  for (const resume of resumes) {
+    if (resume.owner === owner && resume.acpSid === acpSid) resumes.delete(resume);
+  }
+}
+
 /** A peer may materialize this very placeholder or restore the original
  * backend id. A local /resume to another conversation loses the input. */
 function matchesLocalBinding(server: ZcodeAcpServer, flight: PendingPromptFlight): boolean {
@@ -3539,14 +3550,6 @@ export function resolveSessionForStop(
     zcodeSid,
     aliases,
     viewIds,
-    forgetResumingView(sid: string) {
-      // A resume can outlive its view. Drop its claim before this connection
-      // can reopen the alias. The RPC's finally only deletes its own object.
-      if (!setup) return;
-      for (const resume of setup.resumes) {
-        if (resume.owner === owner && resume.acpSid === sid) setup.resumes.delete(resume);
-      }
-    },
     hasHolders() {
       if (!opening.length) return server.clients.holdersOf(holderIds).length > 0;
       return holderIds.some((sid) =>

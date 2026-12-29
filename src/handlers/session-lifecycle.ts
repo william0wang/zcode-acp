@@ -23,7 +23,7 @@ import { forgetBackground } from "../v2/background.js";
 import { forgetPendingRewind } from "../v2/pending-rewind.js";
 import { releaseV4Conversation } from "../v2/queue.js";
 import { emitV2 } from "../v2/state.js";
-import { listSessions, resolveSessionForStop } from "./session.js";
+import { forgetResumingView, listSessions, resolveSessionForStop } from "./session.js";
 import { renameSessionCore } from "./session-titles.js";
 import { forgetTokenUsage } from "./token-usage.js";
 
@@ -80,7 +80,7 @@ export async function closeSessionCore(
   const target = resolveSessionForStop(server, acpSid, { client: conn.client });
   const { zcodeSid } = target;
   const closeView = (sid: string) => {
-    target.forgetResumingView(sid);
+    forgetResumingView(server, sid, conn.client);
     conn.closeView(sid);
   };
   // A history indexer can close a second spelling on the very connection

@@ -246,7 +246,7 @@ function pauseFileStaging() {
 }
 
 /** Each client selects the alias as written by another bridge at that instant. */
-function overlappingResumes() {
+function overlappingResumes(keepRunning = false) {
   const alias = "overlap";
   vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), alias));
   const server = new ZcodeAcpServer({ serveMode: true });
@@ -257,6 +257,7 @@ function overlappingResumes() {
     model: { providerId: "custom:live", modelId: "actual" },
     onProbe: async () => "ready",
     onResume,
+    onSend: keepRunning ? (text) => fake.nextTurn(text).slice(0, 1) : undefined,
     onSubscribe: async (topic) => {
       const snapshot = {
         logEpoch: "epoch",
@@ -1076,6 +1077,110 @@ describe("pre-registration prompt cancel and close", () => {
       } finally {
         stage.release();
         if (file) rmSync(file, { force: true });
+        dispose();
+      }
+    },
+  );
+
+  it.each(["cancel", "close"])(
+    "targets the new attachment during menu setup despite an older resume on the same connection (%s)",
+    async (action) => {
+      vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), `menu-${action}`));
+      const { alias, server, fake, start, dispose } = overlappingResumes();
+      const { held, waitForMenu } = pauseInitialMenu(server, fake);
+      const params = { sessionId: alias };
+      try {
+        const old = await start(HISTORY_SID, 233);
+        await recordMaterializedSession(alias, ZSID, process.cwd());
+        await postFile(old.client, alias, 234);
+        await waitForMenu();
+        expect(server.resolveSid(alias)).toBe(ZSID);
+        expect(stagingFiles()).toHaveLength(1);
+        expect(server.pendingTurns.size).toBe(0);
+        if (action === "cancel") {
+          await old.client.send({ jsonrpc: "2.0", method: "session/cancel", params });
+          await old.client.request("_zcode/ping", {});
+        } else {
+          await old.client.request("session/close", params);
+          expect(server.clients.holdersOf([alias])).toHaveLength(0);
+        }
+        held.release();
+        await answer(old.client, 234);
+        expect(fake.calls).not.toContain("session/send");
+        await vi.waitFor(() => expect(stagingFiles()).toEqual([]));
+        expect(server.isDiscoveryRetired(alias)).toBe(action === "close");
+        await old.finish(ZSID);
+      } finally {
+        held.release();
+        dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["waiting", "cancel"],
+    ["waiting", "final close"],
+    ["waiting", "peer close"],
+    ["running", "cancel"],
+    ["running", "peer close"],
+  ])(
+    "keeps the new prompt's owner despite an older resume on the same connection (%s, %s)",
+    async (phase, action) => {
+      const running = phase === "running";
+      const { alias, server, fake, start, dispose } = overlappingResumes(running);
+      const params = { sessionId: alias };
+      const gate = hold();
+      const key = `owner-${phase}-${action}`;
+      try {
+        const old = await start(HISTORY_SID, 235);
+        const peer = await start(ZSID, 236);
+        await peer.finish();
+        if (action === "final close") await peer.client.request("session/close", params);
+        const lock = running ? undefined : withPreemptLock(server, ZSID, () => gate.untilReleased);
+        await postPrompt(old.client, alias, 237, key);
+        if (running) {
+          expect((await answer(old.client, 237)).result).toMatchObject({ messageId: "msg_1" });
+          expect(server.pendingTurns.size).toBe(1);
+        } else {
+          await vi.waitFor(() => {
+            expect(server.preemptLocks.get(ZSID)).toBeDefined();
+            expect(server.preemptLocks.get(ZSID)).not.toBe(lock);
+          });
+        }
+        expect(old.client.received.some((msg) => msg.id === 235)).toBe(false);
+        const cancelOwner = async () => {
+          await old.client.send({ jsonrpc: "2.0", method: "session/cancel", params });
+          await old.client.request("_zcode/ping", {});
+        };
+        if (action === "cancel") await cancelOwner();
+        else {
+          const closer = action === "peer close" ? peer.client : old.client;
+          await closer.request("session/close", params);
+        }
+        gate.release();
+        if (running) {
+          if (action === "peer close") {
+            expect(fake.sends).toEqual([]);
+            expect(server.pendingTurns.size).toBe(1);
+            expect(server.clients.holdersOf([alias])).toHaveLength(1);
+            await cancelOwner();
+          }
+          await vi.waitFor(() => expect(fake.sends).toContain("session/stop"));
+        } else {
+          const reply = await answer(old.client, 237);
+          if (action === "peer close") expect(reply.result).toMatchObject({ messageId: "msg_1" });
+          else expect(reply.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        }
+        const sent = running || action === "peer close";
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(sent ? 1 : 0);
+        expect(lookupPromptKey(ZSID, key)).toBe(sent ? "msg_1" : undefined);
+        expect(server.isDiscoveryRetired(alias)).toBe(action === "final close");
+        await old.finish(ZSID);
+        expect(server.clients.holdersOf([alias])).toHaveLength(
+          action === "cancel" ? 2 : action === "peer close" ? 1 : 0,
+        );
+      } finally {
+        gate.release();
         dispose();
       }
     },
