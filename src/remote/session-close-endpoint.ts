@@ -190,6 +190,11 @@ export async function retireSession(
       ? pausePromptRegistration(server, zcodeSid)
       : undefined;
   try {
+    // An unconditional close also covers inputs submitted under this alias
+    // before /resume switched it. The registration pause and the recheck
+    // below cover only the backend being stopped, so withdraw those inputs
+    // before yielding. A holder-dependent close must wait for its final check.
+    if (release && !opts.shouldRetire) target.cancelPending();
     if (running && zcodeSid !== undefined) {
       // Stop registered turns and allow their terminal events to persist partial output.
       cancelSessionTurns(server, zcodeSid);

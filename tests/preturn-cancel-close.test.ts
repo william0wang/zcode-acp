@@ -806,6 +806,121 @@ describe("pre-registration prompt cancel and close", () => {
     }
   });
 
+  it.each(["V1", "V2"])(
+    "force close still cancels the %s attachment from before /resume after a turn settles",
+    async (face) => {
+      vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), "settle-" + face));
+      const server = new ZcodeAcpServer();
+      const messages = hold();
+      let reading = false;
+      const fake = fakeBackend({
+        listedSid: [ZSID, HISTORY_SID],
+        model: { providerId: "custom:live", modelId: "actual" },
+        onProbe: async () => "ready",
+        onSubscribe: async (topic) => publishSnapshot(topic),
+        onMessages: async () => {
+          if (!server.pendingTurns.size) return;
+          reading = true;
+          await messages.untilReleased;
+        },
+      });
+      const menu = pauseInitialMenu(server, fake);
+      const sender = await (face === "V1" ? connectV1(server) : connectV2(server));
+      const peer = await connectV1(server);
+      const open = { cwd: process.cwd(), mcpServers: [] };
+      try {
+        const { sessionId } = (await sender.request("session/new", open)).result as {
+          sessionId: string;
+        };
+        await postFile(sender, sessionId, 275, face === "V2" ? "original" : undefined);
+        await menu.waitForMenu();
+        await vi.waitFor(() => expect(lookupLazySession(sessionId)?.zcodeSid).toBe(ZSID));
+        expect(stagingFiles()).toHaveLength(1);
+        expect(
+          (await peer.request("session/resume", { sessionId, ...open })).error,
+        ).toBeUndefined();
+        const adopt = async (sid: string) => {
+          const reply = await peer.request("session/prompt", {
+            sessionId,
+            prompt: [{ type: "text", text: "/resume " + sid }],
+          });
+          expect(reply.error).toBeUndefined();
+          expect(server.resolveSid(sessionId)).toBe(sid);
+        };
+        await adopt(HISTORY_SID);
+        await postPrompt(peer, sessionId, 276, "registered");
+        await vi.waitFor(() => expect(reading).toBe(true));
+        expect([...server.pendingTurns.values()]).toMatchObject([{ zcodeSid: HISTORY_SID }]);
+        expect(await retireSession(server, sessionId, { force: false })).toEqual({
+          error: "running",
+        });
+        const closing = retireSession(server, sessionId, { force: true });
+        await vi.waitFor(() => expect(fake.sends).toContain("session/stop"));
+        messages.release();
+        expect((await answer(peer, 276)).result).toMatchObject({ stopReason: "cancelled" });
+        expect(await closing).toMatchObject({ aliases: expect.arrayContaining([sessionId]) });
+        expect(server.isDiscoveryRetired(sessionId)).toBe(true);
+
+        await adopt(ZSID);
+        menu.held.release();
+        const reply = await answer(sender, 275);
+        expect(fake.calls).not.toContain("session/send");
+        if (face === "V1") expect(reply.result).toMatchObject({ stopReason: "cancelled" });
+        else expect(reply.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        expect(lookupPromptKey(ZSID, "original")).toBeUndefined();
+        await vi.waitFor(() => expect(stagingFiles()).toEqual([]));
+      } finally {
+        messages.release();
+        menu.held.release();
+        server.dispose();
+      }
+    },
+  );
+
+  it("force close distinguishes inputs on a rebound alias before and during settlement", async () => {
+    const server = new ZcodeAcpServer();
+    const fake = fakeBackend({ onSubscribe: async (topic) => publishSnapshot(topic) });
+    server.backend = fake.backend;
+    const client = await connectV2(server);
+    const alias = "during-settlement";
+    server.registerSession(alias, ZSID);
+    server.markBackendLoaded(alias);
+    const staging = pauseFileStaging();
+    let lock: ReturnType<typeof pauseRegistration> | undefined;
+    try {
+      await postFile(client, alias, 277, "before-close");
+      const file = await staging.waitForFile();
+      server.registerSession(alias, HISTORY_SID);
+      server.pendingTurns.set("settling", { zcodeSid: HISTORY_SID, cancelled: false });
+      const closing = retireSession(server, alias, { force: true });
+      expect(server.pendingTurns.get("settling")?.cancelled).toBe(true);
+      // The lock on HISTORY_SID cannot prevent the old input from sending on ZSID.
+      server.registerSession(alias, ZSID);
+      server.markBackendLoaded(alias);
+      staging.release();
+      const first = await answer(client, 277);
+      expect(first.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+      expect(lookupPromptKey(ZSID, "before-close")).toBeUndefined();
+      await vi.waitFor(() => expect(existsSync(file)).toBe(false));
+
+      lock = pauseRegistration(server);
+      await postPrompt(client, alias, 278, "after-close");
+      await lock.wait();
+      server.pendingTurns.delete("settling");
+      expect(await closing).toMatchObject({ aliases: [HISTORY_SID] });
+      expect(server.isDiscoveryRetired(alias)).toBe(false);
+      lock.release();
+      expect((await answer(client, 278)).result).toMatchObject({ messageId: "msg_1" });
+      expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(1);
+      expect(lookupPromptKey(ZSID, "after-close")).toBe("msg_1");
+    } finally {
+      server.pendingTurns.delete("settling");
+      lock?.release();
+      staging.release();
+      server.dispose();
+    }
+  });
+
   it.each([
     ["V1", false, "close"],
     ["V2", true, "close"],

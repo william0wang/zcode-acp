@@ -4202,8 +4202,8 @@ export async function cancel(
 
 /**
  * Flag every registered turn of one session cancelled and fire the stop pair.
- * ESC also cancels waiting prompts directly. Force-close may cancel them
- * only after the final holder check, once these registered turns settle.
+ * ESC and unconditional force close cancel waiting prompts directly.
+ * A last-view close rechecks holders once these registered turns settle.
  * Cancel ALL matching turns (not just the first): while a prior turn is still
  * finalising, pendingTurns holds both it and any newer prompt waiting on the
  * backend's prompt lock; breaking on the first match could leave the live one
