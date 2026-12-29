@@ -32,7 +32,7 @@ vi.mock("../src/handlers/io.js", () => ({
 import type { ServerRequest, ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeAcpServer } from "../src/server.js";
 import { decryptV2Os, encryptV2Os } from "../src/backend/credential-store.js";
-import { handleServerRequests } from "../src/handlers/server-requests.js";
+import { answerCredentialCipher, handleServerRequests } from "../src/handlers/server-requests.js";
 
 const KEY = randomBytes(32);
 
@@ -162,5 +162,24 @@ describe("interaction/requestCredentialCipher reply shape", () => {
       -32601,
       expect.stringContaining("requestId"),
     );
+  });
+
+  it("answerCredentialCipher returns false for unrelated methods and replies directly for cipher asks", () => {
+    credentialCipherOp.mockReturnValue("plain-secret");
+    const backend = makeBackend([]);
+    expect(answerCredentialCipher(backend, 600, "interaction/requestPermission", {})).toBe(false);
+    expect(backend.sendReply).not.toHaveBeenCalled();
+
+    expect(
+      answerCredentialCipher(backend, 601, "interaction/requestCredentialCipher", {
+        requestId: "req-arrival",
+        operation: "decrypt",
+        value: "enc:v2:os:abc",
+      }),
+    ).toBe(true);
+    expect(backend.sendReply).toHaveBeenCalledWith(601, {
+      requestId: "req-arrival",
+      result: { ok: true, value: "plain-secret" },
+    });
   });
 });

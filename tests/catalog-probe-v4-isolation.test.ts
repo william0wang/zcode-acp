@@ -17,6 +17,7 @@ const { createdBackends } = vi.hoisted(() => ({
     onStartupProgress?: (method: string, params: Record<string, unknown>) => void;
     providerRuntimeHeadersResponder?: unknown;
     officialMcpAuthHeadersResponder?: unknown;
+    credentialCipherResponder?: unknown;
     agentAlwaysBackgroundEnabled?: boolean;
     memoryEnabled?: boolean;
     pollServerRequests: () => unknown[];
@@ -35,6 +36,7 @@ vi.mock("../src/backend/index.js", async (importOriginal) => {
     onStartupProgress?: (method: string, params: Record<string, unknown>) => void;
     providerRuntimeHeadersResponder?: unknown;
     officialMcpAuthHeadersResponder?: unknown;
+    credentialCipherResponder?: unknown;
     agentAlwaysBackgroundEnabled?: boolean;
     memoryEnabled?: boolean;
     constructor(
@@ -228,6 +230,7 @@ describe("catalogProbe v4 tracker isolation", () => {
 
     expect(createdBackends).toHaveLength(1);
     expect(backend.onV4Frame).toBeTypeOf("function");
+    expect(backend.credentialCipherResponder).toBeTypeOf("function");
     expect(conversationOf(ZSID)).toBeUndefined();
     expect(releaseCalls).toEqual([undefined]);
 

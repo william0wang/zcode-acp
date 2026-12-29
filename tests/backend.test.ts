@@ -393,6 +393,39 @@ describe("ZcodeBackend reader routing (unit)", () => {
     b.close();
   });
 
+  it("dispatches interaction/requestCredentialCipher to credentialCipherResponder at arrival instead of queueing it", () => {
+    const b = makeRoutingSubject();
+    const seen: Array<{ id: number | string; params: Record<string, unknown> }> = [];
+    b.credentialCipherResponder = (id, params) => {
+      seen.push({ id, params });
+      return true;
+    };
+    b.route({
+      id: "cipher-1",
+      method: "interaction/requestCredentialCipher",
+      params: { requestId: "req-1", operation: "decrypt", value: "enc:v2:os:deadbeef" },
+    });
+    expect(b.pollServerRequests()).toHaveLength(0);
+    expect(seen).toEqual([
+      {
+        id: "cipher-1",
+        params: { requestId: "req-1", operation: "decrypt", value: "enc:v2:os:deadbeef" },
+      },
+    ]);
+
+    // When the responder declines (returns false), the request falls back to the queue.
+    b.credentialCipherResponder = () => false;
+    b.route({
+      id: "cipher-2",
+      method: "interaction/requestCredentialCipher",
+      params: { requestId: "req-2", operation: "decrypt", value: "enc:v2:os:deadbeef" },
+    });
+    const queued = b.pollServerRequests();
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.id).toBe("cipher-2");
+    b.close();
+  });
+
   it("fires onCompactOutcome for session_compacted as well as failed/cancelled", () => {
     const b = makeRoutingSubject();
     const seen: Array<[string, string]> = [];

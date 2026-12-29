@@ -5311,23 +5311,27 @@ export async function runEventTurn(
           }
         }
       }
+    }
 
-      // Drain + handle server→client requests (interaction/*). Refreshes the
-      // no-progress timer when any are handled. Pass `turn` so interaction
-      // requests become turn-cancel aware (user stop aborts pending popups).
-      // Best-effort containment: a throw here would kill the turn loop (and the
-      // prompt response with it); warn and keep draining instead.
-      let handled = false;
-      try {
-        handled = await handleServerRequests(server, backend, cx, acpSid, turn, (callId, name) =>
-          translator.confirmToolName(callId, name),
-        );
-      } catch (e) {
-        warn(`handleServerRequests threw: ${e instanceof Error ? e.message : String(e)}`);
-      }
-      if (handled) {
-        recordProtocolProgress();
-      }
+    // Drain + handle server→client requests (interaction/*). Runs while holding
+    // too: the held prompt still owns `turn.zcodeSid` (and sid-less requests) in
+    // `server.pendingTurns`, so `sweepOrphanedServerRequests` leaves them in the
+    // queue for this loop. Keeping the drain active while holding ensures
+    // background subagent asks and queued backend requests never deadlock.
+    // Refreshes the no-progress timer when any are handled outside hold. Pass
+    // `turn` so interaction requests become turn-cancel aware (user stop aborts
+    // pending popups). Best-effort containment: a throw here would kill the turn
+    // loop (and the prompt response with it); warn and keep draining instead.
+    let handled = false;
+    try {
+      handled = await handleServerRequests(server, backend, cx, acpSid, turn, (callId, name) =>
+        translator.confirmToolName(callId, name),
+      );
+    } catch (e) {
+      warn(`handleServerRequests threw: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    if (handled && !turn.holding) {
+      recordProtocolProgress();
     }
 
     if (turn.cancelled) {

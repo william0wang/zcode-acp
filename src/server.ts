@@ -46,6 +46,7 @@ import { emitSessionTurnState, enqueueSessionSend } from "./handlers/io.js";
 import { PENDING_BACKGROUND_WORK_METHOD } from "./handlers/pending-background-work.js";
 import { SandboxRestartBatcher, flushSandboxGrants } from "./handlers/sandbox-allow.js";
 import {
+  answerCredentialCipher,
   answerOfficialMcpAuthHeaders,
   answerProviderRuntimeHeaders,
   sweepOrphanedServerRequests,
@@ -1029,6 +1030,44 @@ export class ZcodeAcpServer {
           );
           try {
             backend.sendReply(id, { ok: false, reason: "official_auth_unavailable" });
+          } catch {
+            /* backend gone — nothing to answer */
+          }
+        }
+      });
+      return true;
+    };
+    // Answer credential-cipher requests at arrival (v2 encrypted store): the
+    // backend delegates decrypt/encrypt before model requests including
+    // background subagents, session_title, and compact turns, with no
+    // sessionId. Deferring off the shared reader loop via setImmediate matches
+    // the other arrival-time responders and prevents held prompts or
+    // between-turn work from deadlocking on queued cipher RPCs.
+    backend.credentialCipherResponder = (id, params) => {
+      setImmediate(() => {
+        try {
+          answerCredentialCipher(backend, id, "interaction/requestCredentialCipher", params);
+        } catch (e) {
+          warn(
+            `credential cipher responder threw, declining: ` +
+              `${e instanceof Error ? e.message : String(e)}`,
+          );
+          const requestId = typeof params.requestId === "string" ? params.requestId : "";
+          try {
+            if (requestId) {
+              backend.sendReply(id, {
+                requestId,
+                result: {
+                  ok: false,
+                  error: {
+                    code: "CREDENTIAL_SECURE_STORAGE_UNAVAILABLE",
+                    message: "System credential storage is unavailable on the bridge host",
+                  },
+                },
+              });
+            } else {
+              backend.sendError(id, -32601, "credential cipher responder failed");
+            }
           } catch {
             /* backend gone — nothing to answer */
           }

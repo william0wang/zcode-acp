@@ -377,6 +377,17 @@ export async function handleServerRequests(
       for (const req of drained) {
         const sid = (req.params as { sessionId?: string }).sessionId;
         if (sid === undefined || sid === mySid) {
+          if (
+            answerCredentialCipher(
+              backend,
+              req.id,
+              req.method,
+              (req.params ?? {}) as Record<string, unknown>,
+            )
+          ) {
+            declined = true;
+            continue;
+          }
           // The captcha-session request must keep its result shape even when
           // cancelled, or the backend's response validation rejects it.
           sendZcodeReply(
@@ -453,37 +464,8 @@ async function handleOne(
     return;
   }
 
-  if (method === "interaction/requestCredentialCipher") {
-    // The CLI delegates credential encrypt/decrypt to its host when the store
-    // is v2 (OS keyring, unreadable without the keyring key) — serve both ops
-    // via the same @napi-rs/keyring entry the CLI's own keyStore uses. The CLI
-    // correlates replies by requestId over a strict zod schema
-    // ({requestId, result:{ok,…}}) and treats anything else as an invalid
-    // payload, so the reply MUST echo the requestId and nest the outcome.
-    const op = (params as { requestId?: unknown; operation?: unknown; value?: unknown }) ?? {};
-    const requestId = typeof op.requestId === "string" ? op.requestId : "";
-    if (!requestId) {
-      warn("  ⚠ credential cipher: ask without requestId — declining");
-      sendZcodeError(backend, zcodeReqId, "credential cipher request missing requestId");
-      return;
-    }
-    const out = credentialCipherOp(String(op.operation ?? ""), String(op.value ?? ""));
-    if (out !== null) {
-      log("  credential cipher: served a " + String(op.operation ?? "?") + " op");
-      sendZcodeReply(backend, zcodeReqId, { requestId, result: { ok: true, value: out } });
-    } else {
-      warn("  ⚠ credential cipher: no OS-keyring key — declining");
-      sendZcodeReply(backend, zcodeReqId, {
-        requestId,
-        result: {
-          ok: false,
-          error: {
-            code: "CREDENTIAL_SECURE_STORAGE_UNAVAILABLE",
-            message: "System credential storage is unavailable on the bridge host",
-          },
-        },
-      });
-    }
+  if (isCredentialCipherRequest(method)) {
+    answerCredentialCipher(backend, zcodeReqId, method, params as Record<string, unknown>);
     return;
   }
 
@@ -644,34 +626,8 @@ async function settleOrphan(
       answerOfficialMcpAuthHeaders(backend, req.id, req.method, params);
       return;
     }
-    if (req.method === "interaction/requestCredentialCipher") {
-      // Arrival-time path (no active turn loop): the CLI asks mid-boot for its
-      // credential ops — serve the same way (requestId-correlated reply), no
-      // session needed.
-      const op = (params as { requestId?: unknown; operation?: unknown; value?: unknown }) ?? {};
-      const requestId = typeof op.requestId === "string" ? op.requestId : "";
-      if (!requestId) {
-        warn("  ⚠ credential cipher (arrival): ask without requestId — declining");
-        sendZcodeError(backend, req.id, "credential cipher request missing requestId");
-        return;
-      }
-      const out = credentialCipherOp(String(op.operation ?? ""), String(op.value ?? ""));
-      if (out !== null) {
-        log("  credential cipher (arrival): served a " + String(op.operation ?? "?") + " op");
-        sendZcodeReply(backend, req.id, { requestId, result: { ok: true, value: out } });
-      } else {
-        warn("  ⚠ credential cipher (arrival): no OS-keyring key — declining");
-        sendZcodeReply(backend, req.id, {
-          requestId,
-          result: {
-            ok: false,
-            error: {
-              code: "CREDENTIAL_SECURE_STORAGE_UNAVAILABLE",
-              message: "System credential storage is unavailable on the bridge host",
-            },
-          },
-        });
-      }
+    if (isCredentialCipherRequest(req.method)) {
+      answerCredentialCipher(backend, req.id, req.method, params);
       return;
     }
     if (isPermissionRequest(req.method) && isSessionAlwaysTool(`${params["toolName"] ?? ""}`)) {
@@ -1421,6 +1377,64 @@ function isProviderRuntimeHeadersRequest(method: string): boolean {
 /** Whether `method` is the official plugin MCP identity-headers request. */
 function isOfficialMcpAuthHeadersRequest(method: string): boolean {
   return method === "interaction/requestOfficialMcpAuthHeaders";
+}
+
+/**
+ * Whether `method` is a backend credential-cipher delegation request
+ * (`interaction/requestCredentialCipher`).
+ */
+export function isCredentialCipherRequest(method: string): boolean {
+  return method === "interaction/requestCredentialCipher";
+}
+
+/**
+ * Answer an `interaction/requestCredentialCipher` request; returns false when
+ * `method` is not that request.
+ *
+ * Shared by the arrival-time responder (`ZcodeBackend.credentialCipherResponder`),
+ * the turn-loop queue path (`handleOne`), and the orphan sweep (`settleOrphan`).
+ * The CLI delegates v2 credential encrypt/decrypt to its host before every
+ * model request (including background subagents, session-title generation, and
+ * compaction turns) with no `sessionId`. Answering at frame arrival ensures
+ * those requests never stall behind a held prompt turn or outside a turn loop.
+ *
+ * The CLI correlates replies by `requestId` over a strict zod schema
+ * (`{ requestId, result: { ok, ... } }`) and treats anything else as an
+ * invalid payload, so declines must use `{ ok: false, error }` rather than a
+ * bare RPC error whenever `requestId` is present.
+ */
+export function answerCredentialCipher(
+  backend: ZcodeBackend,
+  reqId: number | string,
+  method: string,
+  params: Record<string, unknown>,
+): boolean {
+  if (!isCredentialCipherRequest(method)) return false;
+  const op = (params as { requestId?: unknown; operation?: unknown; value?: unknown }) ?? {};
+  const requestId = typeof op.requestId === "string" ? op.requestId : "";
+  if (!requestId) {
+    warn("  ⚠ credential cipher: ask without requestId — declining");
+    sendZcodeError(backend, reqId, "credential cipher request missing requestId");
+    return true;
+  }
+  const out = credentialCipherOp(String(op.operation ?? ""), String(op.value ?? ""));
+  if (out !== null) {
+    log("  credential cipher: served a " + String(op.operation ?? "?") + " op");
+    sendZcodeReply(backend, reqId, { requestId, result: { ok: true, value: out } });
+  } else {
+    warn("  ⚠ credential cipher: no OS-keyring key — declining");
+    sendZcodeReply(backend, reqId, {
+      requestId,
+      result: {
+        ok: false,
+        error: {
+          code: "CREDENTIAL_SECURE_STORAGE_UNAVAILABLE",
+          message: "System credential storage is unavailable on the bridge host",
+        },
+      },
+    });
+  }
+  return true;
 }
 
 /**

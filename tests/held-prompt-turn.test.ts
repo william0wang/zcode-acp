@@ -23,13 +23,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BackgroundTaskListener } from "../src/handlers/background-tasks.js";
 import { compact } from "../src/handlers/extensions.js";
+import { sweepOrphanedServerRequests } from "../src/handlers/server-requests.js";
 import {
   cancel,
   HELD_PROMPT_GRACE_MS,
   prompt,
   setHeldPromptHeartbeatMsForTests,
 } from "../src/handlers/session.js";
-import type { ZcodeBackend } from "../src/backend/client.js";
+import type { ServerRequest, ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent } from "../src/backend/types.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import { EventTranslator } from "../src/translators/event-translator.js";
@@ -66,15 +67,30 @@ function fakeBackend(opts: FakeOptions = {}): {
   backend: ZcodeBackend;
   calls: string[];
   sent: Array<{ method: string; params: unknown }>;
+  replies: Array<{
+    id: number | string;
+    result?: unknown;
+    error?: { code: number; message: string };
+  }>;
   push: (events: ZcodeEvent[]) => void;
+  pushServerRequest: (req: ServerRequest) => void;
   ev: EvFactory;
 } {
   const calls: string[] = [];
   const sent: Array<{ method: string; params: unknown }> = [];
+  const replies: Array<{
+    id: number | string;
+    result?: unknown;
+    error?: { code: number; message: string };
+  }> = [];
+  const serverRequests: ServerRequest[] = [];
   const listeners: Array<{ handleEvent: (e: ZcodeEvent) => void }> = [];
   let seq = 0;
   const push = (events: ZcodeEvent[]): void => {
     for (const e of events) for (const l of [...listeners]) l.handleEvent(e);
+  };
+  const pushServerRequest = (req: ServerRequest): void => {
+    serverRequests.push(req);
   };
   const ev: EvFactory = (type, turnId, payload = {}) => ({
     sessionId: "zs_held",
@@ -116,7 +132,16 @@ function fakeBackend(opts: FakeOptions = {}): {
     send: (method: string, params: unknown) => {
       sent.push({ method, params });
     },
-    pollServerRequests: () => [],
+    sendReply: (id: number | string, result: unknown) => {
+      replies.push({ id, result });
+    },
+    sendError: (id: number | string, code: number, message: string) => {
+      replies.push({ id, error: { code, message } });
+    },
+    pollServerRequests: () => serverRequests.splice(0, serverRequests.length),
+    requeueServerRequests: (reqs: ServerRequest[]) => {
+      serverRequests.unshift(...reqs);
+    },
     registerEventListener: (_sid: string, l: { handleEvent: (e: ZcodeEvent) => void }) => {
       listeners.push(l);
     },
@@ -125,7 +150,7 @@ function fakeBackend(opts: FakeOptions = {}): {
       if (idx >= 0) listeners.splice(idx, 1);
     },
   } as unknown as ZcodeBackend;
-  return { backend, calls, sent, push, ev };
+  return { backend, calls, sent, replies, push, pushServerRequest, ev };
 }
 
 function setup(backend: ZcodeBackend): ZcodeAcpServer {
@@ -493,6 +518,69 @@ describe("held prompt turn (prompt level)", () => {
     // The compaction's settle leaves the prompt turn's own running state alone:
     // its finally owns the V2 idle transition.
     expect(server.v2.phaseOf(server, "sess_held")).toBe("running");
+  }, 10_000);
+
+  it("drains queued server requests (permission ask & sid-less cipher ask) while holding", async () => {
+    const f = fakeBackend({ onSend: () => ownTurn(f.ev) });
+    const server = setup(f.backend);
+    const permissionAsks: Array<{ method: string; params: unknown }> = [];
+    const cx = {
+      notify: async () => {},
+      request: async (method: string, params: unknown) => {
+        permissionAsks.push({ method, params });
+        const options = (params as { options?: Array<{ optionId: string }> }).options ?? [];
+        return { outcome: { outcome: "selected", optionId: options[0]?.optionId ?? "allow_once" } };
+      },
+    } as unknown as acp.AgentContext;
+
+    const p = prompt(server, promptParams("go"), cx, 1);
+    expect(await waitForHolding(server)).toBe(true);
+
+    // Push a sid-less cipher request and a session-scoped permission ask while
+    // the prompt is holding. Even if the orphan sweep runs first (and requeues
+    // them because pendingTurns owns the session), the held turn loop must
+    // drain and reply to both instead of deadlocking.
+    f.pushServerRequest({
+      id: 901,
+      method: "interaction/requestCredentialCipher",
+      params: { requestId: "held-cipher-1", operation: "decrypt", value: "enc:v2:os:deadbeef" },
+    });
+    f.pushServerRequest({
+      id: 902,
+      method: "interaction/requestPermission",
+      params: {
+        sessionId: "zs_held",
+        requestId: "held-perm-1",
+        toolCallId: "tc-sub-1",
+        toolName: "Bash",
+        input: { command: "ls" },
+        options: [
+          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+          { optionId: "deny", kind: "deny", name: "Deny" },
+        ],
+      },
+    });
+    await sweepOrphanedServerRequests(server);
+
+    const deadline = Date.now() + 3_000;
+    while (f.replies.length < 2 && Date.now() < deadline) {
+      await sleep(25);
+    }
+
+    expect(f.replies.find((r) => r.id === 901)).toMatchObject({
+      id: 901,
+      result: { requestId: "held-cipher-1", result: { ok: expect.any(Boolean) } },
+    });
+    expect(permissionAsks).toHaveLength(1);
+    expect(permissionAsks[0]!.method).toBe("session/request_permission");
+    expect(f.replies.find((r) => r.id === 902)).toMatchObject({
+      id: 902,
+      result: { decision: "allow" },
+    });
+
+    f.push([taskTerminal(f.ev)]);
+    const result = await p;
+    expect(result.stopReason).toBe("end_turn");
   }, 10_000);
 });
 
