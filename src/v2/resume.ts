@@ -190,12 +190,15 @@ export async function resumeSessionV2(
     };
   } catch (error) {
     stopProgress?.();
-    if (!loaded && view.rollback()) {
-      await emitV2To(handle, acpSid, server.v2.snapshot(server, acpSid));
+    if (!loaded) {
+      const attached = view.rollback();
+      // Drop the failed selection before yielding to any waiting delivery.
+      releaseAlias(false);
+      if (attached) await emitV2To(handle, acpSid, server.v2.snapshot(server, acpSid));
     }
     throw error;
   } finally {
-    releaseAlias(loaded);
+    if (loaded) releaseAlias(true);
     stopProgress?.();
     await view.finish().finally(finishAttach);
   }
