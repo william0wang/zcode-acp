@@ -48,6 +48,16 @@ export class ZcodeBackend extends JsonRpcChild {
     params: Record<string, unknown>,
   ) => boolean;
   /**
+   * Arrival-time responder for `interaction/requestCredentialCipher`.
+   * When the credential store is v2-encrypted (`enc:v2:os:` / `enc:v2:env:`),
+   * the backend delegates encrypt/decrypt to its host before model requests —
+   * including background subagents, `session_title`, and internal turns that
+   * run outside an active foreground turn loop or while a held prompt waits on
+   * subagent work. Answering at frame arrival prevents untimeouted cipher RPCs
+   * from stalling those requests.
+   */
+  credentialCipherResponder?: (id: number | string, params: Record<string, unknown>) => boolean;
+  /**
    * Arrival-time hook for compact terminal states. `session/compact` runs its
    * internal turn in the background and NEVER reports failure on the RPC —
    * the outcome only surfaces as a `state.updated` notification whose reason
@@ -218,6 +228,15 @@ export class ZcodeBackend extends JsonRpcChild {
     ) {
       // Answer official MCP identity-header requests at frame arrival so
       // plugin connect and tool discovery never stall.
+      return true;
+    }
+    if (
+      req.method === "interaction/requestCredentialCipher" &&
+      this.credentialCipherResponder?.(req.id, req.params as Record<string, unknown>)
+    ) {
+      // Answer credential-cipher requests at frame arrival so background
+      // subagents, session_title, and internal turns never stall waiting on a
+      // turn loop to drain serverRequests.
       return true;
     }
     return false;
