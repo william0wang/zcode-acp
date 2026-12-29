@@ -55,7 +55,7 @@ function fakeBackend(
     model?: { providerId: string; modelId: string };
     onMessages?: () => Promise<void>;
     onSubscribe?: (topic: unknown) => Promise<void>;
-    onSend?: (content: string) => ZcodeEvent[];
+    onSend?: (content: string, sid: string) => ZcodeEvent[];
   } = {},
 ) {
   const calls: string[] = [];
@@ -160,7 +160,7 @@ function fakeBackend(
           return { error: { code: -32601, message: "Method not found" } };
         case "session/send": {
           const events = opts.onSend
-            ? opts.onSend(String(params.content ?? ""))
+            ? opts.onSend(String(params.content ?? ""), String(params.sessionId))
             : nextTurn(String(params.content ?? ""));
           push(events);
           return { result: { accepted: true } };
@@ -249,6 +249,15 @@ function pauseFileStaging() {
   };
 }
 
+function publishSnapshot(topic: unknown) {
+  const snapshot = {
+    logEpoch: "epoch",
+    revision: 1,
+    config: { mode: "guarded", planEnabled: false },
+  };
+  ingestV4Frame({ frame: { topic, payload: { kind: "snapshot", snapshot } } });
+}
+
 /** Each client selects the alias as written by another bridge at that instant. */
 function overlappingResumes(keepRunning = false, waitForSubscribe?: Promise<void>) {
   const alias = "overlap";
@@ -264,12 +273,7 @@ function overlappingResumes(keepRunning = false, waitForSubscribe?: Promise<void
     onSend: keepRunning ? (text) => fake.nextTurn(text).slice(0, 1) : undefined,
     onSubscribe: async (topic) => {
       if (waitForSubscribe) await waitForSubscribe;
-      const snapshot = {
-        logEpoch: "epoch",
-        revision: 1,
-        config: { mode: "guarded", planEnabled: false },
-      };
-      ingestV4Frame({ frame: { topic, payload: { kind: "snapshot", snapshot } } });
+      publishSnapshot(topic);
     },
   });
   server.backend = fake.backend;
@@ -335,22 +339,48 @@ function pauseWorkspaceCheck(backend: ZcodeBackend, sid: string, fail = false) {
   return { release: gate.release, wait: () => vi.waitFor(() => expect(paused).toBe(true)) };
 }
 
-function pauseRegistration(server: ZcodeAcpServer) {
+function pauseRegistration(server: ZcodeAcpServer, sid = ZSID) {
   const gate = hold();
-  const lock = withPreemptLock(server, ZSID, () => gate.untilReleased);
+  const lock = withPreemptLock(server, sid, () => gate.untilReleased);
   return {
     release: gate.release,
     wait: () =>
       vi.waitFor(() => {
-        expect(server.preemptLocks.get(ZSID)).toBeDefined();
-        expect(server.preemptLocks.get(ZSID)).not.toBe(lock);
+        expect(server.preemptLocks.get(sid)).toBeDefined();
+        expect(server.preemptLocks.get(sid)).not.toBe(lock);
       }),
   };
 }
 
-async function cancelFromWindow(client: TestClient, sessionId: string) {
+async function cancelFromWindow(client: TestClient, sessionId: string, face = "V2") {
   await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
-  await client.request("_zcode/ping", {});
+  await client.request(face === "V1" ? "session/list" : "_zcode/ping", {});
+}
+
+/** Keep the turn on ZSID running while a separate attachment targets HISTORY_SID. */
+function twoConversations(name: string) {
+  vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), name));
+  const server = new ZcodeAcpServer({ serveMode: true });
+  const fake = fakeBackend({
+    listedSid: [ZSID, HISTORY_SID],
+    model: { providerId: "custom:live", modelId: "actual" },
+    onProbe: async () => "ready",
+    onSubscribe: async (topic) => publishSnapshot(topic),
+    onSend: (text, sid) => {
+      const events = fake.nextTurn(text).map((event) => ({ ...event, sessionId: sid }));
+      return sid === ZSID ? events.slice(0, 1) : events;
+    },
+  });
+  server.backend = fake.backend;
+  const resume = async (client: TestClient, sessionId: string) => {
+    const reply = await client.request("session/resume", {
+      sessionId,
+      cwd: process.cwd(),
+      mcpServers: [],
+    });
+    expect(reply.error).toBeUndefined();
+  };
+  return { server, fake, resume };
 }
 
 function pauseInitialMenu(server: ZcodeAcpServer, fake = fakeBackend()) {
@@ -1577,6 +1607,136 @@ describe("pre-registration prompt cancel and close", () => {
         verify.release();
         if (server.pendingTurns.size) await cancel(server, { sessionId: ZSID });
         dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["V1", "cancelled"],
+    ["V2", "cancelled"],
+    ["V1", "timed out"],
+    ["V2", "timed out"],
+    ["V2", "not submitted"],
+    ["V2", "closed"],
+  ])(
+    "keeps an unpublished alias separate from a running backend after cleanup (%s, %s)",
+    async (face, phase) => {
+      const { server, fake, resume } = twoConversations(face + phase);
+      const owner = await connectV2(server);
+      const window = await (face === "V1" ? connectV1(server) : connectV2(server));
+      const alias = "owner-alias";
+      const timedOut = phase === "timed out";
+      const verify =
+        phase === "not submitted"
+          ? undefined
+          : pauseWorkspaceCheck(fake.backend, HISTORY_SID, timedOut);
+      try {
+        await recordMaterializedSession(alias, ZSID, process.cwd());
+        await resume(owner, alias);
+        await recordMaterializedSession(ZSID, HISTORY_SID, process.cwd());
+        if (verify) {
+          await postFile(window, ZSID, 254);
+          await verify.wait();
+        }
+        await postPrompt(owner, alias, 255, "owner");
+        expect((await answer(owner, 255)).result).toMatchObject({ messageId: "msg_1" });
+        const [turn] = server.pendingTurns.values();
+        expect(turn).toMatchObject({ acpSid: alias, zcodeSid: ZSID, cancelled: false });
+        if (verify) {
+          if (!timedOut) await cancelFromWindow(window, ZSID, face);
+          verify.release();
+          const first = await answer(window, 254);
+          if (timedOut) expect(first.error).toBeDefined();
+          else expect(first.error).toBeUndefined();
+          await vi.waitFor(() => expect(stagingFiles()).toEqual([]));
+          expect(server.clients.holdersOf([ZSID])).toHaveLength(1);
+        }
+        expect(server.resolveSid(ZSID)).toBeUndefined();
+        expect(fake.sends).toEqual([]);
+        if (phase === "closed") {
+          expect(await retireSession(server, ZSID, { force: true })).toEqual({ error: "unknown" });
+          await window.request("session/close", { sessionId: ZSID });
+        } else await cancelFromWindow(window, ZSID, face);
+        expect(turn!.cancelled).toBe(false);
+        expect(fake.sends).toEqual([]);
+        expect(server.isDiscoveryRetired(alias)).toBe(false);
+        await resume(window, ZSID);
+        expect(server.resolveSid(ZSID)).toBe(HISTORY_SID);
+        expect(server.resolveSid(alias)).toBe(ZSID);
+        await cancelFromWindow(owner, alias);
+        expect(turn!.cancelled).toBe(true);
+      } finally {
+        verify?.release();
+        if (server.pendingTurns.size) await cancel(server, { sessionId: alias });
+        server.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["V1", "last close"],
+    ["V2", "last close"],
+    ["V2", "new holder"],
+    ["V2", "no running turn"],
+  ])(
+    "rechecks the previous conversation when detaching a non-owner alias (%s, %s)",
+    async (face, action) => {
+      const { server, fake, resume } = twoConversations(face + action);
+      const sender = await (face === "V1" ? connectV1(server) : connectV2(server));
+      const window = await connectV2(server);
+      const owner = await connectV2(server);
+      const alias = "moving-alias";
+      const keep = action === "new holder";
+      const live = action !== "no running turn";
+      const lock = pauseRegistration(server, HISTORY_SID);
+      let verify: ReturnType<typeof pauseWorkspaceCheck> | undefined;
+      try {
+        await resume(sender, HISTORY_SID);
+        await postFile(sender, HISTORY_SID, 256, face === "V2" ? "waiting" : undefined);
+        await lock.wait();
+        await recordMaterializedSession(alias, HISTORY_SID, process.cwd());
+        verify = pauseWorkspaceCheck(fake.backend, HISTORY_SID, true);
+        await postFile(window, alias, 257);
+        await verify.wait();
+        await sender.request("session/close", { sessionId: HISTORY_SID });
+        expect(server.clients.holdersOf([HISTORY_SID])).toHaveLength(0);
+        expect(server.clients.holdersOf([alias])).toHaveLength(1);
+        await recordMaterializedSession(alias, ZSID, process.cwd());
+        await resume(window, alias);
+        verify.release();
+        expect((await answer(window, 257)).error).toBeDefined();
+        expect(server.resolveSid(alias)).toBe(ZSID);
+        if (keep) await resume(await connectV2(server), HISTORY_SID);
+        await resume(owner, ZSID);
+        if (live) {
+          await postPrompt(owner, ZSID, 258, "owner");
+          expect((await answer(owner, 258)).result).toMatchObject({ messageId: "msg_1" });
+        }
+        const [turn] = server.pendingTurns.values();
+        await window.request("session/close", { sessionId: alias });
+        expect(server.clients.holdersOf([alias])).toHaveLength(0);
+        expect(server.clients.holdersOf([ZSID])).toHaveLength(1);
+        if (live) expect(turn).toMatchObject({ acpSid: ZSID, cancelled: false });
+        expect(server.isDiscoveryRetired(ZSID)).toBe(false);
+        expect(fake.sends).toEqual([]);
+        await owner.request("session/close", { sessionId: ZSID });
+        if (live) expect(turn!.cancelled).toBe(true);
+        expect(server.clients.holdersOf([ZSID, HISTORY_SID, alias])).toHaveLength(keep ? 1 : 0);
+        lock.release();
+        const response = await answer(sender, 256);
+        if (keep) expect(response.result).toMatchObject({ messageId: "msg_2" });
+        else if (face === "V1") expect(response.result).toMatchObject({ stopReason: "cancelled" });
+        else expect(response.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        expect(lookupPromptKey(HISTORY_SID, "waiting")).toBe(keep ? "msg_2" : undefined);
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(
+          Number(live) + Number(keep),
+        );
+        if (!keep) await vi.waitFor(() => expect(stagingFiles()).toEqual([]));
+      } finally {
+        lock.release();
+        verify?.release();
+        if (server.pendingTurns.size) await cancel(server, { sessionId: ZSID });
+        server.dispose();
       }
     },
   );

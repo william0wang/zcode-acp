@@ -3539,7 +3539,11 @@ function isRawSession(server: ZcodeAcpServer, opening: OpeningView[], sid: strin
   for (const flight of promptSetups.get(server)?.flights ?? []) {
     if (flight.acpSid === sid && flight.stored) return false;
   }
-  return !opening.some((view) => view.acpSid === sid);
+  if (opening.some((view) => view.acpSid === sid)) return false;
+  // The alias survives a failed or cancelled workspace check. Its record
+  // rules out an unrelated raw id, but cannot authorize a stop on its own.
+  const stored = lookupLazySession(sid);
+  return !stored || stored.zcodeSid === sid;
 }
 
 /** Match an input's original conversation against the views that still hold it.
@@ -3549,6 +3553,7 @@ function conversationViews(
   opening: OpeningView[],
   sessionId: string,
   inputSid: string | undefined,
+  rawInput = inputSid !== undefined && isRawSession(server, opening, inputSid),
 ) {
   const live: string[] = [];
   if (inputSid !== undefined) {
@@ -3557,7 +3562,7 @@ function conversationViews(
     }
   }
   const hasMapping = live.length > 0;
-  if (inputSid !== undefined && isRawSession(server, opening, inputSid)) live.push(inputSid);
+  if (inputSid !== undefined && rawInput) live.push(inputSid);
 
   // Intersect per-request targets with the registry's live attachments.
   const candidates = new Set(inputSid === undefined ? [sessionId] : live);
@@ -3604,6 +3609,7 @@ export function resolveSessionForStop(
     opening,
     sessionId,
     inputSid,
+    inputSid === sessionId ? raw : undefined,
   );
   // Only a published mapping (including one confirming a raw id) can
   // authorize backend effects. Never stamp an unpublished alias as retired.
@@ -3629,11 +3635,7 @@ export function resolveSessionForStop(
     const direct =
       !stoppedSid && !bound && stored && acpSid === sessionId && (!own || flight.owner === owner);
     if (!direct && selected !== inputSid) {
-      if (
-        flight.retainedBy?.some((view) => view.owner === owner && viewIds.includes(view.acpSid))
-      ) {
-        retained.push(flight);
-      }
+      if (flight.retainedBy) retained.push(flight);
       continue;
     }
     if (selected === undefined && (acpSid !== sessionId || (!flight.pending && !stored))) continue;
@@ -3644,16 +3646,20 @@ export function resolveSessionForStop(
     zcodeSid,
     aliases,
     viewIds,
-    keepForHolders() {
-      // The closing window may have changed its selection since it kept
-      // an earlier delivery alive. Check that input's own holders without
-      // stopping a different backend. The current target still gets the
-      // normal post-settle recheck below.
+    recheckRetained(detached: string[]) {
+      // A window can switch conversations while keeping an earlier input
+      // alive. Even a detach-only close can remove that input's last view.
       for (const flight of retained) {
+        if (
+          !flight.retainedBy?.some((view) => view.owner === owner && detached.includes(view.acpSid))
+        )
+          continue;
         const views = conversationViews(server, opening, flight.acpSid, promptTarget(flight));
         flight.retainedBy = views.holders();
         if (!flight.retainedBy.length) flight.cancel();
       }
+    },
+    keepForHolders() {
       if (!pending.length && !opening.length) return server.clients.holdersOf(holderIds).length > 0;
       const remaining = holders();
       if (!remaining.length) return false;

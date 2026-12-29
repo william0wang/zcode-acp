@@ -91,8 +91,11 @@ export async function closeSessionCore(
       : [...server.pendingTurns.values()]
           .filter((t) => t.zcodeSid === zcodeSid && typeof t.acpSid === "string")
           .map((t) => t.acpSid as string);
-  if (liveTurnAliases.length > 0 && !liveTurnAliases.includes(acpSid)) {
-    closeView(acpSid);
+  const nonOwner = liveTurnAliases.length > 0 && !liveTurnAliases.includes(acpSid);
+  const detached = nonOwner ? [acpSid] : target.viewIds;
+  for (const sid of detached) closeView(sid);
+  target.recheckRetained(detached);
+  if (nonOwner) {
     const owners = liveTurnAliases.map((sid) => sid.slice(0, 8)).join(",");
     log(
       `session/close: ${acpSid.slice(0, 8)} is a non-owner alias of a live conversation ` +
@@ -100,7 +103,6 @@ export async function closeSessionCore(
     );
     return { retired: false };
   }
-  for (const sid of target.viewIds) closeView(sid);
   if (target.keepForHolders()) {
     log(`session/close: ${acpSid.slice(0, 8)} still held`);
     return { retired: false };
