@@ -195,7 +195,7 @@ export async function resumeSessionV2(
     }
     throw error;
   } finally {
-    releaseAlias();
+    releaseAlias(loaded);
     stopProgress?.();
     await view.finish().finally(finishAttach);
   }

@@ -3309,8 +3309,6 @@ export async function runOneTurn(
 interface PendingPromptFlight {
   acpSid: string;
   owner: unknown;
-  /** Only a resume that preceded this prompt can lose its view to it. */
-  priorResume?: OpeningView;
   zcodeSid?: string;
   pending?: { materializedSid?: string };
   stored?: LazySessionRecord;
@@ -3337,8 +3335,10 @@ export interface OpeningView {
 }
 
 interface PromptSetup {
+  /** Delivery follows the input even after its window detaches or changes views. */
   flights: Set<PendingPromptFlight>;
-  resumes: Set<OpeningView>;
+  /** Each connection has one view per spelling, possibly opened several times. */
+  openings: Map<unknown, Set<OpeningView | PendingPromptFlight>>;
   closes: Set<{ zcodeSid: string; settled: Promise<void> }>;
   pendingMenus: Set<string>;
 }
@@ -3348,28 +3348,47 @@ const promptSetups = new WeakMap<ZcodeAcpServer, PromptSetup>();
 function promptSetup(server: ZcodeAcpServer): PromptSetup {
   let setup = promptSetups.get(server);
   if (!setup) {
-    setup = { flights: new Set(), resumes: new Set(), closes: new Set(), pendingMenus: new Set() };
+    setup = { flights: new Set(), openings: new Map(), closes: new Set(), pendingMenus: new Set() };
     promptSetups.set(server, setup);
   }
   return setup;
 }
 
-/** V2 attaches a view before load can publish its alias. Track each request
- * separately so a failed or completed resume cannot release a peer's view. */
-export function trackResumingAlias(server: ZcodeAcpServer, resume: OpeningView) {
-  const { resumes } = promptSetup(server);
-  resumes.add(resume);
-  return () => resumes.delete(resume);
+/** Keep earlier selections underneath a tentative one. A failed request
+ * reveals its predecessor. A published selection replaces it, even after
+ * the new input has handed off to a registered turn. */
+function trackOpening(setup: PromptSetup, request: OpeningView | PendingPromptFlight) {
+  const { owner, acpSid } = request;
+  const requests = setup.openings.get(owner) ?? new Set<OpeningView | PendingPromptFlight>();
+  setup.openings.set(owner, requests);
+  requests.add(request);
+  return (published: boolean) => {
+    if (!requests.has(request)) return; // Already closed or superseded.
+    if (published) {
+      for (const earlier of requests) {
+        if (earlier === request) break;
+        if (earlier.acpSid === acpSid) requests.delete(earlier);
+      }
+    }
+    requests.delete(request);
+    if (!requests.size) setup.openings.delete(owner);
+  };
 }
 
-/** A close ends this resume's claim even while its RPC is still pending. */
-export function forgetResumingView(server: ZcodeAcpServer, acpSid: string, client: unknown): void {
-  const resumes = promptSetups.get(server)?.resumes;
-  if (!resumes?.size) return;
+export function trackResumingAlias(server: ZcodeAcpServer, resume: OpeningView) {
+  return trackOpening(promptSetup(server), resume);
+}
+
+/** Reopening a closed view must not inherit its outstanding requests. */
+export function forgetOpeningView(server: ZcodeAcpServer, acpSid: string, client: unknown): void {
+  const openings = promptSetups.get(server)?.openings;
   const owner = clientConnectionRoot(client) ?? client;
-  for (const resume of resumes) {
-    if (resume.owner === owner && resume.acpSid === acpSid) resumes.delete(resume);
+  const requests = openings?.get(owner);
+  if (!requests) return;
+  for (const request of requests) {
+    if (request.acpSid === acpSid) requests.delete(request);
   }
+  if (!requests.size) openings?.delete(owner);
 }
 
 /** A peer may materialize this very placeholder or restore the original
@@ -3398,15 +3417,13 @@ export function registerPromptFlight(
   acpSid: string,
   client: unknown,
 ): PendingPromptFlight {
-  const { flights, resumes } = promptSetup(server);
+  const setup = promptSetup(server);
   const owner = clientConnectionRoot(client) ?? client;
-  const priorResume = [...resumes].find((view) => view.owner === owner && view.acpSid === acpSid);
   const zcodeSid = server.resolveSid(acpSid);
   const pending = zcodeSid === undefined ? server.pendingSessions.get(acpSid) : undefined;
   const flight: PendingPromptFlight = {
     acpSid,
     owner,
-    priorResume,
     zcodeSid,
     pending,
     cancelled: false,
@@ -3419,11 +3436,11 @@ export function registerPromptFlight(
       return sameStoredSession(flight.stored, recoverableSession(server, acpSid));
     },
     finish: () => {
-      flights.delete(flight);
-      if (priorResume && hasPublishedTarget(server, flight)) resumes.delete(priorResume);
+      if (setup.flights.delete(flight)) releaseView(hasPublishedTarget(server, flight));
     },
   };
-  flights.add(flight);
+  setup.flights.add(flight);
+  const releaseView = trackOpening(setup, flight);
   return flight;
 }
 
@@ -3452,38 +3469,44 @@ export function pendingSessionClose(
   return undefined;
 }
 
-/** Until publication two clients can be opening the same spelling on
- * different conversations. Keep each opening tied to its connection. */
+/** Resolve one current selection per connection and spelling. A published
+ * selection needs no override: the live attachment already identifies it.
+ * Never let one connection's selection replace another's. */
 function attachingViews(server: ZcodeAcpServer, setup?: PromptSetup): OpeningView[] {
   const views: OpeningView[] = [];
-  const superseded = new Set<OpeningView>();
-  for (const flight of setup?.flights ?? []) {
-    if (flight.priorResume && hasPublishedTarget(server, flight)) {
-      superseded.add(flight.priorResume);
-    }
-    const { acpSid, owner, stored } = flight;
-    if (!stored || flight.pending || server.pendingSessions.has(acpSid)) continue;
-    const mapped = server.resolveSid(acpSid);
-    if (mapped && mapped === stored.zcodeSid) continue;
-    // Another load can publish its own target while this input is staged.
-    // A stale record only reserves the spelling until a mapping exists.
-    const current = sameStoredSession(stored, recoverableSession(server, acpSid));
-    if (current || !mapped) {
-      views.push({ acpSid, owner, selectedSid: current ? stored.zcodeSid : undefined });
-    }
-  }
-  for (const view of setup?.resumes ?? []) {
-    const { acpSid, selectedSid } = view;
-    if (superseded.has(view) || server.pendingSessions.has(acpSid)) continue;
-    // A peer may already have published another mapping while this load waits.
-    if (selectedSid !== undefined) {
-      if (selectedSid !== acpSid) views.push(view);
-    } else if (!server.resolveSid(acpSid)) {
-      const record = lookupLazySession(acpSid);
-      if (record?.zcodeSid && record.zcodeSid !== acpSid) {
-        views.push({ ...view, selectedSid: recoverableSession(server, acpSid, record)?.zcodeSid });
+  for (const [owner, requests] of setup?.openings ?? []) {
+    const current = new Map<string, OpeningView>();
+    for (const request of requests) {
+      const { acpSid } = request;
+      if (server.pendingSessions.has(acpSid)) continue;
+      const mapped = server.resolveSid(acpSid);
+      if ("stillBound" in request) {
+        if (hasPublishedTarget(server, request)) {
+          current.delete(acpSid);
+        } else if (request.stored && !request.pending) {
+          // A peer can publish a different binding while this input is staged.
+          // Only a current record can select a target before validation.
+          if (sameStoredSession(request.stored, recoverableSession(server, acpSid))) {
+            current.set(acpSid, { owner, acpSid, selectedSid: request.stored.zcodeSid });
+          } else if (!mapped && !current.has(acpSid)) {
+            current.set(acpSid, { owner, acpSid });
+          }
+        }
+      } else if (request.selectedSid !== undefined) {
+        if (request.selectedSid === acpSid) current.delete(acpSid);
+        else current.set(acpSid, request);
+      } else if (!mapped) {
+        const record = lookupLazySession(acpSid);
+        if (record?.zcodeSid && record.zcodeSid !== acpSid) {
+          current.set(acpSid, {
+            owner,
+            acpSid,
+            selectedSid: recoverableSession(server, acpSid, record)?.zcodeSid,
+          });
+        }
       }
     }
+    views.push(...current.values());
   }
   return views;
 }
@@ -3507,7 +3530,7 @@ export function resolveSessionForStop(
   const opening = attachingViews(server, setup);
   const owner = clientConnectionRoot(client) ?? client;
   const quoted = opening.filter((view) => view.acpSid === sessionId);
-  const own = quoted.filter((view) => view.owner === owner);
+  const own = quoted.find((view) => view.owner === owner);
   const isRaw = (sid: string) =>
     !server.sessionMap?.has(sid) &&
     !server.pendingSessions?.has(sid) &&
@@ -3517,7 +3540,7 @@ export function resolveSessionForStop(
   const mapped = server.resolveSid(sessionId);
   const raw = isRaw(sessionId);
   const fallback = mapped ?? (raw ? sessionId : sharedTarget(quoted));
-  const inputSid = stoppedSid ?? (own.length ? sharedTarget(own) : fallback);
+  const inputSid = stoppedSid ?? (own ? own.selectedSid : fallback);
   const live: string[] = [];
   if (inputSid !== undefined) {
     for (const [alias, target] of server.sessionMap ?? []) {
@@ -3539,8 +3562,8 @@ export function resolveSessionForStop(
     if (inputSid !== undefined && view.selectedSid === inputSid) candidates.add(view.acpSid);
   }
   const matchesView = (sid: string, root: unknown) => {
-    const views = opening.filter((view) => view.acpSid === sid && view.owner === root);
-    if (views.length) return views.some((view) => view.selectedSid === inputSid);
+    const view = opening.find((entry) => entry.acpSid === sid && entry.owner === root);
+    if (view) return view.selectedSid === inputSid;
     return inputSid === undefined || live.includes(sid);
   };
   const holderIds = [...candidates];
@@ -3558,11 +3581,7 @@ export function resolveSessionForStop(
     const selected = promptTarget(flight);
     const bound = server.resolveSid(acpSid);
     const direct =
-      !stoppedSid &&
-      !bound &&
-      stored &&
-      acpSid === sessionId &&
-      (!own.length || flight.owner === owner);
+      !stoppedSid && !bound && stored && acpSid === sessionId && (!own || flight.owner === owner);
     if (!direct && selected !== inputSid) continue;
     if (selected === undefined && (acpSid !== sessionId || (!flight.pending && !stored))) continue;
     if ((bound || flight.pending) && matchesLocalBinding(server, flight)) hasBoundInput = true;

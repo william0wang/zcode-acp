@@ -19,7 +19,11 @@ import type { ZcodeEvent } from "../src/backend/types.js";
 import { isClosedSessionId } from "../src/closed-sessions.js";
 import * as promptContent from "../src/handlers/prompt-content.js";
 import { cancel, prompt, withPreemptLock } from "../src/handlers/session.js";
-import { recordMaterializedSession, rememberLazySession } from "../src/lazy-sessions.js";
+import {
+  lookupLazySession,
+  recordMaterializedSession,
+  rememberLazySession,
+} from "../src/lazy-sessions.js";
 import { retireSession } from "../src/remote/session-close-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import { zcodeHomeDir } from "../src/utils.js";
@@ -308,6 +312,38 @@ function overlappingResumes(keepRunning = false) {
     server.dispose();
   };
   return { alias, server, fake, start, dispose };
+}
+
+function pauseWorkspaceCheck(backend: ZcodeBackend, sid: string, fail = false) {
+  const gate = hold();
+  let paused = false;
+  const request = backend.request.bind(backend);
+  vi.spyOn(backend, "request").mockImplementation(async (...args) => {
+    if (
+      !paused &&
+      args[1] === "session/list" &&
+      (args[2]?.sessionIds as string[] | undefined)?.[0] === sid
+    ) {
+      paused = true;
+      await gate.untilReleased;
+      if (fail) return { id: args[0], error: { message: "timeout" } };
+    }
+    return request(...args);
+  });
+  return { release: gate.release, wait: () => vi.waitFor(() => expect(paused).toBe(true)) };
+}
+
+function pauseRegistration(server: ZcodeAcpServer) {
+  const gate = hold();
+  const lock = withPreemptLock(server, ZSID, () => gate.untilReleased);
+  return {
+    release: gate.release,
+    wait: () =>
+      vi.waitFor(() => {
+        expect(server.preemptLocks.get(ZSID)).toBeDefined();
+        expect(server.preemptLocks.get(ZSID)).not.toBe(lock);
+      }),
+  };
 }
 
 function pauseInitialMenu(server: ZcodeAcpServer, fake = fakeBackend()) {
@@ -1245,6 +1281,141 @@ describe("pre-registration prompt cancel and close", () => {
         expect(lookupPromptKey(ZSID, key)).toBe("msg_1");
       } finally {
         gate.release();
+        if (server.pendingTurns.size) await cancel(server, { sessionId: ZSID });
+        dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["V2", "raw then alias"],
+    ["V1", "raw then alias"],
+    ["V2", "alias then raw"],
+    ["V2", "keep raw"],
+    ["V2", "keep alias"],
+  ])(
+    "counts the verifying input as the connection's current view over an older resume (%s, %s)",
+    async (face, order) => {
+      vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), face + order));
+      const { alias, server, fake, start, dispose } = overlappingResumes();
+      const raw = await (face === "V1" ? connectV1(server) : connectV2(server));
+      const key = face === "V2" ? "raw-key" : undefined;
+      const keepRaw = order === "keep raw";
+      const keepAlias = order === "keep alias";
+      const reply = await raw.request("session/resume", {
+        sessionId: ZSID,
+        cwd: process.cwd(),
+        mcpServers: [],
+      });
+      expect(reply.error).toBeUndefined();
+      const old = await start(HISTORY_SID, 242);
+      const verify = pauseWorkspaceCheck(fake.backend, ZSID);
+      const lock = keepRaw ? undefined : pauseRegistration(server);
+      try {
+        await recordMaterializedSession(alias, ZSID, process.cwd());
+        if (lock) {
+          await postFile(raw, ZSID, 243, key);
+          await lock.wait();
+        }
+        await postFile(old.client, alias, 244);
+        await verify.wait();
+        expect(server.resolveSid(alias)).toBeUndefined();
+        expect(server.clients.holdersOf([ZSID, alias])).toHaveLength(2);
+        expect(server.pendingTurns.size).toBe(0);
+        const closeAlias = () => old.client.request("session/close", { sessionId: alias });
+        if (order === "alias then raw") await closeAlias();
+        if (!keepRaw) await raw.request("session/close", { sessionId: ZSID });
+        if (keepRaw || order === "raw then alias") await closeAlias();
+        expect(server.clients.holdersOf([ZSID, alias])).toHaveLength(keepRaw || keepAlias ? 1 : 0);
+        if (lock) {
+          lock.release();
+          const reply = await answer(raw, 243);
+          if (!key) expect(reply.result).toMatchObject({ stopReason: "cancelled" });
+          else {
+            if (keepAlias) expect(reply.result).toMatchObject({ messageId: "msg_1" });
+            else expect(reply.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+            expect(lookupPromptKey(ZSID, key)).toBe(keepAlias ? "msg_1" : undefined);
+          }
+          await vi.waitFor(() => expect(server.pendingTurns.size).toBe(0));
+        }
+        verify.release();
+        expect((await answer(old.client, 244)).error).toBeUndefined();
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(
+          keepAlias ? 2 : keepRaw ? 1 : 0,
+        );
+        await old.finish(keepRaw || keepAlias ? ZSID : undefined);
+        if (!keepRaw && !keepAlias) await vi.waitFor(() => expect(stagingFiles()).toEqual([]));
+      } finally {
+        lock?.release();
+        verify.release();
+        dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["waiting", "cancel"],
+    ["running", "cancel"],
+    ["waiting", "cancel then retry"],
+    ["running", "cancel then retry"],
+    ["waiting", "peer close"],
+    ["running", "peer close"],
+  ])(
+    "keeps the mapped input in control while its previous workspace check lingers (%s, %s)",
+    async (phase, action) => {
+      vi.stubEnv("ZCODE_HOME", path.join(zcodeHomeDir(), phase + action));
+      const running = phase === "running";
+      const { alias, server, fake, start, dispose } = overlappingResumes(running);
+      const client = await connectV2(server);
+      const peer = await start(ZSID, 245);
+      const verify = pauseWorkspaceCheck(fake.backend, HISTORY_SID, true);
+      const params = { sessionId: alias };
+      const cancelOwner = async () => {
+        await client.send({ jsonrpc: "2.0", method: "session/cancel", params });
+        await client.request("_zcode/ping", {});
+      };
+      let lock: ReturnType<typeof pauseRegistration> | undefined;
+      try {
+        await recordMaterializedSession(alias, HISTORY_SID, process.cwd());
+        await postFile(client, alias, 246);
+        await verify.wait();
+        if (action === "cancel then retry") await cancelOwner();
+        await peer.finish();
+        expect(server.resolveSid(alias)).toBe(ZSID);
+        expect(lookupLazySession(alias)?.zcodeSid).toBe(HISTORY_SID);
+        if (!running) lock = pauseRegistration(server);
+        await postPrompt(client, alias, 247, "new-key");
+        if (lock) await lock.wait();
+        else expect((await answer(client, 247)).result).toMatchObject({ messageId: "msg_1" });
+        expect(server.clients.holdersOf([alias])).toHaveLength(2);
+        const held = action === "peer close";
+        if (held) await peer.client.request("session/close", params);
+        else await cancelOwner();
+        lock?.release();
+        if (running) {
+          if (held) {
+            expect(fake.sends).toEqual([]);
+            expect(server.pendingTurns.size).toBe(1);
+          } else expect(fake.sends).toContain("session/stop");
+        } else {
+          const reply = await answer(client, 247);
+          if (held) expect(reply.result).toMatchObject({ messageId: "msg_1" });
+          else expect(reply.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+        }
+        const sent = running || held;
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(sent ? 1 : 0);
+        expect(lookupPromptKey(ZSID, "new-key")).toBe(sent ? "msg_1" : undefined);
+        expect(server.isDiscoveryRetired(alias)).toBe(false);
+        verify.release();
+        expect((await answer(client, 246)).error).toMatchObject({
+          message: "cannot verify session workspace: timeout",
+        });
+        expect(server.resolveSid(alias)).toBe(ZSID);
+        if (running && held) await cancelOwner();
+        await vi.waitFor(() => expect(server.pendingTurns.size).toBe(0));
+      } finally {
+        lock?.release();
+        verify.release();
         if (server.pendingTurns.size) await cancel(server, { sessionId: ZSID });
         dispose();
       }
