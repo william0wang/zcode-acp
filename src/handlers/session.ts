@@ -3309,6 +3309,8 @@ export async function runOneTurn(
 interface PendingPromptFlight {
   acpSid: string;
   owner: unknown;
+  /** Only a resume that preceded this prompt can lose its view to it. */
+  priorResume?: OpeningView;
   zcodeSid?: string;
   pending?: { materializedSid?: string };
   stored?: LazySessionRecord;
@@ -3360,8 +3362,7 @@ export function trackResumingAlias(server: ZcodeAcpServer, resume: OpeningView) 
   return () => resumes.delete(resume);
 }
 
-/** A close or a fresh attachment ends this resume's claim on the view, even
- * if the RPC is still waiting for its original backend session. */
+/** A close ends this resume's claim even while its RPC is still pending. */
 export function forgetResumingView(server: ZcodeAcpServer, acpSid: string, client: unknown): void {
   const resumes = promptSetups.get(server)?.resumes;
   if (!resumes?.size) return;
@@ -3380,18 +3381,32 @@ function matchesLocalBinding(server: ZcodeAcpServer, flight: PendingPromptFlight
   return current === undefined || current === flight.stored?.zcodeSid;
 }
 
+function promptTarget(flight: PendingPromptFlight): string | undefined {
+  return flight.zcodeSid ?? flight.pending?.materializedSid ?? flight.stored?.zcodeSid;
+}
+
+/** An unverified input can still fail. Keep the original view until this
+ * connection's prompt actually has a published binding for the alias. */
+function hasPublishedTarget(server: ZcodeAcpServer, flight: PendingPromptFlight): boolean {
+  const target = promptTarget(flight);
+  return target !== undefined && server.resolveSid(flight.acpSid) === target;
+}
+
 /** Track the prompt through async setup, including V2's initial conversation attach. */
 export function registerPromptFlight(
   server: ZcodeAcpServer,
   acpSid: string,
   client: unknown,
 ): PendingPromptFlight {
-  const { flights } = promptSetup(server);
+  const { flights, resumes } = promptSetup(server);
+  const owner = clientConnectionRoot(client) ?? client;
+  const priorResume = [...resumes].find((view) => view.owner === owner && view.acpSid === acpSid);
   const zcodeSid = server.resolveSid(acpSid);
   const pending = zcodeSid === undefined ? server.pendingSessions.get(acpSid) : undefined;
   const flight: PendingPromptFlight = {
     acpSid,
-    owner: clientConnectionRoot(client) ?? client,
+    owner,
+    priorResume,
     zcodeSid,
     pending,
     cancelled: false,
@@ -3403,7 +3418,10 @@ export function registerPromptFlight(
       if (!flight.stored || flight.pending) return true;
       return sameStoredSession(flight.stored, recoverableSession(server, acpSid));
     },
-    finish: () => flights.delete(flight),
+    finish: () => {
+      flights.delete(flight);
+      if (priorResume && hasPublishedTarget(server, flight)) resumes.delete(priorResume);
+    },
   };
   flights.add(flight);
   return flight;
@@ -3438,7 +3456,11 @@ export function pendingSessionClose(
  * different conversations. Keep each opening tied to its connection. */
 function attachingViews(server: ZcodeAcpServer, setup?: PromptSetup): OpeningView[] {
   const views: OpeningView[] = [];
+  const superseded = new Set<OpeningView>();
   for (const flight of setup?.flights ?? []) {
+    if (flight.priorResume && hasPublishedTarget(server, flight)) {
+      superseded.add(flight.priorResume);
+    }
     const { acpSid, owner, stored } = flight;
     if (!stored || flight.pending || server.pendingSessions.has(acpSid)) continue;
     const mapped = server.resolveSid(acpSid);
@@ -3452,7 +3474,7 @@ function attachingViews(server: ZcodeAcpServer, setup?: PromptSetup): OpeningVie
   }
   for (const view of setup?.resumes ?? []) {
     const { acpSid, selectedSid } = view;
-    if (server.pendingSessions.has(acpSid)) continue;
+    if (superseded.has(view) || server.pendingSessions.has(acpSid)) continue;
     // A peer may already have published another mapping while this load waits.
     if (selectedSid !== undefined) {
       if (selectedSid !== acpSid) views.push(view);
@@ -3533,7 +3555,7 @@ export function resolveSessionForStop(
   for (const flight of setup?.flights ?? []) {
     if (flight.cancelled) continue;
     const { acpSid, stored } = flight;
-    const selected = flight.zcodeSid ?? flight.pending?.materializedSid ?? stored?.zcodeSid;
+    const selected = promptTarget(flight);
     const bound = server.resolveSid(acpSid);
     const direct =
       !stoppedSid &&
@@ -4583,6 +4605,7 @@ export interface ResumeFlight {
   generation: number;
   promise: Promise<ResumeOutcome>;
   waiters: number;
+  retired?: boolean;
 }
 
 /** Outcome of a (possibly shared) resume flight. */
@@ -4793,11 +4816,9 @@ function resumePreservingModel(
     const checkResume = () => {
       if (generation !== server.backendGeneration)
         throw new Error("backend generation changed during resume");
-      // A single prompt cancelling cannot abort a shared load. A final
-      // close detaches the flight, including across a subsequent reopen.
-      if (opts.prompt && server.resumeInFlight.get(zcodeSid) !== entry) {
-        throw new PromptSetupCancelled();
-      }
+      // A lifecycle change also evicts the history read from resumeInFlight.
+      // Only an explicit close retires the prompt's reload for all waiters.
+      if (opts.prompt && entry.retired) throw new PromptSetupCancelled();
       if (!sharedResumes.has(entry)) checkPendingPrompt(opts.prompt);
     };
     // The backend can echo the supplied workspace in its resume snapshot.

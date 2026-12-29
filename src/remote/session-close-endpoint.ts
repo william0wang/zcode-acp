@@ -252,6 +252,8 @@ export async function retireSession(
   // tracking entry or the retired conversation would keep reporting running.
   if (zcodeSid) {
     // A genuine reopen must not join the retired runtime's resume.
+    const resume = server.resumeInFlight.get(zcodeSid);
+    if (resume) resume.retired = true;
     server.resumeInFlight.delete(zcodeSid);
     server.foreignActiveTurns.delete(zcodeSid);
     server.notifyTurnActiveSince.delete(zcodeSid);

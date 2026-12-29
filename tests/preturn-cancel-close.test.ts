@@ -1186,6 +1186,71 @@ describe("pre-registration prompt cancel and close", () => {
     },
   );
 
+  it.each([
+    ["running", "blank"],
+    ["running", "timeout"],
+    ["waiting", "blank"],
+    ["waiting", "timeout"],
+  ])(
+    "preserves the recovering holder when a new prompt fails before publication (%s, %s)",
+    async (phase, failure) => {
+      const running = phase === "running";
+      const { alias, server, fake, start, dispose } = overlappingResumes(running);
+      const writer = await connectV2(server);
+      const gate = hold();
+      const key = `held-${phase}-${failure}`;
+      try {
+        const lock = running ? undefined : withPreemptLock(server, ZSID, () => gate.untilReleased);
+        await postPrompt(writer, ZSID, 238, key);
+        if (running) {
+          expect((await answer(writer, 238)).result).toMatchObject({ messageId: "msg_1" });
+          expect(server.pendingTurns.size).toBe(1);
+        } else {
+          await vi.waitFor(() => {
+            expect(server.preemptLocks.get(ZSID)).toBeDefined();
+            expect(server.preemptLocks.get(ZSID)).not.toBe(lock);
+          });
+        }
+        const old = await start(ZSID, 239);
+        if (failure === "blank") {
+          const rejected = await old.client.request("session/prompt", {
+            sessionId: alias,
+            prompt: [{ type: "text", text: "  " }],
+          });
+          expect(rejected.error).toMatchObject({ code: -32602 });
+        } else {
+          const request = fake.backend.request.bind(fake.backend);
+          const spy = vi.spyOn(fake.backend, "request").mockImplementation(async (...args) => {
+            if (args[1] === "session/list") return { id: args[0], error: { message: "timeout" } };
+            return request(...args);
+          });
+          await postFile(old.client, alias, 240);
+          expect((await answer(old.client, 240)).error).toMatchObject({
+            message: "cannot verify session workspace: timeout",
+          });
+          spy.mockRestore();
+        }
+        expect(server.resolveSid(alias)).toBeUndefined();
+        await writer.request("session/close", { sessionId: ZSID });
+        expect(server.clients.holdersOf([alias])).toHaveLength(1);
+        expect(server.clients.holdersOf([ZSID])).toHaveLength(0);
+        expect(server.isDiscoveryRetired(ZSID)).toBe(false);
+        expect(fake.sends).toEqual([]);
+        gate.release();
+        if (!running)
+          expect((await answer(writer, 238)).result).toMatchObject({ messageId: "msg_1" });
+        await old.finish();
+        expect(server.resolveSid(alias)).toBe(ZSID);
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(1);
+        expect(lookupPromptKey(ZSID, key)).toBe("msg_1");
+      } finally {
+        gate.release();
+        if (server.pendingTurns.size) await cancel(server, { sessionId: ZSID });
+        dispose();
+      }
+    },
+  );
+
   it.each(["applySandboxFlip", "ensureBackend"])(
     "does not stage a file after another bridge rebinds the input during %s",
     async (step) => {
@@ -1512,6 +1577,75 @@ describe("pre-registration prompt cancel and close", () => {
       server.dispose();
     }
   });
+
+  it.each([
+    ["V1", "ack", "V2"],
+    ["V2", "ack", "none"],
+    ["keyed V2", "ack", "V1"],
+    ["keyed V2", "history", "V1"],
+  ])(
+    "continues the prompt after backend reactivation during reload (%s, %s, peer %s)",
+    async (face, at, other) => {
+      const server = new ZcodeAcpServer();
+      const gate = hold();
+      const sessionId = "reactivated";
+      const fake = fakeBackend({ onResume: () => gate.untilReleased });
+      server.backend = fake.backend;
+      server.registerSession(sessionId, ZSID);
+      const client = face === "V1" ? await connectV1(server) : await connectV2(server);
+      const peer =
+        other === "V1"
+          ? await connectV1(server)
+          : other === "V2"
+            ? await connectV2(server)
+            : undefined;
+      const request = fake.backend.request.bind(fake.backend);
+      let reactivated = false;
+      vi.spyOn(fake.backend, "request").mockImplementation(async (...args) => {
+        const reply = await request(...args);
+        // The backend reader can see a teardown in the same chunk as the ACK,
+        // or later while the shared history read is settling.
+        if (args[1] === "session/resume") args[4]?.();
+        if (!reactivated && args[1] === (at === "ack" ? "session/resume" : "session/messages")) {
+          expect(server.loadedResumeFlights.has(ZSID)).toBe(true);
+          for (const state of ["stopping", "unloaded", "starting", "ready"] as const) {
+            server.applyLifecycleSnapshot({ sessionId: ZSID, state });
+          }
+          reactivated = true;
+        }
+        return reply;
+      });
+      try {
+        const key = face === "keyed V2" ? `reactivated-${at}` : undefined;
+        await postFile(client, sessionId, 241, key);
+        await vi.waitFor(() => expect(fake.calls).toContain("session/resume"));
+        if (peer) {
+          await peer.send({
+            jsonrpc: "2.0",
+            method: "session/resume",
+            id: 242,
+            params: { sessionId, cwd: process.cwd(), mcpServers: [] },
+          });
+          await vi.waitFor(() => expect(server.resumeInFlight.get(ZSID)?.waiters).toBe(2));
+        }
+        gate.release();
+        const reply = await answer(client, 241);
+        expect(reactivated).toBe(true);
+        expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(1);
+        expect(reply.result).toMatchObject(
+          face === "V1" ? { stopReason: "end_turn" } : { messageId: "msg_1" },
+        );
+        if (key) expect(lookupPromptKey(ZSID, key)).toBe("msg_1");
+        if (peer) expect((await answer(peer, 242)).error).toBeUndefined();
+        expect(fake.calls.filter((m) => m === "session/resume")).toHaveLength(1);
+        expect(fake.sends).toEqual([]);
+        expect(server.resolveSid(sessionId)).toBe(ZSID);
+      } finally {
+        gate.release();
+        server.dispose();
+      }
+    },
+  );
 
   it("keeps a shared residency reload for the peer after prompt cancellation", async () => {
     const server = new ZcodeAcpServer();

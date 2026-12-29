@@ -20,7 +20,6 @@ import { log, warn } from "../utils.js";
 import {
   cancel,
   finishSessionMenu,
-  forgetResumingView,
   newSession,
   pendingSessionClose,
   prompt,
@@ -274,9 +273,6 @@ async function submitPrompt(
   try {
     if (flight.cancelled) return cancelledPrompt(params);
     server.clients.attach(handle, acpSid);
-    // attach reopens this view for the prompt. An older resume must no
-    // longer redirect its cancel or hide its holder from a peer's close.
-    forgetResumingView(server, acpSid, handle);
     for (const sid of server.sessionAliases(acpSid)) handle.closed.delete(sid);
     if (zcodeSid) {
       await attachV4Conversation(server, zcodeSid);
