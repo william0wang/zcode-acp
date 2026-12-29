@@ -107,16 +107,19 @@ export interface PiSessionLocation {
   nested: boolean;
 }
 
-/** The per-cwd directory name: `--<cwd with [/\\:] → - and leading / stripped>--`. */
-export function encodedCwdDir(cwd: string): string {
+function resolveCwd(cwd: string): string {
   // pi encodes the cwd of its own process (`process.cwd()`): resolved, and
   // with symlinks followed — a client's symlinked cwd names the same place.
-  let resolved: string;
   try {
-    resolved = realpathSync(cwd);
+    return realpathSync(cwd);
   } catch {
-    resolved = path.resolve(cwd);
+    return path.resolve(cwd);
   }
+}
+
+/** The per-cwd directory name: `--<cwd with [/\\:] → - and leading / stripped>--`. */
+export function encodedCwdDir(cwd: string): string {
+  const resolved = resolveCwd(cwd);
   return `--${resolved.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }
 
@@ -170,9 +173,27 @@ interface CacheEntry {
 const rowCache = new Map<string, CacheEntry>();
 
 /**
- * List pi sessions, newest file first. With `cwd`, the directories that
- * cwd's sessions may live in; without, every cwd directory under the default
- * root plus any absolute custom dir.
+ * Stat the original spelling: resolving "link/.." first can skip the link.
+ * Windows aliases can also name one directory with different realpath strings.
+ * A fallback path can match only another fallback path. A missing directory
+ * must never make us discard a known identity on the other side.
+ */
+function directoryKey(cwd: string): string {
+  try {
+    const stat = statSync(cwd, { bigint: true });
+    if (stat.isDirectory() && stat.dev > 0n && stat.ino > 0n) {
+      return `dir:${stat.dev}:${stat.ino}`;
+    }
+  } catch {
+    // A historical directory may have moved or become inaccessible.
+  }
+  return `path:${resolveCwd(cwd)}`;
+}
+
+/**
+ * List pi sessions, newest file first. A custom store can serve several
+ * workspaces, and even the default encoding maps both a/b and a-b to a-b.
+ * Match the header cwd before the adapter computes page boundaries.
  */
 export function listSessions(
   options: {
@@ -180,10 +201,28 @@ export function listSessions(
     env?: NodeJS.ProcessEnv;
   } = {},
 ): PiSessionRow[] {
-  const env = options.env ?? processEnv;
+  const { cwd, env = processEnv } = options;
+  const rows = scanSessionFiles(cwd, env);
+  if (cwd === undefined) return rows;
+
+  const workspace = directoryKey(cwd);
+  const matches = new Map<string, boolean>([[cwd, true]]);
+  return rows.filter((row) => {
+    if (!path.isAbsolute(row.cwd)) return false;
+    let match = matches.get(row.cwd);
+    if (match === undefined) {
+      match = directoryKey(row.cwd) === workspace;
+      matches.set(row.cwd, match);
+    }
+    return match;
+  });
+}
+
+/** An id lookup still needs files whose recorded workspace has since moved. */
+function scanSessionFiles(cwd: string | undefined, env: NodeJS.ProcessEnv): PiSessionRow[] {
   const rows: PiSessionRow[] = [];
   const scanned = new Set<string>();
-  for (const location of sessionLocations(options.cwd, env)) {
+  for (const location of sessionLocations(cwd, env)) {
     for (const dir of sessionDirs(location)) {
       if (scanned.has(dir)) continue;
       scanned.add(dir);
@@ -229,10 +268,10 @@ export function findSessionRow(
   env: NodeJS.ProcessEnv = processEnv,
   cwd?: string,
 ): PiSessionRow | undefined {
-  const scoped = listSessions({ cwd, env });
+  const scoped = scanSessionFiles(cwd, env);
   const hit = scoped.find((row) => row.sessionId === sessionId);
   if (hit || !cwd) return hit;
-  return listSessions({ env }).find((row) => row.sessionId === sessionId);
+  return scanSessionFiles(undefined, env).find((row) => row.sessionId === sessionId);
 }
 
 /**
@@ -348,14 +387,22 @@ function readTitle(file: string): string | null {
   }
   const window = Math.min(size, TITLE_WINDOW_BYTES);
   const head = readRange(file, 0, window);
-  // A window cut out of a larger file starts and ends mid-line: the partial line is dropped.
-  const headLines = splitLines(head, false, size > window);
-  const tail = size > window ? readRange(file, size - window, window) : "";
-  const tailLines = splitLines(tail, true, false);
-  // Chronological order is head then tail (the tail is the LATER part of the
-  // file), so its reverse walks back from the newest entry: the latest
-  // `session_info` decides, and an empty name clears the title (pi's rule)
-  // rather than un-covering an older one.
+  const headEnd = size > window ? head.lastIndexOf("\n") + 1 : head.length;
+  const headLines = head.toString("utf8", 0, headEnd).split("\n");
+  let tailLines: string[] = [];
+  if (size > window) {
+    // Include the preceding byte to recognize a line starting exactly at the boundary.
+    const start = size - window - 1;
+    const tail = readRange(file, start, window + 1);
+    const firstLF = tail.indexOf("\n");
+    // Skip the leading fragment and only the complete lines consumed by the head.
+    // Even a shorter tail can finish the head's last partial line at EOF.
+    const from = Math.max(firstLF + 1, headEnd - start);
+    if (firstLF >= 0 && from < tail.length) {
+      tailLines = tail.toString("utf8", from).split("\n");
+    }
+  }
+  // The latest name wins. An empty name clears it rather than reviving an older one.
   for (const line of [...headLines, ...tailLines].reverse()) {
     const name = sessionInfoName(line);
     if (name === undefined) continue;
@@ -415,31 +462,30 @@ function firstLine(content: unknown): string | null {
   return line ? line.slice(0, 80) : null;
 }
 
-/** `length` bytes of the file from `start`, as text. */
-function readRange(file: string, start: number, length: number): string {
+/** Up to `length` bytes from `start`, keeping complete lines on a read error. */
+function readRange(file: string, start: number, length: number): Buffer {
   let fd: number;
+  let buffer: Buffer;
   try {
+    buffer = Buffer.alloc(length);
     fd = openSync(file, "r");
   } catch {
-    return "";
+    return Buffer.alloc(0);
   }
+  let offset = 0;
   try {
-    const buffer = Buffer.alloc(length);
-    readSync(fd, buffer, 0, length, start);
-    return buffer.toString("utf8");
+    while (offset < length) {
+      const bytes = readSync(fd, buffer, offset, length - offset, start + offset);
+      if (bytes === 0) break;
+      offset += bytes;
+    }
   } catch {
-    return "";
+    // Unlike EOF, a failed read cannot confirm an unterminated final record.
+    offset = buffer.subarray(0, offset).lastIndexOf("\n") + 1;
   } finally {
     closeSync(fd);
   }
-}
-
-/** A window's whole lines; the cut first and last lines are dropped when told to. */
-function splitLines(text: string, dropFirst: boolean, dropLast: boolean): string[] {
-  const lines = text.split("\n");
-  if (dropLast && text.length > 0 && !text.endsWith("\n")) lines.pop();
-  if (dropFirst) lines.shift();
-  return lines.filter((line) => line.trim() !== "");
+  return buffer.subarray(0, offset);
 }
 
 function expandTilde(value: string, env: NodeJS.ProcessEnv): string {

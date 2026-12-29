@@ -79,7 +79,28 @@ export async function closeSessionCore(
 ): Promise<{ retired: boolean }> {
   const target = resolveSessionForStop(server, acpSid, { client: conn.client });
   const { zcodeSid } = target;
-  target.closeViews((sid) => conn.closeView(sid));
+  const closeView = (sid: string) => {
+    target.forgetResumingView(sid);
+    conn.closeView(sid);
+  };
+  // A history indexer can close a second spelling on the very connection
+  // running the prompt. Detach only that view and leave the owner alone.
+  const liveTurnAliases =
+    zcodeSid === undefined
+      ? []
+      : [...server.pendingTurns.values()]
+          .filter((t) => t.zcodeSid === zcodeSid && typeof t.acpSid === "string")
+          .map((t) => t.acpSid as string);
+  if (liveTurnAliases.length > 0 && !liveTurnAliases.includes(acpSid)) {
+    closeView(acpSid);
+    const owners = liveTurnAliases.map((sid) => sid.slice(0, 8)).join(",");
+    log(
+      `session/close: ${acpSid.slice(0, 8)} is a non-owner alias of a live conversation ` +
+        `(turn owner ${owners}) — detach only`,
+    );
+    return { retired: false };
+  }
+  for (const sid of target.viewIds) closeView(sid);
   if (target.hasHolders()) {
     log(`session/close: ${acpSid.slice(0, 8)} still held`);
     return { retired: false };

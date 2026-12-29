@@ -284,9 +284,21 @@ function overlappingResumes() {
     expect(server.resolveSid(alias)).toBeUndefined();
     return {
       client,
-      finish: async () => {
+      finish: async (supersededBy?: string) => {
+        if (supersededBy) expect(server.resolveSid(alias)).toBe(supersededBy);
         gate.release();
-        expect((await answer(client, id)).error).toBeUndefined();
+        const reply = await answer(client, id);
+        if (supersededBy) {
+          expect(reply.error).toEqual({
+            code: -32002,
+            message: `session changed during resume: ${alias}`,
+            data: { sessionId: alias },
+          });
+          expect(server.resolveSid(alias)).toBe(supersededBy);
+          expect(server.resolveAcpSid(supersededBy)).toBe(alias);
+        } else {
+          expect(reply.error).toBeUndefined();
+        }
       },
     };
   };
@@ -949,7 +961,7 @@ describe("pre-registration prompt cancel and close", () => {
         });
         expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(send ? 1 : 0);
         if (!send) await vi.waitFor(() => expect(existsSync(file)).toBe(false));
-        if (!next) await old.finish();
+        if (!next) await old.finish(send ? ZSID : undefined);
       } finally {
         stage.release();
         if (file) rmSync(file, { force: true });
@@ -994,7 +1006,8 @@ describe("pre-registration prompt cancel and close", () => {
           stopReason: send ? "end_turn" : "cancelled",
         });
         expect(fake.calls.filter((m) => m === "session/send")).toHaveLength(send ? 1 : 0);
-        if (published !== "first") await first.finish();
+        if (published !== "first")
+          await first.finish(published === "second" ? HISTORY_SID : undefined);
         if (published !== "second") await second.finish();
       } finally {
         stage.release();
@@ -1058,7 +1071,7 @@ describe("pre-registration prompt cancel and close", () => {
           expect(input.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
           await vi.waitFor(() => expect(existsSync(file)).toBe(false));
         }
-        await old.finish();
+        await old.finish(ZSID);
         expect(holders()).toBe(remaining);
       } finally {
         stage.release();
@@ -1957,6 +1970,66 @@ describe("pre-registration prompt cancel and close", () => {
       server.dispose();
     }
   });
+
+  it.each(["V1", "V2"])(
+    "%s detaches only the non-owner alias of a registered prompt on the same connection",
+    async (face) => {
+      const server = new ZcodeAcpServer();
+      const messages = hold();
+      const fake = fakeBackend({
+        onMessages: async () => {
+          if (server.pendingTurns.size) await messages.untilReleased;
+        },
+      });
+      server.backend = fake.backend;
+      const client = face === "V1" ? await connectV1(server) : await connectV2(server);
+      const owner = "prompt-owner";
+      try {
+        server.registerSession(owner, ZSID);
+        server.markBackendLoaded(owner);
+        server.registerSession(ZSID, ZSID);
+        server.markBackendLoaded(ZSID);
+        const view = await client.request("session/resume", {
+          sessionId: ZSID,
+          cwd: process.cwd(),
+          mcpServers: [],
+        });
+        expect(view.error).toBeUndefined();
+        await postPrompt(client, owner, 301, "live-owner");
+        await vi.waitFor(() => expect(server.pendingTurns.size).toBe(1));
+        const [turn] = server.pendingTurns.values();
+        expect(turn).toMatchObject({ acpSid: owner, zcodeSid: ZSID, cancelled: false });
+        expect(server.clients.holdersOf([ZSID])).toHaveLength(1);
+        expect(server.clients.holdersOf([owner])).toHaveLength(1);
+
+        const close = (sessionId: string, id: number) =>
+          client.send({ jsonrpc: "2.0", id, method: "session/close", params: { sessionId } });
+        await close(ZSID, 302);
+        await vi.waitFor(() => expect(server.clients.holdersOf([ZSID])).toHaveLength(0));
+        expect(server.clients.holdersOf([owner])).toHaveLength(1);
+        expect(turn!.cancelled).toBe(false);
+        expect(server.isDiscoveryRetired(owner)).toBe(false);
+        expect(fake.sends).toEqual([]);
+        expect((await answer(client, 302)).result).toEqual({});
+
+        await close(owner, 303);
+        await vi.waitFor(() => expect(fake.sends).toContain("session/stop"));
+        messages.release();
+        expect((await answer(client, 303)).error).toBeUndefined();
+        expect(server.clients.holdersOf([owner])).toHaveLength(0);
+        expect(turn!.cancelled).toBe(true);
+        expect(server.isDiscoveryRetired(owner)).toBe(true);
+        expect(fake.sends).toContain("session/close");
+        expect(fake.calls).not.toContain("session/send");
+        const reply = await answer(client, 301);
+        if (face === "V1") expect(reply.result).toMatchObject({ stopReason: "cancelled" });
+        else expect(reply.error).toMatchObject({ data: { reasonCode: "cancelledBeforeSend" } });
+      } finally {
+        messages.release();
+        server.dispose();
+      }
+    },
+  );
 
   it.each(["before", "during"])(
     "keeps a waiting prompt when a peer holds the backend id %s force-settle",

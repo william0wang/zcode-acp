@@ -51,7 +51,11 @@ import {
   sweepOrphanedServerRequests,
 } from "./handlers/server-requests.js";
 import { SessionTitleListener } from "./handlers/session-titles.js";
-import { isSessionGoneError } from "./handlers/session.js";
+import {
+  invalidatePendingResumes,
+  isSessionGoneError,
+  type ResumeFlight,
+} from "./handlers/session.js";
 import { pushInteractionIfOffline } from "./push/push.js";
 import { type ClientLike, ClientRegistry } from "./remote/broadcast.js";
 import { envWithLoginShell } from "./remote/login-shell-env.js";
@@ -86,6 +90,8 @@ export interface SessionPlanRecord {
 /** A pending prompt turn. */
 export interface PendingTurn {
   zcodeSid: string;
+  /** ACP session id that submitted this turn (the view owning the work). */
+  acpSid?: string;
   cancelled: boolean;
   /** Set once session/stop has been fired for this turn, to avoid re-sending. */
   stopSent?: boolean;
@@ -306,7 +312,13 @@ export class ZcodeAcpServer {
    * AFTER hydration, not mid-restore (a mid-restore query returns a prefix and
    * the first-entry replay "ends in the middle").
    */
-  readonly resumeInFlight = new Map<string, { generation: number; promise: Promise<unknown> }>();
+  readonly resumeInFlight = new Map<string, ResumeFlight>();
+  /**
+   * The successful resume still checking this runtime's model. Hydration
+   * can already be complete: a new RPC runs independently, and only its
+   * success (or a teardown) supersedes the previous load.
+   */
+  readonly loadedResumeFlights = new Map<string, ResumeFlight>();
   /**
    * Backend session ids whose last settle poll hit RESUME_SETTLE_CAP_MS while
    * hydration was still growing (see fetchMessagesSettled): a later plain
@@ -1039,13 +1051,18 @@ export class ZcodeAcpServer {
     // BACKEND_RESIDENT_TTL_MS boundary. `ready` transitions deliberately do
     // NOT re-stamp — see applyLifecycleSnapshot.
     backend.onLifecycleChanged = (snap) => {
+      if (backend !== this.backend) return;
       this.applyLifecycleSnapshot(snap);
     };
     // v4 conversation frames (queue, routing, control patches) feed the V2
     // queue tracker — a respawned backend needs its own wiring, like the rest.
-    backend.onV4Frame = (params) => {
-      ingestV4Frame(params);
-    };
+    // A catalog probe runs a throwaway backend: keep its frames out of the
+    // live bridge's process-wide v4 tracker.
+    if (!this.catalogProbe) {
+      backend.onV4Frame = (params) => {
+        ingestV4Frame(params);
+      };
+    }
     // Startup progress (storage, plugins) reaches V2 clients waiting on a resume.
     backend.onStartupProgress = (method, params) => {
       void noteStartupProgress(this, method, params).catch(() => undefined);
@@ -1117,6 +1134,7 @@ export class ZcodeAcpServer {
     // Fresh backend process: every session rehydrates from scratch, so the
     // settle bookkeeping from the previous instance is void.
     this.backendGeneration++;
+    this.loadedResumeFlights.clear();
     this.initialCatalogCache.clear();
     this.initialCatalogFlights.clear();
     this.modelAvailability.clear();
@@ -1144,7 +1162,7 @@ export class ZcodeAcpServer {
     // or a prefix when a sibling client's re-resume was still hydrating.
     this.backendLoadedSessions.clear();
     this.invalidateSessionSubscription();
-    clearV4ConversationState();
+    if (!this.catalogProbe) clearV4ConversationState();
     // …and the foreign-turn tracking: the turns it holds ran on the dead
     // process and no terminal event will ever arrive for them. Best-effort
     // settle broadcast so a client left mid-"running" by the crash doesn't
@@ -1287,13 +1305,14 @@ export class ZcodeAcpServer {
    * toolDenylist (#340) — blessing it here would make session/load skip its
    * resume flight + settle and replay from a possibly mid-hydration
    * projection. The getState probe in ensureBackendResident is the only
-   * ready-verifier: it fires on non-replay paths alone. Backend sessions
-   * without an ACP mapping (other clients' sessions) are ignored.
+   * ready-verifier: it fires on non-replay paths alone. A resume may still
+   * be settling or repairing its model before it registers the ACP mapping.
    */
   applyLifecycleSnapshot(snap: ZcodeLifecycleSnapshot): void {
     if (snap.state === "ready") return;
+    invalidatePendingResumes(this, snap.sessionId);
     this.invalidateSessionSubscription(snap.sessionId);
-    clearV4ConversationState(snap.sessionId);
+    if (!this.catalogProbe) clearV4ConversationState(snap.sessionId);
     let touched = false;
     for (const [acpSid, zcodeSid] of this.sessionMap) {
       if (zcodeSid !== snap.sessionId) continue;
