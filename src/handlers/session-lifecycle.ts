@@ -18,12 +18,12 @@ import { ZCODE_KIND } from "../engines/registry.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import { announceSessionClosed, retireSession } from "../remote/session-close-endpoint.js";
 import type { ZcodeAcpServer } from "../server.js";
-import { clientConnectionRoot, log } from "../utils.js";
+import { log } from "../utils.js";
 import { forgetBackground } from "../v2/background.js";
 import { forgetPendingRewind } from "../v2/pending-rewind.js";
 import { releaseV4Conversation } from "../v2/queue.js";
 import { emitV2 } from "../v2/state.js";
-import { listSessions } from "./session.js";
+import { forgetOpeningView, listSessions, resolveSessionForStop } from "./session.js";
 import { renameSessionCore } from "./session-titles.js";
 import { forgetTokenUsage } from "./token-usage.js";
 
@@ -66,11 +66,6 @@ export function v1LifecycleConnection(
   };
 }
 
-function sameConnection(a: unknown, b: unknown): boolean {
-  const root = clientConnectionRoot(b);
-  return root !== undefined ? clientConnectionRoot(a) === root : a === b;
-}
-
 /**
  * `session/close`: this connection's view of the session ends. The work stops
  * only when no other connection — either face — still holds the conversation:
@@ -82,19 +77,29 @@ export async function closeSessionCore(
   acpSid: string,
   conn: LifecycleConnection,
 ): Promise<{ retired: boolean }> {
-  // Closing a non-owner alias of a live conversation (e.g. a history indexer
-  // that loaded the conversation under its backend `sess_*` id and now closes
-  // it) must only detach that alias view — retiring the conversation would
-  // cancel the in-flight turn owned by another alias on the same connection.
-  const liveZcodeSid = server.resolveSid(acpSid);
+  const target = resolveSessionForStop(server, acpSid, { client: conn.client });
+  const { zcodeSid } = target;
+  const closeView = (sid: string) => {
+    forgetOpeningView(server, sid, conn.client);
+    conn.closeView(sid);
+  };
+  // A history indexer can close a second spelling on the very connection
+  // running the prompt. Detach only that view and leave the owner alone.
   const liveTurnAliases =
-    liveZcodeSid === undefined
+    zcodeSid === undefined
       ? []
       : [...server.pendingTurns.values()]
-          .filter((t) => t.zcodeSid === liveZcodeSid && typeof t.acpSid === "string")
+          .filter((t) => t.zcodeSid === zcodeSid && typeof t.acpSid === "string")
           .map((t) => t.acpSid as string);
-  if (liveTurnAliases.length > 0 && !liveTurnAliases.includes(acpSid)) {
-    conn.closeView(acpSid);
+  const nonOwner = liveTurnAliases.length > 0 && !liveTurnAliases.includes(acpSid);
+  const detached = nonOwner ? [acpSid] : target.viewIds;
+  for (const sid of detached) closeView(sid);
+  target.recheckRetained(detached);
+  const held = target.keepForHolders();
+  if (nonOwner) {
+    // Only the registered turn is protected. A staged input left with
+    // no views must not send later or preempt that very turn.
+    if (!held) target.cancelPending();
     const owners = liveTurnAliases.map((sid) => sid.slice(0, 8)).join(",");
     log(
       `session/close: ${acpSid.slice(0, 8)} is a non-owner alias of a live conversation ` +
@@ -102,27 +107,17 @@ export async function closeSessionCore(
     );
     return { retired: false };
   }
-  const aliases = server.sessionAliases(acpSid);
-  for (const sid of aliases) conn.closeView(sid);
-  const others = server.clients.holdersOf(aliases).filter((cx) => !sameConnection(cx, conn.client));
-  if (others.length > 0) {
-    log(`session/close: ${acpSid.slice(0, 8)} still held by ${others.length} connection(s)`);
+  if (held) {
+    log(`session/close: ${acpSid.slice(0, 8)} still held`);
     return { retired: false };
   }
   const outcome = await retireSession(server, acpSid, {
     force: true,
-    // The spellings as they stand at the recheck: a connection attaching in
-    // the settle window is held under the id it quoted — the backend's, a
-    // fresh alias — before the bridge maps it to this conversation.
-    shouldRetire: () => {
-      const zcodeSid = server.resolveSid(acpSid);
-      const live = new Set(server.sessionAliases(acpSid));
-      if (zcodeSid) live.add(zcodeSid);
-      return server.clients.holdersOf([...live]).length === 0;
-    },
+    target,
+    // A connection may have attached or reopened the session while the stop settled.
+    shouldRetire: (current) => !current.keepForHolders(),
   });
   if ("error" in outcome) return { retired: false };
-  const zcodeSid = server.resolveSid(acpSid);
   if (zcodeSid) {
     server.v2.forget(zcodeSid);
     forgetBackground(zcodeSid);
