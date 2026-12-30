@@ -530,6 +530,36 @@ on two DIFFERENT wall-clock tests (`v2-prompt`'s 1 s `vi.waitFor`,
 attempt — runner timing, not a Bun defect (that job hosts vitest on Node;
 `.zcode/docs/bun-testing.md`).
 
+**4.2.4 bundle audit (2026-12-30 — desktop `4.2.4.14551`, CLI `0.18.4`; source
+checkout still at v4.2.0 `82a618d4`; pin added, bundle-audited + live probed,
+no protocol drift)**: bundle-only update (upstream `main` still `82a618d4`,
+newest tag still `v4.0.0`). Dispatch switch from the installed bundle: 125
+cases, byte-equal to the v4.2.0 source's `server.ts` switch (generic
+`case \w+\.sessionCreate` anchor; note the extraction window needs 60000
+chars — 20000 truncates the last 11 cases, `pluginsUninstall` … `sessionUsage`,
+and fakes a bundle-vs-source delta). All bridge-critical method wire strings
+present (`interaction/requestCredentialCipher`,
+`interaction/requestProviderRuntimeHeaders`,
+`interaction/requestOfficialMcpAuthHeaders`, `session/lifecycle/changed`, the
+three `session_compact*` terminal reasons, `provider/updateAccountConfig`,
+`SubagentSpawned` / `BackgroundTaskUpdated`,
+`CREDENTIAL_SECURE_STORAGE_UNAVAILABLE`, the setModel strictness literals) and
+every 4.2-only marker and bridge-depended runtime invariant present
+(`repetition_loop`, `managed-worktree`, `listSessionSubagents`,
+`workspace_file_change_summary`, `activityAvatarDismissed`, `latestFileChanges`,
+`v4/telemetry/turn-failure`, `discontinuous`, `replacementKind`,
+`applyResumedSubagentSpawned`, `requiresClientRequestSigning`, `enc:v2:os` /
+`enc:v2:env`, `oauth:linked_bigmodel` / `zai_cn`, `node:sea`,
+`agentAlwaysBackgroundEnabled`, `goal_rewind_requires_atomic_target_restore`).
+`runtimeModel` absent — same as the v4.2.0 source. Provider table UNCHANGED
+from 4.2.3: revision 55, 297,666 bytes, sha256 `bd0b3af1…`. Only `zcode.cjs`
+moved: 16,222,950 bytes (+1,078 vs 4.2.3), sha256 `7da17e0b…`. Live probe
+(hermetic HOME, Node 24.24.0, `.zcode/scratch/catalog-probe-420.mjs`):
+`verified:true`, `bound:true`, `pin=match`, `preloadRan:false`; the fixture
+tree returned `account:bigmodel-individual-coding-plan\GLM-5.4` (current,
+reasoningLevel max) / `GLM-5.3` / `GLM-5.3-Flash`; `session` / `session_entry` /
+`session_input` / `session_runtime_presence` 0 rows in `db.sqlite`; ~6 s.
+
 **4.2.3 bundle audit (2026-12-30 — desktop `4.2.3.14219`, CLI `0.18.4`; source
 checkout still at v4.2.0 `82a618d4`; pin added, bundle-audited + live probed,
 no protocol drift)**: bundle-only update (upstream `main` still `82a618d4`,

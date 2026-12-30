@@ -40,6 +40,7 @@ const AUDITED: Readonly<Record<string, string>> = {
   "4.2.0": "cef22d5b7c8fd5dcc068a6638fe1c588b07c65a1e84b75565d5b221569357c9b",
   "4.2.1": "9241ffb15cec3daeea518936fe6ce9d64fb9963b51b9c6c9f006a3773eeb0f31",
   "4.2.3": "b04eb5222ba56c2819f5753852b7c0c622f78e093d5ddc6f9cb9b0950d72a097",
+  "4.2.4": "7da17e0bda9fbe01430daaf5309230af15db60b91345c7dd3dbd0e195cd6f47c",
 };
 
 /** The resolver's candidate tiers, memoized per process: on win32 the REGISTRY
