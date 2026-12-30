@@ -530,6 +530,40 @@ on two DIFFERENT wall-clock tests (`v2-prompt`'s 1 s `vi.waitFor`,
 attempt — runner timing, not a Bun defect (that job hosts vitest on Node;
 `.zcode/docs/bun-testing.md`).
 
+**4.2.3 bundle audit (2026-12-30 — desktop `4.2.3.14219`, CLI `0.18.4`; source
+checkout still at v4.2.0 `82a618d4`; pin added, bundle-audited + live probed,
+no protocol drift)**: bundle-only update (upstream `main` still `82a618d4`,
+newest tag still `v4.0.0`). Dispatch switch extracted from the installed
+bundle: 125 cases, byte-equal to the v4.2.0 source's `server.ts` switch (the
+4.2.1 recipe's `case rr.sessionCreate` anchor died with a new minifier — case
+prefixes are now `Qd`/`so`; anchor by `case \w+\.sessionCreate` generically).
+All bridge-critical method wire strings present
+(`interaction/requestCredentialCipher`, `interaction/requestProviderRuntimeHeaders`,
+`interaction/requestOfficialMcpAuthHeaders`, `session/lifecycle/changed`, the
+three `session_compact*` terminal reasons, `provider/updateAccountConfig`,
+`SubagentSpawned` / `BackgroundTaskUpdated`,
+`CREDENTIAL_SECURE_STORAGE_UNAVAILABLE`, the setModel strictness literals);
+every 4.2-only marker and bridge-depended runtime invariant present
+(`repetition_loop`, `managed-worktree`, `listSessionSubagents`,
+`workspace_file_change_summary`, `activityAvatarDismissed`, `latestFileChanges`,
+`v4/telemetry/turn-failure`, `discontinuous`, `replacementKind`,
+`applyResumedSubagentSpawned`, `requiresClientRequestSigning`, `enc:v2:os` /
+`enc:v2:env`, `oauth:linked_bigmodel` / `zai_cn`, `node:sea`,
+`agentAlwaysBackgroundEnabled`, `goal_rewind_requires_atomic_target_restore`).
+`runtimeModel` absent — same as the v4.2.0 source (the bridge's overlay retry
+still fails as schema drift, unchanged). A wider sweep's 13-literal MISS
+(`openai/widgetHeightHint`, `zcode/genUiState`, …) is MCP-Apps UI `_meta`
+metadata, not RPC surface — some fragments are present in assembled form and
+the bridge reads none of it. Provider table revision 55 (sha256 `bd0b3af1…`,
+297,666 bytes — 4.2.x shipped rev 53 / 295,214). `zcode.cjs` 16,221,872 bytes
+sha256 `b04eb522…`. Live probe (hermetic HOME, Node 24.24.0, empty env,
+`.zcode/scratch/catalog-probe-420.mjs`): `verified:true`, `bound:true`,
+`pin=match`, `preloadRan:false`; the fixture tree returned
+`account:bigmodel-individual-coding-plan\GLM-5.4` (current, reasoningLevel
+max) / `GLM-5.3` / `GLM-5.3-Flash`, and a fresh bridge's first `session/new`
+carried the same model select; `session` / `session_entry` / `session_input` /
+`session_runtime_presence` 0 rows in `db.sqlite`; ~6 s.
+
 **4.2.1 bundle audit (2026-12-16 — desktop `4.2.1.11467`, CLI `0.18.4`;
 public source checkout still at v4.2.0 `82a618d4`; pin added, bundle-audited,
 no protocol drift)**: bundle-only update (upstream `git ls-remote` still has
