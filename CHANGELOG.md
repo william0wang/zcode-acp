@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.120.5](https://github.com/william0wang/zcode-acp/compare/v0.120.4...v0.120.5) (2026-12-30)
+
+
+### Bug Fixes
+
+* pin desktop bundle 4.2.4 (bundle audit 2026-12-30, no protocol drift) ([b3ffe8b](https://github.com/william0wang/zcode-acp/commit/b3ffe8b1533c6681815b9385a96eea5752604818))
+
 ## [0.120.4](https://github.com/william0wang/zcode-acp/compare/v0.120.3...v0.120.4) (2026-12-30)
 
 
