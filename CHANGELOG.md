@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.120.6](https://github.com/william0wang/zcode-acp/compare/v0.120.5...v0.120.6) (2026-12-30)
+
+
+### Bug Fixes
+
+* land a successful app update back at idle instead of a lingering done ([fb16dfb](https://github.com/william0wang/zcode-acp/commit/fb16dfb47f3a57dc2fd42bd2ccb1196226c13541))
+
 ## [0.120.5](https://github.com/william0wang/zcode-acp/compare/v0.120.4...v0.120.5) (2026-12-30)
 
 
