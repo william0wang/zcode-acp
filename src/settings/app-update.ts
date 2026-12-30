@@ -20,9 +20,10 @@
  * already the right amount of trust.
  *
  * What the flow does NOT do is silently swap a running app. The app is replaced
- * on disk while it may be running, and the user is told to quit and reopen —
- * attempting to kill the app from here would be both rude and unsafe (it may
- * have an in-flight session whose state lives in the app process).
+ * on disk while it may be running (the running process keeps its inode), and
+ * whether and when to reopen is the user's — attempting to kill the app from
+ * here would be both rude and unsafe (it may have an in-flight session whose
+ * state lives in the app process).
  */
 
 import { createHash } from "node:crypto";
@@ -571,7 +572,10 @@ export interface InstallState {
    * themselves.
    */
   artifactPath?: string;
-  /** True on `done`: the new build is on disk and the app must be reopened. */
+  /**
+   * Legacy shape only: older bridges set it on their terminal `done` stage,
+   * which this bridge no longer emits (success returns to `idle`).
+   */
   restartRequired?: boolean;
   error?: string;
 }
@@ -673,10 +677,11 @@ function canWriteInstallLocation(appPath: string): boolean {
  * The outcome depends on where the app is installed:
  *
  *  - writable location (e.g. `~/Applications`): the bundle is replaced and the
- *    state ends `done`, with `restartRequired` telling the client to ask the
- *    user to quit and reopen. The app is never killed from here — it may hold
- *    in-flight session state, and macOS keeps a running process's inode alive
- *    across the rename anyway.
+ *    state returns to `idle` — the swap is on disk and the client's next check
+ *    reports the new version, so there is nothing left to poll and no verdict
+ *    card standing where the install gesture belongs. The app is never killed
+ *    from here — it may hold in-flight session state, and macOS keeps a
+ *    running process's inode alive across the rename anyway.
  *  - not writable (e.g. `/Applications`): the download and verification still
  *    run, but the swap is not attempted. The state ends `needs-user-install`
  *    with `artifactPath` pointing at the verified bundle, and the client shows
@@ -788,7 +793,14 @@ export function startAppUpdate(
           throw error;
         }
         await rm(previous, { recursive: true, force: true }).catch(() => undefined);
-        publish({ stage: "done", restartRequired: true });
+        // Success lands back at `idle`, never a lingering `done`: the swap is
+        // on disk and the client's next check reports the new version. Every
+        // client's update page renders a terminal verdict card INSTEAD of the
+        // install gesture, so a `done` left standing wedges the NEXT update
+        // behind it until this process restarts (observed 2026-12-30: a
+        // release that shipped hours after a successful install could not be
+        // installed without quitting).
+        publish({ stage: "idle", version: null, receivedBytes: 0, totalBytes: null });
         return { ...installState };
       } finally {
         // Only sweep the staging dir when nothing in it is still needed. A

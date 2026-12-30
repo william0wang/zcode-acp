@@ -875,13 +875,14 @@ POST /settings/app-update/install  { version, url, channel? }
   poll `GET /settings/app-update` (its `install` field) for progress. A second
   install while one is running answers `409`.
 
-`install.stage` is the outcome, and clients must render each one differently:
+`install.stage` while the install runs, and its outcomes — clients must render
+each one differently:
 
 | `stage`              | Meaning and what to show                                                      |
 | -------------------- | ----------------------------------------------------------------------------- |
+| `idle`               | Nothing in flight; also the state right after a successful install            |
 | `downloading`        | `receivedBytes` / `totalBytes` progress                                       |
 | `installing`         | Verified, swapping the bundle                                                 |
-| `done`               | Installed. `restartRequired: true` — ask the user to quit and reopen the app  |
 | `needs-user-install` | `artifactPath` holds the verified bundle; the install location needs the user |
 | `failed`             | `error` carries the reason                                                    |
 
@@ -890,12 +891,17 @@ the install location is writable and swaps the bundle only when it is. When it
 is not, the download and checksum still ran, so the verified bundle is left at
 `artifactPath` and the user finishes the job: show the path (or reveal it in
 Finder), and they drag `ZCode.app` over the old one — macOS raises a one-shot
-confirmation for that replacement. Reporting `done` here would be a lie the user
-discovers on relaunch.
+confirmation for that replacement. Claiming a clean install here would be a lie
+the user discovers on relaunch.
 
-An app installed in a writable location is replaced directly and answers `done`.
-The old bundle is only deleted after the new one is in place, so a failed install
-leaves the previous version intact.
+An app installed in a writable location is replaced directly; once the swap is
+on disk the install state is back at `idle`. Poll until the stage leaves
+`downloading`/`installing`, then re-run the check — `currentVersion` and
+`updateAvailable` now describe the new bundle. No terminal success stage is
+kept: clients render a verdict card instead of their install gesture, so a
+lingering one would hide the next update's install behind it until the hub
+restarts. The old bundle is only deleted after the new one is in place, so a
+failed install leaves the previous version intact.
 
 ## Session running status
 
