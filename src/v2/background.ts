@@ -39,7 +39,7 @@ export interface BackgroundTask {
   toolCallId: string;
   childSessionId?: string;
   title: string;
-  /** Set once its terminal update went out (the item left the list) — until a finished subagent runs again. */
+  /** The first terminal or cancel claims the task before draining its output. */
   done?: boolean;
   /**
    * A subagent whose round ended while background work of its own still runs
@@ -51,6 +51,8 @@ export interface BackgroundTask {
   outputTail?: string;
   /** The last output snapshot upstream sent for a shell task, diffed against the next. */
   outputSnapshot?: string;
+  /** Set after the final file drain, before the terminal's exit update. */
+  outputClosed?: boolean;
   /** Set while a shell task's output file is being read as it grows. */
   tail?: OutputFileTail;
   mirror?: ChildMirror;
@@ -683,7 +685,11 @@ export async function noteV2TerminalOutput(
   snapshot: string | undefined,
 ): Promise<void> {
   const task = tasks.get(zcodeSid)?.get(taskId);
-  if (!task?.terminalId || !snapshot) return;
+  if (!task?.terminalId || task.outputClosed || !snapshot) return;
+  // A cancel can claim the exit while an earlier end event awaits the same
+  // read. Its fallback is due after that read. Progress arriving mid-drain
+  // must not get ahead of the file.
+  if (task.done && task.tail?.busy) return;
   const delta = snapshotDelta(task.outputSnapshot, snapshot);
   task.outputSnapshot = snapshot;
   if (!delta) return;
@@ -715,6 +721,7 @@ export async function noteV2TaskTerminal(
   task.done = true;
   task.parked = undefined;
   await flushV2OutputFile(zcodeSid, taskId);
+  if (task.terminalId) task.outputClosed = true;
   task.tail = undefined;
   const acpSid = acpSidOf(server, zcodeSid);
   const v2Held = Boolean(acpSid && server.v2?.held(server, acpSid));
