@@ -16,6 +16,7 @@ import type { ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent } from "../src/backend/types.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import {
+  backgroundTasksOf,
   completeUtf8Prefix,
   pollOutputFiles,
   resetBackgroundForTests,
@@ -1193,10 +1194,14 @@ describe("v2 background shell output file", () => {
       .filter((p) => p.update.sessionUpdate === "terminal_output_chunk")
       .map((p) => Buffer.from(String(p.update.data), "base64").length);
   /** The terminal's own frames alone, in order. */
-  const terminalKinds = (client: TestClient) =>
+  const terminalFrames = (client: TestClient) =>
     client
-      .updateKinds(SESSION)
-      .filter((k) => k === "terminal_update" || k === "terminal_output_chunk");
+      .sessionUpdates(SESSION)
+      .map((p) => p.update)
+      .filter(
+        (u) => u.sessionUpdate === "terminal_update" || u.sessionUpdate === "terminal_output_chunk",
+      );
+  const terminalKinds = (client: TestClient) => terminalFrames(client).map((u) => u.sessionUpdate);
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "v2-shell-output-"));
@@ -1371,6 +1376,134 @@ describe("v2 background shell output file", () => {
       _meta: { zcode: { status: "cancelled" } },
     });
   });
+
+  it.each([
+    ["missing", undefined, "snapshot\n"],
+    ["empty", "", "snapshot\n"],
+    ["readable", "file bytes\n", "file bytes\n"],
+  ] as const)(
+    "keeps output before exit when cancel is acknowledged during the final read (%s file)",
+    async (_kind, contents, expected) => {
+      const { backend, client, ev, push } = await setup();
+      const shell = started(file);
+      // Only the end names the file, so the periodic poll cannot start the read.
+      push([ev("session.updated", { ...shell, outputPath: undefined })]);
+      await vi.waitFor(() => expect(terminalKinds(client)).toEqual(["terminal_update"]));
+      const terminalId = terminalFrames(client)[0]!.terminalId;
+      if (contents !== undefined) writeFileSync(file, contents);
+
+      vi.spyOn(backend, "request").mockImplementationOnce(async (id, method) => {
+        expect(method).toBe("session/cancelBackgroundTask");
+        push([ev("session.updated", { ...shell, status: "cancelled", outputTail: "snapshot\n" })]);
+        // Let the listener's promise chain start the read before Node handles I/O.
+        await new Promise<void>((resolve) => process.nextTick(resolve));
+        expect(backgroundTasksOf(ZSID)[0]?.tail?.busy).toBeDefined();
+        return { id, result: { cancelled: true } };
+      });
+      const ack = await client.request("terminal/cancel", { sessionId: SESSION, terminalId });
+      expect(ack.error).toBeUndefined();
+      await vi.waitFor(() => expect(states(client).at(-1)?.background).toEqual([]));
+      expect(chunksOf(client)).toEqual([expected]);
+      expect(terminalFrames(client)).toMatchObject([
+        { sessionUpdate: "terminal_update", terminalId, capabilities: { cancel: {} } },
+        { sessionUpdate: "terminal_output_chunk", terminalId },
+        {
+          sessionUpdate: "terminal_update",
+          terminalId,
+          exitStatus: expect.any(Object),
+          capabilities: null,
+          _meta: { zcode: { status: "cancelled" } },
+        },
+      ]);
+    },
+  );
+
+  it("does not let late progress overtake the file read started by cancel", async () => {
+    const { backend, client, ev, push } = await setup();
+    const shell = started(file);
+    push([ev("session.updated", shell)]);
+    await vi.waitFor(() => expect(terminalKinds(client)).toEqual(["terminal_update"]));
+    const terminalId = terminalFrames(client)[0]!.terminalId;
+    const task = backgroundTasksOf(ZSID)[0]!;
+    let duringDrain = false;
+    vi.spyOn(backend, "request").mockImplementationOnce(async (id, method) => {
+      expect(method).toBe("session/cancelBackgroundTask");
+      writeFileSync(file, "file bytes\n");
+      // This time the acknowledgement starts the read before the event arrives.
+      process.nextTick(() => {
+        duringDrain = Boolean(task.done && task.tail?.busy);
+        push([ev("session.updated", { ...shell, outputTail: "stale progress\n" })]);
+      });
+      return { id, result: { cancelled: true } };
+    });
+    const ack = await client.request("terminal/cancel", { sessionId: SESSION, terminalId });
+    expect(ack.error).toBeUndefined();
+    await vi.waitFor(() => expect(states(client).at(-1)?.background).toEqual([]));
+    expect(duringDrain).toBe(true);
+    expect(chunksOf(client)).toEqual(["file bytes\n"]);
+    expect(terminalKinds(client)).toEqual([
+      "terminal_update",
+      "terminal_output_chunk",
+      "terminal_update",
+    ]);
+  });
+
+  it.each([
+    ["cancelled", true, ["ready\n", "done\n"]],
+    ["completed", true, ["ready\n", "done\n"]],
+    ["cancelled", false, []],
+    ["completed", false, ["ready\ndone\n"]],
+  ] as const)(
+    "ignores a late %s snapshot after exit (readable file: %s)",
+    async (status, readable, expected) => {
+      const { client, ev, push } = await setup();
+      const shell = started(file);
+      push([ev("session.updated", shell)]);
+      await vi.waitFor(() => expect(terminalFrames(client)[0]?.terminalId).toMatch(/^bg_/));
+      const terminalId = terminalFrames(client)[0]!.terminalId;
+      if (readable) {
+        writeFileSync(file, "ready\n");
+        await pollOutputFiles();
+        await vi.waitFor(() => expect(chunksOf(client)).toEqual(["ready\n"]));
+        appendFileSync(file, "done\n"); // still to drain at exit
+      }
+
+      const end = { ...shell, status, outputTail: "ready\ndone\n" };
+      if (status === "cancelled") {
+        const ack = await client.request("terminal/cancel", { sessionId: SESSION, terminalId });
+        expect(ack.error).toBeUndefined();
+      } else {
+        push([ev("session.updated", end)]);
+      }
+      await vi.waitFor(() => expect(states(client).at(-1)?.background).toEqual([]));
+      const closed = terminalFrames(client);
+      expect(closed.at(-1)).toMatchObject({
+        terminalId,
+        exitStatus: expect.any(Object),
+        capabilities: null,
+        _meta: { zcode: { status } },
+      });
+      expect(chunksOf(client)).toEqual(expected);
+
+      // Wait for the next shell's bytes on the same listener, so the late
+      // event has gone through the V2 queue before we check for silence.
+      push([
+        ev("session.updated", readable ? end : { ...end, outputTail: end.outputTail + "late\n" }),
+        ev("session.updated", {
+          taskId: "exec_other",
+          taskKind: "bash",
+          status: "running",
+          outputTail: "live\n",
+        }),
+      ]);
+      await vi.waitFor(() => expect(chunksOf(client)).toContain("live\n"));
+      expect(terminalFrames(client).filter((u) => u.terminalId === terminalId)).toEqual(closed);
+      expect(chunksOf(client)).toEqual([...expected, "live\n"]);
+      expect(states(client).at(-1)?.background).toEqual([
+        { type: "terminal", terminalId: terminalFrames(client).at(-1)?.terminalId },
+      ]);
+    },
+  );
 
   it("keeps the replayed tail current while no V2 connection holds the session", async () => {
     const { server, client, ev, push } = await setup();
