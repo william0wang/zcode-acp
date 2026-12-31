@@ -974,7 +974,18 @@ export class PiAgent {
       const { text, images } = promptOf(entry.blocks);
       // This prompt's usage sums its own responses (a turn spans retries).
       session.mapper.beginTurn();
-      await this.titleFirstPrompt(session, text);
+      const firstInput = await this.titleFirstPrompt(session, text);
+      // The title write can outlive the prompt. A cancel before dispatch
+      // has no pi run to settle it, and leaves the first input for a retry.
+      if (session.current !== entry || entry.settled) return;
+      if (entry.cancelled) {
+        await this.finishPrompt(session, entry, { stopReason: "cancelled" });
+        return;
+      }
+      if (firstInput) {
+        session.fresh = false;
+        session.title ??= firstInput.title;
+      }
       const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(text.trim());
       if (compact) {
         // pi's own compaction; the rest of the line is its instruction.
@@ -1089,18 +1100,21 @@ export class PiAgent {
    * lands. A command is not a message and names nothing — the session stays
    * fresh for the prompt that is.
    */
-  private async titleFirstPrompt(session: PiSession, text: string): Promise<void> {
+  private async titleFirstPrompt(
+    session: PiSession,
+    text: string,
+  ): Promise<{ title: string | undefined } | undefined> {
     if (!session.fresh) return;
     if (text.trimStart().startsWith("/")) return;
-    session.fresh = false;
     const title = session.title ? undefined : provisionalTitle(text);
-    if (!title) return;
-    session.title = title;
-    await this.emitUpdate(session, {
-      sessionUpdate: "session_info_update",
-      title,
-      updatedAt: new Date().toISOString(),
-    });
+    if (title) {
+      await this.emitUpdate(session, {
+        sessionUpdate: "session_info_update",
+        title,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    return { title };
   }
 
   /**
