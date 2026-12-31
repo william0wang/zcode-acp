@@ -31,12 +31,13 @@ URI is not a readable local file. Other binary resources are staged privately
 under `$ZCODE_HOME/v2/acp-attachments` (default `~/.zcode/v2/acp-attachments`).
 Resource links remain references; the bridge does not download remote URIs.
 
-Prompts accept at most 100 blocks and 50 MiB of decoded content, with a 10 MiB
-limit per image. Staged files use private permissions and persist for native tool
-reads and session resume; remove files there manually when those sessions no
-longer need them. Invalid conversions roll back files created by that request.
-Pause an active goal loop before sending binary attachments; its queued prompts
-support text only. Audio transcription is not supported.
+Prompts accept at most 100 attachments (images and binary resources), 2,000 text
+blocks (text, text resources and resource links) and 50 MiB of decoded content,
+with a 10 MiB limit per image. Staged files use private permissions and persist
+for native tool reads and session resume; remove files there manually when those
+sessions no longer need them. Invalid conversions roll back files created by
+that request. Pause an active goal loop before sending binary attachments; its
+queued prompts support text only. Audio transcription is not supported.
 
 ## Requirements
 
