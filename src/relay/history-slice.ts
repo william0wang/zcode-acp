@@ -19,7 +19,7 @@
  *  - a tool row following text opens a NEW assistant message (it joins the
  *    trailing message only when that message's last part is itself a tool).
  *
- * Frames carry no message ids (an ACP v1 agent need not mint any), so
+ * Frames need not carry message ids (pi supplies them for user rows only), so
  * `lastMessageId` is null and clients reconcile on the count.
  */
 
@@ -99,6 +99,8 @@ interface Folding {
   messageOf: number[];
   /** Frame indices where a turn starts (the FIRST user frame of a run, plus 0). */
   turnStarts: number[];
+  /** First stored user image (pi), or the end of history. */
+  firstUserImage: number;
 }
 
 /** Fold frames into messages exactly as the client's `apply_one` does. */
@@ -106,12 +108,21 @@ function fold(updates: Wire[]): Folding {
   const state: FoldState = { count: 0 };
   const messageOf: number[] = [];
   const turnStarts: number[] = updates.length > 0 ? [0] : [];
+  let firstUserImage = updates.length;
   updates.forEach((update, index) => {
+    if (
+      firstUserImage === updates.length &&
+      update["sessionUpdate"] === "user_message_chunk" &&
+      typeof update["messageId"] === "string" &&
+      (update["content"] as { type?: unknown } | null)?.type === "image"
+    ) {
+      firstUserImage = index;
+    }
     const step = advanceFold(update, index, state);
     messageOf.push(step.message);
     if (step.startsTurn) turnStarts.push(index);
   });
-  return { count: state.count, messageOf, turnStarts };
+  return { count: state.count, messageOf, turnStarts, firstUserImage };
 }
 
 /** The message and turn totals of a complete upstream replay. */
@@ -164,28 +175,44 @@ export interface StoredSlice {
 }
 
 interface CursorPayload {
-  v: 1;
+  v: 1 | 2;
   /** Frame index the slice starts at — the page boundary. */
   at: number;
   /** Turn starts the store had when the cursor was minted (a shrink expires it). */
   turns: number;
 }
 
-function encodeCursor(at: number, turns: number): string {
-  const payload: CursorPayload = { v: 1, at, turns };
+// Pi used to omit user images. Only offsets AFTER an image count the new
+// frames. An old offset can still land on a turn start, but the wrong one.
+function cursorVersion(at: number, firstUserImage: number): 1 | 2 {
+  return at > firstUserImage ? 2 : 1;
+}
+
+function encodeCursor(at: number, folding: Folding): string {
+  const payload: CursorPayload = {
+    v: cursorVersion(at, folding.firstUserImage),
+    at,
+    turns: folding.turnStarts.length,
+  };
   return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+}
+
+function readCursorPayload(before: string): CursorPayload | null {
+  try {
+    const raw = JSON.parse(Buffer.from(before, "base64url").toString("utf8")) as CursorPayload;
+    if (raw?.v !== 1 && raw?.v !== 2) return null;
+    if (!Number.isInteger(raw.at) || !Number.isInteger(raw.turns)) return null;
+    if (raw.at < 0 || raw.turns < 0) return null;
+    return raw;
+  } catch {
+    return null;
+  }
 }
 
 /** A cursor this module minted; `null` when it is garbage or foreign. */
 export function decodeStoredCursor(before: string): { at: number; turns: number } | null {
-  try {
-    const raw = JSON.parse(Buffer.from(before, "base64url").toString("utf8")) as CursorPayload;
-    if (raw?.v !== 1 || !Number.isInteger(raw.at) || !Number.isInteger(raw.turns)) return null;
-    if (raw.at < 0 || raw.turns < 0) return null;
-    return { at: raw.at, turns: raw.turns };
-  } catch {
-    return null;
-  }
+  const cursor = readCursorPayload(before);
+  return cursor && { at: cursor.at, turns: cursor.turns };
 }
 
 function turnsInRange(starts: number[], start: number, end: number): number {
@@ -202,7 +229,7 @@ function build(updates: Wire[], folding: Folding, start: number, end: number): S
   return {
     updates: updates.slice(start, end),
     meta: {
-      cursor: encodeCursor(start, turnStarts.length),
+      cursor: encodeCursor(start, folding),
       hasMore: start > 0,
       replayedMessages,
       replayedTurns: turnsInRange(turnStarts, start, end),
@@ -251,7 +278,7 @@ export function sliceStoredTail(updates: Wire[], limit: number): StoredSlice {
 
 /**
  * Up to `limit` messages strictly older than the cursor's frame, aligned back
- * to a turn start. `null` when the store shrank under the cursor — the client
+ * to a turn start. `null` when the store shrank or the frame layout changed — the client
  * maps that to a fresh tail attach.
  */
 export function sliceStoredBefore(
@@ -259,9 +286,10 @@ export function sliceStoredBefore(
   before: string,
   limit: number,
 ): StoredSlice | null {
-  const cursor = decodeStoredCursor(before);
+  const cursor = readCursorPayload(before);
   if (!cursor) return null;
   const folding = fold(updates);
+  if (cursor.v !== cursorVersion(cursor.at, folding.firstUserImage)) return null;
   // A conversation that lost turns (compaction, a rewritten store) invalidates
   // the frame index the cursor names.
   if (cursor.turns > folding.turnStarts.length || cursor.at > updates.length) return null;

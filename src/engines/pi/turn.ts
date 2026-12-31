@@ -15,6 +15,8 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
+import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
+
 import type { PiConfigOption, PiModelInfo } from "./options.js";
 
 /** Loose shape of one pi session event (pi 1.8.0 docs/json.md). */
@@ -554,8 +556,8 @@ export function resultText(result: Record<string, unknown> | undefined): string 
 }
 
 /**
- * Map a session's messages to replay updates (ACP `session/load`): user /
- * assistant text, one thought chunk per thinking block, and tool calls WITH
+ * Map a session's messages to replay updates (ACP `session/load`): user text
+ * and images, assistant text, one thought chunk per thinking block, and tool calls WITH
  * their arguments followed by the result (pi-acp #185 lost the arguments).
  *
  * An item may be a bare message or a `message` ENTRY from `get_entries` (see
@@ -580,13 +582,15 @@ export function replayMessages(
     const entryId = entry && typeof entry["id"] === "string" ? entry["id"] : undefined;
     const role = record["role"];
     if (role === "user") {
-      const text = replayUserText(record);
-      if (!text) continue;
-      updates.push({
-        sessionUpdate: "user_message_chunk",
-        content: { type: "text", text },
-        ...(entryId ? { messageId: entryId } : {}),
-      });
+      const blocks = replayUserContent(record["content"]);
+      if (blocks.length === 0) continue;
+      for (const content of blocks) {
+        updates.push({
+          sessionUpdate: "user_message_chunk",
+          content,
+          ...(entryId ? { messageId: entryId } : {}),
+        });
+      }
       if (entryId && options.cursors) updates.push(userMessageCursor(entryId, entryId));
       continue;
     }
@@ -704,16 +708,37 @@ function refreshTitleOf(state: ToolCallState, input: unknown): void {
   else if (typeof args["path"] === "string") state.title = args["path"];
 }
 
-function replayUserText(record: Record<string, unknown>): string {
-  const content = record["content"];
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .flatMap((block) => {
-      const item = (block ?? {}) as Record<string, unknown>;
-      return item["type"] === "text" && typeof item["text"] === "string" ? [item["text"]] : [];
-    })
-    .join("\n");
+/** Keep pi's newline joins within each run of text, breaking only at an inline image. */
+function replayUserContent(content: unknown): ContentBlock[] {
+  if (typeof content === "string") return content ? [{ type: "text", text: content }] : [];
+  if (!Array.isArray(content)) return [];
+
+  const blocks: ContentBlock[] = [];
+  const lines: string[] = [];
+  const flushText = (kind: "message" | "caption") => {
+    // A newline from two empty blocks was a whole text row (and a fork
+    // cursor) in older histories. Only suppress empty runs around images.
+    const text = lines.join("\n");
+    if (text && (kind === "message" || lines.some(Boolean))) blocks.push({ type: "text", text });
+    lines.length = 0;
+  };
+  for (const block of content) {
+    const { type, text, data, mimeType } = (block ?? {}) as Record<string, unknown>;
+    if (type === "text" && typeof text === "string") {
+      lines.push(text);
+    } else if (
+      type === "image" &&
+      typeof data === "string" &&
+      data.trim() &&
+      typeof mimeType === "string" &&
+      /^image\/[\w.+-]+$/i.test(mimeType)
+    ) {
+      flushText("caption");
+      blocks.push({ type, data, mimeType });
+    }
+  }
+  flushText(blocks.length === 0 ? "message" : "caption");
+  return blocks;
 }
 
 function chunkUpdate(
