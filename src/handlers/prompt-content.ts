@@ -27,7 +27,15 @@ import { fileURLToPath } from "node:url";
 import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 
-export const PROMPT_LIMITS = { blocks: 100, image: 10 * 1024 * 1024, total: 50 * 1024 * 1024 };
+export const PROMPT_LIMITS = {
+  /** `image` blocks and blob resources: each becomes a native attachment or a staged file. */
+  attachments: 100,
+  /** Every other block joins one string that `total` bounds; this is only a sanity ceiling. A
+   * replayed tool call is two text blocks, so ordinary long sessions pass 100 (#618). */
+  textBlocks: 2000,
+  image: 10 * 1024 * 1024,
+  total: 50 * 1024 * 1024,
+};
 const imageTypes = new Set([
   "image/png",
   "image/jpeg",
@@ -73,6 +81,10 @@ function filename(uri: string | undefined | null, fallback: string): string {
   }
 }
 
+function isAttachmentBlock(block: ContentBlock): boolean {
+  return block.type === "image" || (block.type === "resource" && !("text" in block.resource));
+}
+
 /** Supplied embedded bytes are authoritative; URIs are names, not download instructions.
  * Successful staged files persist because native tools and resumed sessions may read them later.
  */
@@ -80,8 +92,13 @@ export async function convertPromptContent(
   blocks: ContentBlock[],
   stagingDir: string,
 ): Promise<{ text: string; attachments: NativePromptAttachment[] }> {
-  if (!Array.isArray(blocks) || blocks.length > PROMPT_LIMITS.blocks)
-    invalid("Too many prompt blocks");
+  if (!Array.isArray(blocks)) invalid("Prompt must be an array of content blocks");
+  // Counted before converting, so an over-limit prompt never stages a file.
+  const attachmentBlocks = blocks.filter(isAttachmentBlock).length;
+  if (attachmentBlocks > PROMPT_LIMITS.attachments)
+    invalid(`Too many prompt attachments (at most ${PROMPT_LIMITS.attachments})`);
+  if (blocks.length - attachmentBlocks > PROMPT_LIMITS.textBlocks)
+    invalid(`Too many prompt text blocks (at most ${PROMPT_LIMITS.textBlocks})`);
   const text: string[] = [],
     attachments: NativePromptAttachment[] = [],
     created: string[] = [];
